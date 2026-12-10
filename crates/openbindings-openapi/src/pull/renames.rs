@@ -14,6 +14,7 @@ pub(super) type Pair = (String, String);
 
 pub(super) trait Proof {
     fn offered(&self, name: &str) -> bool;
+    fn source_has_name(&self, name: &str) -> bool;
     fn held(&self, name: &str) -> bool;
     fn direct_only(&self) -> bool;
     fn direct_target(&self, from: &str) -> Option<String>;
@@ -461,12 +462,15 @@ pub(super) fn align<'a>(
                 );
                 if from != to
                     && from.iter().all(|name| proof.held(name))
-                    && to.iter().all(|name| proof.offered(name))
+                    && to.iter().all(|name| proof.source_has_name(name))
                 {
                     result.changed_names = true;
                 }
                 let from: BTreeSet<_> = from.into_iter().filter(|name| !proof.held(name)).collect();
-                let to: BTreeSet<_> = to.into_iter().filter(|name| !proof.offered(name)).collect();
+                let to: BTreeSet<_> = to
+                    .into_iter()
+                    .filter(|name| !proof.source_has_name(name))
+                    .collect();
                 if from.is_empty() || to.is_empty() {
                     continue;
                 }
@@ -762,6 +766,9 @@ mod tests {
     impl Proof for TestProof {
         fn offered(&self, name: &str) -> bool {
             matches!(name, "Source" | "Other")
+        }
+        fn source_has_name(&self, name: &str) -> bool {
+            self.offered(name)
         }
         fn held(&self, name: &str) -> bool {
             matches!(name, "Stored" | "Extra")

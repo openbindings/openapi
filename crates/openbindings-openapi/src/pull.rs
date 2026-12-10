@@ -448,6 +448,15 @@ impl<T> OpenApi<T> {
             binding_projections.insert(binding.key().to_owned(), variant);
         }
         let relocated = std::mem::take(&mut projector.relocated);
+        let source_names = if matches
+            .bindings
+            .iter()
+            .any(|(_, target)| matches!(target, targets::Bound::Target(..)))
+        {
+            projector.take_schema_names()
+        } else {
+            BTreeSet::new()
+        };
         drop(projector);
         drop(relay);
         let mut pull = Pull::new(
@@ -459,6 +468,7 @@ impl<T> OpenApi<T> {
             projections,
             relocated,
         )?;
+        pull.source_names = source_names;
         // Judge the matched bindings first. Their references can establish names for
         // additions. Unmatched bindings can then compare against the additions.
         let order: Vec<_> = matches
@@ -847,6 +857,7 @@ struct Pull<'a> {
     /// Each target's projection, by its position; `None` for an unsupported target.
     projections: Vec<Option<Result<Projection, projection::Omission>>>,
     relocated: BTreeMap<String, Relocated>,
+    source_names: BTreeSet<String>,
     /// The original document, against which its schemas' references resolve.
     original: ComparisonContext,
     /// Every offered input, output and relocated schema, in one document their references
@@ -955,6 +966,7 @@ impl<'a> Pull<'a> {
             control,
             projections,
             relocated,
+            source_names: BTreeSet::new(),
             original: ComparisonContext::new(interface.document().value().clone()),
             offered_context: ComparisonContext::new(offered.clone()),
             offered,
@@ -1233,6 +1245,9 @@ impl<'a> Pull<'a> {
         binding_projections: &BTreeMap<String, usize>,
         renamed_parts: &BTreeMap<String, JsonValue>,
     ) -> Result<(), Error> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
         let held = self.original.document().view();
         // A held output map can introduce an allOf around the wire projection.
         let has_combinators = ["\"anyOf\"", "\"oneOf\"", "\"allOf\""]
@@ -1244,8 +1259,7 @@ impl<'a> Pull<'a> {
                             .is_some_and(|value| value.text().contains(keyword))
                     })
             });
-        if bindings.is_empty()
-            || !has_combinators
+        if !has_combinators
             || !self.relocated.keys().any(|key| !self.has_schema(key))
             || !self
                 .original
@@ -1258,7 +1272,7 @@ impl<'a> Pull<'a> {
                         entry
                             .name
                             .as_str()
-                            .is_some_and(|name| !self.relocated.contains_key(name))
+                            .is_some_and(|name| !renames::Proof::source_has_name(self, name))
                     })
                 })
         {
@@ -5412,6 +5426,13 @@ const MIN_RENAME_WORK: usize = 16_384;
 impl renames::Proof for Pull<'_> {
     fn offered(&self, name: &str) -> bool {
         self.relocated.contains_key(name)
+    }
+
+    fn source_has_name(&self, name: &str) -> bool {
+        self.offered(name)
+            || name
+                .strip_prefix(self.key_prefix)
+                .is_some_and(|base| self.source_names.contains(base))
     }
 
     fn held(&self, name: &str) -> bool {

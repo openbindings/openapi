@@ -654,6 +654,11 @@ impl<'a> Projector<'a> {
         projector
     }
 
+    /// Names claimed by the source, including components no operation reaches.
+    pub fn take_schema_names(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.names).into_keys().collect()
+    }
+
     pub fn with_key_prefix(mut self, key_prefix: &'a str) -> Self {
         self.key_prefix = key_prefix;
         self

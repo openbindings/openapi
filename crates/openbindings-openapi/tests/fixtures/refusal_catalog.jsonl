@@ -747,3 +747,4 @@
 [780,"server-url-unusable \u00b7 a server diagnostic masks the query and userinfo","server-url-unusable"]
 [781,"server-unusable \u00b7 a server diagnostic masks the query and userinfo","server-unusable"]
 [782,"path-key-unusable \u00b7 a Paths key with a question mark is preserved in a pointer","path-key-unusable"]
+[783,"stale \u00b7 an unused component retains its own name when a combinator changes","stale"]
