@@ -183,7 +183,6 @@ The table lists the refusal codes and the facts each message explains.
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
-| `query-request-body-excluded` | A 3.2 QUERY has no declared body representation it can send. Declare a request body with a usable media type (OA32-012). |
 | `request-body-dialect-unusable` | The form schema declaration and its unsupported dialect (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
@@ -1791,6 +1790,12 @@ call, which writes each value by its own JSON type. Regression tests cover the 3
 3.1 rules for GET and DELETE request bodies that [request media](#request-media) states.
 
 ### Reports
+
+A 3.2 QUERY with no declared request body or only excluded representations is
+omitted as `excluded` under OA32-012. Pull, preflight and invocation report
+`query-request-body-excluded` and point to the operation's `requestBody`. Declare
+a request body with a usable media type there. A saved binding for this target
+is reported as `unassessed`.
 
 A target no existing binding of the source accounts for is offered. When its key already
 identifies an operation of the document, as a key or an alias, the pull compares the
