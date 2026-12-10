@@ -53,6 +53,13 @@ pub struct Refusal {
     pub(crate) limit: Option<&'static str>,
 }
 impl Refusal {
+    pub(crate) fn mask_values(&mut self, sensitive: impl Fn(&str) -> bool) {
+        if let Some(message) = &mut self.message {
+            message.mask_values(&sensitive);
+        }
+        self.remedy.mask_target(&sensitive);
+    }
+
     /// The stable reason code, outside the portable record.
     pub fn code(&self) -> &'static str {
         self.code

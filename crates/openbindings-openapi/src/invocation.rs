@@ -1181,233 +1181,238 @@ fn prepare_request<T>(
         .profile
         .as_ref()
         .map_err(|failure| unprofiled(&p, unit, failure, control))?;
-    // The native request, and every check that needs no context, come before any
-    // challenge: a request that can be refused is refused, never challenged first.
-    if !profile.shared_keys.is_empty() && value.is_some_and(JsonValue::has_duplicate_names) {
-        return Err(crate::stop::refused_because(
-            "input-duplicate-name",
-            "The input repeats an object member. Send each member once.".into(),
-            Remedy::input("").stated(),
-        ));
-    }
-    let native = match data.input {
-        Some(map) => {
-            if !profile.unavailable.is_empty() {
-                let taken = crate::binding::mapped_members(map);
-                if !taken.rest {
-                    for member in value.and_then(|v| v.view().members()).into_iter().flatten() {
-                        if let Some(name) = member.name.as_str()
-                            && !taken.names.contains(name)
-                            && let Some(reason) = profile.unavailable("header", name)
-                        {
-                            return Err(crate::stop::refused_because(
-                                "input-member-unplaced",
-                                Message::from("The binding has no place for ")
-                                    .value(quoted(name))
-                                    .fixed(" because ")
-                                    .fixed(reason)
-                                    .fixed("."),
-                                Remedy::input(format!("/{}", request::pointer_token(name))),
-                            ));
+    let prepare = || {
+        // The native request, and every check that needs no context, come before any
+        // challenge: a request that can be refused is refused, never challenged first.
+        if !profile.shared_keys.is_empty() && value.is_some_and(JsonValue::has_duplicate_names) {
+            return Err(crate::stop::refused_because(
+                "input-duplicate-name",
+                "The input repeats an object member. Send each member once.".into(),
+                Remedy::input("").stated(),
+            ));
+        }
+        let native = match data.input {
+            Some(map) => {
+                if !profile.unavailable.is_empty() {
+                    let taken = crate::binding::mapped_members(map);
+                    if !taken.rest {
+                        for member in value.and_then(|v| v.view().members()).into_iter().flatten() {
+                            if let Some(name) = member.name.as_str()
+                                && !taken.names.contains(name)
+                                && let Some(reason) = profile.unavailable("header", name)
+                            {
+                                return Err(crate::stop::refused_because(
+                                    "input-member-unplaced",
+                                    Message::from("The binding has no place for ")
+                                        .value(quoted(name))
+                                        .fixed(" because ")
+                                        .fixed(reason)
+                                        .fixed("."),
+                                    Remedy::input(format!("/{}", request::pointer_token(name))),
+                                ));
+                            }
                         }
                     }
                 }
+                request::mapped(map, value, &options.limits)?
             }
-            request::mapped(map, value, &options.limits)?
-        }
-        None => request::identity(value, &options.limits)?,
-    };
-    let input = unit.operation.request().cancellation(cancellation.clone());
-    let (mut input, mut totals) = request::parameters(
-        &native,
-        profile,
-        &options.limits,
-        control,
-        input,
-        data.array_format,
-    )?;
-    // The body becomes content under the media type chosen, by the content table's first
-    // row that matches.
-    let body = native
-        .body
-        .as_ref()
-        .map(|body| {
-            content(
-                body,
-                native.body_at.as_deref(),
-                profile,
-                &data,
-                &options.limits,
-                Some(request),
-            )
-        })
-        .transpose()?;
-    // The client's totals over the call's values, so far as they are known before context:
-    // the parameters, the body and the `Accept` line.
-    if let Some((_, _, taken)) = &body {
-        totals.add(*taken);
-    }
-    let accept = acceptance(&unit.operation, &data)?;
-    if let Some(accept) = &accept {
-        totals.text("Accept".len().saturating_add(accept.value().len()));
-    }
-    totals.check(&options.limits)?;
-    // The context is admitted whole and checked before any member is used.
-    let supplied = Supplied::read(
-        request.context.as_ref().map(|c| c.value().value()),
-        options.context_bytes,
-    )?;
-    // A chosen alternative whose credential would share a name only the input emits refuses
-    // before its server or credential is asked for: election never depends on the input.
-    let emitted = request::emitted(&native, profile);
-    security::named_collides(profile, &supplied, &emitted)?;
-    let Elected {
-        destination,
-        applied,
-        declared,
-    } = destination(&p, profile, &supplied, options)?;
-    // The base URL counts too, and is known before any credential is asked for, as are the
-    // scheme names and origin each credential adds and the values context already holds,
-    // which the security selection counts. Past that only a credential value context does
-    // not hold yet adds to the totals, and a refusal for it comes after the answer that
-    // supplies it.
-    totals.text(destination.base.len());
-    totals.check(&options.limits)?;
-    // The client compares concrete keys at each operation's declared servers. An
-    // explicit base URL replaces those servers, including the alternatives.
-    let template_path = data
-        .path
-        .split(['?', '#'])
-        .next()
-        .is_some_and(|path| path.contains('{'));
-    let election = declared
-        .filter(|_| template_path)
-        .and_then(|(server, choice)| {
-            let servers = unit.operation.inspect().servers?;
-            let index = servers.elements()?.position(|entry| {
-                entry
-                    .get("url")
-                    .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
-            })?;
-            Some((index, server, choice))
-        });
-    input = if let Some((index, server, choice)) = election {
-        let mut selected = input.server(index);
-        for (name, value) in choice.used(server) {
-            if let Some(text) = value.as_str() {
-                selected = selected.server_variable(name, text);
-            }
-        }
-        selected
-    } else {
-        input.base_url(&destination.base)
-    };
-    match body {
-        Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
-        Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
-        Some((media, Sent::Fields(fields), _)) => {
-            use dynamic_openapi_client::form::{FormField, Part};
-            let choices = |name: &str| data.part_media.and_then(|p| p.get(name)?.as_str());
-            let parts: Vec<_> = fields
-                .iter()
-                .map(|(name, value)| {
-                    choices(name).and_then(|media| {
-                        Some(
-                            value
-                                .elements()?
-                                .map(|v| Part::value(v).media_type(media))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                })
-                .collect();
-            let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
-                let field = match (parts, choices(name)) {
-                    (Some(items), _) => FormField::parts(name.as_str(), items),
-                    (None, Some(media)) => {
-                        FormField::part(name.as_str(), Part::value(value.clone()).media_type(media))
-                    }
-                    _ => FormField::exact(name.as_str(), value.clone()),
-                };
-                match crate::formats::get(data.array_format, "body", name) {
-                    Some(format) => field.array_format(format),
-                    None => field,
-                }
-            });
-            input = input.media(media).form_fields(fields);
-        }
-        Some((media, Sent::Multipart(fields), _)) => {
-            // Each media-branch field's parts, which the builder copies as it admits the
-            // fields, and each style-branch field's exact value, which the client serializes
-            // into parts without `Content-Type`.
-            let parts = crate::form::client_parts(&fields);
-            input = input
-                .media(media)
-                .form_fields(crate::form::client_fields(&fields, &parts));
-        }
-        None => {}
-    }
-    if let Some(accept) = accept {
-        input = input.header(accept);
-    }
-    let selected = security::select(
-        security::Selection {
+            None => request::identity(value, &options.limits)?,
+        };
+        let input = unit.operation.request().cancellation(cancellation.clone());
+        let (mut input, mut totals) = request::parameters(
+            &native,
             profile,
-            supplied: &supplied,
-            destination: &destination,
-            server: applied.as_deref(),
-            emitted: &emitted,
-            totals,
-        },
-        options,
-        control,
-    );
-    let selected = match selected {
-        Ok(selected) => selected,
-        Err(stop) => {
-            if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
-                && let Err(error) = input.prepare()
-                && error.code() == crate::diagnostics::Code::InvalidDestination
-                && matches!(
-                    error.context(),
-                    Some(crate::diagnostics::DiagnosticContext::PreparedRequest)
+            &options.limits,
+            control,
+            input,
+            data.array_format,
+        )?;
+        // The body becomes content under the media type chosen, by the content table's first
+        // row that matches.
+        let body = native
+            .body
+            .as_ref()
+            .map(|body| {
+                content(
+                    body,
+                    native.body_at.as_deref(),
+                    profile,
+                    &data,
+                    &options.limits,
+                    Some(request),
                 )
-            {
-                // A credential cannot repair a path that selects another operation.
-                return Err(unbuildable(&error, &native));
-            }
-            return Err(stop);
+            })
+            .transpose()?;
+        // The client's totals over the call's values, so far as they are known before context:
+        // the parameters, the body and the `Accept` line.
+        if let Some((_, _, taken)) = &body {
+            totals.add(*taken);
         }
-    };
-    input = selected.apply(input);
-    // The client refuses a request it cannot build within its limits or from what it was
-    // given.
-    let prepared = dynamic_openapi_client::advanced::prepare(input)
-        .0
-        .map_err(|diagnostic| unbuildable(&diagnostic, &native))?;
-    // A header parameter is one field line whose value is visible US-ASCII, space and tab,
-    // not beginning or ending with space or tab.
-    if let Some(header) = prepared
-        .headers()
-        .iter()
-        .find(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
-    {
-        let lower = header.name().to_ascii_lowercase();
-        let name = profile.declared_name("header", &lower);
-        return Err(request::value_problem(
-            "header",
-            name,
-            "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)".into(),
-            native.parameter_remedy("header", Some(name)),
-        ));
-    }
-    check_serialized_target(prepared.target(), &native)?;
-    let reauthentication = security::reauthenticates(profile, &destination, options, &emitted)
-        .then_some(Reauthentication {
-            fields: emitted,
+        let accept = acceptance(&unit.operation, &data)?;
+        if let Some(accept) = &accept {
+            totals.text("Accept".len().saturating_add(accept.value().len()));
+        }
+        totals.check(&options.limits)?;
+        // The context is admitted whole and checked before any member is used.
+        let supplied = Supplied::read(
+            request.context.as_ref().map(|c| c.value().value()),
+            options.context_bytes,
+        )?;
+        // A chosen alternative whose credential would share a name only the input emits refuses
+        // before its server or credential is asked for: election never depends on the input.
+        let emitted = request::emitted(&native, profile);
+        security::named_collides(profile, &supplied, &emitted)?;
+        let Elected {
             destination,
-            server: applied,
-        });
+            applied,
+            declared,
+        } = destination(&p, profile, &supplied, options)?;
+        // The base URL counts too, and is known before any credential is asked for, as are the
+        // scheme names and origin each credential adds and the values context already holds,
+        // which the security selection counts. Past that only a credential value context does
+        // not hold yet adds to the totals, and a refusal for it comes after the answer that
+        // supplies it.
+        totals.text(destination.base.len());
+        totals.check(&options.limits)?;
+        // The client compares concrete keys at each operation's declared servers. An
+        // explicit base URL replaces those servers, including the alternatives.
+        let template_path = data
+            .path
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.contains('{'));
+        let election = declared
+            .filter(|_| template_path)
+            .and_then(|(server, choice)| {
+                let servers = unit.operation.inspect().servers?;
+                let index = servers.elements()?.position(|entry| {
+                    entry
+                        .get("url")
+                        .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
+                })?;
+                Some((index, server, choice))
+            });
+        input = if let Some((index, server, choice)) = election {
+            let mut selected = input.server(index);
+            for (name, value) in choice.used(server) {
+                if let Some(text) = value.as_str() {
+                    selected = selected.server_variable(name, text);
+                }
+            }
+            selected
+        } else {
+            input.base_url(&destination.base)
+        };
+        match body {
+            Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
+            Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
+            Some((media, Sent::Fields(fields), _)) => {
+                use dynamic_openapi_client::form::{FormField, Part};
+                let choices = |name: &str| data.part_media.and_then(|p| p.get(name)?.as_str());
+                let parts: Vec<_> = fields
+                    .iter()
+                    .map(|(name, value)| {
+                        choices(name).and_then(|media| {
+                            Some(
+                                value
+                                    .elements()?
+                                    .map(|v| Part::value(v).media_type(media))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                    })
+                    .collect();
+                let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
+                    let field = match (parts, choices(name)) {
+                        (Some(items), _) => FormField::parts(name.as_str(), items),
+                        (None, Some(media)) => {
+                            FormField::part(name.as_str(), Part::value(value.clone()).media_type(media))
+                        }
+                        _ => FormField::exact(name.as_str(), value.clone()),
+                    };
+                    match crate::formats::get(data.array_format, "body", name) {
+                        Some(format) => field.array_format(format),
+                        None => field,
+                    }
+                });
+                input = input.media(media).form_fields(fields);
+            }
+            Some((media, Sent::Multipart(fields), _)) => {
+                // Each media-branch field's parts, which the builder copies as it admits the
+                // fields, and each style-branch field's exact value, which the client serializes
+                // into parts without `Content-Type`.
+                let parts = crate::form::client_parts(&fields);
+                input = input
+                    .media(media)
+                    .form_fields(crate::form::client_fields(&fields, &parts));
+            }
+            None => {}
+        }
+        if let Some(accept) = accept {
+            input = input.header(accept);
+        }
+        let selected = security::select(
+            security::Selection {
+                profile,
+                supplied: &supplied,
+                destination: &destination,
+                server: applied.as_deref(),
+                emitted: &emitted,
+                totals,
+            },
+            options,
+            control,
+        );
+        let selected = match selected {
+            Ok(selected) => selected,
+            Err(stop) => {
+                if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
+                    && let Err(error) = input.prepare()
+                    && error.code() == crate::diagnostics::Code::InvalidDestination
+                    && matches!(
+                        error.context(),
+                        Some(crate::diagnostics::DiagnosticContext::PreparedRequest)
+                    )
+                {
+                    // A credential cannot repair a path that selects another operation.
+                    return Err(unbuildable(&error, &native));
+                }
+                return Err(stop);
+            }
+        };
+        input = selected.apply(input);
+        // The client refuses a request it cannot build within its limits or from what it was
+        // given.
+        let prepared = dynamic_openapi_client::advanced::prepare(input)
+            .0
+            .map_err(|diagnostic| unbuildable(&diagnostic, &native))?;
+        // A header parameter is one field line whose value is visible US-ASCII, space and tab,
+        // not beginning or ending with space or tab.
+        if let Some(header) = prepared
+            .headers()
+            .iter()
+            .find(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
+        {
+            let lower = header.name().to_ascii_lowercase();
+            let name = profile.declared_name("header", &lower);
+            return Err(request::value_problem(
+                "header",
+                name,
+                "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)".into(),
+                native.parameter_remedy("header", Some(name)),
+            ));
+        }
+        check_serialized_target(prepared.target(), &native)?;
+        let reauthentication = security::reauthenticates(profile, &destination, options, &emitted)
+            .then_some(Reauthentication {
+                fields: emitted,
+                destination,
+                server: applied,
+            });
+        Ok((prepared, reauthentication))
+    };
+    let (prepared, reauthentication) = prepare()
+        .map_err(|stop| request::protect_credentials(stop, data.input, value, profile))?;
     Ok((
         prepared,
         Plan {

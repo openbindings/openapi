@@ -443,6 +443,91 @@ pub(crate) fn identity<'a>(
     Ok(native)
 }
 
+/// A name in a refusal can come from a gathered input or a concrete Paths key.
+/// Compare only when a refusal has evidence to display. A member supplying more
+/// than one slot keeps its credential protection in every placement.
+pub(crate) fn protect_credentials(
+    mut stop: Stop,
+    map: Option<JsonRef<'_>>,
+    input: Option<&JsonValue>,
+    profile: &Profile,
+) -> Stop {
+    if profile.shared_keys.is_empty() {
+        return stop;
+    }
+    let (Stop::Refused(refusal), Some(input)) = (&mut stop, input) else {
+        return stop;
+    };
+    let mut tokens = BTreeSet::new();
+    for &location in profile.parameters.keys() {
+        let Some(slots) = map.unwrap_or(input.view()).get(location) else {
+            continue;
+        };
+        for slot in slots.members().into_iter().flatten() {
+            let Some(name) = slot.name.as_str() else {
+                continue;
+            };
+            let key = if location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            if !profile.shared_keys.contains_key(&(location, key)) {
+                continue;
+            }
+            let value = match map {
+                None => Some(slot.value),
+                Some(_) => slot
+                    .value
+                    .as_str()
+                    .and_then(|member| input.view().get(member)),
+            };
+            let mut pending: Vec<_> = value.into_iter().collect();
+            while let Some(value) = pending.pop() {
+                if let Some(text) = value.as_str() {
+                    tokens.insert(text);
+                }
+                if matches!(value.kind(), JsonKind::Boolean | JsonKind::Number) {
+                    tokens.insert(value.text());
+                }
+                for entry in value.members().into_iter().flatten() {
+                    if let Some(name) = entry.name.as_str() {
+                        tokens.insert(name);
+                    }
+                    pending.push(entry.value);
+                }
+                pending.extend(value.elements().into_iter().flatten());
+            }
+        }
+    }
+    tokens.remove("");
+    if !tokens.is_empty() {
+        refusal.mask_values(|text| {
+            let matches = |text: &str| tokens.iter().any(|secret| text.contains(secret));
+            if matches(text) {
+                return true;
+            }
+            // Authored keys can spell an input as percent escapes of either case.
+            // A remedy can also contain JSON Pointer escapes, and a name in a
+            // message can be a quoted JSON string.
+            let quoted = serde_json_compat::from_str::<String>(text).ok();
+            let unescaped = quoted
+                .as_deref()
+                .unwrap_or(text)
+                .replace("~1", "/")
+                .replace("~0", "~");
+            if matches(&unescaped) {
+                return true;
+            }
+            let encoded = format!("v={}", unescaped.replace('&', "%26"));
+            [encoded.replace('+', "%2B"), encoded].iter().any(|form| {
+                url::form_urlencoded::parse(form.as_bytes()).any(|(_, value)| matches(&value))
+            })
+        });
+    }
+    stop
+}
+
 /// A name as one JSON Pointer reference token (RFC 6901): `~` written `~0`, `/` `~1`.
 pub(crate) fn pointer_token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
