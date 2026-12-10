@@ -1800,15 +1800,10 @@ impl<'a> Projector<'a> {
         if !profile.servers.is_empty() && profile.servers.iter().all(|s| s.excluded()) {
             losses.insert(SERVER_LOSS);
         }
-        let (method, path) = (
-            unit.binding
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-            unit.binding
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
+        let (path, method) = unit.target();
+        let head = matches!(
+            unit.operation.method(),
+            dynamic_openapi_client::inspect::Method::Head
         );
         // The request body's media, and the schema of the body member.
         let mut input_emit = Emit::default();
@@ -2234,13 +2229,20 @@ impl<'a> Projector<'a> {
         if body.is_some() {
             map.push(("body", J::str(PAYLOAD_MEMBER)));
         }
-        let mut data = vec![("path", J::str(path)), ("method", J::str(method))];
-        if let Some(formats) = crate::formats::proposed(
-            profile,
-            media.as_deref(),
-            binding.and_then(|b| b.array_format),
-            &mut notes,
-        ) {
+        let mut data = vec![
+            ("path", J::str(path)),
+            (
+                if unit.additional() {
+                    "additionalMethod"
+                } else {
+                    "method"
+                },
+                J::str(method),
+            ),
+        ];
+        if let Some(formats) =
+            crate::formats::proposed(profile, media.as_deref(), binding, &mut notes)
+        {
             data.push(("arrayFormat", formats));
         }
         if let Some(media) = &media {
@@ -2259,7 +2261,7 @@ impl<'a> Projector<'a> {
             data.push(("partMedia", J::Obj(parts)));
         }
         let mut output_emit = Emit::default();
-        let (response_choice, output) = if method == "head" {
+        let (response_choice, output) = if head {
             (ResponseChoice::Unselected, None)
         } else if let Some(choice) = response {
             let output = self.output(
@@ -2329,7 +2331,7 @@ impl<'a> Projector<'a> {
             required_headers: headers,
             set_cookie,
             other_headers: other_success_headers,
-        } = self.success_view(&d, method == "head")?;
+        } = self.success_view(&d, head)?;
         let cookie_context = if set_cookie {
             Some(if self.has_cookie_api_key()? {
                 COOKIE_API_KEY

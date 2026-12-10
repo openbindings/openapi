@@ -93,10 +93,18 @@ impl Unit {
             .is_some_and(|v| v.as_bool() == Some(true))
     }
 
-    /// The path and lowercase method its binding data names.
+    pub(crate) fn additional(&self) -> bool {
+        matches!(self.operation.method(), Method::Extension(_))
+    }
+    /// The path and exact method selector its binding data names.
     pub(crate) fn target(&self) -> (&str, &str) {
         let member = |name| self.binding.get(name).and_then(|v| v.as_str());
-        (member("path").unwrap_or(""), member("method").unwrap_or(""))
+        (
+            member("path").unwrap_or(""),
+            member("method")
+                .or_else(|| member("additionalMethod"))
+                .unwrap_or(""),
+        )
     }
 }
 /// Documentation carried from the Operation Object's own fields, never the Path Item's.
@@ -942,14 +950,24 @@ impl Profile {
 impl Prepared {
     /// The target a binding names by its exact Paths key and lowercase method. A method
     /// with an uppercase letter names none.
+    #[cfg(test)]
     pub fn unit(&self, path: &str, method: &str) -> Option<(usize, &Unit)> {
+        self.selected_unit(path, method, false)
+    }
+    pub fn selected_unit(
+        &self,
+        path: &str,
+        method: &str,
+        additional: bool,
+    ) -> Option<(usize, &Unit)> {
         let at = self
             .index
             .binary_search_by(|&i| {
                 #[cfg(test)]
                 self.targets_examined
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.units[i].target().cmp(&(path, method))
+                (self.units[i].target(), self.units[i].additional())
+                    .cmp(&((path, method), additional))
             })
             .ok()?;
         let i = self.index[at];
@@ -1035,16 +1053,14 @@ impl Prepared {
             if let Some(entries) = layer.get("additionalOperations")
                 && let Some(methods) = entries.members()
             {
-                for (name, _) in methods {
+                for (name, declaration) in methods {
                     if name == token {
                         return refused_because(
-                            "additional-method-unimplemented",
-                            Message::from(
-                                "This adapter cannot send the declared additional method ",
-                            )
-                            .value(quoted(token))
-                            .fixed("."),
-                            Remedy::implementation("additional HTTP methods"),
+                            "additional-operation-unusable",
+                            Message::from("The additional method ")
+                                .value(quoted(token))
+                                .fixed(" must declare an Operation Object (OA32-013)."),
+                            Remedy::description(declaration.location().pointer),
                         );
                     }
                     if name.eq_ignore_ascii_case(token) {
@@ -1640,7 +1656,7 @@ pub(crate) fn admit(
 
 pub(crate) fn prepare_operations(
     graph: Arc<SourceGraph>,
-    target: Option<(&str, &str)>,
+    target: Option<(&str, &str, bool)>,
     options: &Options,
     control: &dyn WorkControl,
     cancellation: &Cancellation,
@@ -1673,20 +1689,39 @@ pub(crate) fn prepare_operations(
     let mut names = Vec::new();
     let operations: Box<dyn Iterator<Item = Operation> + '_> = match target {
         None => Box::new(document.operations()),
-        Some((path, method)) => Box::new(
-            Method::parse(method)
-                .and_then(|m| document.operation(path, m).ok())
-                .into_iter(),
+        Some((path, method, additional)) => Box::new(
+            (if additional {
+                Method::from_token(method)
+                    .ok()
+                    .filter(|m| matches!(m, Method::Extension(_)))
+            } else {
+                Method::parse(method)
+            })
+            .and_then(|m| document.operation(path, m).ok())
+            .into_iter(),
         ),
     };
     for operation in operations {
         check(control)?;
-        let method = operation.method().as_str().to_ascii_lowercase();
-        if !matches!(
-            method.as_str(),
-            "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "trace" | "query"
-        ) || !operation.path().starts_with('/')
+        let additional = matches!(operation.method(), Method::Extension(_));
+        let method = if additional {
+            operation.method().as_str().to_owned()
+        } else {
+            operation.method().as_str().to_ascii_lowercase()
+        };
+        if kind == Kind::OpenApi32
+            && !additional
+            && operation
+                .value()
+                .location()
+                .pointer
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| parent.ends_with("/additionalOperations"))
         {
+            // Its own omission is reported at the additionalOperations entry.
+            continue;
+        }
+        if !operation.path().starts_with('/') {
             exhaustive = false;
             continue;
         }
@@ -1702,8 +1737,13 @@ pub(crate) fn prepare_operations(
             .and_then(|site| document.resolve_protocol(&site));
         if let Ok(item) = &established
             && !item.chain.iter().any(|v| {
-                v.get(&method)
-                    .is_some_and(|v| v.kind() == ValueKind::Object)
+                (if additional {
+                    v.get("additionalOperations")
+                        .and_then(|ops| ops.get(&method))
+                } else {
+                    v.get(&method)
+                })
+                .is_some_and(|v| v.kind() == ValueKind::Object)
             })
         {
             exhaustive = false;
@@ -1713,20 +1753,31 @@ pub(crate) fn prepare_operations(
         // whole Path Item unusable (OA31-028), every method it mounts included, not only the
         // method that repeats.
         let ambiguous = established.as_ref().is_ok_and(|item| {
-            REQUEST_FIELDS
-                .iter()
-                .any(|key| item.chain.iter().filter(|v| v.get(key).is_some()).count() > 1)
+            !item.path_item_conflicts.is_empty()
+                || REQUEST_FIELDS
+                    .iter()
+                    .any(|key| item.chain.iter().filter(|v| v.get(key).is_some()).count() > 1)
         });
-        if !seen.insert((operation.path().to_owned(), method.clone())) {
+        if !seen.insert((operation.path().to_owned(), method.clone(), additional)) {
             exhaustive = false;
             continue;
         }
+        let selector = if additional {
+            "additionalMethod"
+        } else {
+            "method"
+        };
+        let suffix = if additional {
+            "additionalOperations/"
+        } else {
+            ""
+        };
         let source_ref = format!(
-            "/paths/{}/{}",
-            operation.path().replace('~', "~0").replace('/', "~1"),
-            method
+            "{item_pointer}/{suffix}{}",
+            crate::request::pointer_token(&method)
         );
-        let binding = json(&serde_json_compat::json!({"path":operation.path(),"method":method}))?;
+        let binding =
+            json(&serde_json_compat::json!({"path":operation.path(), (selector):method}))?;
         let profile = if ambiguous {
             Err("ambiguous-path-item-merge".into())
         } else {
@@ -1813,9 +1864,9 @@ pub(crate) fn prepare_operations(
     }
     // An exact binding selects one of these keys. Pull names the other keys in its notice.
     let mut hierarchies = BTreeMap::<String, Vec<(&str, bool)>>::new();
-    let selected = target.map(|(path, _)| hierarchy(path));
+    let selected = target.map(|(path, _, _)| hierarchy(path));
     let paths = root.get("paths");
-    if target.is_none_or(|(path, _)| path.contains('{')) {
+    if target.is_none_or(|(path, _, _)| path.contains('{')) {
         for (key, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
             if key.contains('{') {
                 let template = hierarchy(key);
@@ -1863,7 +1914,9 @@ pub(crate) fn prepare_operations(
     }
     // Each target is enumerated once, so every path and method is in the index once.
     let mut index: Vec<usize> = (0..units.len()).collect();
-    index.sort_unstable_by(|&a, &b| units[a].target().cmp(&units[b].target()));
+    index.sort_unstable_by(|&a, &b| {
+        (units[a].target(), units[a].additional()).cmp(&(units[b].target(), units[b].additional()))
+    });
     Ok(Prepared {
         graph,
         target_only: target.is_some(),
@@ -2187,7 +2240,14 @@ fn profile(
             | Method::Options
             | Method::Trace
             | Method::Query
+            | Method::Extension(_)
     ) {
+        return Err("unqualified-method".into());
+    }
+    if operation.method().as_str() == "CONNECT" {
+        return Err("additional-method-excluded".into());
+    }
+    if matches!(operation.method(), Method::Extension(_)) && kind != Kind::OpenApi32 {
         return Err("unqualified-method".into());
     }
     // OAS 3.0.4 requires an Operation Object's `responses` (OA30-009): without it the

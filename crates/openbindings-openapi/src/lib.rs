@@ -488,7 +488,7 @@ impl<T> OpenApi<T> {
         &self,
         kind: &str,
         data: Option<&JsonValue>,
-        target: Option<(&str, &str)>,
+        target: Option<(&str, &str, bool)>,
         control: &CancellationToken,
     ) -> Result<Arc<analysis::Prepared>, Error> {
         self.prepare_with(
@@ -511,7 +511,7 @@ impl<T> OpenApi<T> {
         &self,
         kind: &str,
         data: Option<&JsonValue>,
-        target: Option<(&str, &str)>,
+        target: Option<(&str, &str, bool)>,
         control: &CancellationToken,
         analyze: impl FnOnce(
             Kind,
@@ -558,7 +558,9 @@ impl<T> OpenApi<T> {
                 .filter(|p| p.kind == kind && p.source_text.as_ref() == data.text());
             if let Some(prepared) = same
                 && (!prepared.target_only
-                    || target.is_some_and(|(path, method)| prepared.unit(path, method).is_some()))
+                    || target.is_some_and(|(path, method, additional)| {
+                        prepared.selected_unit(path, method, additional).is_some()
+                    }))
             {
                 return Ok(prepared.clone());
             }
@@ -719,7 +721,7 @@ mod cache_tests {
         .unwrap();
         let one = |path, method| {
             provider
-                .prepare_scope(KIND_31, Some(&value), Some((path, method)), &control)
+                .prepare_scope(KIND_31, Some(&value), Some((path, method, false)), &control)
                 .unwrap()
         };
         let a = one("/a", "get");
@@ -745,9 +747,9 @@ mod cache_tests {
             .unwrap();
             let control = CancellationToken::new();
             let first = provider
-                .prepare_scope(kind, Some(&value), Some(("/a", "get")), &control)
+                .prepare_scope(kind, Some(&value), Some(("/a", "get", false)), &control)
                 .unwrap();
-            let target = Some(("/b", "get"));
+            let target = Some(("/b", "get", false));
             let error = provider
                 .prepare_with(kind, Some(&value), target, &control, |_, _, _, graph| {
                     assert!(Arc::ptr_eq(&first.graph, &graph.unwrap()));
@@ -757,7 +759,7 @@ mod cache_tests {
                 .unwrap();
             assert_eq!(error.kind(), ErrorKind::Cancelled);
             let again = provider
-                .prepare_scope(kind, Some(&value), Some(("/a", "get")), &control)
+                .prepare_scope(kind, Some(&value), Some(("/a", "get", false)), &control)
                 .unwrap();
             assert!(Arc::ptr_eq(&first, &again));
 

@@ -995,7 +995,11 @@ fn bound<'d, T>(
     // reports it.
     let target = (
         data.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-        data.get("method").and_then(|v| v.as_str()).unwrap_or(""),
+        data.get("method")
+            .or_else(|| data.get("additionalMethod"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        data.get("additionalMethod").is_some(),
     );
     let p = provider
         .prepare_scope(source.kind(), source.data().as_ref(), Some(target), control)
@@ -1018,10 +1022,16 @@ fn bound<'d, T>(
         })?;
     let data = BindingData::for_kind(data.view(), p.graph.kind)
         .map_err(|unacted| unacted_refusal(data.view(), unacted))?;
-    if data.additional {
+    let target = p.selected_unit(data.path, data.method, data.additional);
+    if data.additional
+        && (target.is_none_or(|(_, u)| {
+            u.profile
+                .as_ref()
+                .is_err_and(|f| f.code == "ambiguous-path-item-merge")
+        }) || data.method == "CONNECT")
+    {
         return Err(p.additional_method(data.path, data.method));
     }
-    let target = p.unit(data.path, data.method);
     if target.is_none_or(|(_, unit)| unit.profile.is_err())
         && let Some(needs) = p.unread_path_item(data.path)
     {
@@ -1925,7 +1935,7 @@ pub(crate) fn constant_defects<'d>(
         ),
     };
     let accept = p
-        .unit(data.path, data.method)
+        .selected_unit(data.path, data.method, data.additional)
         .map(|(_, unit)| acceptance(&unit.operation, data))
         .transpose()?
         .flatten();

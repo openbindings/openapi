@@ -2006,7 +2006,9 @@ impl<'a> Pull<'a> {
             return Ok(None);
         }
         let (path, method) = unit.target();
-        let Some(fixed) = targets::rename_slots(&raw, &original, path, method, false)? else {
+        let Some(fixed) =
+            targets::rename_slots(&raw, &original, path, method, unit.additional(), false)?
+        else {
             return Ok(None);
         };
         let mut data = BindingData::read(fixed.view()).expect("retargeted binding");
@@ -2311,6 +2313,7 @@ impl<'a> Pull<'a> {
                     &data,
                     path,
                     method,
+                    unit.additional(),
                     matches!(identity, targets::Identity::Template),
                 )?
                 else {
@@ -3941,8 +3944,8 @@ Remedy::binding_data("/responseMedia"),
             check(self.control)?;
             let scope = match units.as_slice() {
                 [one] => {
-                    let (path, method) = one.target();
-                    format!("{} {path}", method.to_ascii_uppercase())
+                    let (path, _) = one.target();
+                    format!("{} {path}", one.operation.method().as_str())
                 }
                 many => format!("{} operations", many.len()),
             };
@@ -4227,6 +4230,83 @@ Remedy::binding_data("/responseMedia"),
             ]))?;
             self.charge(&entry)?;
             self.omitted.push(entry);
+        }
+        if self.prepared.kind == crate::Kind::OpenApi32 {
+            for (path, raw) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+                if raw.get("additionalOperations").is_none() && raw.get("$ref").is_none() {
+                    continue;
+                }
+                check(self.control)?;
+                let pointer = format!("/paths/{}", crate::request::pointer_token(path));
+                let Ok(item) = self
+                    .prepared
+                    .document
+                    .protocol_at(
+                        &pointer,
+                        dynamic_openapi_client::graph::ReferenceKind::PathItem,
+                    )
+                    .and_then(|site| self.prepared.document.resolve_protocol(&site))
+                else {
+                    continue;
+                };
+                for layer in item.chain {
+                    let Some(methods) = layer.get("additionalOperations") else {
+                        continue;
+                    };
+                    for (name, operation) in methods.members().into_iter().flatten() {
+                        let (code, message) =
+                            match dynamic_openapi_client::inspect::Method::from_token(name) {
+                                Ok(dynamic_openapi_client::inspect::Method::Extension(_))
+                                    if operation.members().is_some() =>
+                                {
+                                    continue;
+                                }
+                                Ok(dynamic_openapi_client::inspect::Method::Extension(_)) => (
+                                    "additional-operation-unusable",
+                                    format!(
+                                        "The additional method {} must declare an Operation Object (OA32-013).",
+                                        crate::stop::quoted(name)
+                                    ),
+                                ),
+                                Ok(_) => (
+                                    "additional-method-reserved",
+                                    format!(
+                                        "The additional method {} belongs to the fixed Path Item field {} (OA32-013).",
+                                        crate::stop::quoted(name),
+                                        crate::stop::quoted(&name.to_ascii_lowercase())
+                                    ),
+                                ),
+                                Err(_) => (
+                                    "additional-method-malformed",
+                                    format!(
+                                        "The additional method {} is not an HTTP method token (OA32-013).",
+                                        crate::stop::quoted(name)
+                                    ),
+                                ),
+                            };
+                        let remedy = Remedy::description(operation.location().pointer);
+                        let target = format!(
+                            "{pointer}/additionalOperations/{}",
+                            crate::request::pointer_token(name)
+                        );
+                        let entry = object(BTreeMap::from([
+                            ("status", text("invalid")?),
+                            ("reasonCode", text(&crate::qualified(code))?),
+                            ("message", remedy_message(&message, &remedy)?),
+                            (
+                                "details",
+                                object(BTreeMap::from([
+                                    ("target", text(&target)?),
+                                    ("class", text("unusable")?),
+                                    ("remedy", Json::serde(&remedy.details())),
+                                ]))?,
+                            ),
+                        ]))?;
+                        self.charge(&entry)?;
+                        self.omitted.push(entry);
+                    }
+                }
+            }
         }
         for name in &self.prepared.webhooks {
             let target = format!("/webhooks/{}", crate::request::pointer_token(name));
@@ -4921,14 +5001,14 @@ fn body_loss_notice(
 }
 
 fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {
-    let (path, method) = unit.target();
+    let (path, _) = unit.target();
     let mut notice = BTreeMap::from([
         ("code", text(&crate::qualified("deprecated-operation"))?),
         (
             "message",
             text(&format!(
                 "The source marks {} {path} deprecated.",
-                method.to_ascii_uppercase()
+                unit.operation.method().as_str()
             ))?,
         ),
     ]);
