@@ -3,8 +3,8 @@
 ## Working draft
 
 - A safe request whose connection closed before a response gets a retry remedy.
-  A redirect that needs confirmation to resend a body reports that remedy with
-  the earlier response (AL-144, AL-188).
+  An undispatched redirect hop reports the earlier response and retains the
+  transport detail for the host (AL-144, AL-188).
 
 - A member map whose `body: "*"` gathers an object for text or octet content
   reports the required string representation and a usable map or media repair (AL-191).

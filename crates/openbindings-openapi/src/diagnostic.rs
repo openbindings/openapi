@@ -9,11 +9,21 @@ use std::{error::Error, fmt};
 #[derive(Debug)]
 pub struct OpenApiDiagnostic {
     reason: Reason,
+    stopped_hop: Option<StoppedHop>,
     pub(crate) response_reason: Option<crate::ResponseReason>,
     pub(crate) json_parse_position: Option<crate::JsonParsePosition>,
     pub(crate) response: Option<ResponseDiagnostics>,
     pub(crate) cause: Option<Box<Diagnostic>>,
     pub(crate) limit: Option<&'static str>,
+}
+
+// Transport detail can contain private data. Display and Debug leave it to the host.
+struct StoppedHop(Option<Box<str>>);
+
+impl fmt::Debug for StoppedHop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StoppedHop")
+    }
 }
 
 #[derive(Debug)]
@@ -27,6 +37,7 @@ impl OpenApiDiagnostic {
         Self {
             reason: Reason::Failure(remedy.render(sentence), remedy),
             cause: None,
+            stopped_hop: None,
             response: None,
             response_reason: None,
             json_parse_position: None,
@@ -37,20 +48,19 @@ impl OpenApiDiagnostic {
     pub(crate) fn not_dispatched(
         outcome: &crate::Outcome,
         first_request: bool,
-        resend_redirect: Option<ResponseDiagnostics>,
+        previous_redirect: Option<ResponseDiagnostics>,
     ) -> Self {
-        // The transport can refuse the next hop before dispatch. Only treat its
-        // confirmation outcome as such when that hop would resend a body across origins.
-        if let Some(response) = resend_redirect
-            && let Some(detail) = outcome.host_error_detail()
-            && let Some(reason) = resend_confirmation(detail)
-        {
+        if !first_request {
             let mut why = Self::failure(
-                Message::from(reason).fixed(" The earlier request was already sent. Confirm resending the request body at a terminal, or correct the server address in the source or context server.baseUrl."),
-                Remedy::confirmation("resending the request body to the redirect origin").stated(),
+                Message::from(
+                    "The transport did not send the redirect request. The earlier request was already sent. See the transport refusal for details.",
+                ),
+                Remedy::implementation("the transport refusal").stated(),
             );
+            why.stopped_hop = Some(StoppedHop(outcome.host_error_detail().map(Into::into)));
+            why.limit = outcome.error().and_then(client_limit);
             why.cause = outcome.error().cloned().map(Box::new);
-            why.response = Some(response);
+            why.response = previous_redirect;
             return why;
         }
         let sentence = match outcome.error() {
@@ -66,21 +76,17 @@ impl OpenApiDiagnostic {
             || Remedy::implementation("dispatch diagnostics"),
             |cause| transport_remedy(cause, false),
         );
-        let mut why = if first_request {
-            let mut refusal = Refusal::new("transport-refused", sentence, remedy);
-            if outcome.error().is_some_and(|cause| {
-                matches!(
-                    cause.code(),
-                    crate::diagnostics::Code::CredentialOrigin
-                        | crate::diagnostics::Code::InvalidDestination
-                )
-            }) {
-                refusal.set_class(crate::RefusalClass::CannotBeSent);
-            }
-            refusal.into()
-        } else {
-            Self::failure(sentence, remedy)
-        };
+        let mut refusal = Refusal::new("transport-refused", sentence, remedy);
+        if outcome.error().is_some_and(|cause| {
+            matches!(
+                cause.code(),
+                crate::diagnostics::Code::CredentialOrigin
+                    | crate::diagnostics::Code::InvalidDestination
+            )
+        }) {
+            refusal.set_class(crate::RefusalClass::CannotBeSent);
+        }
+        let mut why = Self::from(refusal);
         why.limit = outcome.error().and_then(client_limit);
         why.cause = outcome.error().cloned().map(Box::new);
         why
@@ -223,6 +229,18 @@ impl OpenApiDiagnostic {
         self.json_parse_position
     }
 
+    /// Whether the next redirect request stopped before dispatch. In that case
+    /// `response()` describes the redirect that was followed.
+    pub fn redirect_not_sent(&self) -> bool {
+        self.stopped_hop.is_some()
+    }
+
+    /// The transport's own detail for an undispatched redirect hop, if supplied.
+    /// It is untrusted and can contain sensitive data.
+    pub fn transport_detail(&self) -> Option<&str> {
+        self.stopped_hop.as_ref()?.0.as_deref()
+    }
+
     /// Facts about the response that ended the call (OA31-134).
     pub fn response(&self) -> Option<&ResponseDiagnostics> {
         self.response.as_ref()
@@ -238,6 +256,7 @@ impl From<Refusal> for OpenApiDiagnostic {
             response_reason: None,
             json_parse_position: None,
             cause: None,
+            stopped_hop: None,
         }
     }
 }
@@ -254,25 +273,6 @@ impl fmt::Display for OpenApiDiagnostic {
 impl Error for OpenApiDiagnostic {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|cause| cause as _)
-    }
-}
-
-fn resend_confirmation(detail: &str) -> Option<&'static str> {
-    if detail.starts_with("redirect would resend the request body to ") {
-        Some("The redirect would resend the request body to another origin and needs confirmation.")
-    } else if detail.starts_with("redirect of the request body was declined; ") {
-        Some("Resending the request body to the redirect origin was declined.")
-    } else if detail.starts_with("terminal input ended; the earlier request to ") {
-        Some("Terminal input ended before confirming the resend to the redirect origin.")
-    } else if detail
-        .rsplit_once("; the earlier request to ")
-        .is_some_and(|(_, earlier)| earlier.ends_with(" was already sent"))
-    {
-        Some(
-            "Terminal confirmation to resend the request body to the redirect origin was unavailable.",
-        )
-    } else {
-        None
     }
 }
 

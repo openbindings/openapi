@@ -458,6 +458,7 @@ async fn observe(x: &Value, locator: &Value) -> Value {
             "code":why.refusal().map(|r|r.code()).or_else(||why.response_reason().map(|r|r.code())),
             "jsonParsePosition":position, "terminal": terminal.err().map(|e|e.code().to_owned()),
             "remedy":{"kind":why.remedy().kind(),"target":why.remedy().target()},
+            "redirectNotSent":why.redirect_not_sent(), "transportDetail":why.transport_detail(),
             "hops":used_hops
         })
     })
@@ -509,7 +510,7 @@ fn rendered_action(remedy: &Value) -> String {
 
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
-    const PUBLIC_ROWS: usize = 776;
+    const PUBLIC_ROWS: usize = 777;
     let mut catalog = BTreeMap::new();
     for line in include_str!("fixtures/refusal_catalog.jsonl").lines() {
         let (number, name, code): (usize, String, String) =

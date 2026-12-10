@@ -1215,6 +1215,12 @@ context challenge appear in its schema.
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |
 | `implementation` | Feature or representation that requires support from the implementation, including fixed implementation bounds. |
 | `service` | Part of the destination, exchange, or response to check with the service. For an unmapped final status, the target names the response's status and any content sent. A redirect that dropped a credential can be the target instead. |
+| `retry` | Request that can be sent again after dispatch without a response. |
+
+When `OpenApiDiagnostic::redirect_not_sent()` is true, the earlier request was sent.
+Read the redirect status and origins from `response()`. A host that stopped the next
+hop can explain its decision. The optional `transport_detail()` contains the
+transport's own text and can contain sensitive values.
 
 An empty JSON Pointer identifies the root of the indicated value. A pointer may
 identify a member that must be supplied.
