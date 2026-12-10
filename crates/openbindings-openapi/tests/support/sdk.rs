@@ -224,9 +224,14 @@ pub fn credential_origin(alternative: &Value) -> Option<String> {
 /// The credential names an alternative requires, under the one origin it names.
 pub fn credentials(alternative: &Value) -> Vec<String> {
     match credential_origin(alternative) {
-        Some(origin) => names(
-            &alternative["properties"]["credentials"]["properties"][origin.as_str()]["required"],
-        ),
+        Some(origin) => {
+            let schema = &alternative["properties"]["credentials"]["properties"][origin.as_str()];
+            let mut result = names(&schema["required"]);
+            for group in schema["allOf"].as_array().into_iter().flatten() {
+                result.extend(names(&group["anyOf"][0]["required"]));
+            }
+            result
+        }
         None => vec![],
     }
 }

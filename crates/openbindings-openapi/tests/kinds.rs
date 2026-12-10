@@ -103,7 +103,7 @@ async fn the_labels_name_the_third_revision() {
         ),
     ] {
         let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
-        assert_eq!(kinds, [KIND_31, KIND_30]);
+        assert_eq!(kinds, [KIND_31, KIND_30, openbindings_openapi::KIND_32]);
         for summary in &listed {
             let supports: Vec<_> = summary.supports().map(|s| s.as_str().unwrap()).collect();
             let mut expected = vec![pull, CHECK_SOURCE];

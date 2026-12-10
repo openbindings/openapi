@@ -22,7 +22,6 @@ Q186 profile adaptation-unimplemented
 Q221 profile target-absent
 Q225 profile adaptation-unimplemented
 Q235 profile document-retrieval-unimplemented
-Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q275 profile adaptation-unimplemented
 Q327 profile adaptation-unimplemented

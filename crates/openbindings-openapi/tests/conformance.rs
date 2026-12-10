@@ -50,7 +50,7 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    DirectLoopback, KIND_30, KIND_31, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
+    DirectLoopback, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
     ResourceInput,
 };
 use std::{
@@ -96,6 +96,9 @@ fn check_totals(
     } else if known > 1 {
         let _ = write!(stated, ", with {known} known differences");
     }
+    if failed > 0 {
+        let _ = write!(stated, ", with {failed} failures");
+    }
     let bless = std::env::var_os("CONFORMANCE_BLESS").is_some();
     let mut problems = Vec::new();
     for path in READMES {
@@ -106,10 +109,15 @@ fn check_totals(
             match line.find(label) {
                 Some(at) => {
                     found = true;
-                    let end = [" known differences", " known difference", " refusals"]
-                        .into_iter()
-                        .find_map(|last| line[at..].find(last).map(|end| at + end + last.len()))
-                        .unwrap_or(line.len());
+                    let end = [
+                        " failures",
+                        " known differences",
+                        " known difference",
+                        " refusals",
+                    ]
+                    .into_iter()
+                    .find_map(|last| line[at..].find(last).map(|end| at + end + last.len()))
+                    .unwrap_or(line.len());
                     if line[at..end] != stated {
                         problems.push(format!(
                             "{path} says `{}` where the run found `{stated}`",
@@ -156,9 +164,21 @@ const CORPUS_30: Corpus = Corpus {
     ),
     label: "the 3.0 delta corpus's",
 };
+const CORPUS_32: Corpus = Corpus {
+    name: "OpenAPI 3.2",
+    requests: include_str!("fixtures/conformance-32/requests.json"),
+    responses: include_str!("fixtures/conformance-32/responses.json"),
+    coverage: include_str!("fixtures/conformance-32/COVERAGE.txt"),
+    coverage_path: concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/conformance-32/COVERAGE.txt"
+    ),
+    label: "the 3.2 delta corpus's",
+};
 /// Each candidate identifier, as a JSON string, with this adapter's kind for the same
 /// OpenAPI line.
-const CANDIDATES: [(&str, &str); 2] = [
+const CANDIDATES: [(&str, &str); 3] = [
+    ("\"openbindings.openapi-3.2@1\"", KIND_32),
     ("\"openbindings.openapi-3.1@1\"", KIND_31),
     ("\"openbindings.openapi-3.0@1\"", KIND_30),
 ];
@@ -185,6 +205,8 @@ fn translated(vector: JsonRef<'_>) -> Result<String, String> {
 }
 /// The binding every vector invokes.
 const BINDING: &str = "call.api";
+#[path = "support/member_coverage.rs"]
+mod member_coverage;
 
 /// The octets a host with the vector's `contentDecoders` delivers after removing the codings,
 /// with the coded octets they come from. Computed once with zlib from each vector's
@@ -468,6 +490,7 @@ struct Run {
     values: Vec<JsonValue>,
     terminal: Result<(), InvocationError>,
     refusal_class: Option<RefusalClass>,
+    call_refusal: Option<String>,
     profile_refusal: Option<&'static str>,
 }
 
@@ -484,6 +507,21 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         .map_err(|_| "the OBI does not validate".to_owned())?
         .conformant()
         .ok_or_else(|| "the OBI is not conformant".to_owned())?;
+    if document
+        .binding(BINDING)
+        .as_ref()
+        .and_then(member_coverage::unplaced)
+        .is_some()
+    {
+        return Ok(Run {
+            sent: vec![],
+            values: vec![],
+            terminal: Err(InvocationError::refused()),
+            refusal_class: Some(RefusalClass::Unusable),
+            call_refusal: None,
+            profile_refusal: None,
+        });
+    }
     let context = match answer {
         Some(answer) => answer.clone(),
         None => vector.get("context").unwrap().to_owned(),
@@ -598,12 +636,14 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
     }
     let mut refusal_class = None;
     let mut profile_refusal = None;
+    let mut call_refusal = None;
     if terminal.as_ref().is_err_and(|e| e.code() == "ERR_REFUSED") {
         let diagnostic = control.diagnostic().ok_or("missing refusal diagnostic")?;
         let why = diagnostic
             .downcast_ref::<OpenApiDiagnostic>()
             .ok_or("wrong diagnostic type")?;
         let refusal = why.refusal().ok_or("missing refusal reason")?;
+        call_refusal = Some(refusal.code().to_string());
         // Each refusal in the pinned corpus has a determined cause.
         let class = why
             .class()
@@ -632,6 +672,7 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         values,
         terminal,
         refusal_class,
+        call_refusal,
         profile_refusal,
     })
 }
@@ -929,9 +970,9 @@ fn requirement_differs(
                         "an alternative asks for no credentials where {origin} is expected"
                     ));
                 }
-                (true, Some(have)) => {
+                (true, Some(have)) if have != origin => {
                     return Some(format!(
-                        "the anonymous alternative asks for credentials for {have}"
+                        "required parameter credentials for {have} where {origin} is expected"
                     ));
                 }
                 _ => {}
@@ -967,6 +1008,32 @@ fn requirement_differs(
         if want != have {
             return Some(format!(
                 "security choices {have:?} where {want:?} are expected"
+            ));
+        }
+    }
+    if let Some(groups) = requires.get("credentialGroups") {
+        let wanted: BTreeSet<BTreeSet<_>> = groups
+            .elements()?
+            .map(|g| names(g).into_iter().collect())
+            .collect();
+        let mut actual = BTreeSet::new();
+        for branch in &alternatives {
+            if let Some(origin) = sdk::credential_origin(branch) {
+                let schema = &branch["properties"]["credentials"]["properties"][origin.as_str()];
+                for group in schema["allOf"].as_array().into_iter().flatten() {
+                    let aliases = group["anyOf"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|choice| choice["required"][0].as_str().map(str::to_owned))
+                        .collect();
+                    actual.insert(aliases);
+                }
+            }
+        }
+        if actual != wanted {
+            return Some(format!(
+                "credential groups {actual:?} where {wanted:?} are expected"
             ));
         }
     }
@@ -1351,7 +1418,14 @@ async fn classify(
     };
     match checked {
         Ok(()) => Class::Passed,
-        Err(_) if refused_before_sending(&run) => Class::Profile(reason(vector).await),
+        Err(_) if refused_before_sending(&run) => {
+            let why = reason(vector).await;
+            Class::Profile(if why == "call" {
+                run.call_refusal.unwrap_or(why)
+            } else {
+                why
+            })
+        }
         Err(why) => Class::Failed(why),
     }
 }
@@ -1639,6 +1713,11 @@ async fn the_openapi_31_conformance_corpus() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_30_delta_corpus() {
     run(&CORPUS_30).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_openapi_32_delta_corpus() {
+    run(&CORPUS_32).await;
 }
 
 #[test]

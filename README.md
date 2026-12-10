@@ -2,7 +2,7 @@ The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invo
 
 The packages are unpublished. This repository depends on the SDK at
 `24b57568af7ff708ad1cbf072cd17c66aa339143` and the independent client at
-`e2cf02d4a0353c17266a773ed0b770501b4b6ab3`. The SDK defines the traits.
+`88630d6f5da03bafb8f2c72fe516357500f7dfe7`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
@@ -16,7 +16,7 @@ checks a source, reads what it offers through a pull and authors an OBI with its
 from either document carrier, including supplied-resource recovery, and the
 [minimal consumer](examples/openapi-invocation-only/) guards dependency isolation.
 
-The adapter implements the private `local.openapi-3.1.r3` and `local.openapi-3.0.r3`
+The adapter provides the private `local.openapi-3.0.r3`, `local.openapi-3.1.r3` and `local.openapi-3.2.r3`
 kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
 `local.openapi-3.1.r2` and `local.openapi-3.0.r2` labels are retired and refused. Source
 data carries the entry `document`, embedded as a JSON object or as JSON text, and an
@@ -52,8 +52,9 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 476 vectors give 410 passes and 66 refusals,
-and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals.
+the 3.1 corpus's 544 vectors give 479 passes and 65 refusals,
+the 3.2 delta corpus's 170 vectors give 131 passes and 26 refusals, with 13 failures,
+and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,

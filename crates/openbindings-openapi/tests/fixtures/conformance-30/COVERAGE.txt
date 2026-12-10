@@ -5,5 +5,5 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q30-034 profile call -- needs client change: the client refuses a 3.0 property schema whose type is not one type name as an invalid declaration, where OA30-016 and OA30-017 let the value decide its part's media type
+Q30-034 profile body-unsendable
 S30-004 profile adaptation-unimplemented
