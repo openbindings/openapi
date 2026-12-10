@@ -5483,6 +5483,17 @@ impl renames::Proof for Pull<'_> {
         self.has_schema(name)
     }
 
+    fn held_alias(&self, from: &str, to: &str) -> bool {
+        let Some(offered) = self.offer_at(&format!("/schemas/{from}")) else {
+            return false;
+        };
+        let Some(held) = self.interface.schema(to) else {
+            return false;
+        };
+        offered.schema().semantic_eq(&held.json()) == Some(true)
+            && self.schema_verdict(from).0 == Verdict::Different
+    }
+
     fn direct_only(&self) -> bool {
         self.direct_only
     }

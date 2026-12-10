@@ -16,6 +16,7 @@ pub(super) trait Proof {
     fn offered(&self, name: &str) -> bool;
     fn source_has_name(&self, name: &str) -> bool;
     fn held(&self, name: &str) -> bool;
+    fn held_alias(&self, from: &str, to: &str) -> bool;
     fn direct_only(&self) -> bool;
     fn direct_target(&self, from: &str) -> Option<String>;
     fn direct_names(&self, from: &str, to: &str) -> bool;
@@ -394,7 +395,12 @@ pub(super) fn align<'a>(
                         .is_some_and(|target| target == to.as_ref())
             })
         {
-            if from != to && (proof.held(&from) || proof.source_has_name(&to)) {
+            // A shared name reserves its own component. An authored alias can
+            // still be proved when the shared name holds an unrelated schema.
+            if from != to
+                && (proof.source_has_name(&to)
+                    || proof.held(&from) && !proof.held_alias(&from, &to))
+            {
                 result.repointed = true;
             } else {
                 result.pairs.insert((from.to_string(), to.to_string()));
@@ -769,6 +775,9 @@ mod tests {
         }
         fn held(&self, name: &str) -> bool {
             matches!(name, "Stored" | "Extra")
+        }
+        fn held_alias(&self, _: &str, _: &str) -> bool {
+            false
         }
         fn direct_only(&self) -> bool {
             false
