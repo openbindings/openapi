@@ -28,6 +28,8 @@
   bindings. A check after applying a single entry reports any remaining
   contract changes (AL-202, AL-177).
 
+- Pin the SDK to `5373ff04`, whose source entries and check requests take the host's limits (sdk#143).
+
 - Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
 
 - Pull names an unread schema resource when it prevents judgment of a held
