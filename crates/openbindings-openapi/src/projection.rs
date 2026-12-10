@@ -655,9 +655,52 @@ impl<'a> Projector<'a> {
     }
 
     /// Names of entry components, including components no operation reaches.
-    pub fn take_schema_names(&mut self) -> BTreeSet<String> {
+    pub fn take_schema_names(
+        &mut self,
+        held: Option<JsonRef<'_>>,
+    ) -> Result<BTreeSet<String>, Error> {
         let entry = self.document.entry_resource().id();
-        std::mem::take(&mut self.names)
+        // A move can remove the last use of a component's directional projection.
+        // Check the held spelling against the same facts and name allocator that
+        // produced it before treating the name as an author's alias.
+        for member in held.and_then(JsonRef::members).into_iter().flatten() {
+            let Some(name) = member
+                .name
+                .as_str()
+                .and_then(|n| n.strip_prefix(self.key_prefix))
+            else {
+                continue;
+            };
+            if self.names.contains_key(name) {
+                continue;
+            }
+            let candidate = name
+                .rsplit_once('_')
+                .filter(|(_, n)| n.parse::<usize>().is_ok_and(|n| n >= 2))
+                .map_or(name, |(base, _)| base);
+            let Some((base, side)) = [Side::Request, Side::Response]
+                .into_iter()
+                .find_map(|s| candidate.strip_suffix(s.suffix()).map(|base| (base, s)))
+            else {
+                continue;
+            };
+            let Some((identity, None)) = self.names.get(base).cloned() else {
+                continue;
+            };
+            if self.resources[identity.0].id() == entry
+                && identity
+                    .1
+                    .strip_prefix("/components/schemas/")
+                    .is_some_and(|key| !key.contains('/'))
+                && let Ok(handle) = self.resources[identity.0].schema_at(&identity.1)
+            {
+                self.learn(&identity, &handle)?;
+                if self.differs(&identity, side)? {
+                    self.claim(candidate, (identity, Some(side)));
+                }
+            }
+        }
+        Ok(std::mem::take(&mut self.names)
             .into_iter()
             .filter_map(|(name, ((resource, pointer), _))| {
                 (self.resources[resource].id() == entry
@@ -666,7 +709,7 @@ impl<'a> Projector<'a> {
                         .is_some_and(|key| !key.contains('/')))
                 .then_some(name)
             })
-            .collect()
+            .collect())
     }
 
     pub fn with_key_prefix(mut self, key_prefix: &'a str) -> Self {

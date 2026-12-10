@@ -596,3 +596,36 @@ async fn a_conflicting_addition_does_not_offer_to_replace_an_unrelated_authored_
         "openbindings.openapi.schema-conflict"
     );
 }
+
+#[tokio::test]
+async fn moving_the_last_reference_to_a_directional_component_changes_the_binding() {
+    let provider = OpenApi::default();
+    let mut doc = interface(json!({
+        "openapi":"3.1.2","info":{"title":"Items","version":"1"},
+        "components":{"schemas":{
+            "Old":{"type":"object","properties":{"secret":{"type":"string","writeOnly":true}}},
+            "New":{"type":"boolean"}
+        }},
+        "paths":{"/x":{"get":operation("x",json!({"$ref":"#/components/schemas/Old"}))}}
+    }));
+    let pull = async |doc: &Value| {
+        sdk::pull_document(&provider, sdk::conformant(&doc.to_string()), "api")
+            .await
+            .unwrap()
+    };
+    doc = serde_json_compat::from_str(&pull(&doc).await.text()).unwrap();
+    assert_eq!(
+        doc["operations"]["x"]["output"]["$ref"],
+        "#/schemas/Old-Output"
+    );
+    doc["sources"]["api"]["data"]["document"]["paths"]["/x"]["get"] =
+        operation("x", json!({"$ref":"#/components/schemas/New"}));
+    let checked = pull(&doc).await;
+    let result = sdk::result_json(&checked.result);
+    let row = &result["report"]["existing"][0];
+    assert_eq!(row["status"], "stale", "{result}");
+    assert_eq!(
+        row["proposal"]["output"]["$ref"], "#/schemas/New",
+        "{result}"
+    );
+}

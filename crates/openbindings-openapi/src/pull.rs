@@ -454,7 +454,7 @@ impl<T> OpenApi<T> {
             .iter()
             .any(|(_, target)| matches!(target, targets::Bound::Target(..)))
         {
-            projector.take_schema_names()
+            projector.take_schema_names(interface.document().value().view().get("schemas"))?
         } else {
             BTreeSet::new()
         };
