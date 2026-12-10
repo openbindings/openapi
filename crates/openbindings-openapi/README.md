@@ -1523,8 +1523,11 @@ document declares without `enum` takes the caller's value at `server.variables`,
 caller can choose the host ([destinations](#embedding)). The source data schema describes `document` (a JSON object whose
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
-`required` clauses. The binding data schema describes `path`, a lowercase `method`,
-request `media`, multipart `partMedia`, success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
+`required` clauses. A binding requires `path` and a method selector. In 3.0 and 3.1
+the selector is a lowercase `method`. In 3.2 use exactly one of `method` and
+`additionalMethod`, the case-sensitive token under `additionalOperations` (OA32-013).
+The schema also describes request `media`, form member `partMedia`, `arrayFormat`,
+success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.

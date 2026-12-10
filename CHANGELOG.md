@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- OpenAPI 3.2 binding validation accepts an exact `additionalMethod` token.
+  Each binding requires `path` and exactly one of `method` and
+  `additionalMethod` (OA32-013).
+
 - OpenAPI 3.2 omits a QUERY with no declared request body or only excluded
   request media. Check and invocation point to the request body in the
   description. A QUERY with a usable representation requires its payload even

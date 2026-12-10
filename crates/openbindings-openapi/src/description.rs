@@ -1,6 +1,6 @@
-//! Kind description and source checking for the two kinds.
+//! Kind description and source checking for the three kinds.
 //!
-//! A provider lists both kinds. It claims pull and source checking for each, and
+//! A provider lists all three kinds. It claims pull and source checking for each, and
 //! invocation only once a transport is bound, exactly as [`CanActOnKind`] answers.
 //!
 //! [`CanActOnKind`]: openbindings_invocation::CanActOnKind
@@ -45,12 +45,20 @@ impl Kind {
         } else {
             ""
         };
+        let (method, locations) = if self == Self::OpenApi32 {
+            (
+                "lowercase method or exact additionalMethod token",
+                "path, query, querystring, header, cookie, body",
+            )
+        } else {
+            ("lowercase method", "path, query, header, cookie, body")
+        };
         format!(
             "OpenAPI {minor} descriptions, read under OpenAPI {text}. A source embeds the entry \
              document, optionally with its location; a binding names one operation by its exact \
-             Paths key and lowercase method, with the request media when the declarations do not \
-             decide it. The operation's input is the native HTTP request {{path, query, header, \
-             cookie, body}}, or a member map in the binding names the input member that fills \
+             Paths key and {method}, with the request media when the declarations do not \
+             decide it. The operation's input is the native HTTP request {{{locations}}}, or a member map \
+             in the binding names the input member that fills \
              each slot. Context selects the server and security and holds credentials: \
              server.url names one of the operation's declared servers by its URL as written, \
              and server.variables gives that server's variables their values by name, in place \
@@ -95,7 +103,7 @@ impl Kind {
     }
 }
 
-/// The schema of both kinds' binding data: the target, the request media, and the value
+/// The schema of one kind's binding data: the target, the request media, and the value
 /// adaptation members. The data is closed but for members beginning `x-`.
 fn binding_data(kind: Kind) -> Value {
     let expression =
@@ -206,6 +214,14 @@ fn binding_data(kind: Kind) -> Value {
     let formats = json!({"type":"object","additionalProperties":{"enum":["brackets","indices","repeat","comma"]}});
     let mut places = json!({"query":formats, "body":formats});
     if kind == Kind::OpenApi32 {
+        data["required"] = json!(["path"]);
+        data["oneOf"] = json!([{"required":["method"]}, {"required":["additionalMethod"]}]);
+        data["properties"]["additionalMethod"] = json!({
+            "title": "Additional method",
+            "description": "The exact, case-sensitive HTTP method token under additionalOperations.",
+            "type": "string",
+            "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+        });
         data["properties"]["method"]["enum"]
             .as_array_mut()
             .unwrap()
