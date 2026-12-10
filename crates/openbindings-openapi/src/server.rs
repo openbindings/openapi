@@ -76,8 +76,8 @@ struct Variable {
     used: bool,
 }
 impl Server {
-    fn quoted_url(&self) -> String {
-        quoted(&crate::needs::without_userinfo(&self.url))
+    pub(crate) fn quoted_url(&self) -> String {
+        quoted(&crate::needs::display_uri(&self.url))
     }
 
     fn failure_message(&self) -> Message {

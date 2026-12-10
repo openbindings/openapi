@@ -12,6 +12,22 @@ use std::{
 
 pub(super) type Pair = (String, String);
 
+pub(super) trait Proof {
+    fn offered(&self, name: &str) -> bool;
+    fn held(&self, name: &str) -> bool;
+    fn direct_only(&self) -> bool;
+    fn direct_target(&self, from: &str) -> Option<String>;
+    fn direct_names(&self, from: &str, to: &str) -> bool;
+    fn can_compare(&self, left: usize, right: usize) -> bool;
+    fn compare_named(&self, from: &str, to: &str) -> Result<super::Verdict, Error>;
+    fn compare_branch(
+        &self,
+        left: JsonRef<'_>,
+        right: JsonRef<'_>,
+        names: &BTreeMap<String, String>,
+    ) -> Result<super::Verdict, Error>;
+}
+
 /// The comparison already ignores JSON Schema annotations. Remove the OpenAPI
 /// annotations it treats as unknown keywords, only at actual schema positions.
 /// The comparison can still follow references to any operation or named schema.
@@ -208,6 +224,16 @@ impl Correspondences {
             .or_default()
             .insert(source.clone());
     }
+    pub fn target(&self, source: &str) -> Option<String> {
+        let keys = self.targets.get(source)?;
+        let target = keys.first()?;
+        (!self.ambiguous(source, target)).then(|| target.clone())
+    }
+
+    pub fn mentions(&self, source: &str, target: &str) -> bool {
+        self.targets.contains_key(source) || self.sources.contains_key(target)
+    }
+
     pub fn ambiguous(&self, source: &str, target: &str) -> bool {
         self.targets.get(source).is_some_and(|keys| keys.len() > 1)
             || self.sources.get(target).is_some_and(|keys| keys.len() > 1)
@@ -221,22 +247,21 @@ impl Correspondences {
     pub fn message(&self, source: &str, target: &str) -> String {
         let list = |keys: &BTreeSet<String>| {
             keys.iter()
-                .map(|key| crate::stop::quoted(&format!("#/schemas/{key}")))
+                .map(|key| crate::stop::quoted(key))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
         if let Some(keys) = self.targets.get(source).filter(|keys| keys.len() > 1) {
             format!(
-                "The source schema {} corresponds to several schema names in the document (references {}). Use the intended name for every reference to this source schema.",
+                "The source schema {} corresponds to several schema names in the document ({}). Use the intended name for every reference to this source schema.",
                 crate::stop::quoted(source),
                 list(keys)
             )
         } else {
             let keys = &self.sources[target];
             format!(
-                "The document's schema {} is used by {} and corresponds to several source schemas (projected references {}). Give the source schemas distinct names in the interface.",
+                "The document's schema {} corresponds to several source schemas ({}). Give the source schemas distinct names in the interface.",
                 crate::stop::quoted(target),
-                crate::stop::quoted(&format!("#/schemas/{target}")),
                 list(keys)
             )
         }
@@ -246,6 +271,8 @@ impl Correspondences {
 pub(super) struct Alignment<'a> {
     pub pairs: BTreeSet<Pair>,
     pub retargeted: BTreeSet<Pair>,
+    /// A combinator changed which existing schema names it uses.
+    pub changed_names: bool,
     uncertain_sources: BTreeSet<String>,
     uncertain_targets: BTreeSet<String>,
     replacements: Vec<(Range<usize>, &'a str)>,
@@ -256,11 +283,16 @@ impl Alignment<'_> {
             return None;
         }
         let references = |names: &BTreeSet<String>| {
-            names
+            let mut shown = names
                 .iter()
+                .take(3)
                 .map(|name| crate::stop::quoted(&format!("#/schemas/{name}")))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", ");
+            if names.len() > 3 {
+                shown.push_str(&format!(", and {} more", names.len() - 3));
+            }
+            shown
         };
         Some(format!(
             "Pull cannot establish correspondence between the projected references {} and the document's references {} in the combinator branches. Give the corresponding branches matching schema references.",
@@ -311,8 +343,7 @@ impl Alignment<'_> {
 pub(super) fn align<'a>(
     offered: JsonRef<'_>,
     held: JsonRef<'a>,
-    is_offered: &impl Fn(&str) -> bool,
-    is_held: &impl Fn(&str) -> bool,
+    proof: &impl Proof,
     control: &dyn WorkControl,
 ) -> Result<Alignment<'a>, Error> {
     let mut result = Alignment::default();
@@ -320,8 +351,8 @@ pub(super) fn align<'a>(
         return Ok(result);
     }
     let start = offered.text().as_ptr().addr();
-    let mut pending = vec![(offered, held)];
-    while let Some((left, right)) = pending.pop() {
+    let mut pending = vec![(offered, held, None::<std::rc::Rc<BTreeMap<String, String>>>)];
+    while let Some((left, right, allowed)) = pending.pop() {
         check(control)?;
         if [left, right]
             .iter()
@@ -329,23 +360,39 @@ pub(super) fn align<'a>(
         {
             continue;
         }
-        // A schema consisting of a singleton combinator can expose the same reference
-        // on either side of the wrapper. There are no sibling constraints to align.
-        if let Some(inner) = singleton(left) {
-            pending.push((inner, right));
+        // A singleton wrapper can expose a direct reference when the other side
+        // has no wrapper. Two combinators still need evidence for their branches.
+        let left_wrapper = singleton(left);
+        let right_wrapper = singleton(right);
+        if let (Some(inner), None) = (left_wrapper, right_wrapper)
+            && !COMBINATORS
+                .iter()
+                .any(|keyword| right.get(keyword).is_some())
+        {
+            pending.push((inner, right, allowed));
             continue;
         }
-        if let Some(inner) = singleton(right) {
-            pending.push((left, inner));
+        if let (None, Some(inner)) = (left_wrapper, right_wrapper)
+            && !COMBINATORS
+                .iter()
+                .any(|keyword| left.get(keyword).is_some())
+        {
+            pending.push((left, inner, allowed));
             continue;
         }
         if let Some(reference) = left.get("$ref")
             && let Some(from) = reference
                 .as_str()
                 .and_then(key)
-                .filter(|key| is_offered(key))
+                .filter(|key| proof.offered(key))
             && let Some(target) = right.get("$ref")
-            && let Some(to) = target.as_str().and_then(key).filter(|key| is_held(key))
+            && let Some(to) = target.as_str().and_then(key).filter(|key| proof.held(key))
+            && allowed.as_ref().is_none_or(|pairs| {
+                from == to
+                    || pairs
+                        .get(from.as_ref())
+                        .is_some_and(|target| target == to.as_ref())
+            })
         {
             result.pairs.insert((from.to_string(), to.to_string()));
             if reference.as_str() != target.as_str() {
@@ -366,67 +413,157 @@ pub(super) fn align<'a>(
                 let b: BTreeMap<_, _> = b
                     .filter_map(|m| Some((m.name.as_str()?, m.value)))
                     .collect();
-                pending.extend(a.filter_map(|m| Some((m.value, *b.get(m.name.as_str()?)?))));
+                pending.extend(
+                    a.filter_map(|m| Some((m.value, *b.get(m.name.as_str()?)?, allowed.clone()))),
+                );
             }
         }
         for child in CHILDREN {
             if let (Some(a), Some(b)) = (left.get(child), right.get(child)) {
-                pending.push((a, b));
+                pending.push((a, b, allowed.clone()));
             }
         }
         for keyword in COMBINATORS.into_iter().chain(["prefixItems"]) {
-            let (Some(mut a), Some(mut b)) = (
+            let (Some(a), Some(b)) = (
                 left.get(keyword).and_then(JsonRef::elements),
                 right.get(keyword).and_then(JsonRef::elements),
             ) else {
                 continue;
             };
             if keyword == "prefixItems" {
-                pending.extend(a.zip(b));
-            } else if a.len() == 1 && b.len() == 1 {
-                pending.extend(a.next().zip(b.next()));
-            } else {
-                // A branch consisting solely of the same reference on both sides
-                // has an identity even when the author inlines or reorders a sibling.
+                pending.extend(a.zip(b).map(|(a, b)| (a, b, allowed.clone())));
+            } else if !proof.direct_only() {
                 let a: Vec<_> = a.collect();
                 let b: Vec<_> = b.collect();
-                let left = standalone_refs(a.iter().copied());
-                let right = standalone_refs(b.iter().copied());
+                let left_refs = standalone_refs(a.iter().copied());
+                let right_refs = standalone_refs(b.iter().copied());
                 let paired = |name: &str| {
-                    left.get(name)
-                        .is_some_and(|count| Some(count) == right.get(name))
+                    proof.offered(name)
+                        && proof.held(name)
+                        && left_refs
+                            .get(name)
+                            .is_some_and(|count| Some(count) == right_refs.get(name))
                 };
-                for name in left
-                    .keys()
-                    .filter(|name| paired(name) && is_offered(name) && is_held(name))
-                {
+                for name in left_refs.keys().filter(|name| paired(name)) {
                     result.pairs.insert((name.to_string(), name.to_string()));
                 }
                 let remaining = |schema: &JsonRef<'_>| {
                     !standalone_ref(*schema).is_some_and(|name| paired(&name))
                 };
-                let mut left = branch_groups(a.into_iter().filter(remaining), control)?;
-                let mut right = branch_groups(b.into_iter().filter(remaining), control)?;
-                left.retain(|shape, a| {
-                    if let [a] = a.as_slice()
-                        && let Some(b) = right.get(shape)
-                        && let [b] = b.as_slice()
+                let a: Vec<_> = a.into_iter().filter(remaining).collect();
+                let b: Vec<_> = b.into_iter().filter(remaining).collect();
+                let from = references(a.iter().copied(), &|name| proof.offered(name), control)?;
+                let to = references(b.iter().copied(), &|name| proof.held(name), control)?;
+                result.pairs.extend(
+                    from.union(&to)
+                        .filter(|name| proof.offered(name) && proof.held(name))
+                        .map(|name| (name.to_string(), name.to_string())),
+                );
+                if from != to
+                    && from.iter().all(|name| proof.held(name))
+                    && to.iter().all(|name| proof.offered(name))
+                {
+                    result.changed_names = true;
+                }
+                let from: BTreeSet<_> = from.into_iter().filter(|name| !proof.held(name)).collect();
+                let to: BTreeSet<_> = to.into_iter().filter(|name| !proof.offered(name)).collect();
+                if from.is_empty() || to.is_empty() {
+                    continue;
+                }
+
+                let pairs = if let Some(allowed) = &allowed {
+                    allowed.clone()
+                } else {
+                    std::rc::Rc::new(proved_names(&from, &to, proof, control)?)
+                };
+                let bare: BTreeMap<_, _> = b
+                    .iter()
+                    .filter_map(|&branch| Some((standalone_ref(branch)?, branch)))
+                    .collect();
+                let mut matched_left = BTreeSet::new();
+                let mut matched_right = BTreeSet::new();
+                for &branch in &a {
+                    if let Some(name) = standalone_ref(branch)
+                        && let Some(target) = pairs.get(name.as_ref())
+                        && let Some(&other) = bare.get(target.as_str())
                     {
-                        pending.push((*a, *b));
-                        right.remove(shape);
-                        return false;
+                        pending.push((branch, other, Some(pairs.clone())));
+                        matched_left.insert(branch.text().as_ptr().addr());
+                        matched_right.insert(other.text().as_ptr().addr());
                     }
-                    true
-                });
-                let from = references(left.into_values().flatten(), is_offered, control)?;
-                let to = references(right.into_values().flatten(), is_held, control)?;
-                if !from.is_empty() && !to.is_empty() && from != to {
+                }
+
+                let inline = |schema: JsonRef<'_>| standalone_ref(schema).is_none();
+                let mut left_inline = Vec::new();
+                let mut right_inline = Vec::new();
+                if !pairs.is_empty() {
+                    for branch in a.iter().copied().filter(|&schema| inline(schema)) {
+                        let names = references(
+                            std::iter::once(branch),
+                            &|name| from.contains(name),
+                            control,
+                        )?;
+                        if !names.is_empty()
+                            && names.iter().all(|name| pairs.contains_key(name.as_ref()))
+                        {
+                            left_inline.push((branch, names));
+                        }
+                    }
+                    for branch in b.iter().copied().filter(|&schema| inline(schema)) {
+                        let names = references(
+                            std::iter::once(branch),
+                            &|name| to.contains(name),
+                            control,
+                        )?;
+                        if !names.is_empty() {
+                            right_inline.push((branch, names));
+                        }
+                    }
+                }
+                if proof.can_compare(left_inline.len(), right_inline.len()) {
+                    let fits = unique_pairs(left_inline.len(), right_inline.len(), |i, j| {
+                        let (left, names) = &left_inline[i];
+                        let (right, targets) = &right_inline[j];
+                        if names.len() != targets.len()
+                            || !names
+                                .iter()
+                                .all(|name| targets.contains(pairs[name.as_ref()].as_str()))
+                        {
+                            return Ok(super::Verdict::Different);
+                        }
+                        let names = names
+                            .iter()
+                            .map(|name| (name.to_string(), pairs[name.as_ref()].clone()))
+                            .collect();
+                        proof.compare_branch(*left, *right, &names)
+                    })?;
+                    for (i, j) in fits {
+                        let (left, _) = left_inline[i];
+                        let (right, _) = right_inline[j];
+                        pending.push((left, right, Some(pairs.clone())));
+                        matched_left.insert(left.text().as_ptr().addr());
+                        matched_right.insert(right.text().as_ptr().addr());
+                    }
+                }
+                let open_left = references(
+                    a.into_iter()
+                        .filter(|branch| !matched_left.contains(&branch.text().as_ptr().addr())),
+                    &|name| from.contains(name),
+                    control,
+                )?;
+                let open_right = references(
+                    b.into_iter()
+                        .filter(|branch| !matched_right.contains(&branch.text().as_ptr().addr())),
+                    &|name| to.contains(name),
+                    control,
+                )?;
+                if !open_left.is_empty() && !open_right.is_empty() {
                     result
                         .uncertain_sources
-                        .extend(from.into_iter().map(Cow::into_owned));
+                        .extend(open_left.into_iter().map(Cow::into_owned));
                     result
                         .uncertain_targets
-                        .extend(to.into_iter().map(Cow::into_owned));
+                        .extend(open_right.into_iter().map(Cow::into_owned));
                 }
             }
         }
@@ -434,66 +571,68 @@ pub(super) fn align<'a>(
     Ok(result)
 }
 
-/// An unordered branch can align when its schema positions distinguish it on both
-/// sides. Repeated layouts lack that evidence. Named maps distinguish object branches,
-/// and primitive type and boolean assertions distinguish leaves.
-type BranchLayout<'a> = Vec<(&'a str, Vec<&'a str>)>;
-
-fn branch_groups<'a>(
-    branches: impl Iterator<Item = JsonRef<'a>>,
+/// Direct evidence takes priority. Only compare names with no direct match, and
+/// require a unique comparison in both directions.
+fn proved_names(
+    from: &BTreeSet<Cow<'_, str>>,
+    to: &BTreeSet<Cow<'_, str>>,
+    proof: &impl Proof,
     control: &dyn WorkControl,
-) -> Result<BTreeMap<BranchLayout<'a>, Vec<JsonRef<'a>>>, Error> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for branch in branches {
+) -> Result<BTreeMap<String, String>, Error> {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let mut pairs = BTreeMap::new();
+    for source in from {
         check(control)?;
-        let mut layout = Vec::new();
-        if let Some(members) = branch.members() {
-            for member in members {
-                check(control)?;
-                let Some(name) = member.name.as_str() else {
-                    continue;
-                };
-                let mut positions = if MAPS.contains(&name) {
-                    member
-                        .value
-                        .members()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|field| field.name.as_str())
-                        .collect::<Vec<_>>()
-                } else if name == "type" {
-                    member
-                        .value
-                        .as_str()
-                        .into_iter()
-                        .chain(
-                            member
-                                .value
-                                .elements()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(JsonRef::as_str),
-                        )
-                        .collect()
-                } else if name == "$ref"
-                    || CHILDREN.contains(&name)
-                    || COMBINATORS.contains(&name)
-                    || name == "prefixItems"
-                {
-                    Vec::new()
-                } else {
-                    continue;
-                };
-                positions.sort_unstable();
-                layout.push((name, positions));
-            }
-            layout.sort_unstable();
-        } else {
-            layout.push((branch.text(), Vec::new()));
+        if let Some(target) = proof
+            .direct_target(source)
+            .filter(|key| to.contains(key.as_str()))
+        {
+            pairs.insert(source.to_string(), target);
+        } else if !proof.direct_names(source, "") {
+            left.push(source.as_ref());
         }
-        groups.entry(layout).or_default().push(branch);
     }
-    Ok(groups)
+    for target in to {
+        if !proof.direct_names("", target) {
+            right.push(target.as_ref());
+        }
+    }
+    if proof.can_compare(left.len(), right.len()) {
+        for (i, j) in unique_pairs(left.len(), right.len(), |i, j| {
+            proof.compare_named(left[i], right[j])
+        })? {
+            pairs.insert(left[i].to_owned(), right[j].to_owned());
+        }
+    }
+    Ok(pairs)
+}
+
+/// A comparison that cannot finish leaves its candidate possible, so it cannot
+/// establish uniqueness for another candidate in either direction.
+fn unique_pairs(
+    left: usize,
+    right: usize,
+    mut compare: impl FnMut(usize, usize) -> Result<super::Verdict, Error>,
+) -> Result<Vec<(usize, usize)>, Error> {
+    if left == 0 || right == 0 {
+        return Ok(Vec::new());
+    }
+    let mut left_fits = vec![0u32; left];
+    let mut right_fits = vec![0u32; right];
+    let mut same = Vec::new();
+    for (i, l) in left_fits.iter_mut().enumerate() {
+        for (j, r) in right_fits.iter_mut().enumerate() {
+            match compare(i, j)? {
+                super::Verdict::Same => same.push((i, j)),
+                super::Verdict::Different => continue,
+                super::Verdict::Unassessed => {}
+            }
+            *l += 1;
+            *r += 1;
+        }
+    }
+    same.retain(|&(i, j)| left_fits[i] == 1 && right_fits[j] == 1);
+    Ok(same)
 }
 
 fn standalone_ref(schema: JsonRef<'_>) -> Option<Cow<'_, str>> {
@@ -618,6 +757,40 @@ fn walk_refs<'a>(
 mod tests {
     use super::*;
 
+    struct TestProof;
+
+    impl Proof for TestProof {
+        fn offered(&self, name: &str) -> bool {
+            matches!(name, "Source" | "Other")
+        }
+        fn held(&self, name: &str) -> bool {
+            matches!(name, "Stored" | "Extra")
+        }
+        fn direct_only(&self) -> bool {
+            false
+        }
+        fn direct_target(&self, from: &str) -> Option<String> {
+            (from == "Source").then(|| "Stored".to_owned())
+        }
+        fn direct_names(&self, from: &str, to: &str) -> bool {
+            from == "Source" || to == "Stored"
+        }
+        fn can_compare(&self, _: usize, _: usize) -> bool {
+            false
+        }
+        fn compare_named(&self, _: &str, _: &str) -> Result<super::super::Verdict, Error> {
+            unreachable!()
+        }
+        fn compare_branch(
+            &self,
+            _: JsonRef<'_>,
+            _: JsonRef<'_>,
+            _: &BTreeMap<String, String>,
+        ) -> Result<super::super::Verdict, Error> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn uncertain_branches_do_not_erase_an_independent_pair() {
         let offered = parsed(r##"{"properties":{"id":{"$ref":"#/schemas/Source"}},"anyOf":[{"$ref":"#/schemas/Source"},{"$ref":"#/schemas/Other"}]}"##.into()).unwrap();
@@ -625,8 +798,7 @@ mod tests {
         let alignment = align(
             offered.view(),
             held.view(),
-            &|_| true,
-            &|_| true,
+            &TestProof,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();

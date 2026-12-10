@@ -21,7 +21,7 @@ fn interface(document: Value) -> Value {
 }
 
 #[tokio::test]
-async fn supplying_the_missing_request_and_response_schema_makes_the_binding_current() {
+async fn unread_request_and_response_schemas_preserve_a_current_binding() {
     let mut operation = operation("save", json!({"$ref":"parts.json#/$defs/Record"}));
     operation["requestBody"] = json!({"required": true, "content": {
         "application/json": {"schema": {"$ref":"parts.json#/$defs/Record"}}
@@ -55,17 +55,20 @@ async fn supplying_the_missing_request_and_response_schema_makes_the_binding_cur
         .unwrap();
     let missing = sdk::result_json(&missing.result);
     let entry = &missing["report"]["existing"][0];
+    assert_eq!(entry["status"], "current", "{entry}");
+    assert!(entry.get("judgedPartsCurrent").is_none(), "{entry}");
+    let notice = &entry["notices"][0];
     assert_eq!(
-        entry["reasonCode"],
+        notice["code"],
         "openbindings.openapi.referenced-resource-missing"
     );
     assert_eq!(
-        entry["details"]["remedy"],
-        json!({"kind":"resource","target":"https://description.example.test/parts.json"})
+        notice["details"]["inventory"]["requiredResources"],
+        json!(["https://description.example.test/parts.json"]),
     );
-    let message = entry["message"].as_str().unwrap();
-    assert!(message.contains("/requestBody/"), "{entry}");
-    assert!(message.contains("/responses/200/"), "{entry}");
+    let message = notice["message"].as_str().unwrap();
+    assert!(message.contains("/requestBody/"), "{notice}");
+    assert!(message.contains("/responses/200/"), "{notice}");
 
     let restored = sdk::pull_document(&complete, admitted(&obi), "api")
         .await
@@ -137,4 +140,51 @@ async fn unordered_branch_renames_keep_the_named_entry_and_additions_follow_it()
             "{keyword}: {result}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_direct_pair_and_a_unique_combinator_pair_both_name_additions() {
+    let cat = json!({"type":"object","properties":{"meow":{"type":"string"}}});
+    let dog = json!({"type":"object","properties":{"bark":{"type":"string"}}});
+    let mut obi = interface(json!({
+        "openapi":"3.1.2", "info":{"title":"Pets","version":"1"},
+        "components":{"schemas":{"Cat":cat,"Dog":dog}},
+        "paths":{
+            "/choice":{"get":operation("aChoice", json!({"oneOf":[
+                {"$ref":"#/components/schemas/Cat"},{"$ref":"#/components/schemas/Dog"}
+            ]}))},
+            "/dog":{"get":operation("zDog", json!({"$ref":"#/components/schemas/Dog"}))},
+            "/cat":{"get":operation("cat", json!({"$ref":"#/components/schemas/Cat"}))}
+        }
+    }));
+    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let feline = json!({"$ref":"#/schemas/Feline"});
+    let hound = json!({"$ref":"#/schemas/Hound"});
+    obi["operations"] = json!({
+        "aChoice":{"input":empty,"output":{"oneOf":[hound,feline]}},
+        "zDog":{"input":empty,"output":hound}
+    });
+    obi["bindings"] = json!({
+        "aChoice.api":{"source":"api","operation":"aChoice","data":{"method":"get","path":"/choice","input":{},"responseMedia":"application/json"}},
+        "zDog.api":{"source":"api","operation":"zDog","data":{"method":"get","path":"/dog","input":{},"responseMedia":"application/json"}}
+    });
+    obi["schemas"] = json!({"Feline":cat,"Hound":dog});
+    let provider = OpenApi::default();
+    let pulled = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), "api")
+        .await
+        .unwrap();
+    let result = sdk::result_json(&pulled.result);
+    assert_eq!(
+        result["additions"]["operations"]["cat"]["output"], feline,
+        "{result}"
+    );
+    assert!(result["additions"].get("schemas").is_none(), "{result}");
+    assert!(
+        result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["status"] == "current"),
+        "{result}"
+    );
 }

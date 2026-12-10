@@ -470,6 +470,7 @@ impl<T> OpenApi<T> {
             .bindings
             .into_iter()
             .partition(|(_, target)| matches!(target, targets::Bound::Target(..)));
+        pull.collect_direct_pairs(&matched, &binding_projections, &renamed_parts)?;
         pull.account_existing(matched, &binding_projections, &renamed_parts)?;
         pull.names = if matches.bound.len() < prepared.units.len() {
             pull.schema_correspondences()?.names()?
@@ -893,6 +894,10 @@ struct Pull<'a> {
     /// is one a proposal or its comparison actually relies on under the document's name.
     correspondences: RefCell<renames::Correspondences>,
     active_renames: RefCell<BTreeSet<renames::Pair>>,
+    direct_only: bool,
+    direct: renames::Correspondences,
+    proof_budget: std::cell::Cell<usize>,
+    named_proofs: RefCell<BTreeMap<renames::Pair, Verdict>>,
     /// Schema comparisons made.
     #[cfg(test)]
     compared: std::cell::Cell<usize>,
@@ -972,6 +977,10 @@ impl<'a> Pull<'a> {
             needed: BTreeSet::new(),
             correspondences: RefCell::default(),
             active_renames: RefCell::default(),
+            direct_only: false,
+            direct: renames::Correspondences::default(),
+            proof_budget: std::cell::Cell::new(options.result_bytes),
+            named_proofs: RefCell::default(),
             #[cfg(test)]
             compared: Default::default(),
         })
@@ -1027,7 +1036,12 @@ impl<'a> Pull<'a> {
     /// differently on the two sides was compared where it was followed, and nothing relies
     /// on the document's entry under it.
     fn compare(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Judged {
-        self.compare_accounting(offered, existing, &BTreeSet::new())
+        self.compare_accounting(
+            offered,
+            existing,
+            &BTreeSet::new(),
+            &ComparisonLimits::default(),
+        )
     }
 
     fn compare_accounting(
@@ -1035,6 +1049,7 @@ impl<'a> Pull<'a> {
         offered: Option<&SchemaInput>,
         existing: Option<&SchemaInput>,
         renamed: &BTreeSet<String>,
+        limits: &ComparisonLimits,
     ) -> Judged {
         #[cfg(test)]
         self.compared.set(self.compared.get() + 1);
@@ -1056,12 +1071,11 @@ impl<'a> Pull<'a> {
                 && renames::key(reference.spelling())
                     .is_some_and(|key| renamed.contains(key.as_ref()))
         };
-        let limits = ComparisonLimits::default();
         let verdict = match identical_with_references_and_control(
             offered,
             existing,
             &accounted,
-            &limits,
+            limits,
             self.control,
         ) {
             Ok(true) => Verdict::Same,
@@ -1076,13 +1090,7 @@ impl<'a> Pull<'a> {
         offered: JsonRef<'_>,
         held: JsonRef<'held>,
     ) -> Result<renames::Alignment<'held>, Error> {
-        renames::align(
-            offered,
-            held,
-            &|key| self.relocated.contains_key(key),
-            &|key| self.has_schema(key),
-            self.control,
-        )
+        renames::align(offered, held, self, self.control)
     }
 
     fn observe_refs(&self, alignment: &renames::Alignment<'_>) {
@@ -1101,21 +1109,40 @@ impl<'a> Pull<'a> {
         held: &SchemaInput,
         alignment: renames::Alignment<'_>,
     ) -> Result<Option<RenamedSide>, Error> {
+        let changed_names = alignment.changed_names;
         let pairs = alignment.retargeted.clone();
         let targets: BTreeSet<_> = pairs.iter().map(|(_, to)| to.clone()).collect();
         let Some(value) = alignment.rewritten(offered.text(), &self.sides)? else {
             return Ok(None);
         };
-        let input = self.offered_context.schema(value.clone());
-        let (verdict, mut leaves) = self.compare_accounting(Some(&input), Some(held), &targets);
-        // These leaves are accounted for by their pairs, not by the source's key.
-        leaves.retain(|key| !targets.contains(key));
+        let (verdict, leaves) =
+            self.compare_rewritten(&value, held, &targets, &ComparisonLimits::default())?;
         Ok(Some(RenamedSide {
             value,
-            verdict,
+            verdict: if changed_names && verdict == Verdict::Same {
+                Verdict::Different
+            } else {
+                verdict
+            },
             leaves,
             pairs,
         }))
+    }
+
+    fn compare_rewritten(
+        &self,
+        value: &JsonValue,
+        held: &SchemaInput,
+        targets: &BTreeSet<String>,
+        limits: &ComparisonLimits,
+    ) -> Result<Judged, Error> {
+        let input = self.offered_context.schema(value.clone());
+        let (verdict, mut leaves) =
+            self.compare_accounting(Some(&input), Some(held), targets, limits);
+        // These leaves are accounted for by their pairs, not by the source's key.
+        leaves.retain(|key| !targets.contains(key));
+        check(self.control)?;
+        Ok((verdict, leaves))
     }
     /// How an existing operation's slot compares with target `index`'s offer, once per
     /// operation, target and slot, with the relocated keys the comparison relies on.
@@ -1125,6 +1152,9 @@ impl<'a> Pull<'a> {
         index: usize,
         output: bool,
     ) -> Judged {
+        if self.direct_only {
+            return (Verdict::Same, BTreeSet::new());
+        }
         let pair = (operation.key().to_owned(), index, output);
         if let Some(judged) = self.judged.borrow().get(&pair) {
             return judged.clone();
@@ -1145,6 +1175,9 @@ impl<'a> Pull<'a> {
         side: &through::Side<'_>,
         output: bool,
     ) -> Judged {
+        if self.direct_only {
+            return (Verdict::Same, BTreeSet::new());
+        }
         let key = (operation.key().to_owned(), output, side.text.to_string());
         if let Some(judged) = self.mapped.borrow().get(&key) {
             return judged.clone();
@@ -1190,6 +1223,65 @@ impl<'a> Pull<'a> {
             keys.extend(projection.output_refs.iter().cloned());
         }
         projection::closure(keys, &self.relocated)
+    }
+
+    /// Discover direct correspondence before any unordered branch asks for it.
+    /// Reuse the binding's actual authored sides, including renamed wire slots.
+    fn collect_direct_pairs(
+        &mut self,
+        bindings: &[(openbindings::Binding, targets::Bound)],
+        binding_projections: &BTreeMap<String, usize>,
+        renamed_parts: &BTreeMap<String, JsonValue>,
+    ) -> Result<(), Error> {
+        if bindings.is_empty()
+            || !self.relocated.keys().any(|key| !self.has_schema(key))
+            || !["\"anyOf\"", "\"oneOf\"", "\"allOf\""]
+                .iter()
+                .any(|keyword| self.offered.text().contains(keyword))
+            || !self
+                .original
+                .document()
+                .view()
+                .get("schemas")
+                .and_then(JsonRef::members)
+                .is_some_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry
+                            .name
+                            .as_str()
+                            .is_some_and(|name| !self.relocated.contains_key(name))
+                    })
+                })
+        {
+            return Ok(());
+        }
+
+        self.direct_only = true;
+        let sides = self.sides.get();
+        for (binding, target) in bindings {
+            let targets::Bound::Target(index, identity) = *target else {
+                continue;
+            };
+            let projection = binding_projections
+                .get(binding.key())
+                .copied()
+                .unwrap_or(index);
+            self.judge(
+                binding,
+                index,
+                projection,
+                identity,
+                renamed_parts.get(binding.key()),
+                &mut Vec::new(),
+            )?;
+        }
+        self.direct = self.schema_correspondences()?;
+        self.direct_only = false;
+        self.sides.set(sides);
+        self.reached.clear();
+        self.needed.clear();
+        self.correspondences.take();
+        Ok(())
     }
 
     fn account_existing(
@@ -1311,7 +1403,7 @@ impl<'a> Pull<'a> {
                                 notices.push(input_notice(note, data.view(), "code")?);
                             }
                         }
-                        for (code, message) in &projection.notes {
+                        for (code, message, remedy) in &projection.notes {
                             // A kept selector can read a different type under the same wildcard.
                             let wildcard_json = *code == "wildcard-response-json"
                                 && binding
@@ -1334,11 +1426,13 @@ impl<'a> Pull<'a> {
                                     | "response-key-ignored"
                                     | "text-body-type"
                             ) {
-                                let remedy = projection_notice_remedy(
-                                    unit,
-                                    code,
-                                    self.options.caller_base_url,
-                                );
+                                let remedy = remedy.clone().unwrap_or_else(|| {
+                                    projection_notice_remedy(
+                                        unit,
+                                        code,
+                                        self.options.caller_base_url,
+                                    )
+                                });
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", remedy_message(message, &remedy)?),
@@ -1350,7 +1444,7 @@ impl<'a> Pull<'a> {
                         let response_note = projection
                             .notes
                             .iter()
-                            .find(|(code, _)| *code == "response-media-chosen");
+                            .find(|(code, _, _)| *code == "response-media-chosen");
                         if (!projection.part_choices.is_empty() || response_note.is_some())
                             && let Some(proposal) = entry.get("proposal")
                         {
@@ -1361,7 +1455,7 @@ impl<'a> Pull<'a> {
                             .map_err(limit)?;
                             let proposed = proposal.get("data");
                             let original = binding.data();
-                            if let Some((code, message)) = response_note
+                            if let Some((code, message, remedy)) = response_note
                                 && let Some(selected) = proposed
                                     .and_then(|d| d.get("responseMedia"))
                                     .and_then(|m| m.as_str())
@@ -1376,11 +1470,13 @@ impl<'a> Pull<'a> {
                                     .and_then(|m| m.as_str())
                                     != Some(selected)
                             {
-                                let remedy = projection_notice_remedy(
-                                    unit,
-                                    code,
-                                    self.options.caller_base_url,
-                                );
+                                let remedy = remedy.clone().unwrap_or_else(|| {
+                                    projection_notice_remedy(
+                                        unit,
+                                        code,
+                                        self.options.caller_base_url,
+                                    )
+                                });
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", remedy_message(message, &remedy)?),
@@ -2396,7 +2492,7 @@ Remedy::binding_data("/responseMedia"),
                     {
                         let resource = uri.split('#').next().unwrap_or(uri);
                         let remedy = Remedy::resource(crate::needs::without_userinfo(resource));
-                        let uri = serde_json_compat::to_string(uri).unwrap_or_default();
+                        let uri = crate::stop::quoted(&crate::needs::display_uri(uri));
                         return judged_parts_current(
                             &format!(
                                 "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
@@ -2438,13 +2534,7 @@ Remedy::binding_data("/responseMedia"),
             let decisive = proposal
                 .unjudged
                 .iter()
-                .find(|(reason, _, _)| *reason == "referenced-resource-missing")
-                .or_else(|| {
-                    proposal
-                        .unjudged
-                        .iter()
-                        .find(|(reason, _, _)| *reason != ONLY_UNJUDGED_MEMBERS)
-                })
+                .find(|(reason, _, _)| *reason != ONLY_UNJUDGED_MEMBERS)
                 .or_else(|| proposal.unjudged.first());
             return match decisive {
                 Some((ONLY_UNJUDGED_MEMBERS, _, remedy)) => judged_parts_current(
@@ -2549,47 +2639,38 @@ Remedy::binding_data("/responseMedia"),
         proposal: &mut Proposal,
         needs: &crate::needs::Needs,
     ) -> Result<(BTreeSet<String>, bool), Error> {
-        let missing_resource = (side.whole || side.unjudged.values().any(|why| *why == Why::Lossy))
-            && !needs.resources.is_empty();
-        if missing_resource
-            && let Some(uri) = needs.resources.first()
-            && let Some(cause) = needs.sentence()
-        {
-            let remedy = Remedy::resource(uri.clone());
-            let remedy = if needs.bundling_requested() {
-                remedy.stated()
-            } else {
-                remedy
-            };
-            proposal.unassessed("referenced-resource-missing", cause, remedy);
-        }
         // A member pull has no schema for is never judged, even where it compares equal.
         let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
         let mut renamed_value = None;
         let mut renamed_targets = BTreeSet::new();
         if !unseen && let Some(held) = self.existing_slot(operation, output) {
             let alignment = self.align_refs(side.value.view(), held.schema().view())?;
+            if alignment.changed_names && verdict == Verdict::Same {
+                verdict = Verdict::Different;
+            }
             self.observe_refs(&alignment);
+            if self.direct_only {
+                return Ok((BTreeSet::new(), false));
+            }
             if side.whole || !side.unjudged.is_empty() {
                 // The name at a matched reference position is visible even when
                 // some constraints of the referenced schema were unavailable.
                 // Use it for additions without proposing a change to that schema.
+            } else if let Some(message) = alignment.uncertainty() {
+                self.active_renames
+                    .borrow_mut()
+                    .extend(alignment.retargeted);
+                proposal.unassessed(
+                    renames::AMBIGUOUS,
+                    message,
+                    Remedy::obi_document("/schemas").stated(),
+                );
+                return Ok((leaves, false));
             } else if verdict == Verdict::Same {
                 self.active_renames
                     .borrow_mut()
                     .extend(alignment.retargeted);
             } else {
-                if let Some(message) = alignment.uncertainty() {
-                    self.active_renames
-                        .borrow_mut()
-                        .extend(alignment.retargeted);
-                    proposal.unassessed(
-                        renames::AMBIGUOUS,
-                        message,
-                        Remedy::obi_document("/schemas").stated(),
-                    );
-                    return Ok((leaves, false));
-                }
                 if let Some(renamed) = self.compare_renamed(&side.value, &held, alignment)? {
                     if renamed.verdict == Verdict::Unassessed {
                         proposal.unassessed(
@@ -2606,6 +2687,9 @@ Remedy::binding_data("/responseMedia"),
                     renamed_value = Some(renamed.value);
                 }
             }
+        }
+        if self.direct_only {
+            return Ok((BTreeSet::new(), false));
         }
         match verdict {
             Verdict::Same if !unseen => return Ok((leaves, false)),
@@ -2628,9 +2712,20 @@ Remedy::binding_data("/responseMedia"),
             Some(self.around(operation, output, side)?)
         };
         let mut notes = unjudged_notes(&side.unjudged, output, proposal.form_choice.as_ref());
-        if missing_resource {
-            notes.retain(|(reason, _, _)| *reason != "schema-contract-not-projected");
-        }
+        let missing = || {
+            let uri = needs.resources.first()?;
+            let cause = needs.sentence()?;
+            let remedy = Remedy::resource(uri.clone());
+            Some((
+                "referenced-resource-missing",
+                cause.into(),
+                if needs.bundling_requested() {
+                    remedy.stated()
+                } else {
+                    remedy
+                },
+            ))
+        };
         let preserves_body = side
             .unjudged
             .values()
@@ -2643,6 +2738,13 @@ Remedy::binding_data("/responseMedia"),
                 (value.text().to_owned(), refs)
             }
             Some(Around::Agrees(kept)) => {
+                if let Some(note) = notes
+                    .iter_mut()
+                    .find(|(reason, _, _)| *reason == "schema-contract-not-projected")
+                    && let Some(resource) = missing()
+                {
+                    *note = resource;
+                }
                 for (_, message, remedy) in notes {
                     proposal.unassessed(ONLY_UNJUDGED_MEMBERS, message, remedy);
                 }
@@ -2666,7 +2768,9 @@ Remedy::binding_data("/responseMedia"),
                         ),
                         Remedy::implementation("comparison of the held and offered schemas"),
                     );
-                } else if !missing_resource {
+                } else if let Some((reason, message, remedy)) = missing().filter(|_| side.whole) {
+                    proposal.unassessed(reason, message, remedy);
+                } else {
                     let message = if output {
                         OUTPUT_NOT_PROJECTED
                     } else {
@@ -2677,6 +2781,13 @@ Remedy::binding_data("/responseMedia"),
                         message,
                         Remedy::implementation("the declared schema constraints"),
                     );
+                }
+                if let Some(note) = notes
+                    .iter_mut()
+                    .find(|(reason, _, _)| *reason == "schema-contract-not-projected")
+                    && let Some(resource) = missing()
+                {
+                    *note = resource;
                 }
                 for (reason, message, remedy) in notes {
                     proposal.unassessed(reason, message, remedy);
@@ -2760,15 +2871,22 @@ Remedy::binding_data("/responseMedia"),
             Some(&held),
         );
         let alignment = self.align_refs(offered.view(), held.schema().view())?;
+        if alignment.changed_names && verdict == Verdict::Same {
+            verdict = Verdict::Different;
+        }
         self.observe_refs(&alignment);
         let mut renamed_targets = BTreeSet::new();
-        if verdict != Verdict::Same {
-            if let Some(message) = alignment.uncertainty() {
-                self.active_renames
-                    .borrow_mut()
-                    .extend(alignment.retargeted);
-                return Ok(Around::Ambiguous(leaves, message));
-            }
+        if let Some(message) = alignment.uncertainty() {
+            self.active_renames
+                .borrow_mut()
+                .extend(alignment.retargeted);
+            return Ok(Around::Ambiguous(leaves, message));
+        }
+        if verdict == Verdict::Same {
+            self.active_renames
+                .borrow_mut()
+                .extend(alignment.retargeted);
+        } else {
             if let Some(renamed) = self.compare_renamed(&offered, &held, alignment)? {
                 if renamed.verdict == Verdict::Unassessed {
                     return Ok(Around::Unjudged(leaves));
@@ -3110,7 +3228,7 @@ Remedy::binding_data("/responseMedia"),
                     ("details", remedy_details(&remedy)?),
                 ]))?);
             }
-            for (code, message) in notes {
+            for (code, message, remedy) in notes {
                 if matches!(
                     code,
                     projection::DEFAULT_ONLY
@@ -3123,7 +3241,9 @@ Remedy::binding_data("/responseMedia"),
                     ]))?);
                     continue;
                 }
-                let remedy = projection_notice_remedy(unit, code, self.options.caller_base_url);
+                let remedy = remedy.unwrap_or_else(|| {
+                    projection_notice_remedy(unit, code, self.options.caller_base_url)
+                });
                 entries.push(object(BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
                     ("message", remedy_message(&message, &remedy)?),
@@ -3702,6 +3822,8 @@ Remedy::binding_data("/responseMedia"),
                 }
                 many => format!("{} operations", many.len()),
             };
+            let base = crate::needs::display_uri(&base);
+            let origin = crate::needs::display_uri(origin);
             let mut message = format!(
                 "The only effective server for {scope} is {base}, on this machine. The description came from {origin}."
             );
@@ -3798,21 +3920,24 @@ Remedy::binding_data("/responseMedia"),
                 same_named.unwrap_or_else(|| self.compare(Some(&offered), Some(&held)));
             let mut renamed = None;
             let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
+            if alignment.changed_names && verdict == Verdict::Same {
+                verdict = Verdict::Different;
+            }
+            if let Some(message) = alignment.uncertainty() {
+                work.extend(alignment.retargeted);
+                schemas.push((
+                    to,
+                    unassessed(
+                        renames::AMBIGUOUS,
+                        &message,
+                        Remedy::obi_document("/schemas").stated(),
+                    )?,
+                ));
+                continue;
+            }
             if verdict == Verdict::Same {
                 work.extend(alignment.retargeted);
             } else {
-                if let Some(message) = alignment.uncertainty() {
-                    work.extend(alignment.retargeted);
-                    schemas.push((
-                        to,
-                        unassessed(
-                            renames::AMBIGUOUS,
-                            &message,
-                            Remedy::obi_document("/schemas").stated(),
-                        )?,
-                    ));
-                    continue;
-                }
                 if let Some(side) = self.compare_renamed(offered.schema(), &held, alignment)? {
                     verdict = side.verdict;
                     leaves = side.leaves.clone();
@@ -4098,9 +4223,7 @@ fn explain_with_resources(
             {
                 return Ok((
                     Message::from(r#"The Operation Object holds "$ref": "#)
-                        .value(crate::stop::quoted(&crate::needs::without_userinfo(
-                            spelling,
-                        )))
+                        .value(crate::stop::quoted(&crate::needs::display_uri(spelling)))
                         .fixed(concat!(
                             ", which OpenAPI 3.0 does not define there, so it is ",
                             "ignored and the operation lacks its required responses ",
@@ -5273,6 +5396,92 @@ fn resource_details(needs: &crate::needs::Needs) -> BTreeMap<&'static str, Json>
     }
 }
 
+// Limit the entire search as well as individual comparisons. After the work
+// has been spent, unproved candidates stay possible and cannot establish a pair.
+const MIN_RENAME_WORK: usize = 16_384;
+
+impl renames::Proof for Pull<'_> {
+    fn offered(&self, name: &str) -> bool {
+        self.relocated.contains_key(name)
+    }
+
+    fn held(&self, name: &str) -> bool {
+        self.has_schema(name)
+    }
+
+    fn direct_only(&self) -> bool {
+        self.direct_only
+    }
+
+    fn direct_target(&self, from: &str) -> Option<String> {
+        self.direct.target(from)
+    }
+
+    fn direct_names(&self, from: &str, to: &str) -> bool {
+        self.direct.mentions(from, to)
+    }
+
+    fn can_compare(&self, left: usize, right: usize) -> bool {
+        left.saturating_mul(right).saturating_mul(MIN_RENAME_WORK) <= self.proof_budget.get()
+    }
+
+    fn compare_named(&self, from: &str, to: &str) -> Result<Verdict, Error> {
+        let pair = (from.to_owned(), to.to_owned());
+        if let Some(&verdict) = self.named_proofs.borrow().get(&pair) {
+            return Ok(verdict);
+        }
+        let offered = self
+            .offered
+            .view()
+            .get("schemas")
+            .and_then(|schemas| schemas.get(from))
+            .expect("offered name");
+        let held = self
+            .original
+            .document()
+            .view()
+            .get("schemas")
+            .and_then(|schemas| schemas.get(to))
+            .expect("held name");
+        let verdict = self.compare_branch(offered, held, &BTreeMap::from([pair.clone()]))?;
+        if verdict != Verdict::Unassessed {
+            self.named_proofs.borrow_mut().insert(pair, verdict);
+        }
+        Ok(verdict)
+    }
+
+    fn compare_branch(
+        &self,
+        left: JsonRef<'_>,
+        right: JsonRef<'_>,
+        names: &BTreeMap<String, String>,
+    ) -> Result<Verdict, Error> {
+        let work = MIN_RENAME_WORK.max(
+            left.text()
+                .len()
+                .saturating_add(right.text().len())
+                .saturating_mul(16),
+        );
+        if work > self.proof_budget.get() {
+            return Ok(Verdict::Unassessed);
+        }
+        through::charge(&self.proof_budget, work)?;
+        let mut limits = ComparisonLimits::default();
+        limits.max_work = Some(work);
+        let targets = names.values().cloned().collect();
+        let names = names
+            .iter()
+            .map(|(from, to)| Ok((from.clone(), text(&format!("#/schemas/{to}"))?.0)))
+            .collect::<Result<_, Error>>()?;
+        let scratch = std::cell::Cell::new(work);
+        let value = renames::named(left, &names, &scratch, self.control)?
+            .unwrap_or_else(|| left.to_owned());
+        let held = self.original.schema(right.to_owned());
+        self.compare_rewritten(&value, &held, &targets, &limits)
+            .map(|(verdict, _)| verdict)
+    }
+}
+
 /// Why the report is not exhaustive, naming the resources that would establish more.
 fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Result<Json, Error> {
     let resources: BTreeSet<_> = prepared
@@ -5284,6 +5493,7 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Resu
                 .map(str::to_owned)
         })
         .chain(missing.iter().cloned())
+        .map(|uri| crate::needs::without_userinfo(&uri))
         .collect();
     let message = if prepared.exhaustive {
         "The source references files that were not supplied (OA31-016)."
@@ -5374,7 +5584,6 @@ fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: 
         "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
         "relative-server-url" => Remedy::description("/servers"),
         "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
-        "security-alternative-unavailable" => Remedy::description(scheme_pointer(unit)),
         "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
         "parameter-bound-as-constant" => Remedy::binding_data("/input"),
         _ => unreachable!("projection notes have a designated remedy"),

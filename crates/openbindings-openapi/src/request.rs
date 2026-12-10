@@ -937,10 +937,14 @@ fn checked<'n>(
                 "parameter-unsendable",
                 reason,
                 unsent.class,
-                profile.parameter_repairs.get(&slot).map_or_else(
-                    || origin.remedy(location, name).stated(),
-                    |pointer| Remedy::description(pointer.clone()),
-                ),
+                profile
+                    .parameter_repairs
+                    .get(&slot)
+                    .filter(|_| !matches!(origin, ParameterInput::Constant))
+                    .map_or_else(
+                        || origin.remedy(location, name).stated(),
+                        |pointer| Remedy::description(pointer.clone()),
+                    ),
             ));
         }
         if content.is_none()
@@ -1005,10 +1009,11 @@ fn checked<'n>(
                 if *required { None } else { origin.member(name) }
             };
             let represented = represented(*value, content, location, limits, budget, limit, || {
-                let repair = profile
-                    .parameter_repairs
-                    .get(&(*location, slot.key().1.to_string()));
-                (optional(), repair.map(String::as_str))
+                let publisher_can_repair = !matches!(origin, ParameterInput::Constant)
+                    && profile
+                        .parameter_repairs
+                        .contains_key(&(*location, slot.key().1.to_string()));
+                (optional(), publisher_can_repair)
             })
             .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(unsendable)?;
@@ -1813,7 +1818,7 @@ fn represented<'a>(
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
-    cookie_repairs: impl FnOnce() -> (Option<&'a str>, Option<&'a str>),
+    cookie_repairs: impl FnOnce() -> (Option<&'a str>, bool),
 ) -> Result<String, ValueProblem> {
     let (representation, json) = representation(value, content, location, limits, budget, limit)?;
     if location == "cookie" && !crate::analysis::cookie_octets(&representation) {
@@ -1824,7 +1829,7 @@ fn represented<'a>(
         };
         let mut why = Message::from(cause);
         if json {
-            let (optional, description) = cookie_repairs();
+            let (optional, publisher_can_repair) = cookie_repairs();
             if let Some(member) = optional {
                 why = why
                     .fixed(". If the operation's input allows it, leave ")
@@ -1832,14 +1837,11 @@ fn represented<'a>(
                     .fixed(" out");
                 return Err(ValueProblem::from(why).with_remedy(Remedy::input("").stated()));
             }
-            if let Some(pointer) = description {
+            if publisher_can_repair {
                 why = why.fixed(concat!(
                     ". If you must send a value that meets the publisher's schema, ",
                     "ask the publisher to declare a representation that fits in one cookie pair"
                 ));
-                return Err(
-                    ValueProblem::from(why).with_remedy(Remedy::description(pointer.to_owned()))
-                );
             }
         }
         return Err(why.into());

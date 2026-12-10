@@ -2005,11 +2005,13 @@ The author decides whether to mark an existing operation or binding deprecated
 | An author's output member map giving another output | `stale`, proposing that output with its directional change class |
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit | `unassessed`, `output-adapted`, saying which |
 | An authored `failure` map with an operation output pull cannot judge against the mapped responses | `unassessed`, `output-adapted`, with an `obiDocument` remedy to record a keep for the binding after review |
-| A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming each member |
+| A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the members, or the unread file and its reference when that is what prevents judgment |
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
 | Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and the nested keyword pointers and required names that differ |
 | A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
+| A side that would be unassessed for a schema contract that pull cannot project because a file was not supplied | `unassessed`, `referenced-resource-missing`, naming the reference and its pointer and giving a `resource` remedy |
+| A side with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to three references per side and counting the rest |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |

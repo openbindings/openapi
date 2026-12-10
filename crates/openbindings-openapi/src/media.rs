@@ -972,15 +972,24 @@ impl RequestMedia {
             crate::stop::quoted(sent)
         );
         let mut selectable = Vec::new();
+        let mut ranges = Vec::new();
         let mut excluded = Vec::new();
         let mut other = self
             .unreadable_keys
             .iter()
             .map(|(_, key)| crate::stop::quoted(key))
             .collect::<Vec<_>>();
-        for (i, key) in self.keys.iter().enumerate().filter(|(i, _)| *i != index) {
+        for (i, key) in self.keys.iter().enumerate() {
             let shown = crate::stop::quoted(&key.written);
-            if key.media.excluded_multipart() {
+            if key.media.range()
+                && key.media.readable_key()
+                && !key.media.charset_unsendable()
+                && !(key.media.kind == "multipart" && key.media.suffix_key())
+            {
+                ranges.push(shown);
+            } else if i == index {
+                continue;
+            } else if key.media.excluded_multipart() {
                 excluded.push(shown);
             } else if self.selectable(i, key) {
                 selectable.push(shown);
@@ -988,13 +997,24 @@ impl RequestMedia {
                 other.push(shown);
             }
         }
-        let remedy = if selectable.is_empty() {
-            crate::Remedy::description(format!("{}/content", self.body_pointer)).stated()
-        } else {
+        if !selectable.is_empty() {
             note.push_str(&format!(
-                " Set the binding's media to one of these selectable alternatives to use it: {}.",
+                " Set the binding's media to one of these selectable alternatives to use it: {}",
                 selectable.join(", ")
             ));
+        }
+        if !ranges.is_empty() {
+            note.push_str(if selectable.is_empty() {
+                " Set the binding's media to a type under "
+            } else {
+                ", or to a type under "
+            });
+            note.push_str(&ranges.join(" or "));
+        }
+        let remedy = if selectable.is_empty() && ranges.is_empty() {
+            crate::Remedy::description(format!("{}/content", self.body_pointer)).stated()
+        } else {
+            note.push('.');
             crate::Remedy::binding_data("/media").stated()
         };
         if !excluded.is_empty() {

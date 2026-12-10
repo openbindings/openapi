@@ -349,8 +349,7 @@ pub(crate) fn declaration_defect(
                             .get("$ref")
                             .and_then(|v| {
                                 v.as_str().map(|s| {
-                                    Message::from(" ")
-                                        .value(quoted(&crate::needs::without_userinfo(s)))
+                                    Message::from(" ").value(quoted(&crate::needs::display_uri(s)))
                                 })
                             })
                             .unwrap_or_default();
@@ -376,7 +375,7 @@ pub(crate) fn declaration_defect(
                     .and_then(|v| {
                         v.as_str().map(|s| {
                             Message::from(" referenced by ")
-                                .value(quoted(&crate::needs::without_userinfo(s)))
+                                .value(quoted(&crate::needs::display_uri(s)))
                         })
                     })
                     .unwrap_or_default()
@@ -1311,10 +1310,9 @@ pub(crate) fn admit(
             .location_documents
             .get(uri)
             .ok_or_else(|| {
-                let uri = safe_resource_uri(uri);
-                Error::new(ErrorKind::Unsupported, "document-retrieval-unimplemented", Remedy::resource(uri.to_owned()).stated())
+                Error::new(ErrorKind::Unsupported, "document-retrieval-unimplemented", Remedy::resource(uri).stated())
                     .with_message(Message::from("Source location ")
-                        .value(crate::stop::quoted(uri))
+                        .value(crate::stop::quoted(&crate::needs::display_uri(uri)))
                         .fixed(" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document."))
             })?
             .as_ref()
@@ -1335,15 +1333,14 @@ pub(crate) fn admit(
             error.code = "location-document-unusable";
             error.refusal_class = Some(crate::RefusalClass::Unusable);
             if let Some(uri) = location {
-                let uri = safe_resource_uri(uri);
                 let cause = error.message.take().unwrap_or_default();
                 error.message = Some(
                     Message::from("The entry document supplied for ")
-                        .value(crate::stop::quoted(uri))
+                        .value(crate::stop::quoted(&crate::needs::display_uri(uri)))
                         .fixed(" has a load defect. ")
                         .part(&cause),
                 );
-                let remedy = Remedy::resource(uri.to_owned());
+                let remedy = Remedy::resource(uri);
                 let remedy = if error.remedy().is_some_and(Remedy::is_stated) {
                     remedy.stated()
                 } else {
@@ -1762,10 +1759,7 @@ fn admission_failure(diagnostic: &Diagnostic, code: &'static str) -> Error {
         let remedy = diagnostic
             .resource_need()
             .and_then(|need| need.requested_uri())
-            .map_or_else(
-                || Remedy::description(pointer),
-                |uri| Remedy::resource(safe_resource_uri(uri).to_owned()),
-            );
+            .map_or_else(|| Remedy::description(pointer), Remedy::resource);
         Error {
             refusal_class: declaration_class(diagnostic),
             ..Error::new(ErrorKind::Unreadable, code, remedy).with_message(cause.fixed("."))
@@ -1858,10 +1852,6 @@ fn admission_cause(
         cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
     }
     (cause, pointer)
-}
-
-fn safe_resource_uri(uri: &str) -> &str {
-    uri.split_once('?').map_or(uri, |(resource, _)| resource)
 }
 
 pub(crate) fn declaration_class(diagnostic: &Diagnostic) -> Option<crate::RefusalClass> {

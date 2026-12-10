@@ -38,7 +38,6 @@ impl Remedy {
     remedies! {
         description: Description,
         source_data: SourceData,
-        resource: Resource,
         binding_data: BindingData,
         obi_document: ObiDocument,
         context: Context,
@@ -47,6 +46,14 @@ impl Remedy {
         implementation_limit: ImplementationLimit,
         implementation: Implementation,
         service: Service,
+    }
+
+    pub(crate) fn resource(uri: impl AsRef<str>) -> Self {
+        Self {
+            kind: Kind::Resource,
+            target: Cow::Owned(crate::needs::without_userinfo(uri.as_ref())),
+            stated: false,
+        }
     }
 
     /// The kind of action, as used in structured report details.
@@ -111,6 +118,7 @@ impl Remedy {
         let cause = cause.fixed(prefix);
         match &self.target {
             target if target.is_empty() => cause.fixed("the root value"),
+            target if self.kind == Kind::Resource => cause.value(crate::needs::display_uri(target)),
             Cow::Borrowed(target) => cause.fixed(target),
             Cow::Owned(target) => cause.value(target),
         }

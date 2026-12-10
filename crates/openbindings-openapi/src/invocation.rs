@@ -1527,8 +1527,8 @@ fn text_body_repair(
     };
     message = if data.input.is_some() {
         message
-            .fixed(" To adopt string input, check the source pull for the string schema proposal, then apply it with ")
-            .value(quoted(&format!("--apply=bindings/{}", binding.key())))
+            .fixed(" A pull of the source proposes string input for binding ")
+            .value(quoted(binding.key()))
             .fixed(".")
     } else {
         message.fixed(" To use the text media, change the operation's input schema to admit a string in body and supply a string.")
