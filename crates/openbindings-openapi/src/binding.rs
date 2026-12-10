@@ -128,6 +128,9 @@ impl BindingData<'_> {
         {
             return Some(("member-map-unusable", said, remedy));
         }
+        if let Some((said, remedy)) = self.text_rest_body(profile) {
+            return Some(("member-map-unusable", said, remedy));
+        }
         if let Some(said) = self.unmatched_response(profile) {
             return Some((
                 "response-media-unmatched",
@@ -163,6 +166,33 @@ impl BindingData<'_> {
             )),
             Some(_) => None,
         }
+    }
+
+    pub(crate) fn text_rest_body(
+        &self,
+        profile: &crate::analysis::Profile,
+    ) -> Option<(Message, Remedy)> {
+        if !matches!(Slot::read(self.input?.get("body")?, true), Some(Slot::Rest)) {
+            return None;
+        }
+        let body = profile.body.as_ref()?;
+        let (sent, _) = body.elect(self.media)?;
+        if crate::media::Media::parse(sent)?.row() != crate::media::Row::Text {
+            return None;
+        }
+        let mut message = Message::from(
+            "The binding's body slot \"*\" gathers an object (OA31-043), and a text media type sends a string (OA31-073). To send text, name one input member in the body slot and let that member supply a string.",
+        );
+        let remedy = if let Some(media) = body.usable_media(Some(crate::media::Row::Json)) {
+            message = message
+                .fixed(" To send the gathered object, set the binding's media to ")
+                .value(crate::stop::quoted(media))
+                .fixed(".");
+            Remedy::binding_data("/media")
+        } else {
+            Remedy::binding_data("/input/body")
+        };
+        Some((message, remedy.stated()))
     }
 }
 
