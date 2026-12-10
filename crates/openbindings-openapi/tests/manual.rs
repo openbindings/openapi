@@ -1,3 +1,5 @@
+#[path = "support/listener.rs"]
+mod listener;
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{Cancellation, transport::PreparedRequest};
@@ -10,7 +12,7 @@ use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     thread,
     time::Duration,
 };
@@ -200,7 +202,7 @@ fn server_with_headers(
     replies: Vec<Reply>,
     headers: &'static str,
 ) -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = listener::bind();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
         for reply in replies {
@@ -696,7 +698,7 @@ async fn manual_mount_and_renamed_unicode_target_use_literal_locations() {
 async fn real_http_redirect_and_post_receipt_cancellation_have_one_effect() {
     use std::sync::mpsc;
     for cancel in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = listener::bind();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (sent, received) = mpsc::channel();
         let (release, wait) = mpsc::channel();

@@ -2,6 +2,8 @@
 //! adapter follows redirects itself, keeping the credential on its origin only. A 401 to
 //! the first request asks for that origin's credentials again; a 403 is a status no
 //! `failure` maps.
+#[path = "support/listener.rs"]
+mod listener;
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{Cancellation, transport::PreparedRequest};
@@ -46,10 +48,10 @@ async fn authenticated_wire_and_status_effects() {
             include_str!("fixtures/auth/service-3.0.4.json"),
         ),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = listener::bind();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         // Another port is another origin.
-        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = listener::bind();
         let elsewhere = format!("http://{}/elsewhere", other.local_addr().unwrap());
         let body = r#"{"n":9007199254740993}"#;
         let server = std::thread::spawn(move || {
@@ -126,7 +128,7 @@ fn the_hosts_token_request_goes_to_the_elected_server() {
         (openbindings_openapi::KIND_30, "3.0.4"),
         (openbindings_openapi::KIND_31, "3.1.2"),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = listener::bind();
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let server = format!("{origin}/api/");

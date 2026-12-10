@@ -3,6 +3,8 @@
 //! maps, and a call that answers the credential challenge it meets. It serves itself on a
 //! loopback port:
 //! `cargo run -p openbindings-openapi --example native_host`.
+#[path = "../tests/support/listener.rs"]
+mod listener;
 use openbindings::{ConformantDocument, Document, JsonValue};
 use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
@@ -186,7 +188,7 @@ async fn main() {
 
 /// A loopback origin answering two requests: the item, then a 503 asking for a retry.
 fn serve() -> (String, std::thread::JoinHandle<()>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = listener::bind();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let replies = [
         ("200 OK", "", r#"{"id":"7"}"#),

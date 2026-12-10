@@ -103,6 +103,14 @@ or Wasm runtime, and with `--wasm` run the consumer's Node/Wasm probe. Each writ
 receipt with the hashes of the inputs it tested, the commit checked out and its
 commands; with `--wasm` it also keeps the probe's summaries, such as the kinds the
 JSON-path probe exercised. They require no SDK checkout in the source-Git mode.
+To verify a client change before publishing its Git revision, set Cargo's path
+override to the client crate and set `OPENAPI_CLIENT_CHECKOUT_REV` to its full
+commit hash. The verifier checks that the checkout is clean and descends from the
+pinned revision. The normal check uses the pinned Git source.
+
+Network tests can bind within an assigned range of loopback ports when
+`OPENAPI_TEST_PORT_RANGE` is set, for example `19940-19949`.
+
 Archive qualification packages only an explicitly supplied clean cached SDK source:
 
 ```sh

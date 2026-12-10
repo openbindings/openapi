@@ -1,4 +1,6 @@
 //! Second-edition acceptance: author-owned fixtures and literal wire expectations.
+#[path = "support/listener.rs"]
+mod listener;
 #[path = "support/sdk.rs"]
 mod sdk;
 use openbindings::{Document, JsonValue};
@@ -494,12 +496,11 @@ fn resources() -> Options {
 async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
     use std::{
         io::{Read, Write},
-        net::TcpListener,
         time::{Duration, Instant},
     };
     let exchanges: Vec<serde_json_compat::Value> =
         serde_json_compat::from_str(include_str!("fixtures/v30/exchanges.json")).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = listener::bind();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let oracle = exchanges.clone();
