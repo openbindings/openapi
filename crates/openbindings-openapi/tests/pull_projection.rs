@@ -15,7 +15,7 @@ use dynamic_openapi_client::{
 use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
 use openbindings_invocation::BindingRequest;
 use openbindings_json_schema_evaluator::DefaultEvaluator;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, pin::Pin, rc::Rc, sync::Arc};
 
@@ -2458,7 +2458,7 @@ async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
     let full = "application/json; charset=utf-8";
     let vendor = "application/vnd.inventory+json; charset=utf-8";
     let conflict = "application/json; charset=us-ascii";
-    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
         let item = json!({"schema":{"type":"object"}});
         let api = json!({"openapi":version,"info":{"title":"Inventory","version":"9"},
             "paths":{"/item":{"get":{"operationId":"item","responses":{"200":{
@@ -2478,27 +2478,23 @@ async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
             );
             let (result, _) = report(held).await;
             let row = entry(&result, "item.api");
-            assert_eq!(row["status"], "stale", "{selector}: {row}");
-            assert_eq!(row["proposal"], json!({"data":offer.data("item")}));
-            let message = row["message"].as_str().unwrap();
             if selector == conflict {
+                assert_eq!(row["status"], "stale");
+                assert_eq!(row["proposal"], json!({"data":offer.data("item")}));
                 assert_eq!(
                     row["notices"][0]["code"],
                     "openbindings.openapi.response-media-unmatched"
                 );
-                assert!(!message.contains("every success media type"));
             } else {
-                assert!(row.get("notices").is_none(), "{row}");
-                assert!(message.contains("A fresh pull writes no responseMedia"));
-                assert!(message.contains(&format!(r#"removing responseMedia "{selector}""#)));
+                assert_eq!(row, &json!({"binding":"item.api","status":"current"}));
             }
         }
     }
 }
 
 #[tokio::test]
-async fn equal_success_outputs_accept_either_media_and_propose_removing_a_selector() {
-    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+async fn equal_success_outputs_keep_either_authored_selector() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
         let api = json!({"openapi":version,"info":{"title":"Files","version":"1"},
         "servers":[{"url":"https://example.test"}],
         "paths":{"/image":{"get":{"operationId":"image","responses":{"200":{
@@ -2536,11 +2532,7 @@ async fn equal_success_outputs_accept_either_media_and_propose_removing_a_select
             );
             let (result, _) = report(held.clone()).await;
             let row = entry(&result, "image.api");
-            assert_eq!(row["status"], "stale", "{result}");
-            assert_eq!(row["proposal"], json!({"data": offer.data("image")}));
-            let reason = row["message"].as_str().unwrap();
-            assert!(reason.contains("A fresh pull writes no responseMedia"));
-            assert!(reason.contains(&format!(r#"removing responseMedia "{media}""#)));
+            assert_eq!(row, &json!({"binding":"image.api","status":"current"}));
             let (wire, _) = run(&held, "image", "{}", None, reply(200, Some(media), "abc")).await;
             assert_eq!(wire.header("accept"), Some(media));
         }
@@ -2548,10 +2540,10 @@ async fn equal_success_outputs_accept_either_media_and_propose_removing_a_select
 }
 
 #[tokio::test]
-async fn a_second_inventory_representation_changes_an_existing_binding() {
+async fn adding_a_second_representation_preserves_the_saved_election() {
     let json_media = "application/json";
     let vendor_media = "application/vnd.inventory+json";
-    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0"), (KIND_32, "3.2.0")] {
         let item = json!({"schema":{"type":"object","properties":{"sku":{"type":"string"}}}});
         let mut api = json!({"openapi":version,"info":{"title":"Inventory","version":"8"},
             "servers":[{"url":"https://inventory.example.test"}],
@@ -2580,17 +2572,15 @@ async fn a_second_inventory_representation_changes_an_existing_binding() {
             }
             let (result, _) = report(doc.clone()).await;
             let row = entry(&result, binding);
-            assert_eq!(row["status"], "stale", "{row}");
-            let repair = &row["proposal"]["data"];
-            assert!(repair.get("responseMedia").is_none());
-            assert_eq!(repair.get("input").is_none(), authored);
-            assert_eq!(repair.get("x-note").is_some(), authored);
-            let applied = edit(
-                &doc,
-                &[Edit::set(&["bindings", binding, "data"], value(repair))],
-            );
+            if authored {
+                assert_eq!(row["status"], "unassessed");
+                assert_eq!(row["reasonCode"], "openbindings.openapi.input-not-mapped");
+                assert!(row.get("proposal").is_none());
+            } else {
+                assert_eq!(row, &json!({"binding":binding,"status":"current"}));
+            }
             let (wire, values) = run(
-                &applied,
+                &doc,
                 "getItem",
                 if authored {
                     r#"{"path":{"id":"vnd"}}"#
@@ -2598,13 +2588,10 @@ async fn a_second_inventory_representation_changes_an_existing_binding() {
                     r#"{"id":"vnd"}"#
                 },
                 None,
-                reply(200, Some(vendor_media), r#"{"sku":"v"}"#),
+                reply(200, Some(json_media), r#"{"sku":"v"}"#),
             )
             .await;
-            assert_eq!(
-                wire.header("accept"),
-                Some("application/json, application/vnd.inventory+json")
-            );
+            assert_eq!(wire.header("accept"), Some(json_media));
             assert_eq!(values, [r#"{"sku":"v"}"#]);
         }
         // A genuinely different vendor output retains the declared selector.
@@ -3119,7 +3106,7 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         );
         assert_eq!(
             offer.losses("listCharges"),
-            ["openbindings.openapi.deep-object-reading"; 3]
+            ["openbindings.openapi.deep-object-reading"; 1]
                 .into_iter()
                 .chain(["openbindings.openapi.array-format-chosen"; 3])
                 .collect::<Vec<_>>()
@@ -4140,7 +4127,7 @@ async fn json_cookie_disclosures_distinguish_empty_objects_and_nullable_values()
 
 #[tokio::test]
 async fn style_disclosures_follow_the_member_map_and_escape_pointer_tokens() {
-    let object = json!({"type":"object","properties":{"t/~":{"type":"array","items":{"type":"string"}},"keep":{"type":"integer"}}});
+    let object = json!({"type":["object","string"],"properties":{"t/~":{"type":"array","items":{"type":"string"}},"keep":{"type":"integer"}}});
     let style = json!({"style":"deepObject","explode":true});
     let api = json!({"openapi":"3.1.2","info":{"title":"Fields","version":"1"},"paths":{"/f":{"post":{"operationId":"f",
         "parameters":[{"in":"query","name":"v","style":"deepObject","explode":true,"schema":object}],
@@ -4445,6 +4432,152 @@ async fn an_optional_range_only_part_does_not_hide_another_parts_refusal() {
             let message = entry["message"].as_str().unwrap();
             assert!(message.contains(name) && message.contains(cause), "{entry}");
             assert!(!message.contains("avatar"), "{entry}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_preserves_each_authored_wire_choice_across_editions() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let form = json!({"schema":{"type":"object","properties":{"v":{"type":"string"}}},"encoding":{"v":{"contentType":"text/plain, application/json"}}});
+        let api = json!({"openapi":version,"info":{"title":"Choices","version":"1"},"paths":{"/fields":{"post":{
+            "operationId":"fields","parameters":[{"in":"query","name":"page","style":"deepObject","schema":{"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}}}}},{"in":"query","name":"free","schema":{}}],
+            "requestBody":{"content":{"application/x-www-form-urlencoded":form,"multipart/form-data":form}},
+            "responses":{"200":{"description":"ok","content":{"image/png":{},"image/jpeg":{}}}}
+        }}}});
+        let fresh = adopted(kind, &api.to_string()).await;
+        for changed in [false, true] {
+            let mut held: Value = parse(fresh.value().text());
+            if changed {
+                let mut revised = api.clone();
+                revised["paths"]["/other"] = json!({"get":{"operationId":"other","responses":{"204":{"description":"empty"}}}});
+                held["sources"]["api"]["data"]["document"] = json!(revised.to_string());
+            }
+            for (i, (format, media)) in [
+                ("indices", "image/jpeg"),
+                ("repeat", "image/png"),
+                ("comma", "image/jpeg"),
+                ("brackets", "image/png"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let k = format!("choice{i}.api");
+                let mut binding = held["bindings"]["fields.api"].clone();
+                let data = &mut binding["data"];
+                data["media"] = json!(if i < 2 {
+                    "application/x-www-form-urlencoded"
+                } else {
+                    "multipart/form-data"
+                });
+                data["partMedia"] =
+                    json!({"v": if i%2==0 {"application/json"} else {"text/plain"}});
+                data["responseMedia"] = json!(media);
+                data["arrayFormat"] = json!({"query":{"page":format}});
+                if i % 2 == 1 {
+                    data["arrayFormat"]["query"]["free"] = json!("indices");
+                }
+                held["bindings"][k] = binding;
+            }
+            let (results, _) = report(sdk::conformant(&held.to_string())).await;
+            for i in 0..4 {
+                let row = entry(&results, &format!("choice{i}.api"));
+                assert_eq!(row["status"], "current", "{kind} {changed} {row}");
+                assert!(row.get("proposal").is_none(), "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_optional_body_never_removes_the_saved_slot_or_input_contract() {
+    let mut api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"paths":{"/form":{"post":{"operationId":"upload","requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"token":{"type":"string"}}}}}},"responses":{"204":{"description":"empty"}}}}}});
+    let held = adopted(KIND_31, &api.to_string()).await;
+    let original = parse(held.value().text());
+    assert_eq!(
+        original["bindings"]["upload.api"]["data"]["input"]["body"],
+        "payload"
+    );
+    api["paths"]["/form"]["post"]["requestBody"]["content"] =
+        json!({"multipart/mixed":{"schema":{"type":"object"}}});
+    let (result, after) = report(described(&held, &api)).await;
+    let row = entry(&result, "upload.api");
+    assert_eq!(row["status"], "unassessed", "{row}");
+    assert!(row.get("proposal").is_none(), "{row}");
+    let applied = parse(after.document.value().text());
+    assert_eq!(applied["bindings"], original["bindings"]);
+    assert_eq!(applied["operations"], original["operations"]);
+}
+
+#[tokio::test]
+async fn additional_operations_preserve_case_and_disclose_each_rejected_key() {
+    let op = |id| json!({"operationId":id,"responses":{"204":{"description":"done"}}});
+    let api = json!({"openapi":"3.2.1","info":{"title":"Methods","version":"1"},
+    "servers":[{"url":"https://example.test"}],"paths":{"/method":{"get":op("fixed"),"additionalOperations":{
+      "GET":op("reserved"),"GO NOW":op("invalid"),"CONNECT":op("tunnel"),"get":op("lower"),"Manage":op("mixed")
+    }}}});
+    let first = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&first);
+    assert_eq!(offer.data("fixed")["method"], "get");
+    for (id, token) in [("lower", "get"), ("mixed", "Manage")] {
+        assert_eq!(offer.data(id)["additionalMethod"], token);
+        assert!(offer.data(id).get("method").is_none());
+        let (wire, _) = run(&first.document, id, "{}", None, reply(204, None, "")).await;
+        assert_eq!(wire.method, token);
+    }
+    for (key, code, class) in [
+        ("GET", "additional-method-reserved", "invalid"),
+        ("GO NOW", "additional-method-malformed", "invalid"),
+        ("CONNECT", "additional-method-excluded", "excluded"),
+    ] {
+        let target = format!("/paths/~1method/additionalOperations/{key}");
+        let rows: Vec<_> = offer.result["report"]["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["details"]["target"] == target)
+            .collect();
+        assert_eq!(rows.len(), 1, "{}", offer.result);
+        assert_eq!(
+            rows[0]["reasonCode"],
+            format!("openbindings.openapi.{code}")
+        );
+        assert_eq!(rows[0]["status"], class);
+    }
+}
+
+#[tokio::test]
+async fn refresh_keeps_held_parameter_output_and_named_schema_when_constraints_are_unreadable() {
+    let string = json!({"type":"string","minLength":7});
+    let api = json!({"openapi":"3.1.2","info":{"title":"Contracts","version":"1"},
+    "components":{"schemas":{"Record":string}},"paths":{"/records":{"get":{
+        "operationId":"records","parameters":[{"in":"query","name":"id","schema":string}],
+        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Record"}}}}}
+    }}}});
+    let saved = adopted(KIND_31, &api.to_string()).await;
+    let original = parse(saved.value().text());
+    for site in ["parameter", "output", "named schema"] {
+        let external = json!({"$ref":"https://example.test/unavailable.json"});
+        let mut revised = api.clone();
+        match site {
+            "parameter" => {
+                revised["paths"]["/records"]["get"]["parameters"][0]["schema"] = external
+            }
+            "output" => {
+                revised["paths"]["/records"]["get"]["responses"]["200"]["content"]["application/json"]
+                    ["schema"] = external
+            }
+            _ => revised["components"]["schemas"]["Record"] = external,
+        }
+        let (result, after) = report(described(&saved, &revised)).await;
+        let rows = result["report"]["existing"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|r| r["status"] == "unassessed"),
+            "{site}: {rows:?}"
+        );
+        let updated = parse(after.document.value().text());
+        for key in ["bindings", "operations", "schemas"] {
+            assert_eq!(updated[key], original[key], "{site} {key}: {rows:?}");
         }
     }
 }

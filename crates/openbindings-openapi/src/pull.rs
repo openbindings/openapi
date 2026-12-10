@@ -385,9 +385,13 @@ impl<T> OpenApi<T> {
             };
             let unit = &prepared.units[*index];
             let Some(raw) = binding.data().filter(|v| {
-                ["media", "partMedia", "responseMedia"]
+                ["media", "partMedia", "responseMedia", "arrayFormat"]
                     .iter()
                     .any(|name| v.get(name).is_some())
+                    || projections[*index]
+                        .as_ref()
+                        .and_then(|p| p.as_ref().ok())
+                        .is_some_and(|p| p.data.get("arrayFormat").is_some())
             }) else {
                 continue;
             };
@@ -407,15 +411,17 @@ impl<T> OpenApi<T> {
                 continue;
             };
             let default = projections[*index].as_ref().and_then(|p| p.as_ref().ok());
-            let body = renamed || projects_authored_body(&mut data, profile, default);
+            let body = renamed
+                || projects_authored_body(&mut data, profile, default)
+                || data.array_format.map(|a| a.text())
+                    != default
+                        .and_then(|p| p.data.get("arrayFormat"))
+                        .map(|a| a.text());
             let response = data.response_media.as_ref().filter(|choice| {
                 let written = default
                     .and_then(|p| p.data.get("responseMedia"))
                     .and_then(|m| m.as_str());
                 written != Some(choice.canonical().as_str())
-                    && !default.is_some_and(|p| {
-                        p.shared_response && profile.responses.matches_success_content(choice)
-                    })
                     && profile.responses.matches_success_content(choice)
             });
             if !body && response.is_none() {
@@ -428,6 +434,7 @@ impl<T> OpenApi<T> {
                     (
                         b.media.map(str::to_owned),
                         b.part_media.map(|p| p.text().to_owned()),
+                        b.array_format.map(|p| p.text().to_owned()),
                     )
                 }),
                 response.map(crate::media::Media::canonical),
@@ -2244,6 +2251,23 @@ impl<'a> Pull<'a> {
             }
             None => unreachable!("every available profile has a projection attempt"),
         };
+        if body_slot.is_some()
+            && data
+                .input
+                .is_some_and(|m| generated_map(m, projection, profile))
+            && projection.losses.contains(&projection::BODY_LOSS)
+            && form_choice.is_none()
+        {
+            let reason = projection
+                .body_reason
+                .as_deref()
+                .unwrap_or("Pull cannot represent the saved request body.");
+            return unassessed(
+                projection::BODY_LOSS,
+                reason,
+                Remedy::implementation("the declared request body"),
+            );
+        }
         let mut proposal = Proposal {
             form_choice,
             ..Proposal::default()
@@ -2844,7 +2868,6 @@ Remedy::binding_data("/responseMedia"),
             }
             _ => {}
         }
-        let anew = proposal.data.is_some() && !output;
         let around = if side.whole {
             Some(Around::Unjudged(BTreeSet::new()))
         } else if side.unjudged.is_empty() {
@@ -2867,10 +2890,6 @@ Remedy::binding_data("/responseMedia"),
                 },
             ))
         };
-        let preserves_body = side
-            .unjudged
-            .values()
-            .any(|why| matches!(why, Why::NonObjectForm { .. }));
         let (text, refs) = match around {
             None => {
                 let value = renamed_value.unwrap_or_else(|| side.value.clone());
@@ -2899,7 +2918,7 @@ Remedy::binding_data("/responseMedia"),
                 );
                 return Ok((kept, false));
             }
-            Some(Around::Unjudged(kept)) if !anew || preserves_body => {
+            Some(Around::Unjudged(kept)) => {
                 if !notes.is_empty() {
                     proposal.unassessed(
                         "comparison-around-members-unavailable",
@@ -2935,10 +2954,6 @@ Remedy::binding_data("/responseMedia"),
                 }
                 return Ok((leaves.into_iter().chain(kept).collect(), false));
             }
-            Some(Around::Unjudged(_)) => (
-                side.text.to_string(),
-                through::refs(side.value.view(), &self.relocated),
-            ),
             Some(Around::Differs(text, refs)) => {
                 for (reason, message, remedy) in notes {
                     proposal.unassessed(reason, message, remedy);
@@ -3371,6 +3386,11 @@ Remedy::binding_data("/responseMedia"),
                     projection::DEFAULT_ONLY
                         | projection::DEFAULT_RESPONSE
                         | "wildcard-response-json"
+                        | "paths-key-components"
+                        | "content-key-ignored"
+                        | "response-media-excluded"
+                        | "form-item-not-sendable"
+                        | "form-dynamic-member-excluded"
                 ) {
                     entries.push(object(BTreeMap::from([
                         ("reasonCode", text(&crate::qualified(code))?),
@@ -4112,6 +4132,13 @@ Remedy::binding_data("/responseMedia"),
             }
             work.extend(leaves.into_iter().map(|key| (key.clone(), key)));
             let entry = match verdict {
+                Verdict::Different if relocated.lossy => unassessed(
+                    "schema-contract-not-projected",
+                    &relocated.needs.sentence().unwrap_or_else(|| {
+                        "Pull cannot represent all constraints of the held schema.".into()
+                    }),
+                    Remedy::implementation("the declared schema constraints"),
+                )?,
                 Verdict::Same => BTreeMap::from([("status", text("current")?)]),
                 Verdict::Unassessed => unassessed(
                     "comparison-unavailable",
@@ -4861,7 +4888,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
         .into_iter()
         .collect();
     let mut parts = Vec::new();
-    let members: Vec<String> = ["media", "partMedia", "responseMedia"]
+    let members: Vec<String> = ["media", "partMedia", "responseMedia", "arrayFormat"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
