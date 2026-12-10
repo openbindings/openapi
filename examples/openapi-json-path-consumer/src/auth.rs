@@ -376,7 +376,6 @@ pub async fn suite(v30: bool) {
         ("unknown", "implementation-unsupported"),
         ("mtls", mtls),
         ("collision", "excluded"),
-        ("key-collision", "excluded"),
     ] {
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
@@ -428,10 +427,7 @@ pub async fn suite(v30: bool) {
         );
         assert_eq!(seen.calls.get(), 1);
     }
-    for (n, names) in [
-        ("collision", vec!["ServiceToken", "Other"]),
-        ("key-collision", vec!["PartnerKey", "Other"]),
-    ] {
+    for (n, names) in [("collision", vec!["ServiceToken", "Other"])] {
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
@@ -450,6 +446,27 @@ pub async fn suite(v30: bool) {
             "ERR_REFUSED"
         );
         assert_eq!(seen.calls.get(), 0);
+    }
+    let grouped = source(kind, &variants["key-collision"].to_string());
+    for alias in ["PartnerKey", "Other"] {
+        let seen = Rc::new(Seen::default());
+        let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
+        let mut selected = context(&[alias]);
+        selected["security"] = json!(["PartnerKey", "Other"]);
+        assert_eq!(
+            binding_call(
+                p,
+                &grouped,
+                "/items",
+                "get",
+                Some(&value(selected)),
+                &["{}"]
+            )
+            .await
+            .unwrap(),
+            [OUTPUT]
+        );
+        assert_eq!(seen.calls.get(), 1);
     }
     let good = context(&["ServiceToken"]);
     let mut contexts: Vec<(Value, &str)> = vec![(json!({}), "CONTEXT_REQUIRED")];
