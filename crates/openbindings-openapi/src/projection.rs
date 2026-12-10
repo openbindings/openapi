@@ -1820,25 +1820,33 @@ impl<'a> Projector<'a> {
         let mut body_reason = None;
         let mut notes = Vec::new();
         let mut input_notes = Vec::new();
-        if let Some(keys) = &unit.conflicting_paths {
-            notes.push((
-                "path-template-shared",
-                format!("The Paths keys {keys} share a template. This binding selects {path}."),
-                None,
-            ));
-        }
-        if path.contains(['?', '#']) || !path.is_ascii() {
-            let sample = path.split('#').next().unwrap_or_default();
+        let encoded = path
+            .bytes()
+            .any(|b| !b.is_ascii() || matches!(b, b'%' | b' ' | b'"' | b'<' | b'>' | b'`'));
+        if unit.conflicting_paths.is_some() || path.contains(['?', '#']) || encoded {
+            let shown = if profile.fixed_keys.is_empty() {
+                path.to_owned()
+            } else {
+                crate::needs::display_uri(path)
+            };
+            let sample = shown.split('#').next().unwrap_or(&shown);
             let mut example = sample.to_owned();
             for name in analysis::template_names(sample) {
                 example = example.replace(&format!("{{{name}}}"), "example");
             }
-            let example = url::Url::parse("https://example.invalid/")
-                .ok()
-                .and_then(|u| u.join(&example).ok())
-                .map(|u| u[url::Position::BeforePath..].to_owned())
+            let example = url::Url::parse(&format!("https://example.invalid{example}"))
+                .map(|url| url.to_string())
                 .unwrap_or(example);
-            notes.push(("paths-key-components", format!("The exact Paths key {} selects the operation. Its query comes first and its fragment is omitted. Example request target: {example}.", crate::stop::quoted(path)), None));
+            if let Some(keys) = &unit.conflicting_paths {
+                notes.push(("path-template-shared", format!(
+                    "The Paths keys {keys} share a template. This binding selects {}. Example URL: {example}.",
+                    crate::stop::quoted(&shown)), None));
+            }
+            if path.contains(['?', '#']) || encoded {
+                notes.push(("paths-key-components", format!(
+                    "The exact Paths key {} selects the operation. Literal text is encoded, its query comes first and its fragment is omitted. Example URL: {example}.",
+                    crate::stop::quoted(&shown)), None));
+            }
         }
         for (place, keys) in d
             .request_body
@@ -2074,7 +2082,7 @@ impl<'a> Projector<'a> {
                     }
                     for (field, coding) in &form.transfer {
                         let message = format!(
-                            "The multipart member {} sends its encoded text with Content-Transfer-Encoding: {coding}. Raw octets require an identity coding (OA31-084, OA30-019).",
+                            "The multipart member {} sends its encoded text with Content-Transfer-Encoding: {coding}. To send raw octets, declare format: binary without a non-identity coding and use a binary media type where the edition requires it (OA31-084, OA30-019).",
                             crate::stop::quoted(field)
                         );
                         notes.push((

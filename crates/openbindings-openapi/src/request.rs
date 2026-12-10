@@ -448,8 +448,8 @@ pub(crate) fn pointer_token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
 
-/// What a member map takes from the input value. An input that is not an object has no
-/// members, so every member slot is omitted; literals are supplied whatever the input. A
+/// What a member map takes from an object input. Each supplied member needs a named
+/// slot or a rest slot. Literals are supplied independently of those members. A
 /// repeated member name anywhere in the value refuses, which the kinds allow.
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,

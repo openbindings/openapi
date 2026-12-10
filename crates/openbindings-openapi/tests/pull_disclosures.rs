@@ -1904,25 +1904,45 @@ async fn unresolved_schema_references_explain_the_schema_location_and_base() {
 
 #[tokio::test]
 async fn colliding_paths_name_their_counterpart() {
+    let path_item = |name: &str, id: &str| json!({"get":{"operationId":id,"parameters":[{"in":"path","name":name,"required":true,"schema":{"type":"string"}}],"responses":empty()}});
     let doc = description(
         "3.1.2",
-        json!({"/pets/{a}":{"get":{"responses":empty()}},"/pets/{b}":{"post":{"responses":empty()}},"/pets/{c}":{"get":{"responses":empty()}},"/literal/%2e/foo":{"get":{"responses":empty()}}}),
+        json!({
+            "/pets/{a}":path_item("a","first"), "/pets/{b}":path_item("b","second"),
+            "/my%20files":{"get":{"operationId":"encoded","responses":empty()}},
+            "/literal/%2e/foo":{"get":{"responses":empty()}}
+        }),
         json!({}),
     );
     let rows = report(KIND_31, &doc).await;
-    for row in rows["omitted"].as_array().unwrap() {
-        let msg = row["message"].as_str().unwrap();
-        if msg.contains("dot segment") {
-            assert!(msg.contains("%2e"));
-        } else {
-            assert!(
-                ["/pets/{a}", "/pets/{b}", "/pets/{c}"]
-                    .iter()
-                    .all(|path| msg.contains(path)),
-                "{msg}"
-            );
+    for id in ["first", "second"] {
+        let row = added(&rows, id);
+        let notice = row["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["reasonCode"] == "openbindings.openapi.path-template-shared")
+            .unwrap();
+        let msg = notice["message"].as_str().unwrap();
+        for part in [
+            "/pets/{a}",
+            "/pets/{b}",
+            "https://example.invalid/pets/example",
+        ] {
+            assert!(msg.contains(part), "{msg}");
         }
     }
+    assert!(
+        added(&rows, "encoded")["lossy"]
+            .to_string()
+            .contains("https://example.invalid/my%20files")
+    );
+    assert!(
+        omitted(&rows, "/paths/~1literal~1%2e~1foo/get")["message"]
+            .as_str()
+            .unwrap()
+            .contains("%2e")
+    );
 }
 
 #[tokio::test]

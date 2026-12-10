@@ -1702,8 +1702,7 @@ pub(crate) fn prepare_operations(
         unit.key = key;
         unit.key_note = note;
     }
-    // Two Paths keys with the same template hierarchy are the same path to a server, so
-    // neither can be told apart from the other; their targets are unusable.
+    // An exact binding selects one of these keys. Pull names the other keys in its notice.
     let mut hierarchies = BTreeMap::<String, Vec<(&str, bool)>>::new();
     let selected = target.map(|(path, _)| hierarchy(path));
     let paths = root.get("paths");
@@ -1732,7 +1731,8 @@ pub(crate) fn prepare_operations(
         }
         check(control)?;
         let names = Message::list(
-            keys.into_iter().map(|(key, _)| crate::stop::quoted(key)),
+            keys.into_iter()
+                .map(|(key, _)| crate::stop::quoted(&crate::needs::display_uri(key))),
             ", ",
         );
         remaining = remaining.checked_sub(names.len()).ok_or_else(|| {
@@ -2190,7 +2190,7 @@ fn profile(
                 fixed_keys.extend(param.api_keys.iter().cloned());
                 "the Paths key already supplies it (OA31-091)"
             } else {
-                "OpenAPI ignores that header parameter (OA31-030)"
+                "OpenAPI ignores that header parameter (OA31-032)"
             };
             unavailable.insert((location, compared), why);
             continue;

@@ -1129,3 +1129,40 @@ async fn an_optional_schema_cookie_names_the_input_member_to_leave_out() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_api_key_supplied_by_an_input_member_is_private_in_refusal_text() {
+    let marker = "private-header-marker";
+    let doc = json!({
+        "openapi":"3.1.2", "info":{"title":"Keys","version":"1"},
+        "servers":[{"url":ORIGIN}],
+        "components":{"securitySchemes":{"Key":{"type":"apiKey","in":"header","name":"X-Key"}}},
+        "security":[{"Key":[]}],
+        "paths":{"/keyed":{"get":{"parameters":[
+            {"in":"header","name":"X-Key","schema":{"type":"string"}}
+        ],"responses":{"204":{"description":"ok"}}}}}
+    });
+    let data = sdk::source_data(&doc, None);
+    let binding = json!({"path":"/keyed","method":"get","input":{"header":{"X-Key":"token"}}});
+    let value = JsonValue::parse(json!({"token":format!("{marker}\r\n")}).to_string()).unwrap();
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let request = || sdk::request(KIND_31, &data, &binding, None);
+    let Call::Refused(why) = provider
+        .call_result(&request(), Some(&value))
+        .await
+        .unwrap()
+    else {
+        panic!("invalid header should be refused");
+    };
+    assert!(why.message().unwrap().contains("X-Key"));
+    for text in [format!("{why:?}"), why.to_string()] {
+        assert!(!text.contains(marker));
+    }
+    let (outcome, why) = sdk::diagnosed(&provider, request(), &[value.text()]).await;
+    assert_eq!(outcome.unwrap_err().code(), "ERR_REFUSED");
+    let diagnostic = why.unwrap();
+    assert!(!format!("{diagnostic:?}").contains(marker));
+    assert!(!diagnostic.to_string().contains(marker));
+    assert!(seen.borrow().is_empty());
+}
