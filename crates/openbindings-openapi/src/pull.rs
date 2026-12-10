@@ -432,6 +432,7 @@ impl<T> OpenApi<T> {
                     .and_then(|p| p.data.get("responseMedia"))
                     .and_then(|m| m.as_str());
                 written != Some(choice.canonical().as_str())
+                    && !default.is_some_and(|p| p.shared_response)
                     && profile.responses.matches_success_content(choice)
             });
             if !body && response.is_none() {

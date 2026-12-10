@@ -2478,22 +2478,26 @@ async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
             );
             let (result, _) = report(held).await;
             let row = entry(&result, "item.api");
+            assert_eq!(row["status"], "stale", "{selector}: {row}");
+            assert_eq!(row["proposal"], json!({"data":offer.data("item")}));
+            let message = row["message"].as_str().unwrap();
             if selector == conflict {
-                assert_eq!(row["status"], "stale");
-                assert_eq!(row["proposal"], json!({"data":offer.data("item")}));
                 assert_eq!(
                     row["notices"][0]["code"],
                     "openbindings.openapi.response-media-unmatched"
                 );
+                assert!(!message.contains("every success media type"));
             } else {
-                assert_eq!(row, &json!({"binding":"item.api","status":"current"}));
+                assert!(row.get("notices").is_none(), "{row}");
+                assert!(message.contains("A fresh pull writes no responseMedia"));
+                assert!(message.contains(&format!(r#"removing responseMedia "{selector}""#)));
             }
         }
     }
 }
 
 #[tokio::test]
-async fn equal_success_outputs_keep_either_authored_selector() {
+async fn equal_success_outputs_accept_either_media_and_propose_removing_a_selector() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
         let api = json!({"openapi":version,"info":{"title":"Files","version":"1"},
         "servers":[{"url":"https://example.test"}],
@@ -2532,7 +2536,11 @@ async fn equal_success_outputs_keep_either_authored_selector() {
             );
             let (result, _) = report(held.clone()).await;
             let row = entry(&result, "image.api");
-            assert_eq!(row, &json!({"binding":"image.api","status":"current"}));
+            assert_eq!(row["status"], "stale", "{result}");
+            assert_eq!(row["proposal"], json!({"data": offer.data("image")}));
+            let reason = row["message"].as_str().unwrap();
+            assert!(reason.contains("A fresh pull writes no responseMedia"));
+            assert!(reason.contains(&format!(r#"removing responseMedia "{media}""#)));
             let (wire, _) = run(&held, "image", "{}", None, reply(200, Some(media), "abc")).await;
             assert_eq!(wire.header("accept"), Some(media));
         }
@@ -2540,7 +2548,7 @@ async fn equal_success_outputs_keep_either_authored_selector() {
 }
 
 #[tokio::test]
-async fn adding_a_second_representation_preserves_the_saved_election() {
+async fn a_second_inventory_representation_changes_an_existing_binding() {
     let json_media = "application/json";
     let vendor_media = "application/vnd.inventory+json";
     for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0"), (KIND_32, "3.2.0")] {
@@ -2572,15 +2580,17 @@ async fn adding_a_second_representation_preserves_the_saved_election() {
             }
             let (result, _) = report(doc.clone()).await;
             let row = entry(&result, binding);
-            if authored {
-                assert_eq!(row["status"], "unassessed");
-                assert_eq!(row["reasonCode"], "openbindings.openapi.input-not-mapped");
-                assert!(row.get("proposal").is_none());
-            } else {
-                assert_eq!(row, &json!({"binding":binding,"status":"current"}));
-            }
-            let (wire, values) = run(
+            assert_eq!(row["status"], "stale", "{row}");
+            let repair = &row["proposal"]["data"];
+            assert!(repair.get("responseMedia").is_none());
+            assert_eq!(repair.get("input").is_none(), authored);
+            assert_eq!(repair.get("x-note").is_some(), authored);
+            let applied = edit(
                 &doc,
+                &[Edit::set(&["bindings", binding, "data"], value(repair))],
+            );
+            let (wire, values) = run(
+                &applied,
                 "getItem",
                 if authored {
                     r#"{"path":{"id":"vnd"}}"#
@@ -2588,10 +2598,13 @@ async fn adding_a_second_representation_preserves_the_saved_election() {
                     r#"{"id":"vnd"}"#
                 },
                 None,
-                reply(200, Some(json_media), r#"{"sku":"v"}"#),
+                reply(200, Some(vendor_media), r#"{"sku":"v"}"#),
             )
             .await;
-            assert_eq!(wire.header("accept"), Some(json_media));
+            assert_eq!(
+                wire.header("accept"),
+                Some("application/json, application/vnd.inventory+json")
+            );
             assert_eq!(values, [r#"{"sku":"v"}"#]);
         }
         // A genuinely different vendor output retains the declared selector.
@@ -4443,7 +4456,7 @@ async fn refresh_preserves_each_authored_wire_choice_across_editions() {
         let api = json!({"openapi":version,"info":{"title":"Choices","version":"1"},"paths":{"/fields":{"post":{
             "operationId":"fields","parameters":[{"in":"query","name":"page","style":"deepObject","schema":{"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}}}}},{"in":"query","name":"free","schema":{}}],
             "requestBody":{"content":{"application/x-www-form-urlencoded":form,"multipart/form-data":form}},
-            "responses":{"200":{"description":"ok","content":{"image/png":{},"image/jpeg":{}}}}
+            "responses":{"200":{"description":"ok","content":{"image/png":{},"application/json":{"schema":{"type":"object"}}}}}
         }}}});
         let fresh = adopted(kind, &api.to_string()).await;
         for changed in [false, true] {
@@ -4453,14 +4466,9 @@ async fn refresh_preserves_each_authored_wire_choice_across_editions() {
                 revised["paths"]["/other"] = json!({"get":{"operationId":"other","responses":{"204":{"description":"empty"}}}});
                 held["sources"]["api"]["data"]["document"] = json!(revised.to_string());
             }
-            for (i, (format, media)) in [
-                ("indices", "image/jpeg"),
-                ("repeat", "image/png"),
-                ("comma", "image/jpeg"),
-                ("brackets", "image/png"),
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, format) in ["indices", "repeat", "comma", "brackets"]
+                .into_iter()
+                .enumerate()
             {
                 let k = format!("choice{i}.api");
                 let mut binding = held["bindings"]["fields.api"].clone();
@@ -4472,7 +4480,7 @@ async fn refresh_preserves_each_authored_wire_choice_across_editions() {
                 });
                 data["partMedia"] =
                     json!({"v": if i%2==0 {"application/json"} else {"text/plain"}});
-                data["responseMedia"] = json!(media);
+                assert_eq!(data["responseMedia"], "application/json");
                 data["arrayFormat"] = json!({"query":{"page":format}});
                 if i % 2 == 1 {
                     data["arrayFormat"]["query"]["free"] = json!("indices");
