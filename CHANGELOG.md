@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output
+  schema reaches the caller marked unvalidated. It used to end the call (sdk#144).
 - A header parameter or a header API key named `Cookie` is sent as supplied. Its value
   goes first in the one `Cookie` field, before any cookie pairs, and messages mask it
   whole. A required one used to exclude the operation.
