@@ -21,7 +21,7 @@ use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -739,7 +739,7 @@ impl Lists {
         };
         let analyzed = match declarations {
             Ok(declarations) => {
-                self.analyze(document, &declaring, declarations, budget, control)?
+                self.analyze(document, &declaring, &declarations, budget, control)?
             }
             Err(failure) => Err(failure),
         };
@@ -775,42 +775,37 @@ impl Lists {
         &mut self,
         document: &Document,
         declaring: &Value,
-        described: Vec<Declaration>,
+        declarations: &[Declaration],
         budget: &mut usize,
         control: &dyn WorkControl,
     ) -> Result<Analyzed, Error> {
-        // The first declaration of each URL, and the later declarations of that URL whose
-        // variables are not the same JSON value. Later ones are dropped from the list.
-        let mut consistent: Vec<Option<Vec<usize>>> = vec![None; described.len()];
+        // The first declaration of each URL, with the later ones whose variables are not the
+        // same JSON value. The others are dropped from the list. The first one's variables
+        // are parsed once, when a later declaration writes them differently.
         let mut first = BTreeMap::new();
-        // A first declaration's variables as exact JSON, parsed once when a later
-        // declaration of its URL is written differently.
-        let mut parsed = BTreeMap::new();
-        for (index, description) in described.iter().enumerate() {
+        let mut distinct: Vec<(&Declaration, Vec<&Declaration>, _)> = Vec::new();
+        for declaration in declarations {
             check(control)?;
             #[cfg(test)]
             {
                 self.examined += 1;
             }
-            match first.entry(description.url.as_str()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(index);
-                    consistent[index] = Some(Vec::new());
-                }
-                Entry::Occupied(entry) => {
-                    let earlier = *entry.get();
-                    let same = same_variables(
-                        described[earlier].variables.as_ref(),
-                        description.variables.as_ref(),
-                        parsed.entry(earlier).or_default(),
-                    );
-                    if !same && let Some(differing) = &mut consistent[earlier] {
-                        differing.push(index);
-                    }
-                }
+            let at = *first
+                .entry(declaration.url.as_str())
+                .or_insert(distinct.len());
+            if at == distinct.len() {
+                distinct.push((declaration, Vec::new(), None));
+                continue;
+            }
+            let (earlier, differing, parsed) = &mut distinct[at];
+            if !same_variables(
+                earlier.variables.as_ref(),
+                declaration.variables.as_ref(),
+                parsed,
+            ) {
+                differing.push(declaration);
             }
         }
-        drop((first, parsed));
         // A list declared outside the entry document came from a resource obtained by
         // reference, whose servers are live input.
         let live = declaring.source_context().id != document.root().source_context().id;
@@ -821,29 +816,10 @@ impl Lists {
                 .clone()
         };
         let mut servers = Vec::new();
-        // Each differing later declaration's variables, read before the list is consumed.
-        let mut duplicates = BTreeMap::new();
-        for (index, differing) in consistent.iter().enumerate() {
-            for later in differing.iter().flatten() {
-                check(control)?;
-                duplicates.entry(index).or_insert_with(Vec::new).push(
-                    declared_variables(
-                        described[*later].variables.as_ref(),
-                        self.openapi30,
-                        control,
-                    )?
-                    .map(|variables| (described[*later].url_pointer.clone(), variables)),
-                );
-            }
-        }
-        for ((index, declaration), consistent) in described.into_iter().enumerate().zip(consistent)
-        {
-            if consistent.is_none() {
-                continue;
-            }
+        for (declaration, differing, _) in distinct {
             check(control)?;
             let mut server = declare(
-                declaration.url,
+                declaration.url.clone(),
                 declaration.variables.as_ref(),
                 &mut lookup,
                 self.target_bytes,
@@ -871,19 +847,22 @@ impl Lists {
                     server.defect_rule = Some("OA32-025");
                 }
             }
-            server.description = declaration.description;
+            server.description = declaration.description.clone();
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
-                server.defect_pointer = Some(declaration.url_pointer);
+                server.defect_pointer = Some(declaration.url_pointer.clone());
             }
             // A later declaration whose variables cannot be read leaves the URL unusable; one
             // that elects as the first does is the same server, so the common case compares
             // nothing on a call.
-            match duplicates
-                .remove(&index)
-                .map(|d| d.into_iter().collect::<Result<Vec<_>, _>>())
-            {
-                None => {}
-                Some(Ok(differing)) => {
+            let mut later = Vec::new();
+            for declaration in differing {
+                check(control)?;
+                let variables = declaration.variables.as_ref();
+                let variables = declared_variables(variables, self.openapi30, control)?;
+                later.push(variables.map(|read| (&declaration.url_pointer, read)));
+            }
+            match later.into_iter().collect::<Result<Vec<_>, _>>() {
+                Ok(differing) => {
                     if let Some((pointer, name)) = differing.iter().find_map(|(pointer, later)| {
                         server
                             .variables
@@ -896,7 +875,7 @@ impl Lists {
                         server.refusal_class = crate::RefusalClass::CannotBeSent;
                         server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
                         server.defect_rule = Some("OA31-089");
-                        server.defect_pointer = Some(pointer.clone());
+                        server.defect_pointer = Some((*pointer).clone());
                         server.missing_variable = Some(name.clone());
                     }
                     server.duplicates = differing
@@ -906,7 +885,7 @@ impl Lists {
                         })
                         .collect();
                 }
-                Some(Err((rule, cause, pointer))) => {
+                Err((rule, cause, pointer)) => {
                     server.usable = false;
                     server.needs_base = false;
                     server.refusal_class = crate::RefusalClass::Unusable;
