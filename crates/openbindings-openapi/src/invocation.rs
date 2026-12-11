@@ -882,7 +882,7 @@ fn elect<'s, 'c>(
     // A host that refuses a caller's base URL has no challenge offer one, and refuses a
     // server only one could stand for.
     let base_url = options.caller_base_url;
-    let needs_base_url = |message: &str, refused: &'static str| {
+    let needs_base_url = |message: &str, refused: Message| {
         if base_url {
             challenge::base_url(
                 message,
@@ -892,7 +892,7 @@ fn elect<'s, 'c>(
         } else {
             refused_because(
                 "server-needs-base-url",
-                refused.into(),
+                refused,
                 Remedy::context("/server/baseUrl").stated(),
             )
         }
@@ -911,23 +911,23 @@ fn elect<'s, 'c>(
                 options.result_bytes,
             ));
         }
-        server::Chosen::BaseUrl => return Err(needs_base_url(BASE, BASE_REFUSED)),
+        server::Chosen::BaseUrl(Some(cause)) => {
+            return Err(needs_base_url(
+                &format!("The effective server cannot be used because {cause}. Supply a base URL."),
+                message!(
+                    "The effective server needs server.baseUrl because {}.",
+                    Message::from(cause)
+                ),
+            ));
+        }
+        server::Chosen::BaseUrl(None) => return Err(needs_base_url(BASE, BASE_REFUSED.into())),
+        server::Chosen::AmbiguousUrl => {
+            return Err(needs_base_url(
+                "The same server URL declares different variables. Supply a base URL (OA31-089).",
+                "The same server URL declares different variables and needs server.baseUrl (OA31-089).".into(),
+            ));
+        }
     };
-    // One URL declared with different variables elects a server only when the supplied
-    // variables make every declaration expand alike; otherwise the missing ones are asked
-    // for, beside the ones already chosen.
-    let undecided = server.undecided(&choice, options.limits.target_bytes)?;
-    if !undecided.is_empty() {
-        return Err(challenge::server(
-            SERVER,
-            Remedy::context("/server/variables").stated(),
-            &[server.declared()],
-            &choice.kept(server),
-            &undecided,
-            base_url,
-            options.result_bytes,
-        ));
-    }
     // The destination keys the credentials: the origin of the server URL after election,
     // variable substitution and relative resolution. The client builds the target from the
     // URL Standard's serialization of that server URL.
@@ -943,7 +943,7 @@ fn elect<'s, 'c>(
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
         let Some(names) = server.authority_variables() else {
-            return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED));
+            return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED.into()));
         };
         // The origin's variables not yet supplied are asked for, and every variable already
         // chosen is required again unchanged.
@@ -1134,7 +1134,6 @@ fn preflight(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
-    security::named_collides(profile, &supplied, &emitted)?;
     let Elected {
         destination,
         applied,
@@ -1275,10 +1274,15 @@ fn prepare_request<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        // A chosen alternative whose credential would share a name only the input emits refuses
-        // before its server or credential is asked for: election never depends on the input.
         let emitted = request::emitted(&native, profile);
-        security::named_collides(profile, &supplied, &emitted)?;
+        // Every other parameter that is also an API key was refused with its own name.
+        if profile.trace && emitted.len() > profile.fixed_keys.len() {
+            return Err(refused_because(
+                analysis::TRACE_UNSENDABLE,
+                "TRACE cannot send a query form member that is also an API key (OA31-109).".into(),
+                native.parameter_remedy("querystring", None),
+            ));
+        }
         match body {
             Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
             Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
@@ -1893,13 +1897,7 @@ pub(crate) fn constant_defects<'d>(
             }
             (request::emitted(&constants, profile), totals)
         }
-        None => (
-            security::SuppliedFields {
-                keys: profile.fixed_keys.clone(),
-                ..Default::default()
-            },
-            request::Totals::default(),
-        ),
+        None => (profile.fixed_keys.clone(), request::Totals::default()),
     };
     let accept = p
         .selected_unit(data.path, data.method, data.additional)
@@ -1946,10 +1944,17 @@ fn unbuildable(
         let at = diagnostic.location().map(|at| at.pointer.clone());
         Remedy::description(at.unwrap_or_default())
     };
+    let query = diagnostic.query_form_credential();
     let given = |name: &str, item: Option<usize>| {
         let item = item.map_or(String::new(), |item| format!("/{item}"));
         let member = format!("/{}{item}", request::pointer_token(name));
-        body_place(native.body_at.as_deref(), &member)
+        match query {
+            Some(true) => Remedy::context("/credentials"),
+            Some(false) => native
+                .parameter_remedy("querystring", None)
+                .member(&member[1..]),
+            None => body_place(native.body_at.as_deref(), &member),
+        }
     };
     match (diagnostic.context(), diagnostic.reason()) {
         (_, Some(Why::ConcretePath { template, concrete })) => refused_because(
@@ -1967,21 +1972,20 @@ fn unbuildable(
             Unusable,
             declared(),
         ),
-        (_, Some(Why::ParameterNameCollision { first, second })) => {
-            let query = code == Code::InvalidQuery;
-            let location = if query { "query" } else { "cookie" };
-            classified(
-                "parameter-unsendable",
-                message!(
-                    "The {} parameters {:?} and {:?} send the same name (OA32-033).",
-                    location,
-                    first,
-                    second
-                ),
-                CannotBeSent,
-                native.parameter_remedy(location, Some(second)),
-            )
-        }
+        (
+            Some(At::FormField { .. }),
+            Some(Why::Schema(SchemaReason::InvalidDialectSite | SchemaReason::OpaqueDialect)),
+        ) => classified(
+            crate::pull::BODY_DIALECT,
+            crate::form_schema::dialect_message(
+                &diagnostic
+                    .location()
+                    .map(|at| at.pointer.clone())
+                    .unwrap_or_default(),
+            ),
+            Unusable,
+            declared(),
+        ),
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {
             classified(
                 "body-unsendable",
@@ -1993,21 +1997,49 @@ fn unbuildable(
                 declared(),
             )
         }
-        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::DynamicField))) => {
+        (Some(At::FormField { name, .. }), Some(Why::Limit { maximum, .. }))
+            if let Some(setting) = crate::diagnostic::client_limit(diagnostic) =>
+        {
             classified(
                 "body-unsendable",
                 message!(
-                    "Only a patternProperties or additionalProperties schema describes the form member {:?} (OA32-020).",
-                    name
+                    "The form member {:?} cannot be sent: it passes the client's {}, {}.",
+                    name,
+                    Message::from(setting),
+                    *maximum
                 ),
-                Excluded,
-                given(name, None),
+                NotSupported,
+                Remedy::implementation_limit(setting),
+            )
+        }
+        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PropertyPattern))) => {
+            let (why, class, remedy) = if diagnostic.code() == Code::InvalidDeclaration {
+                ("cannot be evaluated (OA32-020).", CannotBeSent, declared())
+            } else {
+                let remedy = Remedy::implementation("lookarounds and backreferences in patterns");
+                (
+                    "needs a lookaround or a backreference.",
+                    NotSupported,
+                    remedy,
+                )
+            };
+            classified(
+                "body-unsendable",
+                message!(
+                    "A pattern needed to read the form member {:?} {}",
+                    name,
+                    Message::from(why)
+                ),
+                class,
+                remedy,
             )
         }
         (
             Some(At::FormField { name, item, .. }),
             Some(
-                why @ (Why::Form(FormReason::ValueShape | FormReason::ItemPair)
+                why @ (Why::Form(
+                    FormReason::ValueShape | FormReason::ItemPair | FormReason::TypeIntersection,
+                )
                 | Why::UnsupportedStyleValue),
             ),
         ) => {
@@ -2018,6 +2050,9 @@ fn unbuildable(
                 Why::Form(FormReason::ItemPair) => {
                     "has an array item that does not make one pair under its name (OA32-030)."
                 }
+                Why::Form(FormReason::TypeIntersection) => {
+                    "has schemas with no type in common (OA32-020)."
+                }
                 _ => "has a value its declared representation cannot carry (OA31-084, OA30-019).",
             };
             classified(
@@ -2027,6 +2062,25 @@ fn unbuildable(
                 given(name, *item),
             )
         }
+        (_, Some(Why::Form(FormReason::EmptyMultipart))) => classified(
+            "body-unsendable",
+            "The supplied multipart form yields no parts (OA31-082).".into(),
+            CannotBeSent,
+            body_place(native.body_at.as_deref(), ""),
+        ),
+        (
+            Some(At::Parameter {
+                location: ParameterLocation::Query,
+                name,
+                ..
+            }),
+            Some(Why::UnsupportedStyleValue),
+        ) => request::value_problem(
+            "query",
+            name,
+            "an item or member cannot be written in its style and array format (OA31-059)".into(),
+            native.parameter_remedy("query", Some(name)),
+        ),
         (Some(At::PreparedRequest), None) if code == Code::InvalidDestination => refused_because(
             "path-dot-segment",
             message!(
@@ -2089,6 +2143,9 @@ fn unbuildable(
                 {
                     native.parameter_remedy(place(*location), Some(name))
                 }
+                _ if query.is_some() && code != Code::Limit => {
+                    native.parameter_remedy("querystring", None)
+                }
                 _ => crate::diagnostic::preparation_remedy(diagnostic),
             };
             unbuildable_refusal(diagnostic, class, remedy)
@@ -2110,38 +2167,31 @@ fn unbuildable_class(
     reason: Option<&crate::diagnostics::DiagnosticReason>,
 ) -> Option<crate::RefusalClass> {
     use crate::RefusalClass::*;
-    use crate::diagnostics::{Code, DiagnosticReason};
+    use crate::diagnostics::{Code, DiagnosticReason as Why};
     use dynamic_openapi_client::form::FormReason;
     match (code, reason) {
-        (_, Some(DiagnosticReason::Limit { .. })) => Some(NotSupported),
-        (
-            _,
-            Some(
-                DiagnosticReason::UnsupportedStyleCombination
-                | DiagnosticReason::Form(FormReason::PartMediaRequired),
-            ),
-        ) => Some(Excluded),
-        (_, Some(DiagnosticReason::UnsupportedStyleValue)) => Some(CannotBeSent),
-        (Code::InvalidDeclaration, Some(DiagnosticReason::Form(FormReason::UnsupportedCoding))) => {
+        (_, Some(Why::Limit { .. })) => Some(NotSupported),
+        (_, Some(Why::UnsupportedStyleCombination | Why::Form(FormReason::PartMediaRequired))) => {
+            Some(Excluded)
+        }
+        (Code::InvalidDeclaration, Some(Why::Form(FormReason::UnsupportedCoding))) => {
             Some(Unusable)
         }
-        (_, Some(DiagnosticReason::Form(FormReason::PartMediaMismatch))) => Some(Unusable),
-        (
-            _,
-            Some(DiagnosticReason::Form(
-                FormReason::EmptyMultipart
-                | FormReason::DuplicateField
-                | FormReason::UnknownField
-                | FormReason::ValueShape,
-            )),
-        ) => Some(CannotBeSent),
+        (_, Some(Why::Form(FormReason::PartMediaMismatch))) => Some(Unusable),
         (
             _,
             Some(
-                DiagnosticReason::AmbiguousStyleDelimiter
-                | DiagnosticReason::UnknownParameter
-                | DiagnosticReason::DuplicateParameter
-                | DiagnosticReason::MissingParameterValueDescription,
+                Why::Form(
+                    FormReason::EmptyMultipart
+                    | FormReason::DuplicateField
+                    | FormReason::UnknownField
+                    | FormReason::ValueShape,
+                )
+                | Why::UnsupportedStyleValue
+                | Why::AmbiguousStyleDelimiter
+                | Why::UnknownParameter
+                | Why::DuplicateParameter
+                | Why::MissingParameterValueDescription,
             ),
         ) => Some(CannotBeSent),
         (

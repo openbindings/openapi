@@ -126,7 +126,7 @@ impl Unsendable {
         }
     }
     pub fn empty_multipart() -> Self {
-        Self::body("the form has no part")
+        Self::body("the form yields no parts (OA31-082)")
     }
     pub fn classified(mut self, class: crate::RefusalClass) -> Self {
         self.reason.class = Some(class);
@@ -222,8 +222,7 @@ pub(crate) fn content(
     let whole = |reason: ValueProblem| Unsendable::body(reason);
     match row(&media) {
         Row::Json if body.text().len() > limit => Err(whole(past("limits.body_bytes", limit))),
-        Row::Json if media.client_json() => Ok(Content::Json),
-        Row::Json => Ok(Content::Octets(body.text().as_bytes().to_vec())),
+        Row::Json => Ok(Content::Json),
         Row::Text => text(&media, body, limit)
             .map(|octets| {
                 if unlabelled_utf8(&media) && !octets.is_ascii() {

@@ -52,7 +52,6 @@ pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 pub(crate) const FORM_SCHEMA: &str = "form-property-schema-unusable";
 pub(crate) const FORM_ENCODING: &str = "form-encoding-declaration-unusable";
 pub(crate) const FORM_DECLARATION: &str = "form-schema-declaration-unusable";
-pub(crate) const FORM_MISPLACED_DIALECT: &str = "form-schema-dialect-misplaced";
 /// The reason a target is not offered when every key of its required request body is text
 /// in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).
 pub(crate) const CHARSET_UNSENDABLE: &str = "request-charset-unsendable";
@@ -66,7 +65,7 @@ pub(crate) const FORM_PART: &str = "form-part-unsendable";
 /// The reason of a form body a kind rule makes unusable, by the rule ([`crate::form::defect`]).
 pub(crate) fn form_reason(rule: &str) -> &'static str {
     match rule {
-        "OA31-019" => FORM_MISPLACED_DIALECT,
+        "OA31-079" => BODY_DIALECT,
         "OA31-023" => FORM_ENCODING,
         "OA31-078" => FORM_CONTENT_TYPE,
         "OA31-083" => FORM_HEADER,
@@ -1405,7 +1404,6 @@ impl<'a> Pull<'a> {
                                         | "content-key-ignored"
                                         | "response-media-excluded"
                                         | "form-item-not-sendable"
-                                        | "form-dynamic-member-excluded"
                                         | "security-alternative-unavailable"
                                         | "response-key-ignored"
                                         | "text-body-type"
@@ -2789,8 +2787,7 @@ impl<'a> Pull<'a> {
             | "paths-key-components"
             | "content-key-ignored"
             | "response-media-excluded"
-            | "form-item-not-sendable"
-            | "form-dynamic-member-excluded" => None,
+            | "form-item-not-sendable" => None,
             code => Some(remedy.clone().unwrap_or_else(|| match code {
                 "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
                 "relative-server-url" if self.options.caller_base_url => {
@@ -3259,15 +3256,6 @@ impl<'a> Pull<'a> {
             && let Some(at) = cause.location()
         {
             details.insert("declaration", J::str(&at.pointer));
-        }
-        if reason == FORM_CONTENT_TYPE
-            && let Ok(profile) = unit.pull_profile()
-            && let Some(body) = &profile.body
-            && body
-                .form_defect(None, None)
-                .is_some_and(|defect| defect.needs_part_media)
-        {
-            details.insert("partMediaRequired", J::Bool(true));
         }
         details.insert("target", J::str(&unit.source_ref));
         let class = unit
@@ -3884,7 +3872,7 @@ pub(crate) fn explained(
             return Ok((issue.message.clone(), remedy, needs));
         }
         let said = match reason {
-            FORM_MISPLACED_DIALECT
+            BODY_DIALECT
             | FORM_ENCODING
             | FORM_CONTENT_TYPE
             | FORM_HEADER
@@ -3932,7 +3920,7 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         }
         if matches!(
             reason,
-            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | FORM_ENCODING | FORM_MISPLACED_DIALECT
+            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | FORM_ENCODING | BODY_DIALECT
         ) && let Some(defect) = body.form_defect(None, None)
         {
             return defect.remedy;
@@ -5124,13 +5112,14 @@ fn input_notice(note: &projection::InputNote, data: JsonRef<'_>, field: &'static
     let pointer = input_pointer(note, data);
     let remedy = match note.code {
         "deep-object-reading" => None,
-        "form-part-media-required" => Some(
-            Remedy::binding_data(format!(
-                "/partMedia/{}",
-                crate::request::pointer_token(&note.name)
-            ))
-            .stated(),
-        ),
+        "parameter-supplied-or-ignored"
+            if note.location == "header"
+                && ["Accept-Encoding", "Content-Length"]
+                    .iter()
+                    .any(|name| note.name.eq_ignore_ascii_case(name)) =>
+        {
+            None
+        }
         "parameter-supplied-or-ignored" | "parameter-credential" => {
             Some(Remedy::binding_data("/input"))
         }

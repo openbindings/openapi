@@ -238,6 +238,7 @@ struct Sent {
     method: String,
     target: String,
     headers: Vec<(String, Vec<u8>)>,
+    requires_content_length: bool,
     body: Vec<u8>,
     /// Whether input had closed when the request reached the transport.
     after_close: bool,
@@ -286,14 +287,16 @@ fn transport(
                     &capabilities,
                     policy,
                     move |wire, _| async move {
+                        let headers = wire
+                            .headers()
+                            .iter()
+                            .map(|h| (h.name().to_ascii_lowercase(), h.value().to_vec()))
+                            .collect();
                         recorder.sent.borrow_mut().push(Sent {
                             method: wire.method().as_str().to_owned(),
                             target: wire.target().to_owned(),
-                            headers: wire
-                                .headers()
-                                .iter()
-                                .map(|h| (h.name().to_ascii_lowercase(), h.value().to_vec()))
-                                .collect(),
+                            headers,
+                            requires_content_length: wire.requires_content_length(),
                             body: wire.body().map(|b| b.to_vec()).unwrap_or_default(),
                             after_close: recorder.closed.get(),
                         });
@@ -1351,6 +1354,20 @@ fn request_class(vector: JsonRef<'_>, run: &Run) -> Result<(), String> {
             run.sent.len(),
             requests.len()
         ));
+    }
+    if string(vector, "id") == Some("Q438") {
+        let first = &run.sent[0];
+        if !first.requires_content_length
+            || first
+                .headers
+                .iter()
+                .any(|(name, _)| matches!(name.as_str(), "accept-encoding" | "content-length"))
+        {
+            return Err(
+                "the adapter must request length framing and leave both fields to the transport"
+                    .into(),
+            );
+        }
     }
     for (index, (sent, wanted)) in run.sent.iter().zip(&requests).enumerate() {
         if let Some(why) = differs(sent, *wanted) {

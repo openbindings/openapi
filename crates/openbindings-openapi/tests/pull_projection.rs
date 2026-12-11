@@ -4583,7 +4583,7 @@ async fn a_required_multipart_body_can_send_an_independent_part_without_a_media_
     let offer = Offer::new(&first);
     assert_eq!(offer.data("upload")["input"]["body"], "payload");
     assert!(
-        offer.loss_entries("upload").iter().any(|note| {
+        !offer.loss_entries("upload").iter().any(|note| {
             note["details"]["inputPointer"] == "/payload/avatar"
                 && note["message"].as_str().unwrap().contains("partMedia")
         }),

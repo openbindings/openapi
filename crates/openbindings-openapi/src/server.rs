@@ -49,7 +49,7 @@ pub(crate) struct Server {
     /// The rule that makes this declaration unusable for all variable choices.
     defect_rule: Option<&'static str>,
     defect_pointer: Option<String>,
-    missing_variable: Option<String>,
+    defect_variable: Option<String>,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -59,13 +59,8 @@ pub(crate) struct Server {
     /// Whether the declaration is in a resource obtained by reference, not the entry
     /// document. Such a server is live input: see [`Server::admits_live`].
     live: bool,
-    /// The variables of later declarations of the same URL that elect differently: they
-    /// declare other variables, allow other values, or give a variable the URL uses another
-    /// default. Declarations that elect alike were collapsed into the first when the list
-    /// was analyzed. The URL elects one server only when every declaration allows the
-    /// supplied values and they make every declaration expand to the same URL: see
-    /// [`Server::admits`] and [`Server::undecided`].
-    duplicates: Vec<BTreeMap<String, Variable>>,
+    /// The same written URL has unequal variable declarations.
+    ambiguous: bool,
 }
 struct Variable {
     default: String,
@@ -90,23 +85,22 @@ impl Server {
                 self.unusable
             })
         );
-        if let Some(name) = &self.missing_variable {
-            message.push(&message!(" The undeclared variable is {:?}.", name));
+        if let Some(name) = &self.defect_variable {
+            message.push(&if self.variables.contains_key(name) {
+                message!(" The variable is {:?}.", name)
+            } else {
+                message!(" The undeclared variable is {:?}.", name)
+            });
         }
         message
     }
 
+    fn base_url_defect(&self) -> Option<&'static str> {
+        (self.defect_rule == Some("OA32-025")).then_some(self.unusable)
+    }
+
     fn defect_remedy(&self) -> Option<crate::Remedy> {
-        self.defect_pointer.as_ref().map(|pointer| {
-            let target = if let (Some(name), Some(server)) =
-                (&self.missing_variable, pointer.strip_suffix("/url"))
-            {
-                format!("{server}/variables/{}", crate::request::pointer_token(name))
-            } else {
-                pointer.clone()
-            };
-            crate::Remedy::description(target)
-        })
+        self.defect_pointer.clone().map(crate::Remedy::description)
     }
 
     /// A dotted host in the first path segment is a common missing scheme.
@@ -137,52 +131,24 @@ impl Server {
                 .map(|v| v.default.len() + kept(v.allowed.iter().flat_map(BTreeMap::keys), 40));
             kept(declared.keys(), 64) + values.sum::<usize>()
         };
-        let duplicates = self.duplicates.iter().map(|d| 64 + variables(d));
         let target = self.target.as_ref();
         64 + self.url.len()
             + kept(&self.description, 0)
             + kept(&self.defect_pointer, 0)
-            + kept(&self.missing_variable, 0)
+            + kept(&self.defect_variable, 0)
             + target.map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
             + variables(&self.variables)
-            + duplicates.sum::<usize>()
     }
-    /// The server as a challenge offers it, with the variables a caller may give it: each
-    /// its URL substitutes, by name, with the values every declaration of the URL allows and
-    /// the default they share (OA31-088, OA31-089). A variable a later declaration of the URL
-    /// does not declare, or one no value satisfies every declaration of, cannot be given, so
-    /// it is not offered.
+    /// The server and its URL variables as a challenge offers them.
     pub fn declared(&self) -> crate::challenge::Declared<'_> {
         let variables = self
             .variables
             .iter()
             .filter(|(_, variable)| variable.used)
-            .filter_map(|(name, variable)| {
-                let mut allowed: Option<Vec<&str>> = variable.allowed.as_ref().map(listed);
-                let mut default = Some(variable.default.as_str());
-                for declared in &self.duplicates {
-                    let other = declared.get(name)?;
-                    if let Some(limit) = &other.allowed {
-                        allowed = Some(match allowed {
-                            None => listed(limit),
-                            Some(values) => values
-                                .into_iter()
-                                .filter(|value| limit.contains_key(*value))
-                                .collect(),
-                        });
-                    }
-                    if other.default != variable.default {
-                        default = None;
-                    }
-                }
-                if allowed.as_ref().is_some_and(Vec::is_empty) {
-                    return None;
-                }
-                Some(crate::challenge::Variable {
-                    name,
-                    allowed,
-                    default,
-                })
+            .map(|(name, variable)| crate::challenge::Variable {
+                name,
+                allowed: variable.allowed.as_ref().map(listed),
+                default: Some(variable.default.as_str()),
             })
             .collect();
         crate::challenge::Declared {
@@ -202,21 +168,29 @@ impl Server {
             return Ok(target.clone());
         }
         let expanded = substitute(&self.url, |name| self.value(choice, name), target_bytes);
-        let absolute = expanded
-            .as_deref()
-            .and_then(|url| resolved(url, self.base.as_deref()));
-        let target = absolute
-            .as_deref()
-            .and_then(normalized)
-            .and_then(Destination::of);
-        if let (Some(expanded), Some(absolute)) = (expanded.as_deref(), absolute.as_deref())
-            && target.is_none()
-            && !self.variables.is_empty()
-            && let Some(stop) = self.path_variable_refusal(choice, expanded, absolute)
-        {
-            return Err(stop);
+        if let Some((name, defect)) = expanded.as_deref().and_then(|url| {
+            uri::server_expansion_defect(&self.url, url, |name| {
+                self.value(choice, name).map(str::len)
+            })
+        }) {
+            return Err(refused_because(
+                "server-url-unsendable",
+                message!(
+                    "The server {} expands with variable {:?} to {}.",
+                    self.quoted_url(),
+                    name,
+                    Message::from(expansion_cause(defect))
+                ),
+                crate::Remedy::context(format!(
+                    "/server/variables/{}",
+                    crate::request::pointer_token(name)
+                )),
+            ));
         }
-        target.ok_or_else(|| self.unsendable(target_bytes))
+        expanded
+            .as_deref()
+            .and_then(|url| destination(url, self.base.as_deref()))
+            .ok_or_else(|| self.unsendable(target_bytes))
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
     fn unsendable(&self, target_bytes: usize) -> Stop {
@@ -236,98 +210,6 @@ impl Server {
             .or_else(|| self.variable(name).map(|v| v.default.as_str()))
     }
 
-    fn path_variable_refusal(
-        &self,
-        choice: &Choice<'_>,
-        expanded: &str,
-        absolute: &str,
-    ) -> Option<Stop> {
-        let parsed = url::Url::parse(absolute).ok()?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || expanded.contains('\\')
-        {
-            return None;
-        }
-        let (_, tail) = absolute.split_once("://")?;
-        let raw_path = tail.find('/').map_or("/", |at| &tail[at..]);
-        if raw_path == parsed.path() {
-            return None;
-        }
-        let authority = if self::absolute(expanded) {
-            Some(expanded.split_once("://")?.1)
-        } else {
-            expanded.strip_prefix("//")
-        };
-        let path = authority.map_or(expanded, |tail| tail.find('/').map_or("", |at| &tail[at..]));
-        let path_start = expanded.len() - path.len();
-        let mut start = path_start;
-        let mut dots = path
-            .split('/')
-            .filter_map(|part| {
-                let range = start..start + part.len();
-                start = range.end + 1;
-                dot_segment(part).then_some(range)
-            })
-            .peekable();
-        let mut offset = 0;
-        let mut variables = BTreeSet::new();
-        let mut spaces = BTreeSet::new();
-        for piece in pieces(&self.url)? {
-            match piece {
-                Piece::Literal(text) => offset += text.len(),
-                Piece::Variable(name) => {
-                    let end = offset + self.value(choice, name)?.len();
-                    while dots.peek().is_some_and(|range| {
-                        range.end < offset || (range.end == offset && end > offset)
-                    }) {
-                        dots.next();
-                    }
-                    if dots.peek().is_some_and(|range| {
-                        range.start < end || (offset == end && range.start == end)
-                    }) {
-                        variables.insert(name);
-                    }
-                    if end > path_start && expanded[offset.max(path_start)..end].contains(' ') {
-                        spaces.insert(name);
-                    }
-                    offset = end;
-                }
-            }
-        }
-        let change = if variables.is_empty() && !spaces.is_empty() && parsed.path().contains("%20")
-        {
-            variables = spaces;
-            "encode a space"
-        } else {
-            "remove a dot segment"
-        };
-        if variables.is_empty() {
-            return None;
-        }
-        let pointers: Vec<_> = variables
-            .iter()
-            .map(|name| format!("/server/variables/{}", crate::request::pointer_token(name)))
-            .collect();
-        let message = message!(
-            "In the path of the server {}, the URL parser would {} given by {} (OA31-091, OA31-093).",
-            self.quoted_url(),
-            Message::from(change),
-            Message::list(variables)
-        );
-        let target = match pointers.as_slice() {
-            [pointer] => pointer.clone(),
-            _ => "/server/variables".to_owned(),
-        };
-        Some(refused_because(
-            "server-url-unsendable",
-            message,
-            crate::Remedy::context(target),
-        ))
-    }
     /// Try a plain value in each template position. For an enum, try its
     /// admitted values in the actual URL, keeping each choice for repeated
     /// occurrences. This probes one enum at a time, without multiplying them.
@@ -361,21 +243,22 @@ impl Server {
             }
         }
         let sendable = |values: &BTreeMap<&str, &str>| {
-            join(
-                &parts,
-                |name| {
-                    values
-                        .get(name)
-                        .copied()
-                        .filter(|v| !v.contains(['{', '}']))
-                },
-                target_bytes,
-            )
-            .ok()
-            .and_then(|url| resolved(&url, base))
-            .and_then(|url| normalized(&url))
-            .and_then(Destination::of)
-            .is_some()
+            let chosen = |name: &str| {
+                values
+                    .get(name)
+                    .copied()
+                    .filter(|v| !v.contains(['{', '}']))
+            };
+            join(&parts, chosen, target_bytes)
+                .ok()
+                .filter(|url| {
+                    uri::server_expansion_defect(&self.url, url, |name| {
+                        values.get(name).map(|v| v.len())
+                    })
+                    .is_none()
+                })
+                .and_then(|url| destination(&url, base))
+                .is_some()
         };
         let mut valid = sendable(&values);
         let enums: Vec<_> = values
@@ -416,62 +299,6 @@ impl Server {
             }
         }
         Ok(valid)
-    }
-    /// The variables a choice must still supply, when this URL is declared more than once
-    /// with different variables and the supplied values leave the declarations expanding to
-    /// different URLs: then no server is elected, and these are asked for. Empty when the
-    /// URL elects one server.
-    ///
-    /// Every expansion this builds, the first declaration's and each later one's, is charged
-    /// against one budget of `target_bytes` for the whole call: past it the call refuses,
-    /// however many declarations the URL has.
-    pub fn undecided(&self, choice: &Choice<'_>, target_bytes: usize) -> Result<Vec<&str>, Stop> {
-        if self.duplicates.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pieces = pieces(&self.url).ok_or_else(|| self.unsendable(target_bytes))?;
-        let mut remaining = target_bytes;
-        let mut expand = |declared: &BTreeMap<String, Variable>| {
-            let value = |name: &str| {
-                choice
-                    .supplied(name)
-                    .or_else(|| declared.get(name).map(|v| v.default.as_str()))
-            };
-            match join(&pieces, value, remaining) {
-                Ok(url) => {
-                    remaining -= url.len();
-                    Ok(Some(url))
-                }
-                Err(Unjoined::Unusable) => Ok(None),
-                Err(Unjoined::TooLong) => Err(refused_because(
-                    "target-limit",
-                    message!(
-                        "The expansions of the server {}, declared more than once, pass limits.target_bytes, {}.",
-                        self.quoted_url(),
-                        target_bytes
-                    ),
-                    crate::Remedy::implementation_limit("limits.target_bytes"),
-                )),
-            }
-        };
-        let first = expand(&self.variables)?;
-        let mut alike = first.is_some();
-        for declared in &self.duplicates {
-            if !alike {
-                break;
-            }
-            alike = expand(declared)? == first;
-        }
-        if alike {
-            return Ok(Vec::new());
-        }
-        // The variables the URL uses that the choice does not supply.
-        Ok(self
-            .variables
-            .iter()
-            .filter(|(name, v)| v.used && choice.supplied(name).is_none())
-            .map(|(name, _)| name.as_str())
-            .collect())
     }
     /// Whether the live-input rule lets the first request go to `destination`. A server
     /// declared in a resource obtained by reference is live input, as a retrieved document
@@ -531,13 +358,12 @@ impl Server {
     /// repeated, nor is any value context gives.
     fn unadmitted(&self, variables: Option<JsonRef<'_>>) -> Option<Message> {
         let url = self.quoted_url();
-        let declarations = || std::iter::once(&self.variables).chain(&self.duplicates);
         for member in variables
             .into_iter()
             .flat_map(|v| v.members().into_iter().flatten())
         {
             let name = member.name.as_str().unwrap_or_default();
-            if declarations().any(|declared| !declared.contains_key(name)) {
+            let Some(variable) = self.variables.get(name) else {
                 return Some(message!(
                     "Context gives a server variable the server {} does not declare (OA31-089). It declares {}.",
                     url,
@@ -547,7 +373,7 @@ impl Server {
                         Message::list(self.variables.keys())
                     }
                 ));
-            }
+            };
             let Some(value) = member.value.as_str() else {
                 return Some(message!(
                     "Context gives the variable {:?} of the server {} a value that is not a string (OA31-089).",
@@ -555,17 +381,15 @@ impl Server {
                     url
                 ));
             };
-            for declared in declarations() {
-                if let Some(allowed) = declared.get(name).and_then(|v| v.allowed.as_ref())
-                    && !allowed.contains_key(value)
-                {
-                    return Some(message!(
-                        "Context gives the variable {:?} of the server {} a value outside its enum (OA31-089). It allows {}.",
-                        name,
-                        url,
-                        Message::list(allowed.keys())
-                    ));
-                }
+            if let Some(allowed) = &variable.allowed
+                && !allowed.contains_key(value)
+            {
+                return Some(message!(
+                    "Context gives the variable {:?} of the server {} a value outside its enum (OA31-089). It allows {}.",
+                    name,
+                    url,
+                    Message::list(allowed.keys())
+                ));
             }
         }
         None
@@ -694,7 +518,7 @@ impl Lists {
         // same JSON value. The others are dropped from the list. The first one's variables
         // are parsed once, when a later declaration writes them differently.
         let mut first = BTreeMap::new();
-        let mut distinct: Vec<(&Declaration, Vec<&Declaration>, _)> = Vec::new();
+        let mut distinct: Vec<(&Declaration, bool, _)> = Vec::new();
         for declaration in declarations {
             check(control)?;
             #[cfg(test)]
@@ -705,16 +529,18 @@ impl Lists {
                 .entry(declaration.url.as_str())
                 .or_insert(distinct.len());
             if at == distinct.len() {
-                distinct.push((declaration, Vec::new(), None));
+                distinct.push((declaration, false, None));
                 continue;
             }
             let (earlier, differing, parsed) = &mut distinct[at];
-            if !same_variables(
-                earlier.variables.as_ref(),
-                declaration.variables.as_ref(),
-                parsed,
-            ) {
-                differing.push(declaration);
+            if !*differing
+                && !same_variables(
+                    earlier.variables.as_ref(),
+                    declaration.variables.as_ref(),
+                    parsed,
+                )
+            {
+                *differing = true;
             }
         }
         // A list declared outside the entry document came from a resource obtained by
@@ -741,76 +567,52 @@ impl Lists {
                 && server.url.contains(['{', '}'])
             {
                 let mut used = BTreeSet::new();
-                if pieces(&server.url).is_none_or(|parts| {
-                    parts.iter().any(|part| match part {
-                        Piece::Variable(name) => {
-                            name.is_empty()
-                                || name.contains(['{', '}', '/', '?', '#'])
-                                || !used.insert((*name).to_owned())
+                const MALFORMED: &str = "its URL template is malformed (OA32-025)";
+                let defect = match pieces(&server.url) {
+                    None => Some(MALFORMED),
+                    Some(parts) => parts.into_iter().find_map(|part| match part {
+                        Piece::Variable(name)
+                            if name.is_empty() || name.contains(['{', '}', '/', '?', '#']) =>
+                        {
+                            Some(MALFORMED)
                         }
-                        Piece::Literal(_) => false,
-                    })
-                }) {
+                        Piece::Variable(name) if !used.insert(name) => {
+                            Some("its URL template repeats a variable (OA32-025)")
+                        }
+                        _ => None,
+                    }),
+                };
+                if let Some(defect) = defect {
                     server.usable = false;
                     server.needs_base = true;
                     server.target = None;
-                    server.unusable = "its URL has a malformed or repeated variable (OA32-025)";
+                    server.unusable = defect;
                     server.defect_rule = Some("OA32-025");
                 }
             }
             server.description = declaration.description.clone();
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
-                server.defect_pointer = Some(declaration.url_pointer.clone());
-            }
-            // A later declaration whose variables cannot be read leaves the URL unusable; one
-            // that elects as the first does is the same server, so the common case compares
-            // nothing on a call.
-            let mut later = Vec::new();
-            for declaration in differing {
-                check(control)?;
-                let variables = declaration.variables.as_ref();
-                let variables = declared_variables(variables, self.openapi30, control)?;
-                later.push(variables.map(|read| (&declaration.url_pointer, read)));
-            }
-            match later.into_iter().collect::<Result<Vec<_>, _>>() {
-                Ok(differing) => {
-                    if let Some((pointer, name)) = differing.iter().find_map(|(pointer, later)| {
-                        server
-                            .variables
-                            .iter()
-                            .find(|(name, variable)| variable.used && !later.contains_key(*name))
-                            .map(|(name, _)| (pointer, name))
-                    }) {
-                        server.usable = false;
-                        server.needs_base = false;
-                        server.refusal_class = crate::RefusalClass::CannotBeSent;
-                        server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
-                        server.defect_rule = Some("OA31-089");
-                        server.defect_pointer = Some((*pointer).clone());
-                        server.missing_variable = Some(name.clone());
+                server.defect_pointer = Some(match &server.defect_variable {
+                    Some(name) => {
+                        let parent = declaration
+                            .url_pointer
+                            .strip_suffix("/url")
+                            .expect("URL pointer");
+                        let name_token = crate::request::pointer_token(name);
+                        let default = if server.variables.contains_key(name) {
+                            "/default"
+                        } else {
+                            ""
+                        };
+                        format!("{parent}/variables/{name_token}{default}")
                     }
-                    server.duplicates = differing
-                        .into_iter()
-                        .filter_map(|(_, later)| {
-                            (!equivalent(&server.variables, &later)).then_some(later)
-                        })
-                        .collect();
-                }
-                Err((rule, cause, pointer)) => {
-                    server.usable = false;
-                    server.needs_base = false;
-                    server.refusal_class = crate::RefusalClass::Unusable;
-                    server.unusable = match cause {
-                        ENUM_WITHOUT_DEFAULT => {
-                            "a later declaration of the same URL has a variable enum that does not contain its default (OA31-089)"
-                        }
-                        _ => {
-                            "a later declaration of the same URL has variables that are not Server Variable Objects (OA31-023)"
-                        }
-                    };
-                    server.defect_rule = Some(rule);
-                    server.defect_pointer = Some(pointer);
-                }
+                    None => declaration.url_pointer.clone(),
+                });
+            }
+            if differing {
+                server.ambiguous = true;
+                server.needs_base = true;
+                server.usable = false;
             }
             server.live = live;
             charge(budget, server.retained_bytes())?;
@@ -824,7 +626,7 @@ impl Lists {
         // target whose every effective server is excluded is still called at a base URL of
         // the caller's own, and is excluded under OA31-093 only when the host refuses one.
         // Without one a call refuses ([`choose`]): no case of OA31-130 asks for it.
-        let excluded = !servers.is_empty() && servers.iter().all(|s| s.excluded);
+        let excluded = !servers.is_empty() && servers.iter().all(|s| s.excluded && !s.ambiguous);
         Ok(
             if servers.iter().any(|s| s.usable || s.needs_base)
                 || (excluded && self.caller_base_url)
@@ -871,21 +673,6 @@ impl Lists {
 }
 pub(crate) const URL_UNUSABLE: &str = "server-url-unusable";
 const SCHEME_EXCLUDED: &str = "its scheme is neither http nor https (OA31-093)";
-/// Whether a later declaration of a URL elects exactly as the first does: it declares the
-/// same variables, each allowing the same values, and gives each variable the URL uses the
-/// same default. `first` carries which variables the URL uses.
-fn equivalent(first: &BTreeMap<String, Variable>, later: &BTreeMap<String, Variable>) -> bool {
-    first.len() == later.len()
-        && first.iter().zip(later).all(|((name, a), (other, b))| {
-            // The values each allows, whatever order the document lists them in.
-            let same_values = match (&a.allowed, &b.allowed) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.keys().eq(b.keys()),
-                _ => false,
-            };
-            name == other && same_values && (!a.used || a.default == b.default)
-        })
-}
 /// One Server Object of an effective list: its URL as written, its `variables` and its
 /// `description`.
 struct Declaration {
@@ -925,13 +712,13 @@ fn same_variables(
 ) -> bool {
     match (earlier, later) {
         (None, None) => true,
+        (None, Some(map)) | (Some(map), None) => map.members().is_some_and(|m| m.len() == 0),
         (Some(earlier), Some(later)) if earlier.raw() == later.raw() => true,
         (Some(earlier), Some(later)) => {
             let earlier = cache.get_or_insert_with(|| JsonValue::parse(earlier.raw()).ok());
             let later = JsonValue::parse(later.raw()).ok();
             matches!((earlier, later), (Some(a), Some(b)) if a.semantic_eq(&b) == Some(true))
         }
-        _ => false,
     }
 }
 /// A value's identity among the prepared source's documents: the source text holding it
@@ -966,11 +753,11 @@ fn declare(
         refusal_class: crate::RefusalClass::Unusable,
         defect_rule: None,
         defect_pointer: None,
-        missing_variable: None,
+        defect_variable: None,
         needs_base: false,
         excluded: false,
         live: false,
-        duplicates: Vec::new(),
+        ambiguous: false,
     };
     server.excluded = absolute(&server.url)
         && server.url.split_once(':').is_some_and(|(scheme, _)| {
@@ -992,7 +779,7 @@ fn declare(
     let (resolved, templated) = match resolved? {
         Ok(result) => result,
         Err((rule, reason, class, missing)) => {
-            server.missing_variable = missing.map(str::to_owned);
+            server.defect_variable = missing.map(str::to_owned);
             server.refusal_class = class;
             server.unusable = reason;
             server.defect_rule = Some(rule);
@@ -1005,21 +792,31 @@ fn declare(
     let relative = !absolute(&resolved);
     let base = if relative || templated { base() } else { None };
     // A URL without variables is checked once here; a template, once its values are known.
-    let absolute = self::resolved(&resolved, base.as_deref());
+    let defect = uri::server_expansion_defect(&server.url, &resolved, |name| {
+        server.variables.get(name).map(|v| v.default.len())
+    });
+    let safe = defect.is_none();
+    let absolute = safe
+        .then(|| self::resolved(&resolved, base.as_deref()))
+        .flatten();
     let target = absolute
         .as_deref()
         .and_then(normalized)
         .and_then(Destination::of);
     if target.is_none() {
         // A relative URL with no base, or one resolving to another scheme, needs a base URL.
-        server.needs_base = relative
+        server.needs_base = safe
+            && relative
             && fluent_uri::UriRef::parse(resolved.as_ref())
                 .is_ok_and(|u| u.query().is_none() && u.fragment().is_none())
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
         let has_query = resolved.contains(['?', '#']);
-        let fixed_dot_segment = has_fixed_dot_segment(&server.url);
+        let fixed_dot_segment = absolute
+            .as_deref()
+            .and_then(|url| fluent_uri::UriRef::parse(url).ok())
+            .is_some_and(|u| u.path().as_str().split('/').any(uri::dot_segment));
         if templated
             && !server.excluded
             && !has_query
@@ -1052,6 +849,17 @@ fn declare(
                 "its URL with its defaults has an invalid port (OA31-091, OA31-093)",
                 Some("OA31-093"),
             )
+        } else if let Some((name, defect)) = defect {
+            server.defect_variable = Some(name.to_owned());
+            (
+                crate::RefusalClass::CannotBeSent,
+                expansion_cause(defect),
+                Some(if defect == uri::ServerExpansionDefect::PathSpace {
+                    "OA31-091"
+                } else {
+                    "OA31-089"
+                }),
+            )
         } else if fixed_dot_segment {
             (
                 crate::RefusalClass::CannotBeSent,
@@ -1076,36 +884,14 @@ fn declare(
     Ok(server)
 }
 
-/// Variables cannot remove a literal dot segment in a URL with a fixed HTTP(S) scheme.
-fn has_fixed_dot_segment(url: &str) -> bool {
-    let Some((scheme, tail)) = url.split_once("://") else {
-        return false;
-    };
-    if !["http", "https"]
-        .iter()
-        .any(|s| scheme.eq_ignore_ascii_case(s))
-    {
-        return false;
+fn expansion_cause(defect: uri::ServerExpansionDefect) -> &'static str {
+    match defect {
+        uri::ServerExpansionDefect::DotSegment => "a URL with a dot segment (OA31-089)",
+        uri::ServerExpansionDefect::LeadingSlash => "a URL with a second leading slash (OA31-089)",
+        uri::ServerExpansionDefect::PathSpace => {
+            "a path where the URL parser would encode a space (OA31-091, OA31-093)"
+        }
     }
-    let Some(parts) = pieces(tail) else {
-        return false;
-    };
-    // Replace variables with one ordinary character so only complete literal segments
-    // can match, even when a variable name itself contains a slash.
-    let shape: String = parts
-        .into_iter()
-        .map(|piece| match piece {
-            Piece::Literal(text) => text,
-            Piece::Variable(_) => "x",
-        })
-        .collect();
-    shape.split('/').skip(1).any(dot_segment)
-}
-
-fn dot_segment(segment: &str) -> bool {
-    [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
-        .iter()
-        .any(|dot| segment.eq_ignore_ascii_case(dot))
 }
 
 fn has_unsendable_literal(url: &str) -> bool {
@@ -1348,6 +1134,10 @@ fn substitute<'a>(
     )
     .ok()
 }
+fn destination(url: &str, base: Option<&str>) -> Option<Destination> {
+    Destination::of(normalized(&resolved(url, base)?)?)
+}
+
 /// A resolved server URL as the URL Standard's parser reads it and its serializer writes it,
 /// which is what the target URL starts with: lowercase scheme and host, IDNA A-labels, IPv4
 /// and IPv6 addresses in their one spelling, and no port when it is the scheme's default.
@@ -1481,7 +1271,8 @@ pub(crate) enum Chosen<'s, 'c> {
     /// URL of its own.
     Ask(Vec<&'s Server>, Vec<(&'c str, &'c str)>),
     /// The server elected, or the only kind offered, needs a base URL of the caller's own.
-    BaseUrl,
+    BaseUrl(Option<&'static str>),
+    AmbiguousUrl,
 }
 /// The base URL to disclose when the only effective server elects a loopback host
 /// with its default variables.
@@ -1490,7 +1281,7 @@ pub(crate) fn sole_loopback(servers: &[Server], target_bytes: usize) -> Option<S
     let Chosen::Server(server, choice) = choose(servers, None, false).ok()? else {
         return None;
     };
-    if !server.undecided(&choice, target_bytes).ok()?.is_empty() {
+    if server.ambiguous {
         return None;
     }
     let base = server.target(&choice, target_bytes).ok()?.base;
@@ -1508,7 +1299,7 @@ pub(crate) fn choose<'s, 'c>(
     point: Option<JsonRef<'c>>,
     caller_base_url: bool,
 ) -> Result<Chosen<'s, 'c>, Stop> {
-    if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
+    if !servers.is_empty() && servers.iter().all(|s| s.excluded && !s.ambiguous) {
         return Err(refused_because(
             "server-scheme-excluded",
             crate::reason::of("server-scheme-excluded").said().into(),
@@ -1531,11 +1322,14 @@ pub(crate) fn choose<'s, 'c>(
                 .filter(|s| s.usable && s.unadmitted(variables).is_none())
                 .collect();
             if offered.is_empty() {
-                if servers
+                if servers.iter().any(|s| s.ambiguous) {
+                    return Ok(Chosen::AmbiguousUrl);
+                }
+                if let Some(server) = servers
                     .iter()
-                    .any(|s| s.needs_base && s.unadmitted(variables).is_none())
+                    .find(|s| s.needs_base && s.unadmitted(variables).is_none())
                 {
-                    return Ok(Chosen::BaseUrl);
+                    return Ok(Chosen::BaseUrl(server.base_url_defect()));
                 }
                 // A usable server's reason, or any server's when none is usable.
                 let usable = servers.iter().any(|s| s.usable);
@@ -1569,6 +1363,9 @@ pub(crate) fn choose<'s, 'c>(
             return Ok(Chosen::Ask(offered, kept));
         }
     };
+    if server.ambiguous {
+        return Ok(Chosen::AmbiguousUrl);
+    }
     if let Some(reason) = server.unadmitted(variables) {
         return Err(refused_because(
             "server-variables-unadmitted",
@@ -1577,7 +1374,7 @@ pub(crate) fn choose<'s, 'c>(
         ));
     }
     if server.needs_base {
-        return Ok(Chosen::BaseUrl);
+        return Ok(Chosen::BaseUrl(server.base_url_defect()));
     }
     if !server.usable {
         let remedy = if caller_base_url {
@@ -1793,60 +1590,27 @@ mod tests {
     }
 
     #[test]
-    fn declarations_that_elect_alike_collapse_and_a_call_builds_within_its_budget() {
-        // 200 declarations of one URL, differing only in a description, are one server.
-        let declare = |default: &dyn Fn(usize) -> String| -> Vec<Json> {
-            (0..200)
-                .map(|i| {
-                    json!({"url": "https://h.example.test/{v}", "variables": {
-                        "v": {"default": default(i), "description": format!("{i}")},
-                        "unused": {"default": format!("{i}")}
-                    }})
-                })
-                .collect()
-        };
-        let document = |servers: Vec<Json>| {
+    fn servers_collapse_when_their_variables_are_equal() {
+        let document = |variables: serde_json_compat::Value| {
             json!({
                 "openapi": "3.1.2",
                 "info": {"title": "Duplicates", "version": "1"},
-                "servers": servers,
+                "servers": [
+                    {"url": "https://h.example.test/{v}", "variables": {"v": {"default": "d"}}},
+                    {"url": "https://h.example.test/{v}", "variables": variables}
+                ],
                 "paths": {"/x": get()}
             })
         };
-        let alike = prepare(&document(declare(&|_| "d".into())), &Asked::default()).unwrap();
-        let shared = servers(&alike, "/x", "get");
-        assert_eq!(shared.len(), 1);
-        assert!(shared[0].duplicates.is_empty());
-        // Different defaults for the variable the URL uses keep every declaration.
-        let differing =
-            prepare(&document(declare(&|i| format!("d{i}"))), &Asked::default()).unwrap();
-        let shared = servers(&differing, "/x", "get");
-        assert_eq!(shared[0].duplicates.len(), 199);
-        // A supplied value makes all 200 expansions `https://h.example.test/x`, 24 bytes
-        // each, all built within one budget for the call.
-        let point = JsonValue::parse(r#"{"variables":{"v":"x"}}"#).unwrap();
-        let choice = Choice {
-            url: None,
-            variables: point.view().get("variables"),
-        };
-        assert_eq!(
-            shared[0].undecided(&choice, 200 * 24).unwrap(),
-            Vec::<&str>::new()
-        );
-        let Err(Stop::Refused(why)) = shared[0].undecided(&choice, 200 * 24 - 1) else {
-            panic!("expected target limit")
-        };
-        assert_eq!(why.code(), "target-limit");
-        assert_eq!(
-            crate::test_reason::refusal_values(&why),
-            [r#""https://h.example.test/{v}""#, "4799"]
-        );
-        // Without it the first two differ, and only they are built.
-        let none = Choice {
-            url: None,
-            variables: None,
-        };
-        assert_eq!(shared[0].undecided(&none, 2 * 25).unwrap(), ["v"]);
+        for (later, ambiguous) in [
+            (json!({"v":{"default":"d"}}), false),
+            (json!({"v":{"default":"d","description":"other"}}), true),
+        ] {
+            let source = prepare(&document(later), &Asked::default()).unwrap();
+            let shared = servers(&source, "/x", "get");
+            assert_eq!(shared.len(), 1);
+            assert_eq!(shared[0].ambiguous, ambiguous);
+        }
     }
 
     #[test]

@@ -423,7 +423,6 @@ pub(crate) fn client_limit(error: &Diagnostic) -> Option<&'static str> {
         TargetBytes => "limits.target_bytes",
         HeaderCount => "limits.headers",
         BodyBytes => "limits.body_bytes",
-        FormFields => "limits.form_fields",
         FormParts => "limits.form_parts",
         FormMetadataBytes => "limits.form_metadata_bytes",
         FormWork => "limits.form_work",

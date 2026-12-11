@@ -164,7 +164,7 @@ reasons! {
     "request-representation-excluded" "OA32-021":
         "The required body has no representation this kind sends.";
     "request-body-dialect-unusable" Unusable "OA31-079":
-        "A form property's schema uses a dialect the kind does not read (OA31-079).";
+        "A form schema has an unsupported or misplaced dialect declaration (OA31-079).";
     "form-body-unimplemented":
         "This implementation cannot send the required form body.";
     "form-body-non-object" "OA31-073":
@@ -173,8 +173,6 @@ reasons! {
         "A form property's schema is unusable (OA31-079).";
     "form-schema-declaration-unusable" "OA31-023":
         "A schema of the required form body is malformed (OA31-023).";
-    "form-schema-dialect-misplaced" "OA31-019":
-        "A schema of the required form body holds a misplaced $schema (OA31-019).";
     "form-encoding-declaration-unusable" "OA31-023":
         "The encoding of the required form body is malformed (OA31-023).";
     "form-content-type-unusable" "OA31-078":

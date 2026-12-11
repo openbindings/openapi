@@ -10,10 +10,9 @@
 //! content table. An array member is one field or part per
 //! item, and a null member or item contributes nothing, whatever its media type.
 //!
-//! Content is written within the client's request limits as it is built: its octets within
-//! `body_bytes`, its fields or parts within `form_parts`, contributing members within
-//! `form_fields`, each part's copied name and media type within `form_metadata_bytes`, each
-//! multipart part's header lines within `headers`, and JSON members within `depth` levels.
+//! Content is written within the request limits as it is built: its octets within
+//! `body_bytes`, its fields or parts within `form_parts` and names and media types within
+//! `form_metadata_bytes`, and JSON members within `depth` levels.
 //! A multipart body is also charged as the client charges what it frames ([`Charges`]):
 //! the boundary lines and part headers within `body_bytes`, a binary part's `filename`
 //! within `form_metadata_bytes`, the work of planning, scanning and writing it within
@@ -175,15 +174,12 @@ enum Plan {
 
 /// The client's request limits, charged as a form body is written: its content octets
 /// (`body_bytes`), its fields or parts (`form_parts`) and, in multipart, the names and media
-/// types copied for each part (`form_metadata_bytes`) and each part's header lines
-/// (`headers`): `Content-Disposition`, and `Content-Type` for a media-branch part. Nothing
-/// is built past them.
+/// types copied for each part (`form_metadata_bytes`). The part limit also bounds headers.
 struct Budget<'l> {
     limits: &'l Limits,
     bytes: usize,
     parts: usize,
     metadata: usize,
-    headers: usize,
     /// The limit a charge passed, by its setting and bound, once one has.
     failed: Option<(&'static str, usize)>,
 }
@@ -194,7 +190,6 @@ impl<'l> Budget<'l> {
             bytes: 0,
             parts: 0,
             metadata: 0,
-            headers: 0,
             failed: None,
         }
     }
@@ -251,17 +246,6 @@ impl<'l> Budget<'l> {
             &mut self.failed,
         )
     }
-    /// One multipart part's header lines, which the client writes within `headers`.
-    fn headers(&mut self, n: usize) -> Option<()> {
-        let bound = self.limits.headers;
-        Self::charge(
-            &mut self.headers,
-            n,
-            bound,
-            "limits.headers",
-            &mut self.failed,
-        )
-    }
     /// The reason the limit a charge passed gives, once one has.
     fn passed(&self) -> Option<ValueProblem> {
         self.failed.map(|(setting, bound)| past(setting, bound))
@@ -310,7 +294,7 @@ pub(crate) fn urlencoded(
         text: String::new(),
         budget: Budget::new(limits),
     };
-    for (name, value, plan) in plan(body, form, limits, false)? {
+    for (name, value, plan) in plan(body, form, false)? {
         let failed = |out: &Urlencoded<'_>, reason: ValueProblem| {
             Unsendable::member(name, out.budget.passed().unwrap_or(reason))
         };
@@ -374,7 +358,7 @@ pub(crate) fn multipart(
     let mut budget = Budget::new(limits);
     let mut charges = Charges::default();
     let mut fields = Vec::new();
-    let plans = plan(body, form, limits, true)?;
+    let plans = plan(body, form, true)?;
     let adapter_framed = form.adapter_framed
         || (form.binary_format_default
             && plans.iter().any(|(_, _, plan)| {
@@ -466,7 +450,6 @@ pub(crate) fn multipart(
             let charged = budget
                 .part()
                 // `Content-Disposition` and `Content-Type`.
-                .and_then(|()| budget.headers(if style_octets { 1 } else { 2 }))
                 .and_then(|()| {
                     budget.bytes(
                         PART_FRAMING
@@ -990,7 +973,6 @@ fn styled_parts(
                 // `Content-Disposition` alone.
                 budget
                     .part()
-                    .and_then(|()| budget.headers(1))
                     .and_then(|()| budget.bytes(PART_FRAMING.saturating_add(emitted_name)))
                     .and_then(|()| budget.metadata(emitted_name))
                     .ok_or_else(|| budget.problem())?;
@@ -1159,20 +1141,16 @@ fn check_text(piece: &Piece, name: &str, ascii_default: bool) -> Result<(), Unse
 /// their names' UTF-16 code units, each with how it is written, or why the body cannot be
 /// sent here: a body that is not an object, an unreadable Media Type schema, including an
 /// unresolved reference, an Encoding Object that makes the body unusable, or a member
-/// [`member`] cannot plan. More such members than the client's `form_fields`, which counts
-/// each field it takes, cannot be sent; a member that sends nothing is no field and is not
-/// planned.
+/// [`member`] cannot plan. A member that sends nothing is omitted.
 fn plan<'a>(
     body: JsonRef<'a>,
     form: Form<'_>,
-    limits: &Limits,
     multipart: bool,
 ) -> Result<Vec<(&'a str, JsonRef<'a>, Plan)>, Unsendable> {
     let members = body
         .members()
         .ok_or_else(|| Unsendable::body("a form body must be an object (OA31-073)"))?;
     let (rules, schema, properties) = readable(form, multipart).map_err(Unsendable::body)?;
-    // Nothing past `form_fields` members that send something is listed.
     let mut sending = Vec::new();
     for member in members {
         if member.value.kind() == JsonKind::Null {
@@ -1197,12 +1175,6 @@ fn plan<'a>(
         let identity = multipart && !form.openapi30 && styled && identity_part(part_schema);
         if !sends(member.value, styled && !identity) {
             continue;
-        }
-        if sending.len() == limits.form_fields {
-            return Err(Unsendable::body(past(
-                "limits.form_fields",
-                limits.form_fields,
-            )));
         }
         sending.push((name, member.value, encoding, property));
     }
@@ -1331,7 +1303,7 @@ fn part_schema_problem(
 ) -> ValueProblem {
     if let Some(declaration) = misplaced_part_dialect(problem, schema, property, array, rules) {
         return ValueProblem {
-            message: crate::form_schema::misplaced_dialect_message(&declaration),
+            message: crate::form_schema::dialect_message(&declaration.location().pointer),
             class: Some(RefusalClass::Unusable),
             limit: None,
             remedy: Some(Box::new(crate::Remedy::description(
@@ -1946,7 +1918,6 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 
 #[derive(Default)]
 pub(crate) struct FormProjection {
-    pub dynamic_members: bool,
     pub transfer: Vec<(String, String)>,
     pub members: Vec<(String, Projected)>,
     /// String schemas annotated for binary data whose form media defaults to text/plain.
@@ -1990,7 +1961,7 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
             (Some(name), PART_MEDIA_REQUIRED.message.into())
         }
         ProjectionProblem::MisplacedDialect(at) => {
-            return Some(crate::form_schema::misplaced_dialect_message(&at));
+            return Some(crate::form_schema::dialect_message(&at.location().pointer));
         }
     };
     if why.starts_with("The ") {
@@ -2044,22 +2015,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
     }
     let (rules, schema, properties) =
         readable(form, multipart).map_err(|why| ProjectionProblem::Body(why.message))?;
-    let dynamic_members = form.openapi32
-        && schema.is_some_and(|root| {
-            root.get("additionalProperties")
-                .is_some_and(|s| s.members().is_some_and(|m| m.len() > 0))
-                || root
-                    .get("patternProperties")
-                    .and_then(|p| {
-                        p.members()
-                            .map(|mut m| m.any(|(_, s)| s.members().is_some_and(|m| m.len() > 0)))
-                    })
-                    .unwrap_or(false)
-        });
-    let mut out = FormProjection {
-        dynamic_members,
-        ..Default::default()
-    };
+    let mut out = FormProjection::default();
     let declared = match properties.as_ref().map(Value::members) {
         Some(Some(declared)) if declared.len() > 0 => declared,
         Some(None) if multipart => {
@@ -2525,7 +2481,7 @@ pub(crate) fn logical_fields(
         return Ok(None);
     }
     let mut fields = Vec::new();
-    for (name, value, _) in plan(body, form, limits, multipart)? {
+    for (name, value, _) in plan(body, form, multipart)? {
         if multipart && !part_name(name) {
             return Err(Unsendable::member(name, part_name_problem(name)));
         }
@@ -2558,7 +2514,6 @@ pub(crate) struct Defect {
     pub rule: &'static str,
     pub sentence: Message,
     pub body_unusable: bool,
-    pub needs_part_media: bool,
     pub remedy: crate::Remedy,
 }
 
@@ -2589,7 +2544,6 @@ pub(crate) fn range_only_part(form: Form<'_>, multipart: bool) -> Option<Defect>
         rule: "OA31-078",
         sentence: multipart_media_choice(name),
         body_unusable: true,
-        needs_part_media: true,
         remedy: crate::Remedy::binding_data(format!(
             "/partMedia/{}",
             crate::request::pointer_token(name)
@@ -2622,9 +2576,9 @@ pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>, multipart: 
         })
 }
 
-pub(crate) fn multipart_media_choice(name: &str) -> Message {
+fn multipart_media_choice(name: &str) -> Message {
     message!(
-        "The form member {:?} has a contentType with no concrete type, so a binding's partMedia must name one (OA31-078, OA31-132).",
+        "The form member {:?} has a contentType with no concrete part media type (OA31-078, OA31-132).",
         name
     )
 }
@@ -2644,7 +2598,6 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             rule: "OA31-078",
             sentence,
             body_unusable: true,
-            needs_part_media: false,
             remedy,
         });
     }
@@ -2653,10 +2606,9 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
         && let Err(ProjectionProblem::MisplacedDialect(at)) = projection(form, true)
     {
         return Some(Defect {
-            rule: "OA31-019",
-            sentence: crate::form_schema::misplaced_dialect_message(&at),
+            rule: "OA31-079",
+            sentence: crate::form_schema::dialect_message(&at.location().pointer),
             body_unusable: true,
-            needs_part_media: false,
             remedy: crate::Remedy::description(at.location().pointer),
         });
     }
@@ -2682,7 +2634,6 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                             header
                         ),
                         body_unusable: true,
-                        needs_part_media: false,
                         remedy: crate::Remedy::description(declaration.location().pointer),
                     });
                 }
@@ -2697,7 +2648,6 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             rule: "OA31-023",
             sentence: problem.message,
             body_unusable: true,
-            needs_part_media: false,
             remedy: *remedy,
         });
     }
@@ -3712,19 +3662,6 @@ mod tests {
             )
             .is_err()
         );
-        // More contributing members than `form_fields` cannot be sent.
-        let wide = JsonValue::parse(r#"{"a":1,"b":2,"c":null}"#).unwrap();
-        let fields = |form_fields| Limits {
-            form_fields,
-            ..Limits::default()
-        };
-        assert!(urlencoded(wide.view(), form(None, None), &fields(1)).is_err());
-        assert_eq!(
-            urlencoded(wide.view(), form(None, None), &fields(2))
-                .as_deref()
-                .ok(),
-            Some("a=1&b=2")
-        );
     }
 
     /// Whether the client prepares `fields` for the `multipart/form-data` body of
@@ -3926,65 +3863,7 @@ mod tests {
     }
 
     #[test]
-    fn form_fields_counts_only_members_that_send_a_field() {
-        // The client counts against `form_fields` each field it takes, and a member that sends
-        // nothing gives it none: a null member, a media-branch array with no item that is not
-        // null, and a style-branch `[]` or `{}`, which are undefined. So the least
-        // `form_fields` under which the adapter writes a multipart body is the least under
-        // which the client prepares it, the number of members that send a part; and in
-        // form-urlencoded content, members that send a pair.
-        let properties = serde_json_compat::json!({
-            "a": {"type": "string"},
-            "b": {"type": "array", "items": {"type": "string"}},
-            "e": {"type": "array", "items": {"type": "string"}},
-            "n": {"type": "array", "items": {"type": "string"}}
-        });
-        let style = serde_json_compat::json!({"style": "form", "explode": true});
-        let encoding = serde_json_compat::json!({"s": style, "se": style, "so": style});
-        let body = serde_json_compat::json!({
-            "a": "x", "b": ["y", null], "m": {}, "s": ["1"],
-            "e": [], "n": [null, null], "z": null, "se": [], "so": {}
-        });
-        let sending = 4;
-        let media = serde_json_compat::json!({
-            "schema": {"type": "object", "properties": properties},
-            "encoding": encoding
-        });
-        let document = serde_json_compat::json!({
-            "openapi": "3.1.2",
-            "info": {"title": "Upload", "version": "1"},
-            "servers": [{"url": "https://api.example"}],
-            "paths": {"/upload": {"post": {
-                "requestBody": {"content": {"multipart/form-data": media}},
-                "responses": {"204": {"description": "empty"}}
-            }}}
-        })
-        .to_string();
-        let schema = Value::parse(media["schema"].to_string(), Limits::default()).unwrap();
-        let encoding = Value::parse(media["encoding"].to_string(), Limits::default()).unwrap();
-        let form = Form {
-            schema: Some(&schema),
-            unreadable: None,
-            schema_issue: None,
-            encoding: Some(&encoding),
-            openapi30: false,
-            ..Form::default()
-        };
-        let body = JsonValue::parse(body.to_string()).unwrap();
-        let fields = |form_fields| Limits {
-            form_fields,
-            ..Limits::default()
-        };
-        let written = multipart(body.view(), form, &Limits::default()).unwrap();
-        assert_eq!(written.len(), sending);
-        let adapter = least(16, |n| multipart(body.view(), form, &fields(n)).is_ok());
-        let client = least(16, |n| prepared(&document, &written, fields(n)));
-        assert_eq!(client, Some(sending));
-        assert_eq!(adapter, client);
-        assert_eq!(
-            least(16, |n| urlencoded(body.view(), form, &fields(n)).is_ok()),
-            Some(sending)
-        );
+    fn null_items_send_no_part() {
         // Empty and null items send no part. An encoded string sends one part (OA31-084).
         let coded = Value::parse(
             r#"{"type":"object","properties":{"c":{"type":"array","items":{"contentEncoding":"base64"}}}}"#,

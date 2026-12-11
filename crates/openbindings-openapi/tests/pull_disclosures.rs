@@ -946,8 +946,8 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
-        assert_eq!(omitted["details"]["partMediaRequired"], true);
-        let range_message = "The form member \"photo\" has a contentType with no concrete type, so a binding's partMedia must name one (OA31-078, OA31-132).";
+        assert!(omitted["details"].get("partMediaRequired").is_none());
+        let range_message = "The form member \"photo\" has a contentType with no concrete part media type (OA31-078, OA31-132).";
         assert_eq!(omitted["message"], range_message);
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
@@ -1054,7 +1054,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             assert_eq!(row["status"], "unassessed", "{row}");
             assert_eq!(
                 row["message"],
-                "The form member \"cover\" has a contentType with no concrete type, so a binding's partMedia must name one (OA31-078, OA31-132)."
+                "The form member \"cover\" has a contentType with no concrete part media type (OA31-078, OA31-132)."
             );
             obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
             let row = refresh(obi).await;
@@ -1070,7 +1070,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
 }
 
 #[tokio::test]
-async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the_target() {
+async fn kind_owned_headers_are_disclosed_and_the_request_supplies_two_when_required() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let mut api = description(
             version,
@@ -1112,7 +1112,23 @@ async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the
             );
             let parameter = &mut api["paths"]["/record"]["put"]["parameters"][index];
             parameter["required"] = json!(true);
-            let refusal = report(kind, &api).await["omitted"][0].clone();
+            let checked = report(kind, &api).await;
+            if name != "Content-Encoding" {
+                let row = added(&checked, "putRecord");
+                assert!(
+                    row["lossy"].as_array().unwrap().iter().any(|notice| {
+                        notice["reasonCode"] == "openbindings.openapi.parameter-supplied-or-ignored"
+                            && notice["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("the request supplies it (OA31-104)")
+                    }),
+                    "{row}"
+                );
+                api["paths"]["/record"]["put"]["parameters"][index]["required"] = json!(false);
+                continue;
+            }
+            let refusal = checked["omitted"][0].clone();
             assert_eq!(refusal["status"], "excluded", "{refusal}");
             assert_eq!(refusal["rule"], "OA31-104");
             assert!(
@@ -2384,14 +2400,14 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
         (
             "misplaced",
             json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}),
-            "resource root",
+            "unsupported or misplaced dialect",
             "/properties/field/$schema",
-            "OA31-019",
+            "OA31-079",
         ),
         (
             "dialect",
             json!({"$id":"https://forms.example.test/field","$schema":"https://example.test/other-dialect","type":"string"}),
-            "https://example.test/other-dialect",
+            "unsupported or misplaced dialect",
             "/properties/field/$schema",
             "OA31-079",
         ),

@@ -157,7 +157,7 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                 };
                 assert!(
                     why.to_string()
-                        .ends_with(&format!("the form has no part. {remedy}")),
+                        .ends_with(&format!("the form yields no parts (OA31-082). {remedy}")),
                     "{why}"
                 );
             }
@@ -2183,7 +2183,7 @@ async fn misplaced_form_schema_dialect_is_a_document_defect() {
         .find(|entry| entry["details"]["target"] == "/paths/~1json/post")
         .unwrap();
     assert_eq!(entry["status"], "excluded", "{entry}");
-    assert_eq!(entry["rule"], "OA31-019", "{entry}");
+    assert_eq!(entry["rule"], "OA31-079", "{entry}");
     let request = sdk::request(
         KIND_31,
         &data,
@@ -2200,11 +2200,11 @@ async fn misplaced_form_schema_dialect_is_a_document_defect() {
     );
     let message = refusal.message().unwrap();
     assert!(
-        message.contains("multipart/form-data. The $schema"),
+        message.contains("unsupported or misplaced dialect declaration"),
         "{message}"
     );
     assert!(
-        message.contains("/properties/n/$schema") && message.contains("OA31-019"),
+        message.contains("/properties/n/$schema") && message.contains("OA31-079"),
         "{message}"
     );
 }

@@ -164,7 +164,7 @@ The table lists the refusal codes and the facts each message explains.
 | `context-security-invalid` | What context `security` must be (OA31-126, OA31-127) |
 | `context-server-invalid` | What context `server` must be (OA31-126, OA31-127) |
 | `credential-absent` | The security scheme context holds no credential for |
-| `credential-collision` | The query name a credential shares with an exploded form member (OA31-099) |
+| `credential-collision` | Conflicting values for credentials that supply one field (OA31-098) |
 | `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
 | `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
 | `credentials-origin-invalid` | Which entry of context `credentials` has a key that is not a canonical origin (OA31-129), without the key |
@@ -200,7 +200,6 @@ The table lists the refusal codes and the facts each message explains.
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
 | `target-absent` | The binding's path and method |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
-| `target-limit` | The client's `limits.target_bytes` |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
 | `trace-unsendable` | That a TRACE request carries no content or credential, with the alternative elected (OA31-109) |
 | `transport-refused` | The transport declined the first request and the client's diagnostic when available |
@@ -225,11 +224,12 @@ not offered, with `openbindings.openapi.*` codes.
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, separately what authored member maps copy, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
-| `limits.headers` | 256 | Request and retained response header lines, and separately a multipart body's part header lines: two for each media-branch part, one for each style-branch part | the call is refused or fails |
+| `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
 | `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
-| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that send a field or part, as the client counts multipart fields (not a null member, an empty array, an array of nulls outside the style branch, or `{}` in it), and form fields or multipart parts; at the default `limits.headers` a multipart body holds at most 128 media-branch parts, or 256 style-branch parts | the call is refused |
+| `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
+| `limits.schema_fact_work` | 500,000 | The steps the adapter takes to read one form body's schema, and separately the client's work reading a form's schemas in one call. In OpenAPI 3.2 the client's work includes compiling each `patternProperties` pattern and matching member names; a pattern with a lookaround or a backreference refuses the call whatever this limit is | `description-limit`; a call is refused |
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
@@ -308,8 +308,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 546 vectors give 481 passes and 65 refusals,
-the 3.2 delta corpus's 170 vectors give 158 passes and 12 refusals,
+the 3.1 corpus's 556 vectors give 491 passes and 65 refusals,
+the 3.2 delta corpus's 179 vectors give 167 passes and 12 refusals,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -508,11 +508,11 @@ What the request carries:
   adapter encodes the kept characters itself before the client, which passes a valid
   triple, writes the value.
 - A header parameter is one field line, never percent-encoded, whose value is visible
-  US-ASCII, space and tab, not beginning or ending with either. A required parameter named
-  `Accept-Encoding`, `Content-Encoding` or `Content-Length` makes the target unusable
-  (`header-parameter-unusable`, OA31-104). Supplying a value for an optional one is
-  `cannotBeSent`. The kind sends uncoded content and the transport supplies the kind's
-  `Accept-Encoding` (OA31-106). OA31-108 handles connection, framing, `Host`, `Cookie`
+  US-ASCII, space and tab, with no leading or trailing space or tab. The first
+  request supplies required `Accept-Encoding` and `Content-Length` fields. It sends
+  `Content-Length: 0` without content. A required `Content-Encoding` makes the target
+  unusable. A caller-supplied parameter value for any of these three fields is
+  `cannotBeSent` (OA31-104). OA31-108 handles connection, framing, `Host`, `Cookie`
   and `Proxy-` fields. A required header parameter naming a field that OA31-108
   prohibits makes the target unusable. A required header parameter whose name is not a
   token cannot be sent (`cannotBeSent`, OA31-071). A declared `User-Agent` is sent as supplied.
@@ -523,10 +523,11 @@ What the request carries:
   OA31-072).
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
-- In the style branch, `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
-  nothing: an optional query parameter so supplied sends no pair, and a required one,
-  every path parameter included, refuses. The empty string is not undefined: it sends
-  `name=` in the query.
+- In the style branch, `null`, `[]` and `{}` are undefined (RFC 6570 section 2.3).
+  Styles omit null items and members, leaving a collection of only nulls undefined.
+  A null inside `deepObject`, inside a value written by `arrayFormat`, or beside an
+  indexed item cannot be sent. Undefined values supply no parameter. The empty string
+  sends `name=` in the query.
 - A parameter with `content` is its value represented under its one media type: JSON as
   compact JSON text, including `null`, `[]` and `{}`, with sorted members and canonical
   numbers (OA31-063). `text/plain` represents a value as a
@@ -616,11 +617,10 @@ destinations in its transport ("Context chooses destinations", the kinds' sectio
 `Options.caller_base_url = false` refuses base URLs only; it does not stop a variable from
 naming another host ([embedding](#embedding)). A malformed choice refuses before
 effects. Several declarations of one URL count once when their
-variables are the same JSON value, however their members are ordered, spaced or escaped.
-With different variables, the URL elects a server only when the supplied variables make
-every declaration expand to the same URL, and every declaration's `enum` allows each
-supplied value; otherwise the challenge asks for that URL with the variables it uses that
-context has not supplied, beside each variable already supplied as a `const`. Refused or unusable here, before any
+variables are the same JSON value. An absent map counts as empty. Different variables
+require `server.baseUrl`. A variable expansion with a dot segment or a second leading
+slash on a relative path refuses before URL resolution (OA31-089). Refused or unusable
+here, before any
 request: a server URL with a query or fragment, one that does not reach an `http` or
 `https` origin, one the URL Standard's parser rejects, a template variable without a
 declaration, a declaration without a string `default`, an `enum` that holds a
@@ -688,7 +688,7 @@ effective list it is; what it retains is charged to `result_bytes` once,
 as it is built, and cancellation is checked between declarations. A template is never
 expanded past the client's `Limits::target_bytes`, the most a request target may hold:
 expanded with its defaults beyond it, the source's analysis stops as an exhausted budget
-(`target-limit`); with supplied values beyond it, the call refuses before any request.
+(`target-limit`). Supplied values past the limit refuse before sending.
 
 ### Security selection
 
@@ -1506,7 +1506,7 @@ serialization, without the fragment, as the kinds do (OA31-114).
   a part's schema charges the length of that schema's `format`. The adapter does not model
   the client's fact engine, so a contrived document whose part schemas carry `format`
   values thousands of characters long, over many parts, can meet a challenge and then be
-  refused (`request-unbuildable`). Only that document's callers meet it, and nothing is
+  refused (`body-unsendable`). Only that document's callers meet it, and nothing is
   sent.
 
 ## Description and source checking
@@ -1672,9 +1672,7 @@ list and writes it in `partMedia`. The `part-media-chosen` disclosure names the 
 the choice and the other declared types. An author can change the choice, and pull keeps
 a matching authored entry on refresh. A range-only declaration needs an authored choice
 when that member is sent. Pull offers a body with an optional range-only member when
-another member can supply a part. The `form-part-media-required` notice gives the
-member's input pointer and the `partMedia` remedy. When the body needs the choice to be
-offered at all, the omission also gives `details.partMediaRequired: true`.
+another member can supply a part.
 With a matching entry, pull can propose the body schema and its input map even
 after a template or operationId move. A remaining projection failure identifies the
 unsatisfied choice or form constraint. If one
@@ -1683,9 +1681,9 @@ member with the same projected schema that accepts the choice. The proposal name
 any authored choice it moves or drops.
 
 The adapter's pull leaves optional `Accept-Encoding`, `Content-Encoding` and `Content-Length`
-parameters out of the input and member map. Each omission has a `parameter-not-sendable`
-disclosure naming the parameter under OA31-104. A required parameter of one of those names
-leaves the target excluded under the same rule.
+parameters out of the input and member map. Pull reports optional parameters with
+`parameter-not-sendable` (OA31-104). For required `Accept-Encoding` or `Content-Length`,
+pull says the request supplies the field. A required `Content-Encoding` excludes the target.
 
 In a form's object schema, a member sent as octets, such as a 3.1 property schema without
 `type`, a `string` with `format: binary` in 3.0, 3.1.0 or 3.1.1, or a member whose `contentType` is in the

@@ -408,6 +408,25 @@ pub(crate) struct InputNote {
     pub nested: Option<String>,
 }
 
+impl InputNote {
+    fn credential(location: &'static str, parameter: &str, member: Option<&str>) -> Self {
+        let subject = member.map_or_else(
+            || format!("{location} parameter"),
+            |_| "query form member".into(),
+        );
+        Self {
+            code: "parameter-credential",
+            message: format!(
+                "The {subject} {} is optional in the operation's input, because a credential can supply it (OA31-098).",
+                crate::stop::quoted(member.unwrap_or(parameter))
+            ),
+            location,
+            name: parameter.into(),
+            nested: member.map(str::to_owned),
+        }
+    }
+}
+
 /// What a pull offers for one target.
 pub(crate) struct Projection {
     /// Fresh pull omitted the selector because every success representation projects alike.
@@ -2158,9 +2177,6 @@ impl<'a> Projector<'a> {
                             ))),
                         ));
                     }
-                    if form.dynamic_members {
-                        notes.push(("form-dynamic-member-excluded", "A form member that only a patternProperties or additionalProperties schema describes cannot be sent (OA32-020).".into(), None));
-                    }
                     for (name, issue, remedy) in form.unusable_members {
                         notes.push((
                             "form-member-not-sendable",
@@ -2170,17 +2186,6 @@ impl<'a> Projector<'a> {
                             ),
                             Some(remedy),
                         ));
-                    }
-                    for name in form.missing_part_media {
-                        let message = String::from(crate::form::multipart_media_choice(&name));
-                        self.charge(message.len())?;
-                        input_notes.push(InputNote {
-                            code: "form-part-media-required",
-                            message,
-                            location: "body",
-                            name,
-                            nested: None,
-                        });
                     }
                     let mut projected = self.form_root(
                         &schema.value,
@@ -2826,7 +2831,10 @@ impl<'a> Projector<'a> {
                 param.name().to_owned()
             };
             let slot = (location, compared);
-            if let Some(why) = profile.unavailable.get(&slot) {
+            let unsent = profile.unsendable.get(&slot);
+            let supplied = (param.required() && unsent == Some(&analysis::UNSENT_CODING_HEADER))
+                .then_some("the request supplies it (OA31-104)");
+            if let Some(why) = profile.unavailable.get(&slot).copied().or(supplied) {
                 let message = format!(
                     "Pull omits the {location} parameter {} because {why}.",
                     crate::stop::quoted(param.name())
@@ -2840,7 +2848,7 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
-            if let Some(unsent) = profile.unsendable.get(&slot) {
+            if let Some(unsent) = unsent {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
@@ -2877,18 +2885,14 @@ impl<'a> Projector<'a> {
                 continue;
             }
             if !param.api_keys.is_empty() {
-                let message = format!(
-                    "The {location} parameter {} is optional in the operation's input, because a credential can supply it (OA31-098).",
-                    crate::stop::quoted(param.name())
-                );
-                notes.push(InputNote {
-                    code: "parameter-credential",
-                    message,
-                    location,
-                    name: param.name().into(),
-                    nested: None,
-                });
+                notes.push(InputNote::credential(location, param.name(), None));
             }
+            notes.extend(
+                param
+                    .form_keys
+                    .keys()
+                    .map(|name| InputNote::credential(location, param.name(), Some(name))),
+            );
             let description = param.schema_description();
             let deep = declaration
                 .get("style")

@@ -49,30 +49,16 @@ impl SchemaIssue {
         }))
     }
 
-    fn misplaced_dialect(declaration: &Value) -> Issue {
-        Self::issue(
-            crate::pull::FORM_MISPLACED_DIALECT,
-            RefusalClass::Unusable,
-            misplaced_dialect_message(declaration),
-            crate::Remedy::description(declaration.location().pointer),
-        )
-    }
-
-    fn dialect(value: &Value, dialect: &str) -> Issue {
-        let at = value.get("$schema").unwrap_or_else(|| value.clone());
+    fn dialect(at: &Value) -> Issue {
         Self::issue(
             crate::pull::BODY_DIALECT,
             RefusalClass::Unusable,
-            message!(
-                "The form schema at {:?} uses the dialect {:?}, which the kind does not read (OA31-079).",
-                at.location().pointer,
-                dialect
-            ),
+            dialect_message(&at.location().pointer),
             crate::Remedy::description(at.location().pointer),
         )
     }
 
-    fn empty_types(value: &Value) -> Issue {
+    fn empty_types(value: &Value, openapi32: bool) -> Issue {
         let subject = if value.as_bool() == Some(false) {
             "The false form schema at "
         } else {
@@ -80,11 +66,16 @@ impl SchemaIssue {
         };
         Self::issue(
             crate::pull::FORM_SCHEMA,
-            RefusalClass::Unusable,
+            if openapi32 {
+                RefusalClass::CannotBeSent
+            } else {
+                RefusalClass::Unusable
+            },
             message!(
-                "{}{:?} admits no JSON type (OA31-079).",
+                "{}{:?} admits no JSON type ({}).",
                 Message::from(subject),
-                value.location().pointer
+                value.location().pointer,
+                Message::from(if openapi32 { "OA32-020" } else { "OA31-079" })
             ),
             crate::Remedy::description(value.location().pointer),
         )
@@ -113,10 +104,10 @@ impl SchemaIssue {
     }
 }
 
-pub(crate) fn misplaced_dialect_message(declaration: &Value) -> Message {
+pub(crate) fn dialect_message(pointer: &str) -> Message {
     message!(
-        "The $schema declaration at {:?} is outside a schema resource root (OA31-019).",
-        declaration.location().pointer
+        "The form schema at {:?} has an unsupported or misplaced dialect declaration (OA31-079).",
+        pointer
     )
 }
 
@@ -196,11 +187,11 @@ fn type_bit(value: &Value, openapi30: bool) -> Result<u8, Issue> {
 fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
     if let Some(declaration) = schema.get("$schema") {
         if schema.get("$id").is_none() && !schema.location().pointer.is_empty() {
-            return Err(SchemaIssue::misplaced_dialect(&declaration));
+            return Err(SchemaIssue::dialect(&declaration));
         }
         let dialect = declaration.as_str().ok_or(DEFECT)?;
         if !DIALECTS.contains(&dialect) {
-            return Err(SchemaIssue::dialect(schema, dialect));
+            return Err(SchemaIssue::dialect(&declaration));
         }
     }
     Ok(())
@@ -254,7 +245,9 @@ impl Reader<'_> {
                 if DIALECTS.contains(&dialect_uri.as_str()) {
                     Ok(())
                 } else if form && (position != Position::Body || declares_property(value)) {
-                    Err(SchemaIssue::dialect(value, dialect_uri))
+                    Err(SchemaIssue::dialect(
+                        &value.get("$schema").unwrap_or_else(|| value.clone()),
+                    ))
                 } else {
                     Err(UNSUPPORTED)
                 }
@@ -905,7 +898,7 @@ impl View<'_, '_> {
         }
         let mask = masks[0];
         if mask == 0 {
-            return Err(SchemaIssue::empty_types(&roots[0]));
+            return Err(SchemaIssue::empty_types(&roots[0], self.reader.openapi32));
         }
         if mask != ALL {
             let mut names: Vec<_> = TYPE_NAMES

@@ -39,6 +39,29 @@
   input already holds the name pull would use, pull adds nothing and the notice
   gives a free member name (AL-244).
 
+- Apply the OpenAPI kind rules from specification commit
+  `cbff32f51af249820335e34bb32642b29ec5fd8a`. The first request supplies required
+  Accept-Encoding and Content-Length. Styled values omit null items and members
+  where their serialization allows it.
+- OpenAPI 3.2 sends query keys after whole-query forms, reads properties through
+  applicable patterns and additional property schemas, and sends pairs with
+  repeated names. An API key can accompany an input that emits the same name.
+- Server expansions reject dot segments and a second leading slash on a relative
+  path. Equal variable maps collapse repeated server addresses. Unequal maps
+  require a base URL.
+- Form bodies report one dialect refusal and use the binding's concrete part
+  media type for declared ranges. The part and body budgets bound multipart
+  headers. The adapter sends `text/json` through its JSON request writer.
+- The adapter also uses JSON for `text/json` content parameters. OpenAPI 3.2
+  reports repeated expressions and empty interior segments at the Paths key.
+  A repeated server variable explains why a replacement base URL is needed.
+- A whole-query form sends its members in name order, and refuses a member whose
+  schemas have no type in common. A value for an API key's own query parameter
+  supplies the key also when its style writes bracketed names.
+- Property name patterns in an OpenAPI 3.2 form match in linear time within
+  `limits.schema_fact_work`. A pattern with a lookaround or a backreference is
+  not supported.
+
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.
@@ -172,7 +195,7 @@
 - Refusals name the deciding condition and the action a host can take. Source check data, pull details, challenge schemas and invocation diagnostics expose the remedy as a kind and target. Proved malformed encoding and server declarations are ruled omissions (adoption-loop bar B5).
 - Refusals name the deciding condition and the action a host can take. Source check data, pull details and invocation diagnostics expose the remedy as a kind and target. Challenge schemas name the required context members. Proved malformed encoding and server declarations are ruled omissions. Duplicate-name diagnostics stay within the configured input budgets (adoption-loop bar B5).
 
-- Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule and includes a `partMediaRequired` detail (AL-135, AL-193, AL-137).
+- Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule (AL-135, AL-193, AL-137).
 
 - Malformed JSON response diagnostics expose the parser's line and byte column (AL-145).
 

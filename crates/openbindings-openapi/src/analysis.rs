@@ -242,6 +242,25 @@ pub(crate) enum QueryKind {
     PipeDelimited,
     DeepObject,
 }
+impl QueryStyle {
+    fn read(style: Option<&str>, explode: Option<bool>, reserved: bool) -> Self {
+        let style = match style {
+            Some("spaceDelimited") => QueryKind::SpaceDelimited,
+            Some("pipeDelimited") => QueryKind::PipeDelimited,
+            Some("deepObject") => QueryKind::DeepObject,
+            _ => QueryKind::Form,
+        };
+        Self {
+            style,
+            explode: explode.unwrap_or(style == QueryKind::Form),
+            reserved,
+        }
+    }
+
+    pub(crate) fn keeps_nulls(self) -> bool {
+        self.style == QueryKind::DeepObject || self.style != QueryKind::Form && self.explode
+    }
+}
 pub(crate) const QUOTED_JSON_COOKIE: &str =
     "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
 pub(crate) const QUERY_BODY_EXCLUDED: &str = "query-request-body-excluded";
@@ -1904,18 +1923,40 @@ fn profile(
         return Err("path-key-unusable".into());
     }
     if kind == Kind::OpenApi32 {
-        let names = template_names(operation.path());
-        let mut seen = BTreeSet::new();
-        if key_path.contains("//")
-            || names
-                .iter()
-                .any(|name| name.contains(['?', '#']) || !seen.insert(*name))
-        {
+        let cause = if key_path.contains("//") {
+            Some("an empty path segment".into())
+        } else {
+            let mut seen = BTreeSet::new();
+            template_names(operation.path())
+                .into_iter()
+                .find_map(|name| {
+                    if name.contains(['?', '#']) {
+                        Some(message!(
+                            "an expression with a query or fragment delimiter {:?}",
+                            name
+                        ))
+                    } else if !seen.insert(name) {
+                        Some(message!("the repeated expression {:?}", name))
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(cause) = cause {
             return Err(ProfileFailure {
-                remedy: Some(Box::new(Remedy::description(
-                    operation.value().location().pointer,
-                ))),
-                ..changed_path(operation.path())
+                rule: Some("OA32-024"),
+                remedy: Some(Box::new(Remedy::description(format!(
+                    "/paths/{}",
+                    crate::request::pointer_token(operation.path())
+                )))),
+                ..ProfileFailure::said(
+                    "path-key-unusable",
+                    message!(
+                        "The Paths key {:?} contains {} (OA32-024).",
+                        operation.path(),
+                        cause
+                    ),
+                )
             }
             .into());
         }
@@ -2072,7 +2113,7 @@ fn profile(
             continue;
         }
         if !param.api_keys.is_empty() {
-            shared_keys.insert((location, compared), param.api_keys.clone());
+            shared_keys.insert((location, compared.clone()), param.api_keys.clone());
         }
         let raw = param.resolved().target;
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
@@ -2103,10 +2144,14 @@ fn profile(
             "cookie" => style == "form" || raw_cookie,
             _ => style == "simple",
         });
+        // The request itself supplies a required one of these headers (OA31-104).
+        let required = param.required()
+            && !(location == "header"
+                && matches!(compared.as_str(), "accept-encoding" | "content-length"));
         // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
-            if let Some(why) = header_rule(&lower, param.required()) {
+            if let Some(why) = header_rule(&lower, required) {
                 let pointer = raw.location().pointer;
                 return Err(ProfileFailure::unsent(
                     "header-parameter-unusable",
@@ -2165,7 +2210,7 @@ fn profile(
             unsent((location, name.clone()), UNSENT_MISSING_DESCRIPTION);
         }
         if trace && (matches!(location, "header" | "cookie") || !param.api_keys.is_empty()) {
-            if param.required() {
+            if required {
                 return Err(ProfileFailure::explained(
                     TRACE_UNSENDABLE,
                     message!(
@@ -2187,13 +2232,36 @@ fn profile(
             let media = raw
                 .get("content")
                 .and_then(|c| c.members()?.next().map(|(_, v)| v));
-            if let Some(properties) = media.and_then(|m| m.get("schema")?.get("properties")) {
-                for (field, _) in properties.members().into_iter().flatten() {
-                    if let Ok(formats) = operation.querystring_array_formats(param.name(), field)
-                        && let Some(choice) = crate::formats::Choice::read(formats)
-                    {
-                        whole_query_formats.insert(field.to_owned(), choice);
+            let properties = media
+                .as_ref()
+                .and_then(|m| m.get("schema")?.get("properties"));
+            let encodings = media.and_then(|m| m.get("encoding"));
+            for (name, schemes) in &param.form_keys {
+                shared_keys.insert(("querystring", name.clone()), schemes.clone());
+                if let Some(e) = encodings.as_ref().and_then(|map| map.get(name)) {
+                    let style = e.get("style");
+                    let explode = e.get("explode");
+                    if style.is_some() || explode.is_some() || e.get("allowReserved").is_some() {
+                        let settings = QueryStyle::read(
+                            style.as_ref().and_then(Value::as_str),
+                            explode.and_then(|v| v.as_bool()),
+                            false,
+                        );
+                        query_styles.insert(name.clone(), settings);
                     }
+                }
+            }
+            for (field, _) in properties
+                .iter()
+                .chain(&encodings)
+                .filter_map(|m| m.members())
+                .flatten()
+            {
+                if !whole_query_formats.contains_key(field)
+                    && let Ok(formats) = operation.querystring_array_formats(param.name(), field)
+                    && let Some(choice) = crate::formats::Choice::read(formats)
+                {
+                    whole_query_formats.insert(field.to_owned(), choice);
                 }
             }
         } else if let Some(declared) = raw.get("content") {
@@ -2278,27 +2346,14 @@ fn profile(
             let reserved = raw
                 .get("allowReserved")
                 .is_some_and(|v| v.as_bool() == Some(true));
-            let explode = explode.unwrap_or(style.as_deref() == Some("form"));
-            let style = match style.as_deref() {
-                Some("spaceDelimited") => QueryKind::SpaceDelimited,
-                Some("pipeDelimited") => QueryKind::PipeDelimited,
-                Some("deepObject") => QueryKind::DeepObject,
-                _ => QueryKind::Form,
-            };
-            if style == QueryKind::DeepObject && name.contains(['[', ']']) {
+            let query = QueryStyle::read(style.as_deref(), explode, reserved);
+            if query.style == QueryKind::DeepObject && name.contains(['[', ']']) {
                 if param.required() {
                     return Err("parameter-name-unusable".into());
                 }
                 unsent(("query", name.clone()), UNSENT_BRACKET);
             }
-            query_styles.insert(
-                name.clone(),
-                QueryStyle {
-                    style,
-                    explode,
-                    reserved,
-                },
-            );
+            query_styles.insert(name.clone(), query);
         }
         if location == "path"
             && raw.get("content").is_none()
@@ -2323,10 +2378,8 @@ fn profile(
                 format!("{}/content", raw.location().pointer),
             );
         }
-        parameters
-            .entry(location)
-            .or_default()
-            .insert(name, param.required());
+        let declared = parameters.entry(location).or_default();
+        declared.insert(name, required);
     }
     if let Some(code) = unusable(&security) {
         // No alternative is usable at this destination, including when all need a
@@ -2386,6 +2439,7 @@ fn profile(
     let body = request_body
         .map(|body| {
             crate::media::RequestMedia::declared(
+                operation,
                 body,
                 query,
                 &crate::form_schema::Reader {
@@ -2432,9 +2486,8 @@ fn profile(
 /// How a `content` parameter's one media type represents its value, or why the kinds say it
 /// cannot be sent: a form media type, whose representation holds its own encoding
 /// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The client
-/// represents JSON other than `text/json`, and `text/plain` without a charset or in UTF-8;
-/// `None` for another media type, `text/json` included, which is this implementation's to
-/// refuse. In a query the client form-serializes the name with the value, one pair in one
+/// represents JSON in parameters, and `text/plain` without a charset
+/// or in UTF-8. In a query the client form-serializes the name with the value, one pair in one
 /// spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
@@ -2446,9 +2499,7 @@ fn representation(
     let media = crate::media::Media::parse(key).filter(crate::media::Media::concrete)?;
     let charset = media.parameter("charset");
     Some(match media.row() {
-        crate::media::Row::Json if media.client_json() && charset.is_none_or(|c| c == "utf-8") => {
-            Ok(Representation::Json)
-        }
+        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
         crate::media::Row::Form | crate::media::Row::Multipart => Err(UNSENT_FORM_CONTENT),
         crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
             Err(UNSENT_CHARSET)
@@ -2552,7 +2603,7 @@ impl Defect {
                 field
             ),
             Self::QueryOccupied(scheme, name) => message!(
-                "the query API key {:?} cannot add {:?} to the query the Paths key or a querystring parameter supplies (OA31-098, OA32-031)",
+                "the query API key {:?} cannot add {:?} to the query the Paths key supplies (OA31-098)",
                 scheme,
                 name
             ),
@@ -2588,10 +2639,6 @@ fn alternatives(
         .filter(|p| !p.contains(['{', '}']))
         .flat_map(|pair| url::form_urlencoded::parse(pair.as_bytes()).map(|(n, _)| n.into_owned()))
         .collect();
-    let whole_query = d
-        .parameters
-        .iter()
-        .any(|p| p.location() == ParameterLocation::QueryString);
     let source_id = document.root().source_context().id;
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
@@ -2758,13 +2805,12 @@ fn alternatives(
             };
             if matches!(family, Family::Key(_)) {
                 if location == "query"
-                    && (whole_query
-                        || fixed.contains(name)
-                            && !d.parameters.iter().any(|p| {
-                                p.location() == ParameterLocation::Query
-                                    && p.name() == name
-                                    && p.supplied_by_key()
-                            }))
+                    && fixed.contains(name)
+                    && !d.parameters.iter().any(|p| {
+                        p.location() == ParameterLocation::Query
+                            && p.name() == name
+                            && p.supplied_by_key()
+                    })
                 {
                     defects.push(Defect::QueryOccupied(r.name.clone(), name.into()));
                 }
@@ -2779,7 +2825,6 @@ fn alternatives(
                 }
             }
             let field = (location, compared);
-            alternative.fields.insert(field.clone());
             if let Some(previous) = occupied.insert(field, group_for.get(&r.name))
                 && previous != group_for.get(&r.name)
             {

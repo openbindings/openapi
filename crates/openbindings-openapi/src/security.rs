@@ -192,9 +192,6 @@ pub(crate) struct Alternative {
     pub schemes: BTreeMap<String, Family>,
     pub deprecated: bool,
     pub groups: Vec<Vec<String>>,
-    /// Where its credentials go: each location and the name compared there (a header name
-    /// in lowercase).
-    pub fields: BTreeSet<(&'static str, String)>,
     /// Facts for each OAuth or OpenID Connect credential, before server election.
     pub oauth2: BTreeMap<String, OAuth2>,
     pub descriptions: BTreeMap<String, String>,
@@ -208,15 +205,11 @@ pub(crate) struct Alternative {
     pub certificate: bool,
 }
 
-/// Field names only. No input values are retained for a later challenge.
-#[derive(Default)]
-pub(crate) struct SuppliedFields {
-    pub keys: BTreeSet<String>,
-    pub query: BTreeSet<String>,
-}
+/// The schemes whose API keys the request already supplies, without their values.
+pub(crate) type SuppliedFields = BTreeSet<String>;
 /// What security is selected for: the target, the checked context, where the request goes,
-/// the server fields this attempt applied, which a challenge asks for again, the query
-/// names only the input's values emit, empty when there is no input, and what the client
+/// the server fields this attempt applied, which a challenge asks for again, the supplied
+/// credential fields, and what the client
 /// counts of the call's values so far, the base URL included ([`Totals`]).
 pub(crate) struct Selection<'a> {
     pub profile: &'a Profile,
@@ -263,67 +256,6 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
         })
         .collect()
 }
-/// The query name a credential of the alternative at `index` would share with a name only
-/// the input's values emit, when one would: a query API key named like an exploded object's
-/// member. Such a request cannot be sent (OA31-099); the name comes from the document and
-/// the members from the input, so no credential is needed to know it.
-fn collision<'p>(profile: &'p Profile, index: usize, emitted: &SuppliedFields) -> Option<&'p str> {
-    if emitted.query.is_empty() {
-        return None;
-    }
-    profile.security[index]
-        .fields
-        .iter()
-        .find(|(location, name)| {
-            *location == "query"
-                && emitted.query.contains(name.as_str())
-                && !profile.shared_keys.contains_key(&(*location, name.clone()))
-        })
-        .map(|(_, name)| name.as_str())
-}
-/// The refusal of a request whose elected alternative's credential goes in the query
-/// `name`, which the input's values also emit (OA31-099).
-pub(crate) fn credential_collision(name: &str) -> Stop {
-    refused_because(
-        "credential-collision",
-        message!(
-            "The elected credential and a member of an exploded form parameter share the query name {:?} (OA31-099).",
-            name
-        ),
-        crate::Remedy::context("/security"),
-    )
-}
-
-/// Whether the alternative a context's `security` names, by its exact scheme set, would
-/// share a name only the input's values emit. Election never depends on the input, so this
-/// is decided before the server is elected or any credential asked for: every destination
-/// at which that alternative is elected refuses the request (OA31-099), and a refusal may
-/// come at any point before sending (OA31-006). An alternative a kind rule disables is not
-/// elected, and the call goes on to ask for another.
-pub(crate) fn named_collides(
-    profile: &Profile,
-    supplied: &Supplied<'_>,
-    emitted: &SuppliedFields,
-) -> Result<(), Stop> {
-    let Some(set) = &supplied.security else {
-        return Ok(());
-    };
-    if emitted.query.is_empty() {
-        return Ok(());
-    }
-    for (names, index) in alternatives(profile) {
-        if let Some(i) = index
-            && !profile.security[i].defective
-            && names.len() == set.len()
-            && names.iter().eq(set.iter())
-            && let Some(name) = collision(profile, i, emitted)
-        {
-            return Err(credential_collision(name));
-        }
-    }
-    Ok(())
-}
-
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
 /// one needing a bearer token only at an `https` or guaranteed direct loopback origin.
 fn usable(
@@ -410,7 +342,7 @@ pub(crate) fn select<'p>(
         })
         .collect();
     let groups = |i: usize| profile.security[i].groups.iter();
-    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
+    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.contains(n));
     let alternatives = alternatives(profile);
     // The client counts each credential's scheme name, its value and the origin it is
     // released to with the call's other values against `document_bytes`. The names and the
@@ -444,9 +376,7 @@ pub(crate) fn select<'p>(
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if !emitted.keys.contains(name)
-                    && entry.get(name).is_some_and(|v| !family.in_form(v))
-                {
+                if !emitted.contains(name) && entry.get(name).is_some_and(|v| !family.in_form(v)) {
                     return Err(refused_because(
                         "credential-form-invalid",
                         message!(
@@ -566,7 +496,7 @@ pub(crate) fn select<'p>(
         let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
             continue;
         };
-        if keys.iter().any(|k| emitted.keys.contains(k)) {
+        if keys.iter().any(|k| emitted.contains(k)) {
             continue;
         }
         if index.is_some_and(|i| {
@@ -616,11 +546,6 @@ pub(crate) fn select<'p>(
         ));
     }
     let alternative = &profile.security[index].schemes;
-    // The elected alternative's credentials sharing a name only the input emits make the
-    // request one that cannot be sent, before any credential is asked for.
-    if let Some(name) = collision(profile, index, emitted) {
-        return Err(credential_collision(name));
-    }
     if !groups(index).all(|g| {
         supplied_group(g)
             || g.iter().any(|name| credential(name).is_some())
@@ -650,7 +575,7 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
-        if emitted.keys.contains(name) || credential(name).is_none() {
+        if emitted.contains(name) || credential(name).is_none() {
             continue;
         }
         let value = selected_credential(*family, name, credential(name), destination)?;
@@ -727,7 +652,7 @@ pub(crate) fn reauthentication_options(
                 && alternative
                     .groups
                     .iter()
-                    .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
+                    .any(|g| g.iter().all(|k| !emitted.contains(k)))
         })
         .collect()
 }
@@ -817,7 +742,7 @@ fn challenge(
         }
         let schemes: Vec<_> = groups
             .iter()
-            .filter(|(g, _)| !g.iter().any(|n| emitted.keys.contains(n)))
+            .filter(|(g, _)| !g.iter().any(|n| emitted.contains(n)))
             .map(|(group, alt)| {
                 let name = group
                     .iter()
