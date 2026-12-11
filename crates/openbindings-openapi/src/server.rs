@@ -16,7 +16,7 @@
 use crate::Message;
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
-use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
+use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
@@ -680,9 +680,6 @@ pub(crate) struct Lists {
     /// Server declarations examined, the unit server analysis is linear in.
     #[cfg(test)]
     pub examined: usize,
-    /// Server descriptions the client built.
-    #[cfg(test)]
-    pub described: usize,
 }
 impl Lists {
     /// No list analyzed yet, under the client's request-target budget, for a source read
@@ -697,8 +694,6 @@ impl Lists {
             document_servers: None,
             #[cfg(test)]
             examined: 0,
-            #[cfg(test)]
-            described: 0,
         }
     }
     /// The effective servers in election order, one entry per distinct URL. Two
@@ -707,9 +702,9 @@ impl Lists {
     /// the whole source's analysis, for its budget or for cancellation. `path_item` is
     /// the operation's resolved Path Item chain, when the analysis established it.
     ///
-    /// The effective list is found first, and the client describes its servers only when
-    /// that list has not been analyzed yet, so each distinct list is described once however
-    /// many operations inherit it.
+    /// The effective list is found first, and its servers are read only when that list has
+    /// not been analyzed yet, so each distinct list is read once however many operations
+    /// inherit it.
     pub fn effective(
         &mut self,
         document: &Document,
@@ -717,7 +712,6 @@ impl Lists {
         path_item: Option<&[Value]>,
         budget: &mut usize,
         control: &dyn WorkControl,
-        cancellation: &Cancellation,
     ) -> Result<Analyzed, Error> {
         // A declared list is identified by its value; the implied `/` by the entry
         // document. That value's document is also the one a relative URL resolves against.
@@ -736,48 +730,16 @@ impl Lists {
                 variables: None,
                 description: None,
             }]),
-            // The list the client elects for this operation, which it describes.
-            Some(_)
-                if operation
-                    .inspect()
-                    .servers
-                    .is_some_and(|elected| identity(&elected) == key) =>
-            {
-                match operation.servers_with_cancellation(cancellation) {
-                    Ok(described) => {
-                        #[cfg(test)]
-                        {
-                            self.described += described.len();
-                        }
-                        Ok(described
-                            .into_iter()
-                            .map(|d| Declaration {
-                                description: d.authored.first().and_then(description),
-                                url_pointer: d.authored.first().map_or_else(
-                                    || "/servers".to_owned(),
-                                    |v| format!("{}/url", v.location().pointer),
-                                ),
-                                url: d.url,
-                                variables: d.variables,
-                            })
-                            .collect())
-                    }
-                    Err(diagnostic) => {
-                        match crate::analysis::stopped(&diagnostic, "description-limit") {
-                            Some(error) => return Err(error),
-                            None => Err(crate::analysis::ProfileFailure {
-                                class: crate::analysis::declaration_class(&diagnostic),
-                                .."operation-description-unavailable".into()
-                            }),
-                        }
-                    }
+            Some(list) => declared(&list).map_err(|code| {
+                // A list a later level supplies because an earlier one is empty is not the
+                // one the client elects, and only that one's refusal names a class.
+                let elected = operation.inspect().servers;
+                crate::analysis::ProfileFailure {
+                    class: elected
+                        .is_none_or(|elected| identity(&elected) != key)
+                        .then_some(crate::RefusalClass::Unusable),
+                    ..code.into()
                 }
-            }
-            // A list a later level supplies because an earlier one is empty. The client
-            // elects the first list present, so its Server Objects are read here.
-            Some(list) => declared(&list).map_err(|code| crate::analysis::ProfileFailure {
-                class: Some(crate::RefusalClass::Unusable),
-                ..code.into()
             }),
         };
         let analyzed = match declarations {
@@ -1045,13 +1007,7 @@ struct Declaration {
     variables: Option<Value>,
     description: Option<String>,
 }
-/// A Server Object's `description`, when it is a string.
-fn description(server: &Value) -> Option<String> {
-    server
-        .get("description")
-        .and_then(|d| d.as_str().map(str::to_owned))
-}
-/// The Server Objects of a list, as the client describes them: each needs a string `url`.
+/// The Server Objects of a list: each needs a string `url`.
 fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
     let unavailable = "operation-description-unavailable";
     list.elements()
@@ -1064,7 +1020,9 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
                     .ok_or(unavailable)?,
                 url_pointer: format!("{}/url", server.location().pointer),
                 variables: server.get("variables"),
-                description: description(&server),
+                description: server
+                    .get("description")
+                    .and_then(|said| said.as_str().map(str::to_owned)),
             })
         })
         .collect()
@@ -1932,10 +1890,8 @@ mod tests {
             "paths": paths
         });
         let prepared = prepare(&document, &Asked::default()).unwrap();
-        // Every declaration is examined once, however many operations inherit its list, and
-        // the client describes each list once too.
+        // Every declaration is examined once, however many operations inherit its list.
         assert_eq!(prepared.servers_examined, 40 + 5 + 5 + 3);
-        assert_eq!(prepared.servers_described, 40 + 5 + 5 + 3);
         let shared = servers(&prepared, "/r0", "get");
         assert_eq!(shared.len(), 30);
         for n in 0..300 {

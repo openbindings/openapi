@@ -37,9 +37,6 @@ pub(crate) struct Prepared {
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
-    /// Server descriptions the client built while preparing.
-    #[cfg(test)]
-    pub servers_described: usize,
     /// Targets examined by lookups.
     #[cfg(test)]
     pub targets_examined: std::sync::atomic::AtomicUsize,
@@ -1597,8 +1594,6 @@ pub(crate) fn prepare_operations(
         #[cfg(test)]
         servers_examined: servers.examined,
         #[cfg(test)]
-        servers_described: servers.described,
-        #[cfg(test)]
         targets_examined: Default::default(),
     })
 }
@@ -2061,14 +2056,7 @@ fn profile(
     }
     let security = alternatives(&d, document)?;
     let analyzed_servers = servers
-        .effective(
-            document,
-            operation,
-            path_item,
-            budget,
-            stop.control,
-            stop.cancellation,
-        )
+        .effective(document, operation, path_item, budget, stop.control)
         .map_err(NoProfile::Stopped)?;
     let (servers, server_failure) = match analyzed_servers {
         Ok(servers) => (servers, None),
