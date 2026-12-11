@@ -37,6 +37,8 @@ use std::{
 pub(super) struct Side {
     /// Its value, whose references `#/schemas/<key>` resolve in the offered document.
     pub value: JsonValue,
+    /// The target pull generated it for, when no author's map did.
+    pub generated: Option<usize>,
     /// The members whose schema pull cannot judge, each with why.
     pub unjudged: BTreeMap<String, Why>,
     /// Whether a schema it carries leaves part of a source schema out where no member can
@@ -173,6 +175,7 @@ fn side(written: J, members: Members<'_>, spread: bool, lossy: bool) -> Result<S
     let whole = lossy || (spread && !members.unjudged.is_empty());
     Ok(Side {
         value: parsed(written.text())?,
+        generated: None,
         unjudged: if whole {
             BTreeMap::new()
         } else {

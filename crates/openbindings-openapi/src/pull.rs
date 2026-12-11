@@ -493,11 +493,17 @@ type Judged = (Verdict, BTreeSet<String>);
 type Row = BTreeMap<&'static str, J>;
 /// What could not be judged: the reason, what the report says and the next action.
 type Unjudged = (&'static str, String, Remedy);
-/// An operation's key, whether its output is compared, and the schema it is compared with.
-type Slots = (String, bool, String);
+/// An operation's key, whether its output is compared, and what it is compared with: the
+/// target pull generated the side for, or else the text an author's map gave it.
+type Slots = (String, bool, Result<usize, String>);
 
-fn slot_key(operation: &openbindings::Operation, output: bool, side: Option<&JsonValue>) -> Slots {
-    let side = side.map_or("", |side| side.text()).to_owned();
+fn slot_key(
+    operation: &openbindings::Operation,
+    output: bool,
+    side: Option<&through::Side>,
+) -> Slots {
+    let text = || side.map_or("", |side| side.value.text()).to_owned();
+    let side = side.and_then(|side| side.generated).ok_or_else(text);
     (operation.key().to_owned(), output, side)
 }
 
@@ -1108,13 +1114,13 @@ impl<'a> Pull<'a> {
         &self,
         operation: &openbindings::Operation,
         output: bool,
-        offered: Option<&JsonValue>,
+        side: Option<&through::Side>,
     ) -> Judged {
         once(
             &self.round.judged,
-            slot_key(operation, output, offered),
+            slot_key(operation, output, side),
             || {
-                let offered = offered.map(|value| self.offered_context.schema(value.clone()));
+                let offered = side.map(|side| self.offered_context.schema(side.value.clone()));
                 self.compare(
                     offered.as_ref(),
                     self.existing_slot(operation, output).as_ref(),
@@ -2277,6 +2283,7 @@ impl<'a> Pull<'a> {
         let lossy = projection.lossy_members.iter().filter(|_| !output);
         Some(through::Side {
             value: self.offered_slot(index, output)?.schema().clone(),
+            generated: Some(index),
             unjudged: lossy.map(|member| (member.clone(), Why::Lossy)).collect(),
             whole: output && projection.output_lossy,
         })
@@ -2325,8 +2332,7 @@ impl<'a> Pull<'a> {
             // `failure` maps other responses to values pull does not project, so beside it
             // only an output equal to what the 2xx gives is judged.
             Ok(side) if failure => {
-                let (verdict, leaves) =
-                    self.judge_slot(&operation, true, side.as_ref().map(|side| &side.value));
+                let (verdict, leaves) = self.judge_slot(&operation, true, side.as_ref());
                 if verdict != Verdict::Same {
                     let at = crate::request::pointer_token(binding.key());
                     let remedy = Remedy::obi_document(format!("/bindings/{at}")).stated();
@@ -2512,7 +2518,7 @@ impl<'a> Pull<'a> {
     ) -> Result<(), Error> {
         let partial = !side.unjudged.is_empty();
         let held = self.existing_slot(operation, output);
-        let judged = self.judge_slot(operation, output, Some(&side.value));
+        let judged = self.judge_slot(operation, output, Some(side));
         let mut relied = judged.1.clone();
         let mut compared = match &held {
             Some(held) if !side.whole && !partial => {
@@ -2626,7 +2632,7 @@ impl<'a> Pull<'a> {
         proposal.change(match &parts {
             Some((offered, held)) => {
                 let members = side.unjudged.keys().cloned().collect();
-                let key = (slot_key(operation, output, Some(&side.value)), members);
+                let key = (slot_key(operation, output, Some(side)), members);
                 once(&self.round.classified, key, || {
                     let offered = self.offered_context.schema(offered.clone());
                     self.schema_change(output, held, &offered)
