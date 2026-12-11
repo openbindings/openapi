@@ -2251,15 +2251,19 @@ impl<'a> Pull<'a> {
         } else {
             // The author's map, repaired where the wire now requires it, is judged through
             // itself: the input it gives the target now is the input pull would write.
-            let repaired = self.repair_wire(
-                raw.view(),
-                &data,
-                profile,
-                projection,
-                own_response,
-                !matches!(identity, targets::Identity::Template),
-                &binding.operation(),
-            )?;
+            let map = data.input;
+            let taken = map.map(|map| self.taken_members(&operation, map));
+            let taken = taken.unwrap_or_default();
+            let repair = |moves: &MovedSlots<'_>| {
+                let raw = raw.view();
+                wire(raw, &data, profile, projection, own_response, moves, &taken)
+                    .map(|fixed| fixed.text())
+            };
+            let moves = map
+                .filter(|_| !matches!(identity, targets::Identity::Template))
+                .map(|map| moved_slots(map, profile))
+                .unwrap_or_default();
+            let repaired = self.repair_wire(profile, &moves, repair)?;
             match repaired
                 .map(|fixed| checked_repair(&fixed, profile))
                 .transpose()
@@ -2515,29 +2519,14 @@ impl<'a> Pull<'a> {
     /// Fall back to the ordinary repair if the binding cannot be sent.
     fn repair_wire(
         &self,
-        raw: JsonRef<'_>,
-        data: &BindingData<'_>,
         profile: &analysis::Profile,
-        projection: &Projection,
-        keep_response: bool,
-        exact: bool,
-        operation: &openbindings::Operation,
+        moves: &MovedSlots<'_>,
+        repair: impl Fn(&MovedSlots<'_>) -> Option<String>,
     ) -> Result<Option<String>, Error> {
-        let taken = data.input.map(|map| self.taken_members(operation, map));
-        let taken = taken.unwrap_or_default();
-        let moves = data
-            .input
-            .filter(|_| exact)
-            .map(|map| moved_slots(map, profile))
-            .unwrap_or_default();
-        let repair = |moves: &MovedSlots<'_>| {
-            let fixed = wire(raw, data, profile, projection, keep_response, moves, &taken);
-            fixed.map(|fixed| fixed.text())
-        };
         let moved = if moves.is_empty() {
             None
         } else {
-            repair(&moves).filter(|fixed| {
+            repair(moves).filter(|fixed| {
                 let Ok(value) = JsonValue::parse_with_limits(fixed, crate::admitted_json_limits())
                 else {
                     return false;
