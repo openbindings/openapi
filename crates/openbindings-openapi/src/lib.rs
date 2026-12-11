@@ -52,7 +52,7 @@ pub use dynamic_openapi_client::{
     graph::{GraphLimits, ResourceInput, ResourceLayout},
     transport,
 };
-pub use invocation::{InvocationFuture, Preflight, Transport, TransportReport};
+pub use invocation::{InvocationFuture, Preflight, PreparedSource, Transport, TransportReport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use remedy::Remedy;
@@ -417,10 +417,12 @@ impl<T: Transport> sealed::Slot for T {
 ///
 /// One immutable prepared source is cached, shared by every provider [`Self::share`]
 /// makes. A call, check or pull of another source replaces it, so a host serving several
-/// sources keeps one provider for each and owns that map and its eviction. No mutex is
-/// held during source analysis or host I/O. Concurrent misses may compute duplicate
-/// results; the last completed analysis replaces the single cache entry. Supplied
-/// resources must be reconstructed for an independent cold reload.
+/// sources keeps one provider for each and owns that map and its eviction. Each use compares
+/// the source's data with the cached one's; [`Self::prepare_source`] reads a source once for
+/// a host that judges many of its bindings. No mutex is held during source analysis or host
+/// I/O. Concurrent misses may compute duplicate results; the last completed analysis
+/// replaces the single cache entry. Supplied resources must be reconstructed for an
+/// independent cold reload.
 pub struct OpenApi<T = ()> {
     options: Arc<Options>,
     transport: T,
@@ -835,6 +837,60 @@ mod cache_tests {
         ));
         assert_eq!(one.preparations.load(Ordering::Relaxed), 2);
         assert!(Arc::ptr_eq(&one.options, &unbound.options));
+    }
+
+    #[test]
+    fn a_prepared_source_judges_its_own_bindings_without_reading_again() {
+        let provider = OpenApi::default();
+        let control = CancellationToken::new();
+        let data = |location: &str| {
+            serde_json_compat::from_str::<serde_json_compat::Value>(data(location).text()).unwrap()
+        };
+        let binding = |source: &str, path: &str| {
+            serde_json_compat::json!({"operation":"health","source":source,
+                "data":{"path":path,"method":"get","input":{}}})
+        };
+        let document = openbindings::Document::parse(
+            serde_json_compat::json!({"openbindings":"0.2.0","operations":{"health":{}},
+                "sources":{
+                    "a":{"kind":KIND_31,"data":data("https://a.invalid/doc.json")},
+                    "b":{"kind":KIND_31,"data":data("https://b.invalid/doc.json")},
+                    "broken":{"kind":KIND_31,"data":{"document":"{"}}},
+                "bindings":{"a":binding("a", "/health"),"b":binding("b", "/health"),
+                    "absent":binding("a", "/absent"),"broken":binding("broken", "/health")}})
+            .to_string(),
+        )
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .unwrap();
+        let [a, b, broken] = ["a", "b", "broken"]
+            .map(|key| provider.prepare_source(document.source(key).unwrap(), &control));
+        for _ in 0..2 {
+            for (source, key) in [(&a, "a"), (&b, "b")] {
+                assert!(source.error().is_none());
+                assert!(matches!(
+                    source.preflight_details(key, &control),
+                    Ok(Preflight::Ready)
+                ));
+            }
+        }
+        assert_eq!(provider.preparations.load(Ordering::Relaxed), 2);
+        for (source, key, code) in [
+            (&a, "absent", "target-absent"),
+            (&broken, "broken", broken.error().unwrap().code()),
+        ] {
+            let Ok(Preflight::Refused(refusal)) = source.preflight_details(key, &control) else {
+                panic!("{key} is refused")
+            };
+            assert_eq!(refusal.code(), code);
+        }
+        let other = a.preflight_details("b", &control).unwrap_err();
+        assert_eq!(
+            other.code(),
+            openbindings_invocation::InvocationError::binding_not_found().code()
+        );
     }
 
     #[test]

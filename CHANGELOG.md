@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- `OpenApi::prepare_source` reads a source once and returns a `PreparedSource`,
+  which answers `preflight_details` for that source's bindings. A host that judges
+  many bindings no longer compares the whole description for each one (AL-240).
+
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.

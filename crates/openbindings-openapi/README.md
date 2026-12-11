@@ -25,6 +25,9 @@ provider bound to another transport over the same options and analysis, for the 
 two reference counts, so a transport can be bound per tenant, per deadline or per call.
 The cache holds one source: a call, check or pull of another source replaces it, so a host
 serving several sources keeps one provider for each and owns that map and its eviction.
+Each use compares the source's whole data with the cached one's. To judge many bindings of
+one source, `prepare_source(source, &cancellation)` reads it once, and the returned
+`PreparedSource` answers `preflight_details` for each binding key.
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. `kind_for(text)` picks
 `KIND_31` or `KIND_30` from a JSON document's `openapi` version. A host importing YAML
