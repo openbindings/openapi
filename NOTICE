@@ -13,6 +13,10 @@ schema copies its schema crate embeds retain their upstream license; these
 package-specific notices are reproduced with the other dependencies' notices in
 THIRD-PARTY-NOTICES.txt.
 
+The openbindings-jsonata crate embeds a WebAssembly module compiled from jlens-core 0.36.0
+(MIT) and other packages. Its inventory and notices are BILL-OF-MATERIALS.json and
+THIRD-PARTY-NOTICES.txt in crates/openbindings-jsonata.
+
 DEPENDENCIES.json lists this repository's actual locked Cargo graph, including
 platform and development dependencies, and its TypeScript 5.9.3 development tool.
 It records declared license expressions, source identities and notice hashes.

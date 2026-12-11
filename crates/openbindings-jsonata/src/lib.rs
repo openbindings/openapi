@@ -1,0 +1,94 @@
+//! JSONata evaluation with fixed limits.
+//!
+//! [`check`] says whether a text is a JSONata expression. [`evaluate`] runs one over an
+//! optional root value and named variables. Both run a WebAssembly module that this crate
+//! holds, in an interpreter, with a new instance for each call, so nothing passes from one
+//! call to another and an expression reaches nothing but the values it is given.
+#![warn(missing_docs)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+mod module;
+mod wire;
+
+use openbindings::JsonValue;
+use std::fmt;
+
+/// Why an expression gave no result. It holds no part of the expression or its values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The text is not a JSONata expression.
+    Syntax,
+    /// The evaluation failed, or its result is not a JSON value.
+    Failed,
+    /// The call reached a limit this crate keeps.
+    Limit(Limit),
+    /// The evaluator declines to give a result it could get wrong. The text is a fixed
+    /// clause that says why, such as "a string literal holds half of a surrogate pair".
+    Declined(&'static str),
+}
+
+/// A limit this crate keeps on each call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Limit {
+    /// The steps an evaluation may take.
+    Work,
+    /// The nesting of the expression, its calls, the values given and the result.
+    Depth,
+    /// The memory for the values given, the evaluation and the result.
+    Memory,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Syntax => "the text is not a JSONata expression",
+            Self::Failed => "the expression failed",
+            Self::Limit(Limit::Work) => "the expression takes too many steps",
+            Self::Limit(Limit::Depth) => "the expression or a value is nested too deeply",
+            Self::Limit(Limit::Memory) => "the expression needs too much memory",
+            Self::Declined(why) => why,
+        })
+    }
+}
+impl std::error::Error for Error {}
+
+/// Check that `expression` is a JSONata expression, without evaluating it.
+pub fn check(expression: &str) -> Result<(), Error> {
+    let response = module::call(&wire::check(expression)?, None)?;
+    wire::checked(response)
+}
+
+/// Evaluate `expression` over `root`, which it sees as `$`, with each of `variables` under
+/// its name. Without a `root`, `$` is undefined. `Ok(None)` is an undefined result, and JSON
+/// `null` is a value.
+///
+/// The evaluator holds numbers as binary64. It declines to copy a number that binary64
+/// cannot hold exactly, and rounds one that the expression computes with or puts in a
+/// string. It binds the variable names `status` and `headers` only, and declines any other.
+///
+/// On `wasm32-unknown-unknown` there is no clock, so a call of `$now` or `$millis` is
+/// declined.
+pub fn evaluate(
+    expression: &str,
+    root: Option<&JsonValue>,
+    variables: &[(&str, &JsonValue)],
+) -> Result<Option<JsonValue>, Error> {
+    let request = wire::evaluation(expression, root, variables)?;
+    wire::result(module::call(&request, now())?)
+}
+
+/// Unix time in milliseconds, where the target has a clock.
+fn now() -> Option<i64> {
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    return None;
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
+}
