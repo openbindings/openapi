@@ -1124,6 +1124,17 @@ async fn a_refused_schema_cookie_names_its_input_member() {
         };
         let message = refusal.message().unwrap();
         assert!(message.ends_with("input at /session."), "{message}");
+        // Leaving the member out is a correction only where the cookie is optional.
+        let call = OpenApi::default()
+            .call_result(&request, Some(&sdk::value(&json!({}))))
+            .await;
+        match call {
+            Ok(Call::Sent) => assert!(!required),
+            Ok(Call::Refused(why)) if required => {
+                assert_eq!(why.code(), "parameter-required-absent");
+            }
+            call => panic!("{call:?}"),
+        }
     }
 }
 

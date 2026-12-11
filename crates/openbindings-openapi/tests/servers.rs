@@ -1665,6 +1665,9 @@ async fn an_unsendable_server_variable_default_can_be_replaced_at_the_call() {
                 message.contains("OA31-091, OA31-093") && message.contains("{agent_url}"),
                 "{message}"
             );
+            // The step as printed: set the variable the URL holds where the remedy says.
+            assert_eq!(why.remedy().kind(), "context");
+            assert_eq!(why.remedy().target(), "/server/variables");
             let context = served(json!({"variables":{"agent_url":"api.example.test"}}));
             assert_eq!(
                 targets(&src, "/ping", "get", Some(&context)).await.unwrap(),
@@ -1856,9 +1859,6 @@ async fn each_failed_server_retains_its_cause_at_election() {
 }
 
 #[tokio::test]
-async fn a_malformed_server_list_is_unusable_at_whichever_level_declares_it() {
-    for (kind, version) in KINDS {
-#[tokio::test]
 async fn an_excluded_server_is_corrected_where_it_is_declared() {
     let mut options = openbindings_openapi::Options::default();
     options.caller_base_url = false;
@@ -1900,11 +1900,20 @@ async fn an_excluded_server_is_corrected_where_it_is_declared() {
     }
 }
 
-        for servers in [json!([{"description":"no URL"}]), json!({"url":"/v1"})] {
-            for elected in [true, false] {
-                let mut api = ping(version, Some(servers.clone()));
-                if !elected {
-                    api["paths"]["/ping"]["get"]["servers"] = json!([]);
+#[tokio::test]
+async fn a_malformed_server_list_is_unusable_at_whichever_level_declares_it() {
+    let usable = json!([{"url":"https://ok.example.test"}]);
+    for (kind, version) in KINDS {
+        for malformed in [json!([{"description":"no URL"}]), json!({"url":"/v1"})] {
+            let levels = ["", "/paths/~1ping", "/paths/~1ping/get"];
+            for (at, level) in levels.into_iter().enumerate() {
+                let mut api = ping(version, None);
+                for outer in &levels[..at] {
+                    api.pointer_mut(outer).unwrap()["servers"] = usable.clone();
+                }
+                api.pointer_mut(level).unwrap()["servers"] = malformed.clone();
+                for inner in &levels[at + 1..] {
+                    api.pointer_mut(inner).unwrap()["servers"] = json!([]);
                 }
                 let src = source(kind, &api, None);
                 let request = sdk::request(
@@ -1915,7 +1924,7 @@ async fn an_excluded_server_is_corrected_where_it_is_declared() {
                 );
                 let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
                 else {
-                    panic!("expected a server refusal");
+                    panic!("{version} {level}: expected a server refusal");
                 };
                 assert_eq!(
                     (why.code(), why.class()),
@@ -1923,8 +1932,18 @@ async fn an_excluded_server_is_corrected_where_it_is_declared() {
                         "operation-description-unavailable",
                         Some(openbindings_openapi::RefusalClass::Unusable)
                     ),
-                    "{why}"
+                    "{version} {level}: {why}"
                 );
+                // A usable list nearer the operation takes its place.
+                if let Some(nearer) = levels.get(at + 1) {
+                    api.pointer_mut(nearer).unwrap()["servers"] = usable.clone();
+                    assert_eq!(
+                        targets(&source(kind, &api, None), "/ping", "get", None)
+                            .await
+                            .unwrap(),
+                        "https://ok.example.test/ping"
+                    );
+                }
             }
         }
     }

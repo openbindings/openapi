@@ -1238,8 +1238,23 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
         let message = entry["message"].as_str().unwrap();
         assert!(message.contains(named), "{path}: {message}");
         assert!(message.contains(&format!("({rule}).")), "{path}: {message}");
-        if reason == "header-parameter-unusable" {
-            assert!(message.contains("cannot be sent: "), "{path}: {message}");
+        // The target has no other binding: a call an author binds is refused the same way.
+        for input in [
+            "{}",
+            r#"{"header":{"Content-Length":1,"Host":"h","X Note":"n"},"query":{"f":{},"l":"l"}}"#,
+        ] {
+            let refused = OpenApi::default()
+                .call_result(
+                    &sdk::request(
+                        KIND_31,
+                        &data(&document),
+                        &json!({"path": format!("/{path}"), "method": "get"}),
+                        None,
+                    ),
+                    Some(&openbindings::JsonValue::parse(input).unwrap()),
+                )
+                .await;
+            assert!(matches!(refused, Ok(Call::Refused(_))), "{path} {input}");
         }
     }
     assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());

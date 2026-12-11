@@ -386,6 +386,23 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             message.starts_with("No entry document was supplied") && message.contains(LOCATION),
             "{message}"
         );
+        // Supplied at that location, or in the source itself, the document is read.
+        let mut options = openbindings_openapi::Options::default();
+        let entry = document(version);
+        options
+            .location_documents
+            .insert(LOCATION.to_owned(), std::sync::Arc::from(entry.as_bytes()));
+        for (provider, data) in [
+            (OpenApi::new(options).unwrap(), data),
+            (OpenApi::default(), format!(r#"{{"document":{entry}}}"#)),
+        ] {
+            let data = JsonValue::parse(&data).unwrap();
+            let request = CheckSourceRequest::new(kind, Some(data), None).unwrap();
+            let checked = provider
+                .check_source(request, CancellationToken::new())
+                .await;
+            assert!(checked.unwrap().into_checked().is_some());
+        }
     }
 }
 

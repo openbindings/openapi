@@ -3,6 +3,8 @@
 //! the declaration and what was lost.
 #[path = "support/sdk.rs"]
 mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
@@ -1532,8 +1534,6 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
         note["message"],
         r#"Pull chose "application/json" for the request body. The binding's media can also choose from "text/csv"."#
     );
-}
-
     // A multipart type the kind excludes is left out of the choice, and named.
     let doc = description(
         "3.1.2",
@@ -1545,6 +1545,8 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
         row["lossy"][0]["message"],
         r#"Pull chose "application/json" for the request body. The kind excludes "multipart/mixed" (OA31-073)."#
     );
+}
+
 #[tokio::test]
 async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
     const CODE: &str = "openbindings.openapi.loopback-server";
@@ -1934,11 +1936,29 @@ async fn colliding_paths_name_their_counterpart() {
             assert!(msg.contains(part), "{msg}");
         }
     }
+    // What the notices disclose: one request answers to both paths, and the escaped path is
+    // sent as it is written.
     assert!(
         added(&rows, "encoded")["lossy"]
             .to_string()
             .contains("/my%20files")
     );
+    let src = wire::source(KIND_31, &doc, None);
+    for (path, input, target) in [
+        ("/pets/{a}", r#"{"path":{"a":"1"}}"#, "/pets/1"),
+        ("/pets/{b}", r#"{"path":{"b":"1"}}"#, "/pets/1"),
+        ("/my%20files", "{}", "/my%20files"),
+    ] {
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        wire::call(&provider, &src, path, "get", &[input], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            format!("https://disclosures.example.test{target}")
+        );
+    }
     assert!(
         omitted(&rows, "/paths/~1literal~1%2e~1foo/get")["message"]
             .as_str()
@@ -2097,6 +2117,15 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
             for key in keys.into_iter().flat_map(|map| map.keys()) {
                 assert!(message.contains(key), "{row}");
             }
+            let remedy = &row["details"]["remedy"];
+            assert_eq!(remedy["kind"], "description", "{row}");
+            assert!(
+                remedy["target"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("/paths/~1items/get/parameters/0"),
+                "{row}"
+            );
             assert!(pulled.complete());
         }
     }

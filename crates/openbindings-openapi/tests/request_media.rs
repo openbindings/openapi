@@ -162,15 +162,10 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                 );
             }
             assert!(seen.borrow().is_empty());
-            if !required {
-                assert!(
-                    send(&src, "/upload", "post", None, "{}")
-                        .await
-                        .unwrap()
-                        .body
-                        .is_none()
-                );
-            }
+            // Leaving the body out is a correction only where it is optional.
+            let omitted = send(&src, "/upload", "post", None, "{}").await;
+            assert_eq!(omitted.is_err(), required);
+            assert!(omitted.is_err() || omitted.unwrap().body.is_none());
             let sent = send(&src, "/upload", "post", None, r#"{"body":{"tags":[""]}}"#)
                 .await
                 .unwrap();

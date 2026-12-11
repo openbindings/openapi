@@ -290,6 +290,9 @@ async fn plain_untagged_yaml_merge_key_reports_line_and_path_on_each_read() {
             let message = why.message().unwrap();
             assert!(message.contains(&fragment), "{message}");
             assert!(message.ends_with("Expand the merge."), "{message}");
+            // The step as printed. The literal keys quoted or tagged above stay.
+            let expanded = text.replace("    ? <<\n    : refuse\n", "    refuse: true\n");
+            assert!(check_description_yaml(expanded.as_bytes(), &Default::default()).is_ok());
             assert_eq!(
                 call(&provider, &source(kind, data), "/items", "{}")
                     .await

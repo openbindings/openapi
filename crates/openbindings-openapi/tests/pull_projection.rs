@@ -1863,7 +1863,7 @@ async fn an_authored_map_gives_each_member_the_schemas_of_its_slots() {
             entry["message"]
                 .as_str()
                 .unwrap()
-                .contains("leaves the operation's input unjudged"),
+                .contains("how the body's schema treats the members that other slots name"),
             "{entry}"
         );
     }
@@ -2069,17 +2069,17 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
         json!({"type": "object", "properties": {"note": {"$ref": "#/schemas/Note"}},
             "additionalProperties": false})
     );
-    for key in ["shadowed", "uncertain"] {
+    for (key, why) in [
+        (
+            "shadowed",
+            "how the content's schema treats the header members",
+        ),
+        ("uncertain", "not every success response declares any"),
+    ] {
         let entry = entry(&result, &format!("{key}.api"));
         assert_eq!(entry["status"], "unassessed", "{key}");
         assert_eq!(entry["reasonCode"], "openbindings.openapi.output-adapted");
-        assert!(
-            entry["message"]
-                .as_str()
-                .unwrap()
-                .contains("leaves the operation's output unjudged"),
-            "{entry}"
-        );
+        assert!(entry["message"].as_str().unwrap().contains(why), "{entry}");
     }
     // Taken, each output is current, and so is one a `failure` key leaves the 2xx's.
     let mut edits = vec![Edit::set(
@@ -3949,8 +3949,8 @@ async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
             json!({"anyOf":[{"type":"string"},{"type":"null"}]}),
             json!({"oneOf":[{"type":"string"},{"type":"null"}]}),
         ] {
-            let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"paths":{"/upload":{"post":{"operationId":"upload",
-                "requestBody":{"content":{(media):{"schema":{"type":"object","properties":{"alt":schema}},"encoding":{"alt":{"contentType":"application/octet-stream"}}}}},
+            let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"servers":[{"url":"https://example.test"}],"paths":{"/upload":{"post":{"operationId":"upload",
+                "requestBody":{"content":{(media):{"schema":{"type":"object","properties":{"alt":schema,"note":{"type":"string"}}},"encoding":{"alt":{"contentType":"application/octet-stream"}}}}},
                 "responses":{"204":{"description":"ok"}}}}}});
             let held = pulled(KIND_31, &api.to_string()).await;
             let offer = Offer::new(&held);
@@ -3970,6 +3970,14 @@ async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
                     .any(|n| n["reasonCode"] == "openbindings.openapi.form-member-octets"),
                 "{media} {schema}"
             );
+            // A null member contributes nothing to the form.
+            let input = r#"{"payload":{"alt":null,"note":"kept"}}"#;
+            let (wire, _) = run(&held.document, "upload", input, None, reply(204, None, "")).await;
+            let body = String::from_utf8(wire.body.unwrap()).unwrap();
+            assert!(body.contains("kept"), "{body}");
+            for part in ["alt=", "name=\"alt\""] {
+                assert!(!body.contains(part), "{body}");
+            }
         }
     }
 }

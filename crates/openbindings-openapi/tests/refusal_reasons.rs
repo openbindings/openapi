@@ -484,13 +484,15 @@ async fn a_quoted_json_cookie_names_its_input_member() {
             assert!(message.ends_with("input at /choice."), "{message}");
             assert!(!message.contains("private"));
         }
-        if !required {
-            assert!(matches!(
-                provider
-                    .call_result(&request, Some(&sdk::value(&json!({}))))
-                    .await,
-                Ok(Call::Sent)
-            ));
+        let omitted = provider
+            .call_result(&request, Some(&sdk::value(&json!({}))))
+            .await;
+        match omitted {
+            Ok(Call::Sent) => assert!(!required),
+            Ok(Call::Refused(why)) if required => {
+                assert_eq!(why.code(), "parameter-required-absent");
+            }
+            omitted => panic!("{omitted:?}"),
         }
     }
 }
