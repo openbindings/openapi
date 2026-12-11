@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- URL-encoded forms use the client’s percent encoder. Multipart style fields reuse the checked pairs when the adapter frames the body.
+
 - Pull shares notice rendering between newly offered and saved bindings. It
   reads projection notes directly when reporting an offer.
 

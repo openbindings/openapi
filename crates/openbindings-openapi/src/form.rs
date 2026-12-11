@@ -79,9 +79,9 @@ use crate::{
     stop::quoted,
 };
 use dynamic_openapi_client::{
-    Limits,
+    Limits, PairEvent,
     exact::{Value, ValueKind},
-    form::{FormField, Part},
+    form::{FormField, Part, UrlEncoding},
 };
 use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -292,70 +292,10 @@ impl Urlencoded<'_> {
         self.text.push_str(text);
         Some(())
     }
-    /// Octets percent-encoded as query names and values are (OA31-064): every octet outside
-    /// RFC 3986's unreserved set in uppercase hexadecimal, so `~` stays and a space is `%20`.
-    fn encoded(&mut self, octets: &[u8]) -> Option<()> {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
-        self.escaped(octets, plain, false)
-    }
-    /// Octets as the URL Standard's `application/x-www-form-urlencoded` serializer writes a
-    /// name or value (section 5.2): a space as `+`, ASCII alphanumerics and `*-._` as
-    /// themselves, and every other octet in uppercase hexadecimal.
-    fn serialized(&mut self, octets: &[u8]) -> Option<()> {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"*-._".contains(&b);
-        self.escaped(octets, plain, true)
-    }
-    /// A value's octets under `allowReserved` (OA31-066): RFC 3986's unreserved and reserved
-    /// characters as themselves, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay
-    /// encoded, valid percent-encoded triples as they are, and every other octet in
-    /// uppercase hexadecimal.
-    fn reserved(&mut self, octets: &[u8]) -> Option<()> {
-        let plain = |b: u8| {
-            b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (b":/?@!$()*,;".contains(&b))
-        };
-        let triple = |i: usize| {
-            octets[i] == b'%'
-                && octets.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
-                && octets.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
-        };
-        let mut start = 0;
-        let mut i = 0;
-        while i < octets.len() {
-            if triple(i) {
-                self.escaped(&octets[start..i], plain, false)?;
-                self.budget.bytes(3)?;
-                self.text
-                    .push_str(std::str::from_utf8(&octets[i..i + 3]).ok()?);
-                i += 3;
-                start = i;
-            } else {
-                i += 1;
-            }
-        }
-        self.escaped(&octets[start..], plain, false)
-    }
-    fn escaped(&mut self, octets: &[u8], plain: impl Fn(u8) -> bool, plus: bool) -> Option<()> {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let length = octets.iter().fold(0usize, |n, &b| {
-            n.saturating_add(if plain(b) || (plus && b == b' ') {
-                1
-            } else {
-                3
-            })
-        });
-        self.budget.bytes(length)?;
-        for &b in octets {
-            if plain(b) {
-                self.text.push(char::from(b));
-            } else if plus && b == b' ' {
-                self.text.push('+');
-            } else {
-                self.text.push('%');
-                self.text.push(char::from(HEX[usize::from(b >> 4)]));
-                self.text.push(char::from(HEX[usize::from(b & 15)]));
-            }
-        }
-        Some(())
+    fn component(&mut self, octets: &[u8], encoding: UrlEncoding) -> Option<()> {
+        encoding
+            .write(octets, |chunk| self.raw(chunk).ok_or(()))
+            .ok()
     }
 }
 
@@ -392,9 +332,9 @@ pub(crate) fn urlencoded(
                     .map_err(|reason| Unsendable::member(name, reason))?;
                     check_text(&piece, name, false)?;
                     let written = out.field().and_then(|()| {
-                        out.serialized(name.as_bytes())?;
+                        out.component(name.as_bytes(), UrlEncoding::Form)?;
                         out.raw("=")?;
-                        out.serialized(&piece.octets)
+                        out.component(&piece.octets, UrlEncoding::Form)
                     });
                     if written.is_none() {
                         return Err(failed(&out, form_work_limit(limits)));
@@ -474,13 +414,13 @@ pub(crate) fn multipart(
                     name,
                     value,
                     &encoding,
-                    limits,
                     &mut budget,
                     &mut charges,
                     ascii_default,
+                    adapter_framed,
                 )
                 .map_err(|why| Unsendable::member(name, why))?;
-                if let Some(exact) = styled {
+                if let Some(content) = styled {
                     // The field and its one plan, which reads the headers once.
                     charges.plan = charges.plan.saturating_add(2).saturating_add(headers);
                     charges.resolutions = charges.resolutions.saturating_add(resolved);
@@ -489,14 +429,7 @@ pub(crate) fn multipart(
                         .ok_or_else(|| failed(&budget, &charges, form_work_limit(limits)))?;
                     fields.push(Field {
                         name: name.to_owned(),
-                        content: if adapter_framed {
-                            FieldContent::FramedStyle(
-                                framed_style(name, value, &encoding, limits)
-                                    .map_err(|why| Unsendable::member(name, why))?,
-                            )
-                        } else {
-                            FieldContent::Styled(exact)
-                        },
+                        content,
                     });
                 }
                 continue;
@@ -1013,11 +946,12 @@ fn styled_parts(
     name: &str,
     value: JsonRef<'_>,
     encoding: &Value,
-    limits: &Limits,
     budget: &mut Budget<'_>,
     charges: &mut Charges,
     ascii_default: bool,
-) -> Result<Option<Value>, ValueProblem> {
+    framed: bool,
+) -> Result<Option<FieldContent>, ValueProblem> {
+    let limits = budget.limits;
     let attempts = limits.boundary_attempts;
     let deep = encoding
         .get("style")
@@ -1030,16 +964,17 @@ fn styled_parts(
     // content's writes, and whether the delimiter is checked in each piece.
     let joined = matches!(value.kind(), JsonKind::Array | JsonKind::Object)
         && encoding.get("explode").and_then(|flag| flag.as_bool()) == Some(false);
-    let (mut emitted_name, mut pieces, mut written, mut scan_delimiter) =
-        (0usize, 0usize, 0usize, false);
-    styled_pairs(name, value, encoding, limits, true, |event| {
+    let scan_delimiter = joined
+        || encoding
+            .get("style")
+            .is_some_and(|s| matches!(s.as_str(), Some("spaceDelimited" | "pipeDelimited")));
+    let (mut emitted_name, mut written) = (0usize, 0usize);
+    let mut pairs = Vec::<(String, String)>::new();
+    let mut separator = None;
+    let exact = canonical_field(value, limits)?;
+    styled_pairs(name, &exact, encoding, limits, true, |event| {
         match event {
-            Emitted::Pair {
-                name,
-                key,
-                delimiter,
-                ..
-            } => {
+            PairEvent::Start(name, key) => {
                 let key_text = key.unwrap_or_default();
                 if let Some(invalid) = [name, key_text].into_iter().find(|part| !part_name(part)) {
                     return Err(part_name_problem(invalid));
@@ -1049,8 +984,8 @@ fn styled_parts(
                     .len()
                     .saturating_add(key_text.len())
                     .saturating_add(brackets);
-                (pieces, written) = (0, 0);
-                scan_delimiter = joined || matches!(delimiter, Delimiter::Space | Delimiter::Pipe);
+                written = 0;
+                separator = None;
                 // `Content-Disposition` alone.
                 budget
                     .part()
@@ -1065,13 +1000,17 @@ fn styled_parts(
                 }
                 charges.collide(name.as_bytes(), attempts);
                 charges.collide(key_text.as_bytes(), attempts);
+                if framed {
+                    let name = key.map_or_else(|| name.to_owned(), |k| format!("{name}[{k}]"));
+                    pairs.push((name, String::new()));
+                }
             }
-            Emitted::Piece(piece, _) => {
+            PairEvent::Text(piece, _) => {
                 if ascii_default && !piece.is_ascii() {
                     return Err(MULTIPART_ASCII.into());
                 }
                 // Each piece after the first follows a delimiter, one octet written alone.
-                let delimiter = usize::from(pieces > 0);
+                let delimiter = usize::from(separator.is_some());
                 budget
                     .bytes(delimiter.saturating_add(piece.len()))
                     .ok_or_else(|| budget.problem())?;
@@ -1086,7 +1025,13 @@ fn styled_parts(
                     0
                 };
                 walk = walk.saturating_add(4).saturating_add(looked);
-                pieces += 1;
+                if let Some((_, text)) = pairs.last_mut() {
+                    if let Some(ch) = separator {
+                        text.push(ch);
+                    }
+                    text.push_str(piece);
+                }
+                separator = None;
                 charges.collide(piece.as_bytes(), attempts);
                 charges.plan = charges.plan.saturating_add(walk);
                 walk = 0;
@@ -1096,7 +1041,8 @@ fn styled_parts(
                         .unwrap_or_else(|| form_work_limit(limits))
                 })?;
             }
-            Emitted::End => {
+            PairEvent::Delimiter(text) => separator = text.chars().next(),
+            PairEvent::End => {
                 // Its writes: the disposition and its closing quote, the name, the blank
                 // line and the content.
                 charges.written(
@@ -1122,7 +1068,11 @@ fn styled_parts(
     // The JSON text the client reads is no content itself: the client holds it, as every
     // value it takes, to `document_bytes` and to the call's totals, which the caller sums,
     // not to `body_bytes`, which the content charged above is held to.
-    canonical_field(value, limits).map(Some)
+    Ok(Some(if framed {
+        FieldContent::FramedStyle(pairs)
+    } else {
+        FieldContent::Styled(exact)
+    }))
 }
 
 fn canonical_field(value: JsonRef<'_>, limits: &Limits) -> Result<Value, ValueProblem> {
@@ -3202,141 +3152,32 @@ impl Compact {
     }
 }
 
-/// What a style-branch member's serialization emits (OA31-077), in order: each name/value
-/// pair begins, gives its value's pieces one at a time, and ends. A pair's value is one
-/// scalar's text, or several joined by its delimiter; each piece is given as soon as it is
-/// produced, so a writer charges it before the next is built.
-enum Emitted<'e> {
-    /// A pair begins: its name, with a `deepObject` member's name in brackets after it as
-    /// `key`, the delimiter joining its pieces, and whether `allowReserved` lets reserved
-    /// characters and valid triples in its value pass unencoded in a query.
-    Pair {
-        name: &'e str,
-        key: Option<&'e str>,
-        delimiter: Delimiter,
-        reserved: bool,
-    },
-    /// One piece of the pair's value, `true` when it is a value rather than an object
-    /// member's name, which is always percent-encoded.
-    Piece(&'e str, bool),
-    /// The pair ends.
-    End,
-}
-/// Collect style pairs after the multipart budget has admitted every piece.
-fn framed_style(
-    name: &str,
-    value: JsonRef<'_>,
-    encoding: &Value,
-    limits: &Limits,
-) -> Result<Vec<(String, String)>, ValueProblem> {
-    let mut pairs = Vec::new();
-    let mut join = Delimiter::Comma;
-    let mut first = true;
-    styled_pairs(name, value, encoding, limits, true, |event| {
-        match event {
-            Emitted::Pair {
-                name,
-                key,
-                delimiter,
-                ..
-            } => {
-                pairs.push((
-                    key.map_or_else(|| name.to_owned(), |k| format!("{name}[{k}]")),
-                    String::new(),
-                ));
-                first = true;
-                join = delimiter;
-            }
-            Emitted::Piece(text, _) => {
-                let value = &mut pairs.last_mut().expect("a piece follows its pair").1;
-                if !first {
-                    value.push(join.raw());
-                }
-                first = false;
-                value.push_str(text);
-            }
-            Emitted::End => {}
-        }
-        Ok(())
-    })?;
-    Ok(pairs)
-}
-
-/// The delimiter a non-exploded `form`, `spaceDelimited` or `pipeDelimited` value joins its
-/// pieces with.
-#[derive(Clone, Copy)]
-enum Delimiter {
-    Comma,
-    Space,
-    Pipe,
-}
-impl Delimiter {
-    /// The delimiter as data holds it.
-    fn raw(self) -> char {
-        match self {
-            Self::Comma => ',',
-            Self::Space => ' ',
-            Self::Pipe => '|',
-        }
-    }
-    /// The delimiter as a query writes it: `,` as itself, a space and `|` percent-encoded.
-    fn in_query(self) -> &'static str {
-        match self {
-            Self::Comma => ",",
-            Self::Space => "%20",
-            Self::Pipe => "%7C",
-        }
-    }
-}
-
 /// Visit the same logical pairs the client writes. The caller accounts for
 /// form encoding or multipart framing before retaining any pair.
 fn styled_pairs(
     name: &str,
-    value: JsonRef<'_>,
+    value: &Value,
     encoding: &Value,
     limits: &Limits,
     multipart: bool,
-    mut emit: impl FnMut(Emitted<'_>) -> Result<(), ValueProblem>,
+    mut emit: impl FnMut(PairEvent<'_>) -> Result<(), ValueProblem>,
 ) -> Result<(), ValueProblem> {
-    use dynamic_openapi_client::{
-        PairEvent,
-        diagnostics::{Code, DiagnosticReason},
-    };
+    use dynamic_openapi_client::diagnostics::{Code, DiagnosticReason};
     let style = encoding.get("style");
     let style = style.as_ref().and_then(Value::as_str).unwrap_or("form");
-    let delimiter = match style {
-        "spaceDelimited" => Delimiter::Space,
-        "pipeDelimited" => Delimiter::Pipe,
-        _ => Delimiter::Comma,
-    };
-    let reserved =
-        !multipart && encoding.get("allowReserved").and_then(|v| v.as_bool()) == Some(true);
-    let exact = canonical_field(value, limits)?;
     let mut stopped = None;
     dynamic_openapi_client::visit_form_pairs(
         name,
-        &exact,
+        value,
         encoding,
         multipart,
         None,
         limits.form_metadata_bytes,
         |event| {
-            let event = match event {
-                PairEvent::Start(name, key) => Emitted::Pair {
-                    name,
-                    key,
-                    delimiter,
-                    reserved,
-                },
-                PairEvent::Text(piece, value) => {
-                    #[cfg(test)]
-                    BUILT.with(|b| b.set(b.get() + piece.len()));
-                    Emitted::Piece(piece, value)
-                }
-                PairEvent::Delimiter(_) => return Ok(()),
-                PairEvent::End => Emitted::End,
-            };
+            #[cfg(test)]
+            if let PairEvent::Text(piece, _) = &event {
+                BUILT.with(|b| b.set(b.get() + piece.len()));
+            }
             emit(event).map_err(|problem| {
                 stopped = Some(problem);
                 crate::Diagnostic::new(Code::Cancelled)
@@ -3390,44 +3231,50 @@ fn styled_fields(
     limits: &Limits,
     out: &mut Urlencoded<'_>,
 ) -> Result<(), ValueProblem> {
-    // The pair being written: its delimiter, whether `allowReserved` applies, and whether a
-    // piece of it has been written.
-    let mut pair = (Delimiter::Comma, false, false);
-    let mut write = |emitted: Emitted<'_>| {
-        match emitted {
-            Emitted::Pair {
-                name,
-                key,
-                delimiter,
-                reserved,
-            } => {
-                pair = (delimiter, reserved, false);
+    let exact = canonical_field(value, limits)?;
+    let reserved = encoding.get("allowReserved").and_then(|v| v.as_bool()) == Some(true);
+    let mut write = |event: PairEvent<'_>| {
+        match event {
+            PairEvent::Start(name, key) => {
                 out.field()?;
-                out.encoded(name.as_bytes())?;
+                out.component(
+                    name.as_bytes(),
+                    UrlEncoding::Query {
+                        allow_reserved: false,
+                    },
+                )?;
                 if let Some(key) = key {
                     out.raw("%5B")?;
-                    out.encoded(key.as_bytes())?;
+                    out.component(
+                        key.as_bytes(),
+                        UrlEncoding::Query {
+                            allow_reserved: false,
+                        },
+                    )?;
                     out.raw("%5D")?;
                 }
                 out.raw("=")?;
             }
-            Emitted::Piece(piece, value) => {
-                let (delimiter, reserved, written) = &mut pair;
-                if *written {
-                    out.raw(delimiter.in_query())?;
-                }
-                *written = true;
-                if *reserved && value {
-                    out.reserved(piece.as_bytes())?;
-                } else {
-                    out.encoded(piece.as_bytes())?;
-                }
+            PairEvent::Text(piece, value) => {
+                out.component(
+                    piece.as_bytes(),
+                    UrlEncoding::Query {
+                        allow_reserved: reserved && value,
+                    },
+                )?;
             }
-            Emitted::End => {}
+            PairEvent::Delimiter(",") => out.raw(",")?,
+            PairEvent::Delimiter(delimiter) => out.component(
+                delimiter.as_bytes(),
+                UrlEncoding::Query {
+                    allow_reserved: false,
+                },
+            )?,
+            PairEvent::End => {}
         }
         Some(())
     };
-    styled_pairs(name, value, encoding, limits, false, |event| {
+    styled_pairs(name, &exact, encoding, limits, false, |event| {
         write(event).ok_or_else(|| form_work_limit(limits))
     })
 }
