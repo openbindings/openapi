@@ -462,8 +462,7 @@ async fn changed_shared_operation() -> (Value, Value) {
 
 #[tokio::test]
 async fn a_withdrawn_proposal_adds_none_of_its_schemas() {
-    let (row, after) = changed_shared_operation().await;
-    assert!(row.get("proposal").is_none(), "{row}");
+    let (_, after) = changed_shared_operation().await;
     for name in ["New", "Deeper"] {
         assert!(after["schemas"].get(name).is_none(), "{after}");
     }
@@ -473,13 +472,43 @@ async fn a_withdrawn_proposal_adds_none_of_its_schemas() {
 async fn a_shared_operation_says_what_changed_and_that_it_is_shared() {
     let (row, _) = changed_shared_operation().await;
     assert_eq!(
-        row["reasonCode"],
-        "openbindings.openapi.operation-contract-shared"
+        row,
+        json!({"binding":"direct.api","status":"unassessed",
+            "reasonCode":"openbindings.openapi.operation-contract-shared",
+            "message":"The operation's output changes \"/$ref\". Changing this operation's schema may break binding \"direct.other\", which shares it. Give the dependent bindings their own operations.",
+            "details":{"remedy":{"kind":"obiDocument","target":"/operations/direct"}}})
     );
-    assert_eq!(
-        row["message"],
-        "The operation's output changes \"/$ref\". Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations."
-    );
+}
+
+#[tokio::test]
+async fn a_contract_another_place_refers_to_names_that_place() {
+    for (place, at) in [
+        ("/operations/audit/output", "audit"),
+        ("/schemas/Audit", "Audit"),
+    ] {
+        let (_, mut held) = pull(&empty("before")).await;
+        let refers = json!({"$ref":"#/operations/direct/output"});
+        if at == "audit" {
+            held["operations"][at] = json!({ "output": refers });
+        } else {
+            held["schemas"][at] = json!({"type":"object","properties":{"last":refers}});
+        }
+        let document = &mut held["sources"]["api"]["data"]["document"];
+        let reply = &mut document["paths"]["/direct"]["post"]["responses"]["200"];
+        reply["content"]["application/json"]["schema"] = json!({"type":"boolean"});
+        let (report, after) = pull(&held).await;
+        let rows = report["report"]["existing"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["binding"] == "direct.api");
+        let changed = "The operation's output removes \"/$ref\", adds \"/type\".";
+        assert_eq!(
+            row.unwrap(),
+            &json!({"binding":"direct.api","status":"unassessed",
+                "reasonCode":"openbindings.openapi.operation-contract-shared",
+                "message":format!("{changed} Changing this operation's schema also changes \"{place}\", which refers to it. Give that place its own schema."),
+                "details":{"remedy":{"kind":"obiDocument","target":place}}})
+        );
+        assert_eq!(after["operations"]["direct"], held["operations"]["direct"]);
+    }
 }
 
 #[tokio::test]
@@ -496,7 +525,13 @@ async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
     document["components"]["schemas"] = json!({"Record":{"type":"string","minLength":4}});
     let (_, held) = pull(&before).await;
     let unread = json!({"$ref":"#/x-unread"});
+    let items = json!({"A":{"$ref":"#/components/pathItems/Missing"}});
     for (replacements, at) in [
+        // The reference to `A` is sound. The one in `A` is not.
+        (
+            json!({"/two/{key}":{"$ref":"#/components/pathItems/A"}}),
+            "",
+        ),
         (json!({"/two/{key}":unread}), "{key}/$ref"),
         (json!({"/two/{id}":unread}), "{id}/$ref"),
         (json!({"/two/{key}":{"$ref":"#/info/title"}}), "{key}/$ref"),
@@ -514,6 +549,7 @@ async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
         paths.remove("/two/{key}");
         paths.extend(replacements.as_object().unwrap().clone());
         document["components"]["schemas"]["Record"] = json!({"type":"string"});
+        document["components"]["pathItems"] = items.clone();
         let (report, mut after) = pull(&changed).await;
         let rows = report["report"]["existing"].as_array().unwrap();
         let row = rows.iter().find(|row| row["binding"] == "two.api").unwrap();
@@ -522,10 +558,13 @@ async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
             row["reasonCode"],
             "openbindings.openapi.operation-description-unavailable"
         );
-        assert_eq!(
-            row["details"]["remedy"]["target"],
-            format!("/paths/~1two~1{at}")
-        );
+        let target = match at {
+            "" => "/components/pathItems/A/$ref".into(),
+            _ => format!("/paths/~1two~1{at}"),
+        };
+        assert_eq!(row["details"]["remedy"]["target"], target);
+        let message = row["message"].as_str().unwrap();
+        assert!(message.contains(&target), "{message}");
         for row in rows.iter().filter(|row| row.get("proposal").is_some()) {
             apply(&mut after, row);
         }

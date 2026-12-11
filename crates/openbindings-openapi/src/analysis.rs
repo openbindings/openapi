@@ -68,7 +68,16 @@ impl SourceGraph {
             .and_then(|site| self.document.resolve_protocol(&site));
         let mut needs = crate::needs::Needs::default();
         match resolved {
-            Err(diagnostic) => needs.note(&diagnostic, item.get("$ref").as_ref()),
+            Err(diagnostic) => {
+                // A chain can break at a later reference than the Path Item's own.
+                let root = self.document.root();
+                let failed = diagnostic.location().and_then(|at| {
+                    let here = diagnostic.source_context() == Some(root.source_context());
+                    let edge = here && at.pointer.ends_with("/$ref");
+                    root.pointer(&at.pointer).ok().filter(|_| edge)
+                });
+                needs.note(&diagnostic, failed.or(item.get("$ref")).as_ref());
+            }
             Ok(item) => {
                 let unread = item.chain.iter().find_map(|layer| {
                     let methods = match additional {

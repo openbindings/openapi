@@ -867,6 +867,8 @@ mod cache_tests {
         .unwrap();
         let [a, b, broken] = ["a", "b", "broken"]
             .map(|key| provider.prepare_source(document.source(key).unwrap(), &control));
+        // A preflight that compared its source with the cached one would fill this again.
+        *provider.cached.lock().unwrap() = None;
         for _ in 0..2 {
             for (source, key) in [(&a, "a"), (&b, "b")] {
                 assert!(source.error().is_none());
@@ -877,6 +879,7 @@ mod cache_tests {
             }
         }
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 2);
+        assert!(provider.cached.lock().unwrap().is_none());
         for (source, key, code) in [
             (&a, "absent", "target-absent"),
             (&broken, "broken", broken.error().unwrap().code()),
@@ -891,6 +894,48 @@ mod cache_tests {
             other.code(),
             openbindings_invocation::InvocationError::binding_not_found().code()
         );
+    }
+
+    #[test]
+    fn a_source_too_large_to_read_in_full_refuses_every_prepared_binding() {
+        let paths: serde_json_compat::Map<_, _> = (0..80)
+            .map(|at| {
+                let target = serde_json_compat::json!({"get":{"operationId":format!("read{at}"),
+                    "responses":{"204":{"description":"Done"}}}});
+                (format!("/p{at}"), target)
+            })
+            .collect();
+        let document = openbindings::Document::parse(
+            serde_json_compat::json!({"openbindings":"0.2.0","operations":{"read":{}},
+                "sources":{"api":{"kind":KIND_31,"data":{"document":{"openapi":"3.1.1",
+                    "info":{"title":"Many","version":"1"},
+                    "servers":[{"url":"https://api.invalid"}],"paths":paths}}}},
+                "bindings":{"read":{"operation":"read","source":"api",
+                    "data":{"path":"/p0","method":"get","input":{}}}}})
+            .to_string(),
+        )
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .unwrap();
+        let provider = OpenApi::new(Options {
+            result_bytes: 4096,
+            ..Options::default()
+        })
+        .unwrap();
+        let control = CancellationToken::new();
+        let request = openbindings_invocation::BindingRequest::new(document.clone(), "read");
+        assert!(matches!(
+            provider.preflight_details(&request, &control),
+            Ok(Preflight::Ready)
+        ));
+        let source = provider.prepare_source(document.source("api").unwrap(), &control);
+        let Ok(Preflight::Refused(refusal)) = source.preflight_details("read", &control) else {
+            panic!("the whole source is past the limit")
+        };
+        assert_eq!(refusal.code(), "result-limit");
+        assert_eq!(source.error().unwrap().code(), "result-limit");
     }
 
     #[test]

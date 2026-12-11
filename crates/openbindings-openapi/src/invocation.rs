@@ -744,6 +744,9 @@ impl PreparedSource {
         self.prepared.as_ref().err()
     }
     /// What [`OpenApi::preflight_details`] answers for one of the bindings, without context.
+    /// A single preflight reads only its binding's target. This source was read in full, so
+    /// where [`Self::error`] gives a reason, every binding meets it, also one whose own
+    /// target could be read, as when the whole source is past a size limit.
     pub fn preflight_details(
         &self,
         binding: &str,
