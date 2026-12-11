@@ -1062,7 +1062,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
 }
 
 #[tokio::test]
-async fn kind_owned_headers_are_disclosed_and_the_request_supplies_two_when_required() {
+async fn fields_the_request_sets_are_disclosed_and_supplied_when_required() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let mut api = description(
             version,
@@ -1070,7 +1070,6 @@ async fn kind_owned_headers_are_disclosed_and_the_request_supplies_two_when_requ
                 "operationId":"putRecord",
                 "parameters":[
                     {"in":"header","name":"Accept-Encoding","schema":{"type":"string"}},
-                    {"in":"header","name":"Content-Encoding","schema":{"type":"string"}},
                     {"in":"header","name":"Content-Length","schema":{"type":"integer"}}
                 ],
                 "requestBody":{"required":true,"content":{"text/plain":{"schema":{"type":"string"}}}},
@@ -1090,56 +1089,85 @@ async fn kind_owned_headers_are_disclosed_and_the_request_supplies_two_when_requ
         );
         let row = added(&result["report"], "putRecord");
         let disclosures = row["lossy"].as_array().unwrap();
-        assert_eq!(disclosures.len(), 3, "{row}");
-        let own = "only the request itself sets that field (OA31-104).";
-        let coding = "the request content is sent without a content coding (OA31-104).";
-        for (index, (name, why)) in [
-            ("Accept-Encoding", own),
-            ("Content-Encoding", coding),
-            ("Content-Length", own),
-        ]
-        .into_iter()
-        .enumerate()
+        assert_eq!(disclosures.len(), 2, "{row}");
+        for (index, name) in ["Accept-Encoding", "Content-Length"]
+            .into_iter()
+            .enumerate()
         {
             assert!(
                 disclosures.iter().any(|note| {
                     note["reasonCode"] == "openbindings.openapi.parameter-not-sendable"
                         && note["details"] == json!({"in":"header","name":name,"rule":"OA31-104"})
-                        && note["message"]
-                            .as_str()
-                            .unwrap()
-                            .ends_with(&format!("\"{name}\": {why}"))
+                        && note["message"].as_str().unwrap().ends_with(&format!(
+                            "\"{name}\": only the request itself sets that field (OA31-104)."
+                        ))
                 }),
                 "{row}"
             );
             let parameter = &mut api["paths"]["/record"]["put"]["parameters"][index];
             parameter["required"] = json!(true);
             let checked = report(kind, &api).await;
-            if name != "Content-Encoding" {
-                let row = added(&checked, "putRecord");
-                assert!(
-                    row["lossy"].as_array().unwrap().iter().any(|notice| {
-                        notice["reasonCode"] == "openbindings.openapi.parameter-supplied-or-ignored"
-                            && notice["message"]
-                                .as_str()
-                                .unwrap()
-                                .contains("the request supplies it (OA31-104)")
-                    }),
-                    "{row}"
-                );
-                api["paths"]["/record"]["put"]["parameters"][index]["required"] = json!(false);
-                continue;
-            }
-            let refusal = checked["omitted"][0].clone();
-            assert_eq!(refusal["status"], "excluded", "{refusal}");
-            assert_eq!(refusal["rule"], "OA31-104");
-            assert!(refusal["message"].as_str().unwrap().contains(why));
+            let row = added(&checked, "putRecord");
             assert!(
-                refusal["message"].as_str().unwrap().contains(name),
-                "{refusal}"
+                row["lossy"].as_array().unwrap().iter().any(|notice| {
+                    notice["reasonCode"] == "openbindings.openapi.parameter-supplied-or-ignored"
+                        && notice["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("the request supplies it (OA31-104)")
+                }),
+                "{row}"
             );
             api["paths"]["/record"]["put"]["parameters"][index]["required"] = json!(false);
         }
+    }
+}
+
+#[tokio::test]
+async fn pull_offers_a_cookie_header_a_content_coding_and_text_ranges_with_one_sentence_each() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let string = json!({"type":"string"});
+        let api = description(
+            version,
+            json!({"/record/{id}":{"put":{
+                "operationId":"putRecord",
+                "parameters":[
+                    {"in":"path","name":"id","required":true,"content":{"*/*":{"schema":string}}},
+                    {"in":"header","name":"Cookie","required":true,"schema":string},
+                    {"in":"header","name":"Content-Encoding","schema":{"type":"string","enum":["gzip","identity"]}}
+                ],
+                "requestBody":{"required":true,"content":{"text/plain":{"schema":string}}},
+                "responses":empty()
+            }}}),
+            json!({}),
+        );
+        let data = sdk::source_data(&api, None);
+        let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &data).await);
+        assert_eq!(
+            result["additions"]["bindings"]["putRecord.api"]["data"]["input"],
+            json!({
+                "path":{"id":"id"},
+                "header":{"Cookie":"Cookie","Content-Encoding":"Content-Encoding"},
+                "body":"payload"
+            })
+        );
+        let row = added(&result["report"], "putRecord");
+        let mut seen: Vec<_> = row["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["message"].as_str().unwrap())
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "The header parameter \"Content-Encoding\" must be gzip or identity when the body is text, JSON or a form (OA31-104).",
+                "The path parameter \"id\" declares content under */*, which is read as text/plain (OA31-063).",
+                "The value of the header parameter \"Cookie\" goes first in the Cookie field, before any cookie pairs (OA31-072).",
+            ],
+            "{row}"
+        );
     }
 }
 
@@ -2070,6 +2098,21 @@ async fn a_reference_in_place_of_a_30_operation_names_its_file() {
 }
 
 #[tokio::test]
+async fn a_whole_query_under_a_range_is_not_read_as_text() {
+    for range in ["*/*", "text/*"] {
+        let api = description(
+            "3.2.0",
+            json!({"/items":{"get":{"parameters":[{"in":"querystring","name":"filter","content":{(range):{}}}],"responses":empty()}}}),
+            json!({}),
+        );
+        let row = omitted(&report(KIND_32, &api).await, "/paths/~1items/get");
+        assert_eq!(row["rule"], "OA31-023", "{row}");
+        let cause = format!("media range \"{range}\" where content requires a media type");
+        assert!(row["message"].as_str().unwrap().contains(&cause), "{row}");
+    }
+}
+
+#[tokio::test]
 async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_pull() {
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
         for (content, schema, cause) in [
@@ -2078,7 +2121,11 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
                 false,
                 r#"media range "application/*""#,
             ),
-            (json!({"*/*":{}}), false, r#"media range "*/*""#),
+            (
+                json!({"*/*; charset=utf-8":{}}),
+                false,
+                r#"media range "*/*; charset=utf-8""#,
+            ),
             (
                 json!({"application/*+json":{}}),
                 false,
@@ -2285,7 +2332,7 @@ async fn a_required_path_parameter_needs_one_concrete_content_type() {
         let doc = description(
             version,
             json!({
-                "/reports/{id}":target("*/*"), "/ok/{id}":target("application/json; charset=utf-8")
+                "/reports/{id}":target("application/*"), "/ok/{id}":target("application/json; charset=utf-8")
             }),
             json!({}),
         );

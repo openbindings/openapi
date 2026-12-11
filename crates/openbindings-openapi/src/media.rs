@@ -66,6 +66,10 @@ impl Media {
         (self.top_level() == "*" || !self.top_level().contains('*')) && self.subtype() == "*"
             || self.suffix_key()
     }
+    /// Whether this is a range a content parameter is read as `text/plain` under (OA31-063).
+    pub fn text_range(&self) -> bool {
+        matches!(self.essence(), "*/*" | "text/*") && self.parameters().next().is_none()
+    }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
         self.top_level()

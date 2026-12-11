@@ -2,6 +2,18 @@
 
 ## Working draft
 
+- A header parameter or a header API key named `Cookie` is sent as supplied. Its value
+  goes first in the one `Cookie` field, before any cookie pairs, and messages mask it
+  whole. A required one used to exclude the operation.
+- A `Content-Encoding` parameter is offered and sent. The adapter compresses text,
+  JSON and form content for `gzip`, leaves it for `identity`, and refuses any other
+  value. Octets the caller supplies, empty content and no content are left alone. The
+  field stays with the content on a redirect to another origin.
+- A parameter whose content names only `*/*` or `text/*` is read as `text/plain`.
+  Such a parameter used to count as malformed. A null, array or object there refuses,
+  and the message says what text takes.
+- Pull says each of these in one sentence, in the new notices
+  `cookie-header-placement`, `content-coding-values` and `parameter-range-reading`.
 - `OpenApi::prepare_source` reads a source once and returns a `PreparedSource`,
   which answers `preflight_details` for that source's bindings. A host that judges
   many bindings no longer compares the whole description for each one (AL-240).
@@ -40,7 +52,7 @@
   gives a free member name (AL-244).
 
 - Apply the OpenAPI kind rules from specification commit
-  `fe13f0b2f6520e476adabfeabebc759654ca72fb`. The first request supplies required
+  `ed67f9b85d3711e8d772b64d13fc4762bea49aa1`. The first request supplies required
   Accept-Encoding and Content-Length. Styled values omit null items and members
   where their serialization allows it.
 - OpenAPI 3.2 sends query keys after whole-query forms, reads properties through
@@ -91,8 +103,7 @@
   form, a refusal that came from the client was `request-unbuildable` with the
   remedy `/partMedia`.
 - A refused `Accept-Encoding` or `Content-Length` says that only the request itself
-  sets the field, and `Content-Encoding` that the content has no coding. A Path Item
-  reference that leads into a cycle says so.
+  sets the field. A Path Item reference that leads into a cycle says so.
 - A multipart member whose name or charset the kind rules out states the rule
   (OA31-082, OA31-074), and no longer asks for another implementation. A required
   body points to the description, and an optional one has no step. The row of a saved
@@ -454,9 +465,9 @@
 - Both OpenAPI kinds accept a binding's `partMedia` choices for multipart members
   that declare a media list or range. Pull writes the first concrete choice and
   discloses the alternatives (panel 7 row 8, AL-137).
-- Optional `Accept-Encoding`, `Content-Encoding` and `Content-Length` parameters
-  can be omitted. The adapter refuses supplied values and pull leaves the parameters
-  out of the operation input (panel 7 row 10, AL-020, OA31-104).
+- Optional `Accept-Encoding` and `Content-Length` parameters can be omitted. The
+  adapter refuses supplied values and pull leaves the parameters out of the
+  operation input (panel 7 row 10, AL-020, OA31-104).
 
 - Pull lists the declared parameters an authored member map leaves out in one notice
   per binding (panel 7 row 6, AL-041).

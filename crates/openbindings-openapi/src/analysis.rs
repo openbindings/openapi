@@ -305,10 +305,6 @@ pub(crate) const UNSENT_OWN_HEADER: Unsent = Unsent {
     rule: "OA31-104",
     why: "only the request itself sets that field (OA31-104)",
 };
-pub(crate) const UNSENT_CONTENT_ENCODING: Unsent = Unsent {
-    why: "the request content is sent without a content coding (OA31-104)",
-    ..UNSENT_OWN_HEADER
-};
 pub(crate) const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-071",
@@ -367,11 +363,11 @@ pub(crate) fn template_names(path: &str) -> Vec<&str> {
 /// that is unusable: a reference into a supplied document with no target or of another kind,
 /// a reference cycle, a declaration that is not an object, a `name` or `in` that is not a
 /// string, an `in` naming no location, a path parameter whose `required` is not `true`, or
-/// content declared beside schema, with no key, multiple keys, or a media range (OA31-023),
-/// or a path parameter no template expression of the path names (OA31-031). A reference into
-/// a document that was not supplied is no defect of the declaration but a resource this
-/// implementation was not given, and a Path Item parameter the Operation overrides is not
-/// effective. `None` when no such defect is found.
+/// content declared beside schema, with no key, multiple keys, or a media range other than
+/// the two read as text (OA31-023, OA31-063), or a path parameter no template expression of
+/// the path names (OA31-031). A reference into a document that was not supplied is no defect
+/// of the declaration but a resource this implementation was not given, and a Path Item
+/// parameter the Operation overrides is not effective. `None` when no such defect is found.
 fn parameter_defect(
     document: &Document,
     operation: &Operation,
@@ -528,7 +524,7 @@ fn parameter_defect(
             ));
         }
         if let Some(content) = parameter.get("content")
-            && let Some(cause) = content_parameter_defect(&parameter, &content)
+            && let Some(cause) = content_parameter_defect(&parameter, &content, whole_query)
         {
             return unusable(message!(
                 "The {} parameter {:?} at {} {} (OA31-023).",
@@ -573,7 +569,12 @@ pub(crate) fn non_boolean(value: &Value) -> Message {
 }
 
 /// A parameter's content must name exactly one media type and takes the place of schema.
-fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Message> {
+/// `whole_query`: it is a form, so no range is read as text there (OA32-014).
+fn content_parameter_defect(
+    parameter: &Value,
+    content: &Value,
+    whole_query: bool,
+) -> Option<Message> {
     if parameter.get("schema").is_some() {
         return Some("declares both schema and content".into());
     }
@@ -589,7 +590,7 @@ fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Messag
     }
     let key = keys.next()?;
     let media = crate::media::Media::parse(key)?;
-    media.range().then(|| {
+    (media.range() && (whole_query || !media.text_range())).then(|| {
         message!(
             "declares the media range {:?} where content requires a media type",
             key
@@ -2173,9 +2174,9 @@ fn profile(
             _ => style == "simple",
         });
         // The request itself supplies a required one of these headers (OA31-104).
-        let required = param.required()
-            && !(location == "header"
-                && matches!(compared.as_str(), "accept-encoding" | "content-length"));
+        let supplied = location == "header"
+            && matches!(compared.as_str(), "accept-encoding" | "content-length");
+        let required = param.required() && !supplied;
         // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
@@ -2199,8 +2200,8 @@ fn profile(
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
             }
-            if let Some(why) = coding_header(&lower) {
-                unsent(("header", lower.clone()), why);
+            if supplied {
+                unsent(("header", lower.clone()), UNSENT_OWN_HEADER);
             } else if unsendable_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
             } else if !token(&lower) {
@@ -2514,9 +2515,9 @@ fn profile(
 /// How a `content` parameter's one media type represents its value, or why the kinds say it
 /// cannot be sent: a form media type, whose representation holds its own encoding
 /// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The client
-/// represents JSON in parameters, and `text/plain` without a charset
-/// or in UTF-8. In a query the client form-serializes the name with the value, one pair in one
-/// spelling, as the kinds do (R3-6).
+/// represents JSON in parameters, and `text/plain` without a charset or in UTF-8, as which
+/// the ranges `*/*` and `text/*` are read (OA31-063). In a query the client form-serializes
+/// the name with the value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
 ) -> Option<Result<Representation, Unsent>> {
@@ -2524,7 +2525,13 @@ fn representation(
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
         return None;
     };
-    let media = crate::media::Media::parse(key).filter(crate::media::Media::concrete)?;
+    let media = crate::media::Media::parse(key)?;
+    if media.text_range() {
+        return Some(Ok(Representation::Text { utf8: false }));
+    }
+    if !media.concrete() {
+        return None;
+    }
     let charset = media.parameter("charset");
     Some(match media.row() {
         crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
@@ -2541,16 +2548,11 @@ fn representation(
     })
 }
 /// The rule that makes a header parameter of this name, in lowercase, make its target
-/// unusable when required: a kind-owned field (OA31-104), a field a header parameter
-/// cannot be sent as (OA31-108), or a name that is not a token (OA31-071).
+/// unusable when required: a field a header parameter cannot be sent as (OA31-108), or a
+/// name that is not a token (OA31-071).
 fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     if !required {
         None
-    } else if let Some(why) = coding_header(lower) {
-        Some(Unsent {
-            class: crate::RefusalClass::Unusable,
-            ..why
-        })
     } else if unsendable_header(lower) {
         Some(Unsent {
             class: crate::RefusalClass::Unusable,
@@ -2560,14 +2562,6 @@ fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
         Some(UNSENT_HEADER_TOKEN)
     } else {
         None
-    }
-}
-
-fn coding_header(lower: &str) -> Option<Unsent> {
-    match lower {
-        "accept-encoding" | "content-length" => Some(UNSENT_OWN_HEADER),
-        "content-encoding" => Some(UNSENT_CONTENT_ENCODING),
-        _ => None,
     }
 }
 
@@ -2996,9 +2990,9 @@ fn undefined_scheme_pointer(
 }
 
 /// Header names an API key cannot be sent at: connection-specific fields, framing and
-/// protocol negotiation, `Host`, `Cookie`, and every `Proxy-` field.
+/// protocol negotiation, `Host`, and every `Proxy-` field.
 fn unsendable_header(name: &str) -> bool {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 10] = [
         "connection",
         "keep-alive",
         "proxy-connection",
@@ -3009,7 +3003,6 @@ fn unsendable_header(name: &str) -> bool {
         "trailer",
         "upgrade",
         "expect",
-        "cookie",
     ];
     let lower = name.to_ascii_lowercase();
     NAMES.contains(&lower.as_str()) || lower.starts_with("proxy-")

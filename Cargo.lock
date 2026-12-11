@@ -1085,6 +1085,7 @@ dependencies = [
  "base64",
  "dynamic-openapi-client",
  "dynamic-openapi-client-reqwest",
+ "flate2",
  "fluent-uri",
  "futures-core",
  "granit-parser",

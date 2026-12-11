@@ -308,7 +308,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 558 vectors give 493 passes and 65 refusals,
+the 3.1 corpus's 568 vectors give 503 passes and 65 refusals,
 the 3.2 delta corpus's 182 vectors give 170 passes and 12 refusals,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
@@ -510,15 +510,19 @@ What the request carries:
 - A header parameter is one field line, never percent-encoded, whose value is visible
   US-ASCII, space and tab, with no leading or trailing space or tab. The first
   request supplies required `Accept-Encoding` and `Content-Length` fields. It sends
-  `Content-Length: 0` without content. A required `Content-Encoding` makes the target
-  unusable. A caller-supplied parameter value for any of these three fields is
-  `cannotBeSent` (OA31-104). OA31-108 handles connection, framing, `Host`, `Cookie`
+  `Content-Length: 0` without content. A caller-supplied parameter value for either
+  field is `cannotBeSent` (OA31-104). OA31-108 handles connection, framing, `Host`
   and `Proxy-` fields. A required header parameter naming a field that OA31-108
   prohibits makes the target unusable. A required header parameter whose name is not a
   token cannot be sent (`cannotBeSent`, OA31-071). A declared `User-Agent` is sent as supplied.
+- A supplied `Content-Encoding` is sent (OA31-104). Text, JSON and form content goes as it
+  is under `identity` and is compressed under `gzip`; with any other value the request
+  cannot be sent. Octets the caller supplies as Base64, empty content and no content are
+  left alone under every value.
 - A cookie parameter is one `name=value` pair of one scalar, its value percent-encoded as
   in a path, in one `Cookie` field in effective parameter order, then the elected
-  alternative's cookie API keys. The name goes unchanged, and a required cookie whose
+  alternative's cookie API keys. A value for a header parameter or header API key named
+  `Cookie` goes first in that field as supplied. The name goes unchanged, and a required cookie whose
   name is not a token cannot be sent (`cookie-parameter-unusable`, class `cannotBeSent`,
   OA31-072).
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
@@ -530,7 +534,8 @@ What the request carries:
   sends `name=` in the query.
 - A parameter with `content` is its value represented under its one media type: JSON as
   compact JSON text, including `null`, `[]` and `{}`, with sorted members and canonical
-  numbers (OA31-063). `text/plain` represents a value as a
+  numbers (OA31-063). `*/*` and `text/*` without parameters are read as `text/plain`,
+  which represents a value as a
   string's characters or a number's or boolean's text. Text with no `charset` is sent as
   UTF-8 in a path or query, which carries its octets percent-encoded, and a non-ASCII
   string needs `charset=utf-8` in a header or cookie (ruling R3-7). The representation is
@@ -967,13 +972,13 @@ part as in 3.1.
   the target unusable (`openbindings.openapi.response-media-key-unusable`).
 - **Header names an API key cannot use:** connection-specific fields (`Connection`,
   `Keep-Alive`, `Proxy-Connection`), `Host`, `Transfer-Encoding`, `TE`, `Trailer`,
-  `Upgrade`, `Expect`, `Cookie` and every name beginning `Proxy-`; the fields the kinds
+  `Upgrade`, `Expect` and every name beginning `Proxy-`; the fields the kinds
   own, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding` and
   `Content-Length`; and `Content-Language` and `Content-Location`, which a redirect that
   changes the method removes with the content. An alternative using one is unusable, and
   other alternatives stay usable.
-- **Cookies:** the only cookies are cookie parameters and cookie API keys, in one `Cookie`
-  field; a `Set-Cookie` never affects a later request. A host keeps no cookie jar.
+- **Cookies:** the only cookies are cookie parameters, cookie API keys, and the value of a
+  header parameter or header API key named `Cookie`, in one `Cookie` field; a `Set-Cookie` never affects a later request. A host keeps no cookie jar.
 - **`Accept-Encoding`** names only the codings removed; it is a host duty, described under
   [content codings on the native host](#content-codings-on-the-native-host).
 
@@ -1098,7 +1103,8 @@ client derives the next request. It also applies the invocation's credential his
   content; 301 and 302 turn POST into GET without content; otherwise the method and
   content are repeated. Dropping the content also drops `Content-Type`,
   `Content-Encoding`, `Content-Language` and `Content-Location`, so a 3.1 GET that
-  carries content keeps it, and its content fields, on a 303.
+  carries content keeps it, and its content fields, on a 303. Repeated content keeps its
+  `Content-Encoding` on another origin too.
 - **Target.** `Location` resolves against the request's target as a URI reference, and
   its fragment is dropped. A followed hop uses that target as given. The client refuses
   to follow a `Location` carrying an applied query API key beyond its origin grant.
@@ -1682,10 +1688,9 @@ selected member disappears, a proposal carries its choice to a single newly name
 member with the same projected schema that accepts the choice. The proposal names
 any authored choice it moves or drops.
 
-The adapter's pull leaves optional `Accept-Encoding`, `Content-Encoding` and `Content-Length`
-parameters out of the input and member map. Pull reports optional parameters with
-`parameter-not-sendable` (OA31-104). For required `Accept-Encoding` or `Content-Length`,
-pull says the request supplies the field. A required `Content-Encoding` excludes the target.
+The adapter's pull leaves `Accept-Encoding` and `Content-Length` parameters out of the
+input and member map. Pull reports an optional one with `parameter-not-sendable`
+(OA31-104), and says the request supplies a required one.
 
 In a form's object schema, a member sent as octets, such as a 3.1 property schema without
 `type`, a `string` with `format: binary` in 3.0, 3.1.0 or 3.1.1, or a member whose `contentType` is in the
@@ -1775,7 +1780,11 @@ or under a media range;
 parameter left out because its value could not be sent, naming it, with `details` holding
 its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose
 one admitted value a call would refuse, such as `null` or an empty path segment, kept as a
-member rather than a constant; `form-member-octets` for each form member that takes Base64,
+member rather than a constant; `parameter-range-reading` for each parameter whose content
+range is read as `text/plain`; `cookie-header-placement` for a header parameter named
+`Cookie`, whose value goes first in the field; `content-coding-values` for a
+`Content-Encoding` parameter, which must be `gzip` or `identity` with text, JSON or form
+content; `form-member-octets` for each form member that takes Base64,
 with the Base64 text in a URL-encoded field and the decoded bytes in a multipart part; `schema-not-projected` also for
 a text request body whose schema says more than that it is a string; `request-body-not-sendable` for an
 optional request body left out because no body could be sent under its form, or under any
@@ -1840,8 +1849,8 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
 naming by its JSON Pointer the effective parameter whose reference does not resolve in the
 supplied documents, that lacks a string `name` or `in`, that is required and declares neither `schema`
-nor `content`, that declares both, whose `content` has no key, multiple keys, or a media range,
-or that, as a path parameter, does not
+nor `content`, that declares both, whose `content` has no key, multiple keys, or a media range
+other than `*/*` and `text/*`, or that, as a path parameter, does not
 declare `required: true`, `response-declaration-unusable` (OA31-023) for a scalar
 response declaration, `request-charset-unsendable` (`OA31-074`) for a required body
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
@@ -1853,7 +1862,7 @@ the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A usable target
 with that scheme in another alternative carries `security-alternative-unavailable`. A reason several rules decide names the rule that
 applies and identifies the required parameter:
-`header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
+`header-parameter-unusable` under `OA31-108` for a
 required field a header parameter cannot be sent as, or `OA31-071` for a required name
 that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
 type or `OA31-074` for a charset other than UTF-8 or US-ASCII. A malformed Response Object, its content map or a Media Type Object is

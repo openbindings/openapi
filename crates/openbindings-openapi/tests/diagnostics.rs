@@ -1003,10 +1003,10 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
         "components": {"securitySchemes": {
             "Token": {"type": "http", "scheme": "bearer"},
             "Login": {"type": "http", "scheme": "basic"},
-            "CookieKey": {"type": "apiKey", "in": "header", "name": "Cookie"}
+            "HostKey": {"type": "apiKey", "in": "header", "name": "Host"}
         }},
         "paths": {"/two": {"get": {
-            "security": [{"Token": [], "Login": []}, {"CookieKey": []}],
+            "security": [{"Token": [], "Login": []}, {"HostKey": []}],
             "responses": {"204": {"description": "empty"}}
         }}}
     });
@@ -1025,7 +1025,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert_eq!(
         message,
-        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization" (OA31-098); the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
+        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization" (OA31-098); the API key "HostKey" goes in the header "Host", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
     );
     assert!(!message.contains("secret-token"));
 }

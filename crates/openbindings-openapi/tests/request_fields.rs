@@ -1,6 +1,6 @@
 //! Request fields the kinds decide: `Accept` lists the distinct media keys the target's
 //! Response Objects declare, in document order of first occurrence and without weights,
-//! and is omitted when none is declared. A malformed media key is skipped. An API key cannot be sent at a connection, framing, `Host`, `Cookie` or
+//! and is omitted when none is declared. A malformed media key is skipped. An API key cannot be sent at a connection, framing, `Host` or
 //! `Proxy-` field. A request that can be refused is refused before any challenge.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -104,7 +104,7 @@ async fn a_response_with_a_malformed_media_range_uses_the_valid_key() {
 
 /// Header names an API key cannot be sent at: fields that cannot be sent as a parameter or
 /// API key, and fields the kinds own, including those Fetch removes with content.
-const UNSENDABLE: [&str; 19] = [
+const UNSENDABLE: [&str; 18] = [
     "Host",
     "Connection",
     "Keep-Alive",
@@ -115,7 +115,6 @@ const UNSENDABLE: [&str; 19] = [
     "Trailer",
     "Upgrade",
     "Expect",
-    "Cookie",
     "Proxy-Authorization",
     "proxy-anything",
     "Accept",
