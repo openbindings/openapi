@@ -125,6 +125,11 @@ impl Unit {
         }
     }
 
+    /// The place to change a declared request body that a string or form cannot carry.
+    pub(crate) fn body_content(&self) -> crate::Remedy {
+        crate::Remedy::description(format!("{}/requestBody/content", self.source_ref))
+    }
+
     /// Whether the source marks this operation deprecated, including unsupported targets.
     pub(crate) fn deprecated(&self) -> bool {
         self.operation
@@ -295,10 +300,14 @@ const UNSENT_HEADER_FIELD: Unsent = Unsent {
     rule: "OA31-108",
     why: "it names a field a header parameter cannot be sent as (OA31-108)",
 };
-pub(crate) const UNSENT_CODING_HEADER: Unsent = Unsent {
+pub(crate) const UNSENT_OWN_HEADER: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-104",
-    why: "the kind owns that field and sends uncoded content (OA31-104)",
+    why: "only the request itself sets that field (OA31-104)",
+};
+pub(crate) const UNSENT_CONTENT_ENCODING: Unsent = Unsent {
+    why: "the request content is sent without a content coding (OA31-104)",
+    ..UNSENT_OWN_HEADER
 };
 pub(crate) const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
@@ -833,14 +842,22 @@ impl Prepared {
             .protocol_at(&pointer, ReferenceKind::PathItem)
             .and_then(|site| self.document.resolve_protocol(&site));
         let Ok(item) = resolved else {
-            return refused_because(
-                "target-absent",
-                message!(
-                    "No resolved Path Item at {:?} declares the requested additional method.",
-                    path
+            let (message, remedy) = match self.missing_method(path, token) {
+                Some((why, remedy)) if remedy.kind() == "description" => (why, remedy),
+                Some(_) => (
+                    message!("The Path Item at {:?} could not be read.", path),
+                    Remedy::description(pointer),
                 ),
-                Remedy::description(pointer),
-            );
+                None => (
+                    message!(
+                        "The source has no operation at path {:?} and additional method {:?}.",
+                        path,
+                        token
+                    ),
+                    Remedy::binding_data("/path"),
+                ),
+            };
+            return refused_because("target-absent", message, remedy);
         };
         if let Some(conflict) = item
             .path_item_conflicts
@@ -931,17 +948,28 @@ impl Prepared {
         let resolved = self
             .document
             .protocol_at(&pointer, ReferenceKind::PathItem)
-            .and_then(|site| self.document.resolve_protocol(&site))
-            .ok();
-        if resolved.is_none()
+            .and_then(|site| self.document.resolve_protocol(&site));
+        if let Err(cause) = &resolved
             && let Some(reference) = local.get("$ref")
         {
-            return Some((
-                message!(
-                    "The Path Item reference for {:?} names {:?}, which does not resolve to a supplied Path Item.",
+            let why = match cause.code() {
+                Code::ReferenceCycle => "leads into a reference cycle",
+                _ => "does not resolve to a supplied Path Item",
+            };
+            let message = match reference.as_str() {
+                Some(uri) => message!(
+                    "The Path Item reference for {:?} names {:?}, which {}.",
                     path,
-                    crate::needs::display_uri(reference.as_str().unwrap_or_default(),)
+                    crate::needs::display_uri(uri),
+                    Message::from(why)
                 ),
+                None => message!(
+                    "The Path Item reference for {:?} must be a string (OA31-023).",
+                    path
+                ),
+            };
+            return Some((
+                message,
                 crate::Remedy::description(format!("{pointer}/$ref")),
             ));
         }
@@ -2171,8 +2199,8 @@ fn profile(
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
             }
-            if coding_header(&lower) {
-                unsent(("header", lower.clone()), UNSENT_CODING_HEADER);
+            if let Some(why) = coding_header(&lower) {
+                unsent(("header", lower.clone()), why);
             } else if unsendable_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
             } else if !token(&lower) {
@@ -2518,10 +2546,10 @@ fn representation(
 fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     if !required {
         None
-    } else if coding_header(lower) {
+    } else if let Some(why) = coding_header(lower) {
         Some(Unsent {
             class: crate::RefusalClass::Unusable,
-            ..UNSENT_CODING_HEADER
+            ..why
         })
     } else if unsendable_header(lower) {
         Some(Unsent {
@@ -2535,11 +2563,12 @@ fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     }
 }
 
-fn coding_header(lower: &str) -> bool {
-    matches!(
-        lower,
-        "accept-encoding" | "content-encoding" | "content-length"
-    )
+fn coding_header(lower: &str) -> Option<Unsent> {
+    match lower {
+        "accept-encoding" | "content-length" => Some(UNSENT_OWN_HEADER),
+        "content-encoding" => Some(UNSENT_CONTENT_ENCODING),
+        _ => None,
+    }
 }
 
 /// What makes a security alternative unusable (OA31-098), as a report names it: the scheme,

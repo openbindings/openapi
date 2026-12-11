@@ -635,8 +635,6 @@ pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, Strin
     (bytes, boundary)
 }
 
-/// Why a part cannot carry a member's name (OA31-082).
-const PART_NAME: &str = "its name holds a character a multipart part name cannot (OA31-082)";
 /// A form writer whose work count overflows still refuses under the work bound.
 fn form_work_limit(limits: &Limits) -> ValueProblem {
     past("limits.form_work", limits.form_work)
@@ -1204,13 +1202,7 @@ fn plan<'a>(
         )
         .map_err(|why| {
             let problem = if why.message == PART_MEDIA_REQUIRED.message {
-                ValueProblem::from(why).with_remedy(
-                    crate::Remedy::binding_data(format!(
-                        "/partMedia/{}",
-                        crate::request::pointer_token(name)
-                    ))
-                    .stated(),
-                )
+                ValueProblem::from(why).with_remedy(part_media_remedy(name))
             } else {
                 part_schema_problem(
                     why,
@@ -1951,21 +1943,28 @@ impl PartChoice {
 
 /// Why no body is offered under a form ([`projected`]), as a pull's report says it: the
 /// member at fault and why it cannot be sent here, or why the form as a whole cannot.
-/// `None` when a body is offered.
-pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
+/// `None` when a body is offered. The remedy is another implementation, and is `None` where
+/// the kind rules the member out.
+pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Unprojected> {
     let kind = if multipart { "multipart" } else { "form" };
+    let mut remedy = Some(crate::Remedy::implementation("the declared form"));
     let (member, why) = match projection(form, multipart).err()? {
         ProjectionProblem::Body(why) => (None, why),
         ProjectionProblem::Member(name, why) => (Some(name), why),
+        ProjectionProblem::Excluded(name, why) => {
+            remedy = None;
+            (Some(name), why)
+        }
         ProjectionProblem::MissingPartMedia(name) => {
             (Some(name), PART_MEDIA_REQUIRED.message.into())
         }
-        ProjectionProblem::MisplacedDialect(at) => {
-            return Some(crate::form_schema::dialect_message(&at.location().pointer));
-        }
+        ProjectionProblem::MisplacedDialect(at) => (
+            None,
+            crate::form_schema::dialect_message(&at.location().pointer),
+        ),
     };
     if why.starts_with("The ") {
-        return Some(why);
+        return Some((why, remedy));
     }
     let mut message = message!("The {}", Message::from(kind));
     if let Some(name) = member {
@@ -1973,17 +1972,16 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
     } else {
         message.push_str(" body");
     }
-    Some(
-        message
-            .fixed(" cannot be sent here: ")
-            .part(&why)
-            .fixed("."),
-    )
+    let message = message.fixed(" cannot be sent here: ").part(&why);
+    Some((message.fixed("."), remedy))
 }
+pub(crate) type Unprojected = (Message, Option<crate::Remedy>);
 
 enum ProjectionProblem {
     Body(Message),
     Member(String, Message),
+    /// A part that the kind rules out, whatever the implementation.
+    Excluded(String, Message),
     MissingPartMedia(String),
     MisplacedDialect(Value),
 }
@@ -2016,6 +2014,15 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
     let (rules, schema, properties) =
         readable(form, multipart).map_err(|why| ProjectionProblem::Body(why.message))?;
     let mut out = FormProjection::default();
+    if form.openapi32 {
+        // An Encoding Object also applies to a member that only a pattern covers (OA32-020).
+        for (name, entry) in form.encoding.and_then(Value::members).into_iter().flatten() {
+            let declared = properties.as_ref().and_then(|p| p.get(name));
+            if declared.is_none() && lacks_choice(form, name, &entry, rules) {
+                out.missing_part_media.push(name.to_owned());
+            }
+        }
+    }
     let declared = match properties.as_ref().map(Value::members) {
         Some(Some(declared)) if declared.len() > 0 => declared,
         Some(None) if multipart => {
@@ -2038,8 +2045,10 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         }
     };
     let mut can_send_part = false;
+    let mut unchosen = None;
     for (name, property) in declared {
-        let fault = |why: &'static str| ProjectionProblem::Member(name.to_owned(), why.into());
+        let excluded =
+            |why: ValueProblem| ProjectionProblem::Excluded(name.to_owned(), why.message);
         let encoding = form.encoding.and_then(|e| e.get(name));
         let property_type = rules.property_type(Some(&property));
         let array = property_type == Some("array");
@@ -2059,9 +2068,6 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             ));
             continue;
         }
-        if multipart && let Some(coding) = transfer(Some(&property), form.openapi30, array) {
-            out.transfer.push((name.into(), coding));
-        }
         let authored = form.part_media.and_then(|parts| parts.get(name)?.as_str());
         let choice = if authored.is_none() {
             first_part_media(name, encoding.as_ref(), rules)
@@ -2069,6 +2075,14 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             None
         };
         let chosen = authored.or(choice.as_ref().map(|part| part.media.as_str()));
+        let range_only = encoding
+            .as_ref()
+            .is_some_and(|entry| lacks_choice(form, name, entry, rules));
+        if range_only && property_type != Some("null") {
+            out.missing_part_media.push(name.to_owned());
+        } else if multipart && let Some(coding) = transfer(Some(&property), form.openapi30, array) {
+            out.transfer.push((name.into(), coding));
+        }
         let plan = member(
             Some(&property),
             encoding,
@@ -2079,26 +2093,28 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             || selected(schema, Some(&property), rules),
         );
         let projected = match plan {
+            Ok(_) if multipart && !part_name(name) => {
+                return Err(excluded(part_name_problem(name)));
+            }
             Ok(Plan::Styled(encoding)) => {
                 let required = requires_member(schema, name);
                 out.styled_members
                     .push((out.members.len(), deep_object(&encoding), required));
-                if multipart && !part_name(name) {
-                    return Err(fault(PART_NAME));
-                }
                 Projected::AsDeclared
             }
             Ok(Plan::Media { kind, declared, .. }) => {
-                if multipart && !part_name(name) {
-                    return Err(fault(PART_NAME));
-                }
                 if multipart
                     && kind != Kind::Octets
-                    && declared
-                        .as_ref()
-                        .is_some_and(|(media, _)| !client_charset(media))
+                    && let Some((media, _)) = &declared
+                    && !client_charset(media)
                 {
-                    return Err(fault(PART_CHARSET));
+                    let text = Media::parse(media).filter(|m| m.row() == crate::media::Row::Text);
+                    return Err(text
+                        .and_then(|m| crate::content::charset(m.parameter("charset"), true, true))
+                        .map_or_else(
+                            || ProjectionProblem::Member(name.into(), PART_CHARSET.into()),
+                            excluded,
+                        ));
                 }
                 match kind {
                     Kind::Octets if array => Projected::Base64Items {
@@ -2130,12 +2146,9 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             Err(why)
                 if why.message == PART_MEDIA_REQUIRED.message
                     && !requires_member(schema, name)
-                    && form
-                        .encoding
-                        .and_then(|e| e.get(name))
-                        .is_some_and(|entry| range_only_encoding(name, &entry, rules)) =>
+                    && range_only =>
             {
-                out.missing_part_media.push(name.to_owned());
+                unchosen.get_or_insert(name);
                 out.members.push((name.to_owned(), Projected::AsDeclared));
                 continue;
             }
@@ -2154,8 +2167,8 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         out.members.push((name.to_owned(), projected));
         out.choices.extend(choice);
     }
-    if !can_send_part && let Some(name) = out.missing_part_media.first() {
-        return Err(ProjectionProblem::MissingPartMedia(name.clone()));
+    if !can_send_part && let Some(name) = unchosen {
+        return Err(ProjectionProblem::MissingPartMedia(name.to_owned()));
     }
     Ok(out)
 }
@@ -2523,10 +2536,7 @@ pub(crate) fn range_only_part(form: Form<'_>, multipart: bool) -> Option<Defect>
     let (name, _) = form
         .encoding
         .and_then(Value::members)?
-        .filter(|(name, entry)| {
-            form.part_media.and_then(|parts| parts.get(name)).is_none()
-                && range_only_encoding(name, entry, rules)
-        })
+        .filter(|(name, entry)| lacks_choice(form, name, entry, rules))
         .min_by_key(|(name, _)| !requires_member(form.schema, name))?;
     let optional;
     let name = if requires_member(form.schema, name) {
@@ -2540,16 +2550,19 @@ pub(crate) fn range_only_part(form: Form<'_>, multipart: bool) -> Option<Defect>
         optional = member;
         &optional
     };
+    let (sentence, remedy) = part_media_required(name);
     Some(Defect {
         rule: "OA31-078",
-        sentence: multipart_media_choice(name),
+        sentence,
         body_unusable: true,
-        remedy: crate::Remedy::binding_data(format!(
-            "/partMedia/{}",
-            crate::request::pointer_token(name)
-        ))
-        .stated(),
+        remedy,
     })
+}
+
+/// Whether a call with a value for this member is refused until the binding chooses its type.
+fn lacks_choice(form: Form<'_>, name: &str, entry: &Value, rules: Rules) -> bool {
+    form.part_media.and_then(|parts| parts.get(name)).is_none()
+        && range_only_encoding(name, entry, rules)
 }
 
 fn range_only_encoding(name: &str, entry: &Value, rules: Rules) -> bool {
@@ -2557,7 +2570,7 @@ fn range_only_encoding(name: &str, entry: &Value, rules: Rules) -> bool {
         && entry.get("contentType").is_some_and(|declared| {
             declared.as_str().is_some_and(|declared| {
                 let types = media::list(declared);
-                needs_part_media(&types)
+                choice_required(&types, rules.multipart)
                     && types.iter().all(|text| Media::parse(text).is_some())
                     && first_part_media(name, Some(entry), rules).is_none()
             })
@@ -2576,11 +2589,19 @@ pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>, multipart: 
         })
 }
 
-fn multipart_media_choice(name: &str) -> Message {
-    message!(
-        "The form member {:?} has a contentType with no concrete part media type (OA31-078, OA31-132).",
-        name
-    )
+/// What a member whose contentType names no one type needs, and the binding data that says it.
+pub(crate) fn part_media_required(name: &str) -> (Message, crate::Remedy) {
+    let message = message!(
+        "The form member {:?} cannot be sent: {}.",
+        name,
+        Message::from(PART_MEDIA_REQUIRED.message)
+    );
+    (message, part_media_remedy(name))
+}
+
+fn part_media_remedy(name: &str) -> crate::Remedy {
+    let at = format!("/partMedia/{}", crate::request::pointer_token(name));
+    crate::Remedy::binding_data(at).stated()
 }
 
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,
@@ -3263,8 +3284,9 @@ mod tests {
             limits.clone(),
         )
         .unwrap();
-        let message = unprojected(form(Some(&raw_schema), None), true).unwrap();
+        let (message, remedy) = unprojected(form(Some(&raw_schema), None), true).unwrap();
         assert!(message.contains(PART_TYPE.message), "{message}");
+        assert!(remedy.is_some());
 
         let schema = Value::parse(
             r#"{"type":"object","properties":{"part":{"type":"array","items":{"type":"string"}}}}"#,
@@ -3482,8 +3504,9 @@ mod tests {
         .unwrap();
         let styled = Value::parse(r#"{"é":{"style":"form"}}"#, limits).unwrap();
         for encoding in [None, Some(&styled)] {
-            let message = unprojected(form(Some(&schema), encoding), true).unwrap();
+            let (message, remedy) = unprojected(form(Some(&schema), encoding), true).unwrap();
             assert!(message.ends_with("(OA31-082)."), "{message}");
+            assert!(remedy.is_none());
         }
     }
 

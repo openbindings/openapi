@@ -610,6 +610,10 @@ impl RequestMedia {
     pub fn unusable(&self) -> bool {
         self.unusable
     }
+    /// Whether the declaration itself leaves no media type or no object form to choose.
+    pub fn faulty(&self) -> bool {
+        self.unusable || self.keys.is_empty() || self.only_non_object_forms()
+    }
     /// The first declared key that is text in a charset other than UTF-8 or US-ASCII, which
     /// cannot be sent (OA31-074), as written.
     pub fn unsendable_charset(&self) -> Option<&str> {
@@ -777,14 +781,15 @@ impl RequestMedia {
             })
     }
     /// Why no body is offered under the form the media `media` elects, naming the member at
-    /// fault ([`crate::form::unprojected`]).
+    /// fault, and what to do ([`crate::form::unprojected`]).
     pub fn form_unprojected(
         &self,
         media: Option<&str>,
         parts: Option<openbindings::JsonRef<'_>>,
-    ) -> Option<Message> {
+    ) -> Option<crate::form::Unprojected> {
         let Some((sent, index)) = self.elect_key(media) else {
-            return self.form_defect(media, parts).map(|defect| defect.sentence);
+            let defect = self.form_defect(media, parts)?;
+            return Some((defect.sentence, Some(defect.remedy)));
         };
         let parsed = Media::parse(sent)?;
         let multipart = match parsed.row() {
@@ -793,9 +798,13 @@ impl RequestMedia {
             _ => return None,
         };
         if multipart && !crate::form::client_charset(sent) {
-            return Some(message!(
+            let message = message!(
                 "The media type {:?} names a charset other than UTF-8, which the client does not write.",
                 sent
+            );
+            return Some((
+                message,
+                Some(crate::Remedy::implementation("the declared form")),
             ));
         }
         let mut form = self.form(index);

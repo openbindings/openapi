@@ -331,7 +331,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 })
             {
                 return Err(response::Unread::Unreadable(
-                    "A response in a sequential media type has no single output value (OA32-021)"
+                    "a response in a sequential media type has no single output value (OA32-021)"
                         .into(),
                     Remedy::service("the response Content-Type and content"),
                 ));
@@ -1986,6 +1986,10 @@ fn unbuildable(
             Unusable,
             declared(),
         ),
+        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PartMediaRequired))) => {
+            let (message, remedy) = crate::form::part_media_required(name);
+            classified("body-unsendable", message, Excluded, remedy)
+        }
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {
             classified(
                 "body-unsendable",
