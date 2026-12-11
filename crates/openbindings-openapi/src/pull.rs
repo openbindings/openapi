@@ -2855,9 +2855,10 @@ impl<'a> Pull<'a> {
                 self.round
                     .operations
                     .insert(key.to_owned(), (index, operation));
-                let refs = projection.input_refs.iter().chain(&projection.output_refs);
-                let named = |key: &&String| !self.round.names.contains_key(*key);
-                self.round.needed.extend(refs.filter(named).cloned());
+                let sides = [false, true].map(|output| self.offered_slot(index, output));
+                let mut refs = self.refs(sides.iter().flatten().map(|s| s.schema().view()))?;
+                refs.retain(|key| !self.round.names.contains_key(key));
+                self.round.needed.extend(refs);
                 (key.to_owned(), false)
             }
             Some(existing) => {
@@ -3565,7 +3566,8 @@ impl<'a> Pull<'a> {
     }
 
     /// Each schema the document lacks that an added operation or a proposal the guards left
-    /// reaches. A schema the document holds is followed only into its own proposal.
+    /// reaches, as written: one that only a keyword left out refers to is not needed. A schema
+    /// the document holds is followed only into its own proposal.
     fn added_schemas(&self) -> Result<BTreeMap<String, J>, Error> {
         let mut pending = self.round.needed.clone();
         for row in &self.round.existing {
@@ -3591,8 +3593,9 @@ impl<'a> Pull<'a> {
                 .at(&format!("/schemas/{key}"))
                 .expect("relocated schema");
             let named = renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
-            let refs = relocated.refs.iter();
-            pending.extend(refs.filter(|k| !self.round.names.contains_key(*k)).cloned());
+            let mut refs = self.refs([schema])?;
+            refs.retain(|key| !self.round.names.contains_key(key));
+            pending.extend(refs);
             let text = named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned());
             added.insert(key, J::Raw(text));
         }

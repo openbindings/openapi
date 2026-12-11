@@ -4332,6 +4332,11 @@ async fn relaxed(
     .ok()
     .unwrap();
     let offer = Offer::new(&pulled);
+    let written = offer.result["additions"].to_string();
+    for key in offer.schema_keys() {
+        let reference = format!(r##""#/schemas/{key}""##);
+        assert!(written.contains(&reference), "nothing needs {key}");
+    }
     let mut losses = Vec::new();
     for (name, _, accepted, rejected) in cases {
         for output in [true, false] {

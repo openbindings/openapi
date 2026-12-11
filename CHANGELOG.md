@@ -19,7 +19,8 @@
   `additionalProperties: false` stayed. Both a first pull and a refresh did this.
 - A pull adds only the schemas that its added operations and the proposals it
   offers reach. It used to add those of a proposal it then withdrew, because the
-  operation is shared or a schema it reaches could not be judged (AL-241).
+  operation is shared or a schema it reaches could not be judged (AL-241). It also
+  added a schema that only a keyword it left out refers to.
 - The `operation-contract-shared` message begins with what the source changed. It
   used to say only that the operation is shared (AL-242).
 - A refresh keeps the schemas of an operation it cannot read. A local Path Item
