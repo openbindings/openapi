@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Refresh compares every saved binding one way, whether its maps are the ones
+  pull writes or an author's. A refreshed input or output whose property is named
+  `default`, `enum`, `const`, `example` or `examples` now brings the schema that
+  property references. Refreshing an OpenAPI 3.2 additional method keeps the
+  binding's `media` (OA31-024, OA32-013).
+
 - Pull shares notice rendering between newly offered and saved bindings. It
   reads projection notes directly when reporting an offer.
 

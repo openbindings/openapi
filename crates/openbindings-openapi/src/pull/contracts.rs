@@ -6,7 +6,7 @@ impl Pull<'_> {
     /// A proposal changes the operation slot, which can also realize a different
     /// binding. Preserve the slot if a single write cannot satisfy both targets.
     pub(super) fn guard_binding_edits(&mut self) -> Result<(), Error> {
-        if !self.edits_slots {
+        if !self.round.edits_slots {
             return Ok(());
         }
         let mut bindings = BTreeMap::<_, Vec<_>>::new();
@@ -33,6 +33,7 @@ impl Pull<'_> {
         let mut blocked = BTreeSet::new();
         let mut checked = BTreeSet::new();
         for entry in self
+            .round
             .existing
             .iter()
             .filter(|row| row.0.contains(r#""proposal":"#))
@@ -76,7 +77,7 @@ impl Pull<'_> {
                     || matches!(inventory, ReferenceReport::Incomplete { .. })
                     || peers.len() > 1
                         && peers.iter().any(|peer| {
-                            self.expected.get(peer.key()).is_none_or(|parts| {
+                            self.round.expected.get(peer.key()).is_none_or(|parts| {
                                 let expected = parts[index].as_ref();
                                 if value.map(|schema| schema.text())
                                     == expected.map(JsonValue::text)
@@ -99,7 +100,7 @@ impl Pull<'_> {
         if blocked.is_empty() {
             return Ok(());
         }
-        for row in &mut self.existing {
+        for row in &mut self.round.existing {
             let value = JsonValue::parse_with_limits(&row.0, crate::admitted_json_limits())
                 .map_err(limit)?;
             let Some(binding) = value
@@ -112,7 +113,7 @@ impl Pull<'_> {
             if !blocked.contains(binding.operation_key()) {
                 continue;
             }
-            self.expected.remove(binding.key());
+            self.round.expected.remove(binding.key());
             let mut guarded = unassessed(
                 "operation-contract-shared",
                 "Pull could not establish that changing this operation's schema would preserve the contracts that share it. Give the dependent bindings their own operations or schemas.",
@@ -123,15 +124,15 @@ impl Pull<'_> {
                 guarded.insert("notices", Json(notices.text().to_owned()));
             }
             let replacement = object(guarded)?;
-            self.report += row.0.len();
-            if replacement.0.len() > self.report {
+            self.round.report += row.0.len();
+            if replacement.0.len() > self.round.report {
                 return Err(Error::new(
                     ErrorKind::Limit,
                     "pull-report-limit",
                     Remedy::implementation_limit("result_bytes"),
                 ));
             }
-            self.report -= replacement.0.len();
+            self.round.report -= replacement.0.len();
             *row = replacement;
         }
         Ok(())
@@ -208,6 +209,7 @@ impl Pull<'_> {
             .collect();
         let mut unassessed = BTreeSet::new();
         for row in self
+            .round
             .existing
             .iter()
             .filter(|row| row.0.contains(r#""status":"unassessed""#))
@@ -268,7 +270,7 @@ impl Pull<'_> {
                 .get(binding.key())
                 .filter(|_| !unassessed.contains(binding.key()))
             {
-                let sides = self.expected.get(binding.key());
+                let sides = self.round.expected.get(binding.key());
                 let missing = |side: usize| sides.is_none_or(|parts| parts[side].is_none());
                 let mut roots = self.reach(*index, missing(0), missing(1));
                 renames::walk_refs(
@@ -319,7 +321,7 @@ impl Pull<'_> {
                 Some((format!("/schemas/{to}"), offer))
             });
         let offered_context = &self.offered_context;
-        let operation_sites = self.expected.iter().flat_map(|(key, sides)| {
+        let operation_sites = self.round.expected.iter().flat_map(|(key, sides)| {
             let binding = self.interface.binding(key).expect("judged binding");
             sides.iter().enumerate().filter_map(move |(side, schema)| {
                 affected_operations
