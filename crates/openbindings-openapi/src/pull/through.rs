@@ -18,8 +18,8 @@
 //! required. With `"*"`, the content's schema stands beside the header members.
 //!
 //! A member whose schema pull cannot judge is left unjudged, with why, and the rest of the
-//! side is judged around it ([`rewrite`]): a member whose projected schema leaves part of a
-//! source schema out, and a body member pull has no schema for, written as any value.
+//! side is judged around it ([`rewrite`]): a member whose projected schema holds one that
+//! could not be read, and a body member pull has no schema for, written as any value.
 use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
     Error,
@@ -41,15 +41,15 @@ pub(super) struct Side {
     pub generated: Option<usize>,
     /// The members whose schema pull cannot judge, each with why.
     pub unjudged: BTreeMap<String, Why>,
-    /// Whether a schema it carries leaves part of a source schema out where no member can
-    /// be told apart, so nothing can be judged around it.
+    /// Whether it holds a schema that could not be read where no member can be told apart,
+    /// so nothing can be judged around it.
     pub whole: bool,
 }
 impl Side {
     /// Whether pull has no schema for a member, which is then never judged, even where it
     /// compares equal.
     pub fn unseen(&self) -> bool {
-        self.unjudged.values().any(|why| *why != Why::Lossy)
+        self.unjudged.values().any(|why| *why != Why::Unread)
     }
 }
 
@@ -171,8 +171,8 @@ fn spread(offered: &JsonValue, schema: JsonRef<'_>, members: &Members<'_>) -> Op
 
 /// A side of `written`, parsed for comparison. A spread holds its members under `allOf`,
 /// so a member left unjudged there leaves the whole side so.
-fn side(written: J, members: Members<'_>, spread: bool, lossy: bool) -> Result<Side, Error> {
-    let whole = lossy || (spread && !members.unjudged.is_empty());
+fn side(written: J, members: Members<'_>, spread: bool, unread: bool) -> Result<Side, Error> {
+    let whole = unread || (spread && !members.unjudged.is_empty());
     Ok(Side {
         value: parsed(written.text())?,
         generated: None,
@@ -208,11 +208,11 @@ pub(super) fn input(
             .flatten()
             .any(|r| r.as_str() == Some(member))
     };
-    let lossy = |member: &str| {
+    let unread = |member: &str| {
         projection
-            .lossy_members
+            .unread_members
             .contains(member)
-            .then_some(Why::Lossy)
+            .then_some(Why::Unread)
     };
     let mut members = Members {
         list: Vec::new(),
@@ -236,7 +236,7 @@ pub(super) fn input(
                     member,
                     body.text(),
                     required(PAYLOAD_MEMBER),
-                    lossy(PAYLOAD_MEMBER),
+                    unread(PAYLOAD_MEMBER),
                 )?,
                 (Slot::Member(member), None) => {
                     let why = body_unjudged.unwrap_or(Why::Unsent);
@@ -282,7 +282,7 @@ pub(super) fn input(
                     let Some(at) = schema(written) else {
                         return Ok(Err(super::NOT_ASSESSED));
                     };
-                    members.add(member, at.text(), required(written), lossy(written))?;
+                    members.add(member, at.text(), required(written), unread(written))?;
                 }
                 // A required parameter whose schema admits one value: that value.
                 Some(constant) => {
@@ -310,8 +310,8 @@ pub(super) fn input(
         }
         None => members.object(true),
     };
-    let lossy = rest.is_some() && projection.lossy_members.contains(PAYLOAD_MEMBER);
-    side(written, members, rest.is_some(), lossy).map(Ok)
+    let unread = rest.is_some() && projection.unread_members.contains(PAYLOAD_MEMBER);
+    side(written, members, rest.is_some(), unread).map(Ok)
 }
 
 /// The output pull would write for `map`, an author's output member map of target `index`,
@@ -332,10 +332,10 @@ pub(super) fn output(
         budget,
     };
     let mut rest = None;
-    let lossy = projection.output_lossy.then_some(Why::Lossy);
+    let unread = projection.output_unread.then_some(Why::Unread);
     match (map.body, read) {
         (Some(Slot::Member(member)), Some(read)) => {
-            members.add(member, read.text(), projection.content, lossy)?
+            members.add(member, read.text(), projection.content, unread)?
         }
         (Some(Slot::Rest), Some(read)) => rest = Some(read),
         _ => {}
@@ -356,7 +356,7 @@ pub(super) fn output(
         }
         None => members.object(true),
     };
-    let whole = rest.is_some() && projection.output_lossy;
+    let whole = rest.is_some() && projection.output_unread;
     side(written, members, rest.is_some(), whole).map(Ok)
 }
 

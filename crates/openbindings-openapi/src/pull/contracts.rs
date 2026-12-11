@@ -17,20 +17,21 @@ impl Pull<'_> {
                 .push(binding);
         }
         let inventory = self.reference_report();
-        let mut referred = BTreeSet::new();
+        // Each operation a place outside it refers to, with the first such place.
+        let mut referred = BTreeMap::new();
         if let ReferenceReport::Complete { references } = inventory {
             for reference in references {
                 check(self.control)?;
                 if let ReferenceResolution::Located { target, .. } = &reference.resolution
                     && let Some(operation) = target.pointer.as_str().and_then(operation_name)
-                    && reference.location.pointer.as_str().and_then(operation_name)
-                        != Some(operation)
+                    && let Some(place) = reference.location.pointer.as_str()
+                    && operation_name(place) != Some(operation)
                 {
-                    referred.insert(operation);
+                    referred.entry(operation).or_insert(contract_pointer(place));
                 }
             }
         }
-        let mut blocked = BTreeSet::new();
+        let mut blocked = BTreeMap::new();
         let mut checked = BTreeSet::new();
         for entry in self
             .round
@@ -53,7 +54,7 @@ impl Pull<'_> {
                 if value.is_none() && !removes(proposal, side) {
                     continue;
                 }
-                if !referred.contains(operation) && peers.len() > 1 {
+                if !referred.contains_key(operation) && peers.len() > 1 {
                     let old = self
                         .original
                         .document()
@@ -73,7 +74,8 @@ impl Pull<'_> {
                 )) {
                     continue;
                 }
-                if referred.contains(operation)
+                let place = referred.get(operation).map(|place| place.to_string());
+                if place.is_some()
                     || matches!(inventory, ReferenceReport::Incomplete { .. })
                     || peers.len() > 1
                         && peers.iter().any(|peer| {
@@ -93,7 +95,7 @@ impl Pull<'_> {
                             })
                         })
                 {
-                    blocked.insert(operation.to_owned());
+                    blocked.insert(operation.to_owned(), place);
                 }
             }
         }
@@ -111,14 +113,32 @@ impl Pull<'_> {
             else {
                 continue;
             };
-            if !blocked.contains(binding.operation_key()) {
+            let Some(place) = blocked.get(binding.operation_key()) else {
                 continue;
-            }
+            };
             self.round.expected.remove(binding.key());
+            let changed = value.get("message").and_then(JsonRef::as_str);
+            let shared = if let Some(place) = place {
+                let place = crate::stop::quoted(place);
+                format!("also changes {place}, which refers to it. Give that place its own schema.")
+            } else {
+                let mut peers = bindings[binding.operation_key()].iter();
+                let peer = peers.find(|peer| peer.key() != binding.key());
+                let peer = peer.map_or("another contract".into(), |peer| {
+                    format!("binding {}", crate::stop::quoted(peer.key()))
+                });
+                format!(
+                    "may break {peer}, which shares it. Give the dependent bindings their own operations."
+                )
+            };
+            let own = || format!("/operations/{}", binding.operation_key());
             let mut guarded = unassessed(
                 "operation-contract-shared",
-                "Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations.",
-                &Remedy::obi_document(format!("/operations/{}", binding.operation_key())).stated(),
+                &format!(
+                    "{} Changing this operation's schema {shared}",
+                    changed.unwrap_or("Another binding changes this operation.")
+                ),
+                &Remedy::obi_document(place.clone().unwrap_or_else(own)).stated(),
             );
             guarded.insert("binding", J::str(binding.key()));
             if let Some(notices) = value.get("notices") {

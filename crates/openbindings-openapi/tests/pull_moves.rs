@@ -173,38 +173,116 @@ async fn a_path_rename_keeps_the_callers_input() {
 }
 
 #[tokio::test]
-async fn a_path_rename_discloses_an_unmapped_new_query_before_and_after_apply() {
+async fn a_renamed_path_still_gains_each_new_optional_input() {
+    let optional =
+        |location: &str, name: &str| json!({"in":location,"name":name,"schema":{"type":"string"}});
     for (kind, version) in KINDS {
-        let paths = json!({"/pots/{pot}":{"get":target("read", &["pot"])}});
+        let paths = json!({"/pots/{pot}":{"post":target("read", &["pot"])}});
         let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
         let mut op = target("read", &["id"]);
-        op["parameters"].as_array_mut().unwrap().push(json!({
-            "in":"query","name":"pageToken","schema":{"type":"string"}
-        }));
-        replace_paths(&mut doc, json!({"/pots/{id}":{"get":op}}));
-        for status in ["stale", "current"] {
-            let (result, _, _) = pull(&doc, None).await;
+        let mut map = json!({"path":{"id":"pot"}});
+        // The rename and the first addition come together, the others after it is applied.
+        // Pull's own `pot` names the path member already, so that query parameter waits.
+        for (location, name) in [("query", "page"), ("header", "X-Trace"), ("query", "pot")] {
+            let parameters = op["parameters"].as_array_mut().unwrap();
+            parameters.push(optional(location, name));
+            replace_paths(&mut doc, json!({"/pots/{id}":{"post":op}}));
+            let (result, _, complete) = pull(&doc, None).await;
+            assert!(complete, "{result}");
             let row = existing(&result, "read.api");
-            assert_eq!(row["status"], status);
-            let notices: Vec<_> = row["notices"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|n| n["code"] == "openbindings.openapi.parameters-not-mapped")
-                .map(|n| &n["message"])
-                .collect();
-            assert_eq!(
-                notices,
-                [&json!(
-                    r#"The member map leaves out the declared query "pageToken" parameter. Correct binding data at /input."#
-                )]
-            );
-            if status == "stale" {
+            if name == "pot" {
+                assert_eq!(row["status"], "current", "{row}");
                 assert_eq!(
-                    row["proposal"]["data"]["input"],
-                    json!({"path":{"id":"pot"}})
+                    row["notices"],
+                    json!([{"code":"openbindings.openapi.parameters-not-mapped",
+                        "message":"The member map leaves out the declared query \"pot\" parameter. An input member has the name pull would use. Free names are \"query_pot\" for query \"pot\". Correct binding data at /input.",
+                        "details":{"parameters":[{"in":"query","name":"pot","member":"query_pot"}],
+                            "remedy":{"kind":"bindingData","target":"/input"}}}])
                 );
-                apply(&mut doc, row);
+                break;
+            }
+            map[location][name] = json!(name);
+            assert_eq!(row["change"], "dangerous", "{row}");
+            assert!(row.get("notices").is_none(), "{row}");
+            assert_eq!(row["proposal"]["data"]["input"], map);
+            let mut input = doc["operations"]["read"]["input"].clone();
+            input["properties"][name] = json!({"type":"string"});
+            assert_eq!(row["proposal"]["input"], input);
+            apply(&mut doc, row);
+        }
+        op["requestBody"] = json!({"content":{"application/json":{"schema":{"type":"integer"}}}});
+        op["parameters"].as_array_mut().unwrap().pop();
+        replace_paths(&mut doc, json!({"/pots/{id}":{"post":op}}));
+        let row = existing(&pull(&doc, None).await.0, "read.api").clone();
+        map["body"] = json!("payload");
+        assert_eq!(row["proposal"]["data"]["input"], map, "{row}");
+        let mut input = doc["operations"]["read"]["input"].clone();
+        input["properties"]["payload"] = json!({"type":"integer"});
+        assert_eq!(row["proposal"]["input"], input);
+        apply(&mut doc, &row);
+        assert_eq!(doc["operations"]["read"]["input"], input);
+        let (result, _, _) = pull(&doc, None).await;
+        assert_eq!(existing(&result, "read.api")["status"], "current");
+    }
+}
+
+#[tokio::test]
+async fn a_new_optional_input_never_takes_a_member_name_the_input_holds() {
+    for (kind, version) in KINDS {
+        for named in [false, true] {
+            for (member, held, location, free) in [
+                ("personKey", "limit", "query", "query_limit"),
+                ("personKey", "payload", "body", "body_payload"),
+                // The path slot itself names `payload`.
+                ("payload", "payload", "body", "body_payload"),
+            ] {
+                let mut op = target("read", &["key"]);
+                let paths = |op: &Value| json!({"/pots/{key}":{"post":op}});
+                let (_, mut doc, _) = pull(&document(kind, version, paths(&op)), None).await;
+                doc["bindings"]["read.api"]["data"]["input"]["path"]["key"] = json!(member);
+                let mut properties = json!({(held):{"type":"boolean"}});
+                properties[member] = json!({"type":"string"});
+                let input = json!({"type":"object","properties":properties,
+                    "required":[member],"additionalProperties":false});
+                doc["operations"]["read"]["input"] = input.clone();
+                if named {
+                    doc["operations"]["read"]["input"] = json!({"$ref":"#/schemas/ReadInput"});
+                    doc["schemas"]["ReadInput"] = input;
+                }
+                let schema = json!({"schema":{"type":"integer"}});
+                if location == "body" {
+                    op["requestBody"] = json!({"content":{"application/json":schema}});
+                } else {
+                    let parameter = json!({"in":"query","name":held,"schema":{"type":"integer"}});
+                    op["parameters"].as_array_mut().unwrap().push(parameter);
+                }
+                replace_paths(&mut doc, paths(&op));
+                let (result, _, _) = pull(&doc, None).await;
+                let row = existing(&result, "read.api");
+                // The member stays as the author wrote it, and no slot reads it.
+                assert!(row["proposal"].get("data").is_none(), "{row}");
+                let details = &row["notices"][0]["details"];
+                let expected = if location == "body" {
+                    assert_eq!(details["parameters"], json!([]));
+                    &details["body"]["member"]
+                } else {
+                    &details["parameters"][0]["member"]
+                };
+                assert_eq!(expected, free, "{row}");
+                // The free name works: the input then gains it.
+                let input = &mut doc["bindings"]["read.api"]["data"]["input"];
+                if location == "body" {
+                    input["body"] = json!(free);
+                } else {
+                    input["query"] = json!({(held):free});
+                }
+                let (result, _, _) = pull(&doc, None).await;
+                let row = existing(&result, "read.api");
+                assert_eq!(
+                    row["proposal"]["input"]["properties"][free]["type"],
+                    "integer"
+                );
+                assert!(row.get("notices").is_none(), "{row}");
             }
         }
     }
@@ -722,10 +800,6 @@ async fn a_rename_cannot_turn_an_authored_subset_into_a_generated_map() {
         doc["operations"]["read"]["input"] = json!({"type":"object","properties":{
             "id":{"type":"string"}
         },"required":["id"],"additionalProperties":false});
-        assert_eq!(
-            existing(&pull(&doc, None).await.0, "read.api")["status"],
-            "current"
-        );
         replace_paths(&mut doc, paths("id"));
         let (result, _, _) = pull(&doc, None).await;
         assert_unstable_repair(&result);
@@ -1185,5 +1259,172 @@ async fn a_refreshed_side_brings_the_schema_of_a_property_named_as_a_keyword() {
                 "{name}: {prospective}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_break_shown_without_the_pattern_pull_left_out_is_breaking() {
+    let (kind, version) = KINDS[1];
+    let source = |inline: bool, name: &Value, item: &Value| {
+        let reference = json!({"$ref": "#/components/schemas/Item"});
+        let schema = if inline { item } else { &reference };
+        let mut doc = document(
+            kind,
+            version,
+            json!({"/items": {"get": {"operationId": "read", "responses": {"200": {
+                "description": "Item", "content": {"application/json":
+                    {"schema": schema}}}}}}}),
+        );
+        doc["sources"]["api"]["data"]["document"]["components"] =
+            json!({"schemas": {"Name": name, "Item": item}});
+        doc
+    };
+    let object = |properties: Value| json!({"type": "object", "properties": properties});
+    let (number, flag) = (json!({"type": "integer"}), json!({"type": "boolean"}));
+    let text = |pattern: &str| json!({"type": "string", "pattern": pattern});
+    // Pull cannot write this pattern. It takes at least one character that is no space.
+    let word = text(r"[^\s]+");
+    let named = json!({"$ref": "#/components/schemas/Name"});
+    let nullable = json!({"type": "string", "nullable": true, "pattern": r"[^\s]+"});
+    let some = json!({"type": "string", "minLength": 1});
+    // The schemas before, those after, and a reply that only the later ones allow.
+    for (before, after, reply) in [
+        (
+            (&word, object(json!({"tag": word, "n": number}))),
+            (&word, object(json!({"tag": word, "n": flag}))),
+            Some(json!({"tag": "x", "n": true})),
+        ),
+        (
+            (&word, object(json!({"tag": named, "n": number}))),
+            (&word, object(json!({"tag": named}))),
+            Some(json!({"tag": "x", "n": "y"})),
+        ),
+        (
+            (&text("^a$"), object(json!({"tag": named, "n": number}))),
+            (&word, object(json!({"tag": named}))),
+            Some(json!({"tag": "x", "n": "y"})),
+        ),
+        (
+            (&word, object(json!({"tag": word}))),
+            (&word, object(json!({"tag": nullable}))),
+            Some(json!({"tag": null})),
+        ),
+        // The source's own pattern still asks for a character, so no reply changes.
+        (
+            (&word, object(json!({"tag": some}))),
+            (&word, object(json!({"tag": word}))),
+            None,
+        ),
+    ] {
+        for (inline, entry) in [(false, "Item"), (true, "read.api")] {
+            let (_, mut doc, _) = pull(&source(inline, before.0, &before.1), None).await;
+            doc["sources"] = source(inline, after.0, &after.1)["sources"].clone();
+            let (result, _, _) = pull(&doc, None).await;
+            let rows = result["report"]["existing"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["schema"] == entry || row["binding"] == entry)
+                .unwrap_or_else(|| panic!("{entry}: {result}"));
+            let label = if reply.is_some() {
+                "breaking"
+            } else {
+                "dangerous"
+            };
+            assert_eq!(row["change"], label, "{} to {}: {row}", before.1, after.1);
+            if let Some(reply) = &reply {
+                let none = json!({});
+                let held = json!({"$defs": doc.get("schemas").unwrap_or(&none),
+                    "allOf": [doc["operations"]["read"]["output"]]});
+                let held = held.to_string().replace("#/schemas/", "#/$defs/");
+                let held = openbindings::JsonValue::parse(held).unwrap();
+                assert!(
+                    !sdk::satisfies(&held, &reply.to_string()),
+                    "{held:?} {reply}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pattern_pull_leaves_out_holds_back_neither_the_schema_nor_the_move() {
+    let (kind, version) = KINDS[1];
+    let source = |path: &str, text: Value, size: bool| {
+        let mut properties = json!({"name": text});
+        if size {
+            properties["size"] = json!({"type": "integer"});
+        }
+        json!({"openapi": version, "info": {"title": "Inventory", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {(path): {"get": {"operationId": "read",
+                "parameters": [{"in": "query", "name": "name", "schema": text}],
+                "responses": {"200": {"description": "Item", "content": {"application/json":
+                    {"schema": {"$ref": "#/components/schemas/Item"}}}}}}}},
+            "components": {"schemas": {"Item": {"type": "object", "properties": properties}}}})
+    };
+    let pattern = |pattern: &str| json!({"type": "string", "pattern": pattern});
+    let mut doc = document(kind, version, json!({}));
+    doc["sources"]["api"]["data"]["document"] = source("/v1/items", pattern("^a$"), false);
+    let (_, held, _) = pull(&doc, None).await;
+
+    // In OpenAPI 3.0 this class takes one UTF-16 unit, which no pattern pull writes can say.
+    let mut doc = held.clone();
+    doc["sources"]["api"]["data"]["document"] = source("/v2/items", pattern("[^\\s]+"), true);
+    let (result, _, complete) = pull(&doc, None).await;
+    assert!(complete, "{result}");
+    let moved = existing(&result, "read.api").clone();
+    let item = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["schema"] == "Item")
+        .unwrap()
+        .clone();
+    assert_eq!(moved["proposal"]["data"]["path"], "/v2/items");
+    let name = json!({"type": "string"});
+    assert_eq!(moved["proposal"]["input"]["properties"]["name"], name);
+    assert_eq!(
+        item["proposal"]["schema"]["properties"],
+        json!({"name": name, "size": {"type": "integer"}})
+    );
+    for row in [&moved, &item] {
+        assert_eq!(row["status"], "stale", "{result}");
+        assert_eq!(row["change"], "dangerous");
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.schema-not-projected"
+        );
+    }
+    let rows = |result: &Value| {
+        let rows = result["report"]["existing"].as_array().unwrap();
+        ["read.api", "Item"].map(|key| {
+            let of = |row: &&Value| row["binding"] == key || row["schema"] == key;
+            assert_eq!(rows.len(), 2, "{result}");
+            rows.iter().find(of).expect(key).clone()
+        })
+    };
+    apply(&mut doc, &moved);
+    doc["schemas"]["Item"] = item["proposal"]["schema"].clone();
+    let (result, _, _) = pull(&doc, None).await;
+    // What is left out is said for as long as it is, with nothing to change.
+    for row in rows(&result) {
+        assert_eq!(row["status"], "current", "{result}");
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.schema-not-projected"
+        );
+    }
+
+    // A schema pull cannot read keeps what the document holds.
+    let mut doc = held;
+    doc["sources"]["api"]["data"]["document"] = source(
+        "/v1/items",
+        json!({"$ref": "#/components/schemas/None"}),
+        true,
+    );
+    let (result, _, _) = pull(&doc, None).await;
+    for row in rows(&result) {
+        assert_eq!(row["status"], "unassessed", "{result}");
+        assert!(row.get("proposal").is_none());
     }
 }

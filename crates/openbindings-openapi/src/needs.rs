@@ -31,7 +31,7 @@ pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
 pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
 
 pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
-    let remedy = needs.resource_remedy().expect("missing Path Item resource");
+    let remedy = needs.remedy().expect("what the Path Item needs");
     let message = message!(
         "The source cannot establish the binding's target at {:?}. {}",
         path,
@@ -67,7 +67,8 @@ pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<Fact>,
     first_pointer: Option<String>,
-    omitted_constraint: bool,
+    /// Whether a keyword was left out.
+    pub(crate) omitted_constraint: bool,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
@@ -205,6 +206,13 @@ impl Needs {
         }
     }
 
+    pub fn unread(&mut self, pointer: &str) {
+        self.first_pointer.get_or_insert_with(|| pointer.to_owned());
+        self.fact(message!(
+            "The declaration at {:?} could not be read.",
+            pointer
+        ));
+    }
     pub fn text_parameter(&mut self, pointer: &str) {
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
@@ -238,9 +246,6 @@ impl Needs {
     }
     pub fn pointer(&self) -> Option<&str> {
         self.first_pointer.as_deref()
-    }
-    pub fn omitted_constraint(&self) -> bool {
-        self.omitted_constraint
     }
     /// The first two facts, and how many more there are.
     pub fn sentence(&self) -> Option<Message> {

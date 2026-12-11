@@ -2,6 +2,43 @@
 
 ## Working draft
 
+- `OpenApi::prepare_source` reads a source once and returns a `PreparedSource`,
+  which answers `preflight_details` for that source's bindings. A host that judges
+  many bindings no longer compares the whole description for each one (AL-240).
+- A refresh proposes a changed schema that holds a keyword pull cannot carry, such
+  as the OpenAPI 3.0 pattern `[^\s]+`. It proposes what a fresh pull writes and marks
+  it at least `dangerous`. Every entry whose schema leaves a keyword out carries the
+  `schema-not-projected` notice, a `current` one too. Such a schema used to leave
+  every binding that reaches it unassessed, moved paths included. A schema pull
+  cannot read, or a keyword with a value its dialect does not admit, still keeps
+  what the document holds (AL-250).
+- What pull writes for a schema never admits less than the source does. Where
+  leaving a part out would make the keyword around it stricter, pull leaves that
+  keyword out too. `not` around a pattern pull cannot write became `not` of
+  nothing, which no value satisfies, and a malformed property was dropped while
+  `additionalProperties: false` stayed. Both a first pull and a refresh did this.
+  In a `oneOf` with several branches, one match is asked for only among those pull
+  writes in full, so a document that holds such a `oneOf` is `stale` once.
+- A pull adds only the schemas that its added operations and the proposals it
+  offers reach. It used to add those of a proposal it then withdrew, because the
+  operation is shared or a schema it reaches could not be judged (AL-241). It also
+  added a schema that only a keyword it left out refers to.
+- The `operation-contract-shared` message begins with what the source changed. It
+  used to say only that the operation is shared (AL-242).
+- A refresh keeps the schemas of an operation it cannot read. A local Path Item
+  reference that does not resolve, or a Path Item or method that is not an object,
+  now leaves its binding `unassessed` with `operation-description-unavailable`. It
+  counted as a removed endpoint (`unmatched`, `target-absent`), so a refresh could
+  remove a constraint from a schema that the operation still used. The same holds
+  when a renamed path could be any of several and one of them cannot be read.
+- After pull follows a renamed path parameter, later refreshes still propose new
+  optional parameters and an optional body. The map used to count as the author's,
+  so they were only listed in the `parameters-not-mapped` notice. The same holds
+  for a hand-written map that differs from pull's only in the member names of its
+  path slots. The additions change no slot or member the document has. Where the
+  input already holds the name pull would use, pull adds nothing and the notice
+  gives a free member name (AL-244).
+
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.

@@ -590,9 +590,8 @@ struct Proposal {
     /// What could not be judged, each part once, in the order found: the first reason labels
     /// an unassessed entry, and a stale entry's message names every part.
     unjudged: Vec<Unjudged>,
-    /// The relocated keys the entry relies on, and those its proposal needs.
+    /// The relocated keys the entry relies on.
     reached: BTreeSet<String>,
-    needed: BTreeSet<String>,
 }
 impl Proposal {
     fn change(&mut self, change: Change) {
@@ -620,8 +619,8 @@ impl Proposal {
 /// around it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Why {
-    /// Its projected schema, or one it reaches, leaves part of a source schema out.
-    Lossy,
+    /// Its projected schema, or one it reaches, holds one that could not be read.
+    Unread,
     /// Pull cannot project a body under the media selected by this binding.
     Media,
     /// The selected form excludes objects. Preserve whether the held input requires its member.
@@ -668,7 +667,7 @@ fn unjudged_notes(
             remedy.clone(),
         ));
     }
-    for why in [Why::Lossy, Why::Media, Why::PartMedia, Why::Unsent] {
+    for why in [Why::Unread, Why::Media, Why::PartMedia, Why::Unsent] {
         let names: Vec<&str> = unjudged
             .iter()
             .filter(|(_, w)| **w == why)
@@ -680,7 +679,7 @@ fn unjudged_notes(
             [first @ .., last] => format!("members {} and {last}", first.join(", ")),
         };
         let (reason, cause) = match why {
-            Why::Lossy => (
+            Why::Unread => (
                 "schema-contract-not-projected",
                 "it leaves out some source constraints",
             ),
@@ -807,7 +806,7 @@ struct Round {
     /// The relocated keys a report entry relies on: each is added, or listed in `existing`
     /// when the document already has an entry under it.
     reached: BTreeSet<String>,
-    /// The relocated keys an addition or a proposal needs in the pulled document.
+    /// The relocated keys an added operation or a proposed schema refers to.
     needed: BTreeSet<String>,
     /// Reference correspondences observed while judging existing entries. An active pair
     /// is one a proposal or its comparison actually relies on under the document's name.
@@ -1138,6 +1137,17 @@ impl<'a> Pull<'a> {
             self.compare(offered.as_ref(), existing.as_ref())
         })
     }
+    /// Whether a schema that changed, among `keys` and those they reach, leaves a constraint
+    /// out. It is wider than its source, so as an output it may show a break that is none.
+    fn changed_omits(&self, keys: impl IntoIterator<Item = String>) -> bool {
+        projection::closure(keys, &self.relocated)
+            .iter()
+            .any(|key| {
+                let schema = self.relocated.get(key);
+                schema.is_some_and(|s| s.needs.omitted_constraint)
+                    && self.schema_verdict(key).0 != Verdict::Same
+            })
+    }
     fn has_schema(&self, key: &str) -> bool {
         self.interface.schema(key).is_some()
     }
@@ -1276,7 +1286,7 @@ impl<'a> Pull<'a> {
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),
                 ),
-                targets::Bound::UnreadPathItem(needs) => {
+                targets::Bound::Unread(needs) => {
                     let data = binding.data().expect("matched binding has target data");
                     let path = data
                         .get("path")
@@ -1286,7 +1296,12 @@ impl<'a> Pull<'a> {
                     self.round
                         .missing_files
                         .extend(needs.resources.iter().cloned());
-                    unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, &remedy)
+                    let code = if needs.resources.is_empty() {
+                        "operation-description-unavailable"
+                    } else {
+                        crate::needs::PATH_ITEM_RESOURCE_MISSING
+                    };
+                    unassessed(code, &message, &remedy)
                 }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
@@ -1342,6 +1357,8 @@ impl<'a> Pull<'a> {
                             resource_details(&needs),
                         ));
                         self.round.missing_files.extend(needs.resources);
+                    } else if needs.omitted_constraint {
+                        notices.push(schema_loss_notice("code", &needs));
                     }
                     if unit.deprecated() {
                         notices.push(deprecation_notice(unit, true));
@@ -1356,7 +1373,8 @@ impl<'a> Pull<'a> {
                             && let Some(map) = effective.and_then(|data| data.get("input"))
                             && map.kind() == JsonKind::Object
                             && !generated_map(map, projection, profile)
-                            && let Some(notice) = self.unmapped_parameters(map, profile)?
+                            && let Some(notice) =
+                                self.unmapped_parameters(map, profile, &binding.operation())?
                         {
                             notices.push(notice);
                         }
@@ -1490,7 +1508,17 @@ impl<'a> Pull<'a> {
         &self,
         map: JsonRef<'_>,
         profile: &analysis::Profile,
+        operation: &openbindings::Operation,
     ) -> Result<Option<Row>, Error> {
+        let mut taken = self.taken_members(operation, map);
+        let mut free = Vec::new();
+        // A free member name for an optional part whose own name is taken.
+        let mut other = |part: &str, location: &str, name: &str| {
+            let own = taken.contains(name);
+            let member = own.then(|| projection::qualified(location, name, &mut taken))?;
+            free.push(format!("{} for {part}", crate::stop::quoted(&member)));
+            Some(J::Str(member))
+        };
         let mut parameters = Vec::new();
         let mut names = Vec::new();
         let mut bytes = 0usize;
@@ -1510,38 +1538,75 @@ impl<'a> Pull<'a> {
                     }
                 })
                 .collect();
-            for name in declared
-                .keys()
-                .filter(|name| !slots.contains(name.as_str()))
+            for (name, required) in declared
+                .iter()
+                .filter(|(name, _)| !slots.contains(name.as_str()))
             {
                 check(self.control)?;
                 let name = profile.declared_name(location, name);
                 let label = format!("{location} {}", crate::stop::quoted(name));
-                let parameter = J::from(Row::from([
-                    ("in", J::str(location)),
-                    ("name", J::str(name)),
-                ]));
+                let mut parameter = Row::from([("in", J::str(location)), ("name", J::str(name))]);
+                let member = (!required).then(|| other(&label, location, name)).flatten();
+                parameter.extend(member.map(|member| ("member", member)));
+                let parameter = J::from(parameter);
                 bytes = bytes.saturating_add(label.len() + parameter.text().len() + 2);
                 self.room(bytes)?;
                 names.push(label);
                 parameters.push(parameter);
             }
         }
-        let message = match names.as_slice() {
-            [] => return Ok(None),
+        let mut details = Row::from([("parameters", J::Arr(parameters))]);
+        if profile.body.is_some()
+            && !profile.body_required
+            && map.get("body").is_none()
+            && let Some(member) = other("the request body", "body", PAYLOAD_MEMBER)
+        {
+            details.insert("body", Row::from([("member", member)]).into());
+        }
+        let mut message = match names.as_slice() {
+            [] if free.is_empty() => return Ok(None),
+            [] => "The member map leaves out the declared request body.".into(),
             [name] => format!("The member map leaves out the declared {name} parameter."),
             _ => format!(
                 "The member map leaves out the declared parameters {}.",
                 names.join(", ")
             ),
         };
+        if !free.is_empty() {
+            let free = free.join(", ");
+            message +=
+                &format!(" An input member has the name pull would use. Free names are {free}.");
+        }
         Ok(Some(notice(
             "code",
             "parameters-not-mapped",
             &message,
             &Remedy::binding_data("/input"),
-            Row::from([("parameters", J::Arr(parameters))]),
+            details,
         )))
+    }
+
+    /// The input member names an added slot of `map` cannot take: those `map` names, and
+    /// those the operation's input holds.
+    fn taken_members(
+        &self,
+        operation: &openbindings::Operation,
+        map: JsonRef<'_>,
+    ) -> BTreeSet<String> {
+        let input = operation.input().map(|input| input.json());
+        let input = input.as_ref().map(JsonValue::view);
+        let named = input.and_then(|input| {
+            let key = input.get("$ref")?.as_str()?.strip_prefix("#/schemas/")?;
+            self.original.document().view().get("schemas")?.get(key)
+        });
+        let held = named.or(input).and_then(|schema| schema.get("properties"));
+        let held = held.and_then(|held| held.members()).into_iter().flatten();
+        crate::binding::mapped_members(map)
+            .names
+            .into_iter()
+            .chain(held.filter_map(|member| member.name.as_str()))
+            .map(String::from)
+            .collect()
     }
 
     /// Prefer matches in both directions. A new target can fit several old maps,
@@ -2186,14 +2251,19 @@ impl<'a> Pull<'a> {
         } else {
             // The author's map, repaired where the wire now requires it, is judged through
             // itself: the input it gives the target now is the input pull would write.
-            let repaired = self.repair_wire(
-                raw.view(),
-                &data,
-                profile,
-                projection,
-                own_response,
-                !matches!(identity, targets::Identity::Template),
-            )?;
+            let map = data.input;
+            let taken = map.map(|map| self.taken_members(&operation, map));
+            let taken = taken.unwrap_or_default();
+            let repair = |moves: &MovedSlots<'_>| {
+                let raw = raw.view();
+                wire(raw, &data, profile, projection, own_response, moves, &taken)
+                    .map(|fixed| fixed.text())
+            };
+            let moves = map
+                .filter(|_| !matches!(identity, targets::Identity::Template))
+                .map(|map| moved_slots(map, profile))
+                .unwrap_or_default();
+            let repaired = self.repair_wire(profile, &moves, repair)?;
             match repaired
                 .map(|fixed| checked_repair(&fixed, profile))
                 .transpose()
@@ -2280,12 +2350,12 @@ impl<'a> Pull<'a> {
         index: usize,
         output: bool,
     ) -> Option<through::Side> {
-        let lossy = projection.lossy_members.iter().filter(|_| !output);
+        let unread = projection.unread_members.iter().filter(|_| !output);
         Some(through::Side {
             value: self.offered_slot(index, output)?.schema().clone(),
             generated: Some(index),
-            unjudged: lossy.map(|member| (member.clone(), Why::Lossy)).collect(),
-            whole: output && projection.output_lossy,
+            unjudged: unread.map(|member| (member.clone(), Why::Unread)).collect(),
+            whole: output && projection.output_unread,
         })
     }
 
@@ -2316,13 +2386,9 @@ impl<'a> Pull<'a> {
         };
         let operation = binding.operation();
         match input {
-            Ok(Some(side)) => self.judge_side(
-                &operation,
-                false,
-                &side,
-                &mut proposal,
-                &projection.input_needs,
-            )?,
+            Ok(Some(side)) => {
+                self.judge_side(&operation, false, &side, &mut proposal, projection)?
+            }
             Ok(None) => {}
             Err(why) => proposal.unassessed(why),
         }
@@ -2352,8 +2418,7 @@ impl<'a> Pull<'a> {
                 proposal.sides[1] = Some(side.value);
                 proposal.change(Change::Dangerous);
                 let reached = self.reach(index, false, true);
-                proposal.reached.extend(reached.iter().cloned());
-                proposal.needed.extend(reached);
+                proposal.reached.extend(reached);
             }
             Ok(Some(side)) => {
                 if !maps_output
@@ -2367,13 +2432,7 @@ impl<'a> Pull<'a> {
                 {
                     external = Some(uri);
                 } else {
-                    self.judge_side(
-                        &operation,
-                        true,
-                        &side,
-                        &mut proposal,
-                        &projection.output_needs,
-                    )?;
+                    self.judge_side(&operation, true, &side, &mut proposal, projection)?;
                 }
             }
         }
@@ -2388,7 +2447,6 @@ impl<'a> Pull<'a> {
             )
         });
         self.round.reached.append(&mut proposal.reached);
-        self.round.needed.append(&mut proposal.needed);
         if let Some(row) = external {
             return Ok((row, None));
         }
@@ -2461,25 +2519,14 @@ impl<'a> Pull<'a> {
     /// Fall back to the ordinary repair if the binding cannot be sent.
     fn repair_wire(
         &self,
-        raw: JsonRef<'_>,
-        data: &BindingData<'_>,
         profile: &analysis::Profile,
-        projection: &Projection,
-        keep_response: bool,
-        exact: bool,
+        moves: &MovedSlots<'_>,
+        repair: impl Fn(&MovedSlots<'_>) -> Option<String>,
     ) -> Result<Option<String>, Error> {
-        let moves = data
-            .input
-            .filter(|_| exact)
-            .map(|map| moved_slots(map, profile))
-            .unwrap_or_default();
-        let repair = |moves: &MovedSlots<'_>| {
-            wire(raw, data, profile, projection, keep_response, moves).map(|f| f.text())
-        };
         let moved = if moves.is_empty() {
             None
         } else {
-            repair(&moves).filter(|fixed| {
+            repair(moves).filter(|fixed| {
                 let Ok(value) = JsonValue::parse_with_limits(fixed, crate::admitted_json_limits())
                 else {
                     return false;
@@ -2514,8 +2561,9 @@ impl<'a> Pull<'a> {
         output: bool,
         side: &through::Side,
         proposal: &mut Proposal,
-        needs: &crate::needs::Needs,
+        projection: &Projection,
     ) -> Result<(), Error> {
+        let needs = [&projection.input_needs, &projection.output_needs][usize::from(output)];
         let partial = !side.unjudged.is_empty();
         let held = self.existing_slot(operation, output);
         let judged = self.judge_slot(operation, output, Some(side));
@@ -2629,13 +2677,16 @@ impl<'a> Pull<'a> {
         // The old operation is the target contract, the projection its candidate
         // realization. The SDK chooses the inclusion direction for the slot. The proposal
         // preserves the members left unjudged, so only the judged parts are compared.
+        let omits = output
+            && (projection.output_omits
+                || self.changed_omits(projection.output_refs.iter().cloned()));
         proposal.change(match &parts {
             Some((offered, held)) => {
                 let members = side.unjudged.keys().cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
                 once(&self.round.classified, key, || {
                     let offered = self.offered_context.schema(offered.clone());
-                    self.schema_change(output, held, &offered)
+                    self.schema_change(output, held, &offered, omits)
                 })?
             }
             None => Change::Dangerous,
@@ -2662,8 +2713,7 @@ impl<'a> Pull<'a> {
         // A proposed side relies on every schema it reaches.
         let refs = projection::closure(refs, &self.relocated);
         proposal.sides[usize::from(output)] = Some(value);
-        proposal.reached.extend(refs.iter().cloned());
-        proposal.needed.extend(refs);
+        proposal.reached.extend(refs);
         Ok(())
     }
 
@@ -2693,12 +2743,17 @@ impl<'a> Pull<'a> {
         Ok(Some((through::parsed(offered)?, held)))
     }
 
+    /// What the change does to callers. `omits` says that `offered`, an output, leaves out a
+    /// keyword that its source has.
     fn schema_change(
         &self,
         output: bool,
         held: &SchemaInput,
         offered: &SchemaInput,
+        omits: bool,
     ) -> Result<Change, Error> {
+        // A `pattern` limits strings, so one left out can explain only these findings.
+        const VALUES: [&str; 5] = ["anyOf", "const", "enum", "maxLength", "minLength"];
         #[cfg(test)]
         self.compared.set(self.compared.get() + 1);
         let mut limits = ComparisonLimits::default();
@@ -2710,13 +2765,15 @@ impl<'a> Pull<'a> {
         };
         let result = compare_with_control(direction, held, offered, &limits, self.control);
         check(self.control)?;
-        Ok(
-            if result.is_ok_and(|answer| answer.verdict() == Compatibility::Incompatible) {
-                Change::Breaking
-            } else {
-                Change::Dangerous
-            },
-        )
+        let broken = result.is_ok_and(|answer| {
+            let doubtful = omits && answer.finding().is_some_and(|f| VALUES.contains(&f));
+            answer.verdict() == Compatibility::Incompatible && !doubtful
+        });
+        Ok(if broken {
+            Change::Breaking
+        } else {
+            Change::Dangerous
+        })
     }
 
     fn projection_notice(
@@ -2846,7 +2903,10 @@ impl<'a> Pull<'a> {
                 self.round
                     .operations
                     .insert(key.to_owned(), (index, operation));
-                self.round.needed.extend(reached.iter().cloned());
+                let sides = [false, true].map(|output| self.offered_slot(index, output));
+                let mut refs = self.refs(sides.iter().flatten().map(|s| s.schema().view()))?;
+                refs.retain(|key| !self.round.names.contains_key(key));
+                self.round.needed.extend(refs);
                 (key.to_owned(), false)
             }
             Some(existing) => {
@@ -3028,7 +3088,7 @@ impl<'a> Pull<'a> {
                 projection::SCHEMA_LOSS => {
                     let mut needs = projection.input_needs.clone();
                     needs.extend(&projection.output_needs);
-                    entries.push(schema_loss_notice(&needs));
+                    entries.push(schema_loss_notice("reasonCode", &needs));
                     missing.extend(needs.resources);
                 }
                 projection::HEADERS_LOSS if let Some(context) = projection.cookie_context => {
@@ -3502,8 +3562,8 @@ impl<'a> Pull<'a> {
             work.extend(compared.leaves.iter().map(|key| (key.clone(), key.clone())));
             let at = format!("/schemas/{to}");
             compared.change_behind(self.changed_sites.contains(&at));
-            let entry = match compared.verdict {
-                Verdict::Different if relocated.lossy => unassessed(
+            let mut entry = match compared.verdict {
+                Verdict::Different if relocated.unread => unassessed(
                     "schema-contract-not-projected",
                     &relocated.needs.sentence().unwrap_or_else(|| {
                         "Pull cannot represent all constraints of the held schema.".into()
@@ -3519,9 +3579,12 @@ impl<'a> Pull<'a> {
                 Verdict::Different => {
                     let (schema, refs) = self.proposed(&compared, offered.schema())?;
                     let mut change = Change::Dangerous;
+                    let omits = self.changed_omits([from.clone()]);
                     for (output, uses) in [(false, &inputs), (true, &outputs)] {
                         if uses.contains(&from) {
-                            change = change.max(self.schema_change(output, &held, &offered)?);
+                            let omits = output && omits;
+                            change =
+                                change.max(self.schema_change(output, &held, &offered, omits)?);
                         }
                     }
                     let message = schema_differences(
@@ -3530,10 +3593,10 @@ impl<'a> Pull<'a> {
                         schema.view(),
                         self.control,
                     );
-                    let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.text().len())?;
                     let proposal = Row::from([("schema", J::Raw(schema.text().to_owned()))]);
-                    work.extend(refs.iter().map(|key| (key.clone(), key.clone())));
+                    let reached = projection::closure(refs.iter().cloned(), &self.relocated);
+                    work.extend(reached.into_iter().map(|key| (key.clone(), key)));
                     self.round.needed.extend(refs);
                     Row::from([
                         ("status", J::str("stale")),
@@ -3543,30 +3606,50 @@ impl<'a> Pull<'a> {
                     ])
                 }
             };
+            if relocated.needs.omitted_constraint {
+                let notice = schema_loss_notice("code", &relocated.needs);
+                entry.insert("notices", rows(vec![notice]));
+            }
             schemas.push((from, to, entry));
         }
         Ok(schemas)
     }
 
+    /// Each schema the document lacks that an added operation or a proposal the guards left
+    /// reaches, as written: one that only a keyword left out refers to is not needed. A schema
+    /// the document holds is followed only into its own proposal.
     fn added_schemas(&self) -> Result<BTreeMap<String, J>, Error> {
-        let mut added_schemas = BTreeMap::new();
-        for key in &self.round.needed {
-            if !self.has_schema(key)
-                && let Some(relocated) = self.relocated.get(key)
-            {
-                let schema = self
-                    .offered
-                    .at(&format!("/schemas/{key}"))
-                    .expect("relocated schema");
-                let named =
-                    renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
-                added_schemas.insert(
-                    key.clone(),
-                    J::Raw(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
-                );
+        let mut pending = self.round.needed.clone();
+        for row in &self.round.existing {
+            if !row.contains(r#""proposal":"#) {
+                continue;
             }
+            let row =
+                JsonValue::parse_with_limits(row, crate::admitted_json_limits()).map_err(limit)?;
+            let proposal = row.get("proposal");
+            let sides = ["input", "output"].map(|side| proposal?.get(side));
+            pending.extend(self.refs(sides.into_iter().flatten())?);
         }
-        Ok(added_schemas)
+        let mut added = BTreeMap::new();
+        while let Some(key) = pending.pop_first() {
+            if added.contains_key(&key) || self.has_schema(&key) {
+                continue;
+            }
+            let Some(relocated) = self.relocated.get(&key) else {
+                continue;
+            };
+            let schema = self
+                .offered
+                .at(&format!("/schemas/{key}"))
+                .expect("relocated schema");
+            let named = renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
+            let mut refs = self.refs([schema])?;
+            refs.retain(|key| !self.round.names.contains_key(key));
+            pending.extend(refs);
+            let text = named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned());
+            added.insert(key, J::Raw(text));
+        }
+        Ok(added)
     }
 
     fn finish(
@@ -4106,7 +4189,7 @@ fn body_loss_notice(
 
 /// Constraints of the source's schemas that the operation does not check, and the
 /// resources behind them.
-fn schema_loss_notice(needs: &crate::needs::Needs) -> Row {
+fn schema_loss_notice(field: &'static str, needs: &crate::needs::Needs) -> Row {
     let code = if needs.resources.is_empty() {
         projection::SCHEMA_LOSS
     } else {
@@ -4115,13 +4198,13 @@ fn schema_loss_notice(needs: &crate::needs::Needs) -> Row {
     let message = needs
         .sentence()
         .unwrap_or_else(|| projection::loss_message(projection::SCHEMA_LOSS).into());
-    let omitted = needs.resources.is_empty() && needs.omitted_constraint();
+    let omitted = needs.resources.is_empty() && needs.omitted_constraint;
     let remedy = (!omitted || needs.pointer().is_none()).then(|| {
         needs
             .remedy()
             .unwrap_or_else(|| Remedy::implementation("projection of the omitted schema"))
     });
-    notice("reasonCode", code, &message, &remedy, needs_details(needs))
+    notice(field, code, &message, &remedy, needs_details(needs))
 }
 
 /// What a call through the pulled binding does with a form member sent as octets.
@@ -4308,6 +4391,17 @@ fn schema_differences(
 /// whoever wrote it. Any other constant may be an author's restriction of the request,
 /// whose ownership pull cannot establish: the map is then the author's, and kept.
 fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::Profile) -> bool {
+    generated_but(map, projection, profile, false)
+}
+
+/// [`generated_map`], where a `renamed` path slot can also keep the member name it had before
+/// the source renamed its parameter, as pull's own proposal leaves it.
+fn generated_but(
+    map: JsonRef<'_>,
+    projection: &Projection,
+    profile: &analysis::Profile,
+    renamed: bool,
+) -> bool {
     let projected = projection.data.get("input");
     if projected
         .is_some_and(|projected| map.to_owned().semantic_eq(&projected.to_owned()) == Some(true))
@@ -4341,6 +4435,7 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
                 };
                 let qualified = format!("{location}_{name}");
                 member == name
+                    || renamed && location == "path"
                     || member == qualified
                     || member.strip_prefix(&qualified).is_some_and(|rest| {
                         rest.strip_prefix('_')
@@ -4547,7 +4642,9 @@ fn moved_slots<'a>(map: JsonRef<'a>, profile: &analysis::Profile) -> MovedSlots<
 /// when it needs nothing: slots naming parameters the target no longer declares, and a
 /// `body` slot without a request body, are removed; each required parameter without a slot,
 /// and a required body, gets the slot pull would write; `media` is set or removed where
-/// the declarations now need or reject it, and removed with the request body.
+/// the declarations now need or reject it, and removed with the request body. A map that is
+/// pull's but for renamed path slots also gets the optional ones, as any map of pull's does,
+/// but for those whose member name is in `taken`.
 fn wire(
     raw: JsonRef<'_>,
     data: &BindingData<'_>,
@@ -4555,11 +4652,17 @@ fn wire(
     projection: &Projection,
     keep_response: bool,
     moves: &MovedSlots<'_>,
+    taken: &BTreeSet<String>,
 ) -> Option<J> {
     let mut changed = false;
     let mut members: Vec<(String, J)> = Vec::new();
     let mut map_written = None;
+    let mut adds_body = false;
     if let Some(map) = data.input {
+        let renamed = generated_but(map, projection, profile, true);
+        let adds = |member: JsonRef<'_>| {
+            renamed && member.as_str().is_none_or(|name| !taken.contains(name))
+        };
         let mut locations: Vec<(String, J)> = Vec::new();
         for member in map.members().into_iter().flatten() {
             let location = member.name.as_str().unwrap_or_default().to_owned();
@@ -4597,7 +4700,7 @@ fn wire(
                     continue;
                 };
                 let moved = moves.get(&(location, slot_name(location, name)));
-                if moved.is_none() && !requires(profile, location, name) {
+                if moved.is_none() && !requires(profile, location, name) && !adds(slot.value) {
                     continue;
                 }
                 if projected_slot(Some(map), location, name).is_some() {
@@ -4612,7 +4715,9 @@ fn wire(
                 }
             }
         }
-        if profile.body_required && map.get("body").is_none() {
+        let body = projected.and_then(|m| m.get("body"));
+        adds_body = map.get("body").is_none() && (profile.body_required || body.is_some_and(adds));
+        if adds_body {
             changed = true;
             locations.push(("body".into(), J::Str(PAYLOAD_MEMBER.into())));
         }
@@ -4622,7 +4727,7 @@ fn wire(
     let content = profile.body.is_some()
         && data
             .input
-            .is_none_or(|map| map.get("body").is_some() || profile.body_required);
+            .is_none_or(|map| map.get("body").is_some() || adds_body);
     let projected_media = projection.data.get("media").and_then(|m| m.as_str());
     // A `media` no declared key matches makes the binding unusable, so it goes, with the
     // request body or alone; where content can still be sent, pull's own choice replaces it.
@@ -4781,7 +4886,7 @@ fn inventory(resources: &BTreeSet<String>) -> J {
 /// The evidence for what pull leaves out: the resources it needs, or the declaration.
 fn needs_details(needs: &crate::needs::Needs) -> Row {
     let mut details = resource_details(needs);
-    if needs.omitted_constraint()
+    if needs.omitted_constraint
         && let Some(pointer) = needs.pointer()
     {
         details.insert("declaration", J::str(pointer));

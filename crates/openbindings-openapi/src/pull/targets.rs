@@ -14,7 +14,7 @@ pub(super) struct Matches {
 pub(super) enum Bound {
     Unrecognized,
     Absent,
-    UnreadPathItem(Box<crate::needs::Needs>),
+    Unread(Box<crate::needs::Needs>),
     Target(usize, Identity),
 }
 
@@ -129,18 +129,19 @@ fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Bind
     let additional = field("additionalMethod").is_some();
     if let Some((index, _)) = prepared.selected_unit(path, method, additional) {
         Bound::Target(index, Identity::Exact)
-    } else if let Some(needs) = prepared.unread_path_item(path) {
-        Bound::UnreadPathItem(Box::new(needs))
+    } else if let Some(needs) = prepared.unread_target(path, method, additional) {
+        Bound::Unread(Box::new(needs))
     } else if path.contains('{') {
         let template = analysis::hierarchy(path);
         if let Some(&index) = templates.get(&(template.clone(), method, additional)) {
             Bound::Target(index, Identity::Template)
-        } else if let Some(needs) = prepared
-            .referenced_path_templates
-            .get(&template)
-            .and_then(|key| prepared.unread_path_item(key))
-        {
-            Bound::UnreadPathItem(Box::new(needs))
+        // Any path it may have moved to that cannot be read leaves its target unknown.
+        } else if let Some(needs) = prepared.path_templates.get(&template).and_then(|keys| {
+            keys.iter()
+                .filter(|key| prepared.selected_unit(key, method, additional).is_none())
+                .find_map(|key| prepared.unread_target(key, method, additional))
+        }) {
+            Bound::Unread(Box::new(needs))
         } else {
             Bound::Absent
         }

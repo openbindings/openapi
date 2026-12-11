@@ -29,8 +29,8 @@ pub(crate) struct Prepared {
     /// Each unit's position, ordered by its binding data's path and method, so a target
     /// is found by binary search however many operations the source has.
     index: Vec<usize>,
-    /// Unambiguous template keys with a Path Item reference, even without local methods.
-    pub(crate) referenced_path_templates: BTreeMap<String, String>,
+    /// The Paths keys of each template, even without methods, for a pull.
+    pub(crate) path_templates: BTreeMap<String, Vec<String>>,
     pub exhaustive: bool,
     /// The names of the entry document's webhooks, which are never targets.
     pub webhooks: Vec<String>,
@@ -51,6 +51,51 @@ impl SourceGraph {
     pub(crate) fn unread_path_item(&self, path: &str) -> Option<crate::needs::Needs> {
         let item = self.document.root().get("paths")?.get(path)?;
         crate::needs::path_item(&self.document, &item)
+    }
+    /// What keeps the target at a declared Paths key from being read when it gives no unit.
+    /// Only a Path Item pull can read, without the method, shows that the target is absent.
+    pub(crate) fn unread_target(
+        &self,
+        path: &str,
+        method: &str,
+        additional: bool,
+    ) -> Option<crate::needs::Needs> {
+        let item = self.document.root().get("paths")?.get(path)?;
+        let pointer = item.location().pointer;
+        let resolved = self
+            .document
+            .protocol_at(&pointer, ReferenceKind::PathItem)
+            .and_then(|site| self.document.resolve_protocol(&site));
+        let mut needs = crate::needs::Needs::default();
+        match resolved {
+            Err(diagnostic) => {
+                // A chain can break at a later reference than the Path Item's own.
+                let root = self.document.root();
+                let failed = diagnostic.location().and_then(|at| {
+                    let here = diagnostic.source_context() == Some(root.source_context());
+                    let edge = here && at.pointer.ends_with("/$ref");
+                    root.pointer(&at.pointer).ok().filter(|_| edge)
+                });
+                needs.note(&diagnostic, failed.or(item.get("$ref")).as_ref());
+            }
+            Ok(item) => {
+                let unread = item.chain.iter().find_map(|layer| {
+                    let methods = match additional {
+                        true => layer.get("additionalOperations")?,
+                        false => layer.clone(),
+                    };
+                    match methods.kind() {
+                        ValueKind::Object => methods.get(method),
+                        _ => Some(methods),
+                    }
+                })?;
+                needs.unread(&unread.location().pointer);
+            }
+        }
+        if needs.pointer().is_none() {
+            needs.unread(&pointer);
+        }
+        Some(needs)
     }
 }
 pub(crate) struct Unit {
@@ -1468,35 +1513,32 @@ pub(crate) fn prepare_operations(
         unit.key_note = note;
     }
     // An exact binding selects one of these keys. Pull names the other keys in its notice.
-    let mut hierarchies = BTreeMap::<String, Vec<(&str, bool)>>::new();
+    let mut hierarchies = BTreeMap::<String, Vec<&str>>::new();
     let selected = target.map(|(path, _, _)| hierarchy(path));
     let paths = root.get("paths");
     if target.is_none_or(|(path, _, _)| path.contains('{')) {
-        for (key, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+        for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
             if key.contains('{') {
                 let template = hierarchy(key);
                 if selected.as_ref().is_none_or(|s| *s == template) {
-                    let referenced = target.is_none() && item.get("$ref").is_some();
-                    hierarchies
-                        .entry(template)
-                        .or_default()
-                        .push((key, referenced));
+                    hierarchies.entry(template).or_default().push(key);
                 }
             }
         }
     }
     let mut conflicts = BTreeMap::<String, Arc<Message>>::new();
-    let mut referenced_path_templates = BTreeMap::new();
+    let mut path_templates = BTreeMap::new();
     for (template, keys) in hierarchies {
-        if let [(key, referenced)] = keys.as_slice() {
-            if *referenced {
-                referenced_path_templates.insert(template, (*key).to_owned());
-            }
+        if target.is_none() {
+            let keys = keys.iter().map(|key| (*key).to_owned()).collect();
+            path_templates.insert(template.clone(), keys);
+        }
+        if keys.len() == 1 {
             continue;
         }
         check(control)?;
         let keys = keys.into_iter();
-        let names = Message::list(keys.map(|(key, _)| crate::needs::display_uri(key)));
+        let names = Message::list(keys.map(crate::needs::display_uri));
         charge(&mut remaining, names.len())?;
         conflicts.insert(template, names.into());
     }
@@ -1519,7 +1561,7 @@ pub(crate) fn prepare_operations(
         caller_base_url: options.caller_base_url,
         units,
         index,
-        referenced_path_templates,
+        path_templates,
         exhaustive,
         webhooks,
         #[cfg(test)]

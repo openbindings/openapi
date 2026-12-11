@@ -25,6 +25,9 @@ provider bound to another transport over the same options and analysis, for the 
 two reference counts, so a transport can be bound per tenant, per deadline or per call.
 The cache holds one source: a call, check or pull of another source replaces it, so a host
 serving several sources keeps one provider for each and owns that map and its eviction.
+Each use compares the source's whole data with the cached one's. To judge many bindings of
+one source, `prepare_source(source, &cancellation)` reads it once, and the returned
+`PreparedSource` answers `preflight_details` for each binding key.
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. `kind_for(text)` picks
 `KIND_31` or `KIND_30` from a JSON document's `openapi` version. A host importing YAML
@@ -1755,7 +1758,11 @@ resolve here, a dynamic reference that needs runtime scope, a schema in a dialec
 than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
 2020-12's meta-schemas reject. Pull translates legacy pattern escapes such as `\_` to
 `_` when they mean the same thing in Unicode mode. When it cannot preserve the
-pattern it leaves it out and names the `pattern` pointer. A schema whose only content is such a reference is written
+pattern it leaves it out and names the `pattern` pointer. What is written never admits less
+than the source does: where a part left out would make the keyword that holds it, or one
+beside it, admit less, as in `not` or `properties` beside `additionalProperties`, that
+keyword is left out too. A `oneOf` with such a branch asks for exactly one match only among
+its other branches. A schema whose only content is such a reference is written
 as `{}`, which every value satisfies, so the projection claims nothing the source does not:
 the kinds read the request by each value's own JSON type and a response by its media
 (OA31-121), and a response schema is not among a target's dependencies (OA31-023).
@@ -1937,6 +1944,16 @@ including parameters such as `charset=utf-8`, and proposes input changes under t
 member named by that binding's `body` slot. The output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
+A map that is pull's except for the member names of its path slots is what pull leaves after
+a path parameter's rename. Pull keeps each of its slots while the target declares the
+parameter, and also proposes each optional parameter and body it lacks, as it would for its
+own map. A slot for a parameter the target no longer declares goes, as from every map, and
+the proposed input loses its member. Pull adds no optional slot whose member name another slot
+or the operation's input already has. The `parameters-not-mapped` notice names that parameter
+or body, with a free member name for it. A path slot named as pull qualifies one, such as
+`path_key` for `key`, counts as pull's own, so a refresh can rename it. A saved binding
+cannot say that an omission was deliberate, so a host that wants to keep one records that.
+
 An author's member map is also judged through itself: the input it gives the target now is
 the input pull would write for that binding, compared with the operation's input as a
 pull-written input is. Each member a slot names takes the schema pull projects for that
@@ -1962,9 +1979,21 @@ declare content and the content's schema to provably admit those members and dec
 of them. `failure` maps other responses to values pull does not project, so beside it an
 output is judged only when it equals what the 2xx gives.
 
+A keyword pull reads and cannot write, such as a `pattern`, stops no judgment: pull compares
+and proposes what a fresh pull writes. A proposal that leaves one out is at least `dangerous`.
+Every entry whose schema leaves one out carries the `schema-not-projected` notice, a `current`
+one too. Where a changed schema of an output leaves one out, the source's own schema may still
+fit where the written one does not. A `pattern` limits only strings, so pull doubts a break
+only when the comparison finds it in a string's length or in an `enum`, `const` or `anyOf`.
+That change is `dangerous`, also when the keyword stood elsewhere in the schema. Any other
+break, as in a type or a required name, is `breaking`. The comparison gives its first finding,
+so a doubtful one can stand before a break. A keyword left out of a schema that did not change
+hides no break.
+
 A side is judged around each member pull cannot judge: one whose projected schema, or a
-schema it reaches, leaves part of a source schema out, and a body member pull has no schema
-for because it cannot project the selected representation or send the optional body. Pull compares the side with each such member's
+schema it reaches, holds one pull cannot read, such as a reference that does not resolve or a
+keyword whose value its dialect does not admit, and a body member pull has no schema for because it cannot project the selected
+representation or send the optional body. Pull compares the side with each such member's
 schema set to `{}` on both, where the operation's schema is an object holding no reference
 or applicator that could also describe it. When only those members differ, the binding is
 `unassessed`, its message naming each; when another part differs, the binding is `stale`,
@@ -2015,7 +2044,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
 | Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and the nested keyword pointers and required names that differ |
-| A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
+| A pull-written output that differs where the projection holds a schema pull could not read, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A side that would be unassessed for a schema contract that pull cannot project because a file was not supplied | `unassessed`, `referenced-resource-missing`, naming the reference and its pointer and giving a `resource` remedy |
 | A side that differs, with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to five references per side and counting the rest |
 | A target this implementation cannot represent | `unassessed`, with its reason |
@@ -2024,10 +2053,11 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
 | A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
 | A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |
+| A binding whose target sits under a local Path Item reference that does not resolve, or whose Path Item or method is not an object | `unassessed`, `operation-description-unavailable`, naming the declaration to correct |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |
-| An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
+| An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name. An optional one whose own member name is taken has a free name in `member`, and an optional body in `details.body.member` |
 | A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
@@ -2055,7 +2085,9 @@ path that changes generated numbers. When corresponding references establish a n
 the author chose, a proposal keeps that name and reports the schema change there.
 Competing names or shapes leave the change `unassessed` (`schema-reference-ambiguous`).
 When a schema reference change could change a contract that shares the operation slot and
-pull cannot establish that the edit works for both, the binding is `unassessed` (`operation-contract-shared`).
+pull cannot establish that the edit works for both, the binding is `unassessed`
+(`operation-contract-shared`). Its message names what the source changed, and the binding that
+shares the operation or the place in the document that refers to its schema.
 Pull updates a held schema in place when every binding that reaches it still
 uses its source counterpart. A binding whose endpoint the source no longer
 declares has no counterpart and does not count. A reference may move within a contract and keep

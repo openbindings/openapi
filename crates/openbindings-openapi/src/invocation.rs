@@ -18,7 +18,7 @@ use dynamic_openapi_client::{
     transport::{DispatchEvidence, PreparedRequest, ReplayAssurance},
 };
 use futures_core::Stream;
-use openbindings::JsonValue;
+use openbindings::{JsonValue, Source};
 use openbindings_invocation::{
     BindingInvoker, BindingRequest, CanActOnKind, CancellationToken, ContextChallenge,
     InvocationError, ProviderInput, ProviderIo, ProviderOutput,
@@ -706,19 +706,72 @@ impl<T> OpenApi<T> {
     /// Evaluate the same input-independent checks as the portable preflight.
     /// A refusal retains its reason. Ready means the binding and context pass
     /// those checks. An invocation still checks its input before dispatch.
+    /// To judge many bindings of one source, use [`Self::prepare_source`].
     pub fn preflight_details(
         &self,
         request: &BindingRequest,
         control: &CancellationToken,
     ) -> Result<Preflight, InvocationError> {
-        match preflight(self, request, control) {
-            Ok(()) => Ok(Preflight::Ready),
-            Err(Stop::Refused(reason)) => Ok(Preflight::Refused(reason)),
-            Err(Stop::Ended(error)) => match error.context_required() {
-                Some(challenge) => Ok(Preflight::Challenge(challenge)),
-                None => Err(error),
+        predicted(preflight(
+            &self.options,
+            request,
+            control,
+            |source, target| {
+                self.prepare_scope(source.kind(), source.data().as_ref(), target, control)
             },
+        ))
+    }
+    /// Read `source` once, to judge many of its bindings against that reading.
+    pub fn prepare_source(&self, source: Source, control: &CancellationToken) -> PreparedSource {
+        PreparedSource {
+            prepared: self.prepare(source.kind(), source.data().as_ref(), control),
+            options: self.options.clone(),
+            source,
         }
+    }
+}
+
+/// One source of one document, read by [`OpenApi::prepare_source`]. It answers only for
+/// that document's bindings of that source.
+pub struct PreparedSource {
+    source: Source,
+    options: Arc<crate::Options>,
+    prepared: Result<Arc<analysis::Prepared>, crate::Error>,
+}
+impl PreparedSource {
+    /// Why the source cannot be used, when a source check would not pass.
+    pub fn error(&self) -> Option<&crate::Error> {
+        self.prepared.as_ref().err()
+    }
+    /// What [`OpenApi::preflight_details`] answers for one of the bindings, without context.
+    /// A single preflight reads only its binding's target. This source was read in full, so
+    /// where [`Self::error`] gives a reason, every binding meets it, also one whose own
+    /// target could be read, as when the whole source is past a size limit.
+    pub fn preflight_details(
+        &self,
+        binding: &str,
+        control: &CancellationToken,
+    ) -> Result<Preflight, InvocationError> {
+        let document = self.source.document();
+        document
+            .binding(binding)
+            .filter(|binding| binding.source_key() == self.source.key())
+            .ok_or_else(InvocationError::binding_not_found)?;
+        let request = BindingRequest::new(document.clone(), binding);
+        predicted(preflight(&self.options, &request, control, |_, _| {
+            self.prepared.clone()
+        }))
+    }
+}
+
+fn predicted(result: Result<(), Stop>) -> Result<Preflight, InvocationError> {
+    match result {
+        Ok(()) => Ok(Preflight::Ready),
+        Err(Stop::Refused(reason)) => Ok(Preflight::Refused(reason)),
+        Err(Stop::Ended(error)) => match error.context_required() {
+            Some(challenge) => Ok(Preflight::Challenge(challenge)),
+            None => Err(error),
+        },
     }
 }
 
@@ -936,6 +989,9 @@ fn unprofiled(
     classified(code, message, failure.class, remedy)
 }
 
+/// The path, the method and whether it is an additional one, of the operation to prepare.
+type Target<'a> = Option<(&'a str, &'a str, bool)>;
+
 /// The binding a request names.
 fn binding(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
     request
@@ -948,11 +1004,12 @@ fn binding(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
 /// them before reading its input has passed: binding data the kinds and this implementation
 /// act on, a source the adapter can prepare, a target the source enumerates whose profile
 /// this implementation supports, and a member map and `media` the target can use.
-fn bound<'d, T>(
-    provider: &OpenApi<T>,
+fn bound<'d>(
+    options: &crate::Options,
     request: &BindingRequest,
     binding: &'d openbindings::Binding,
     control: &CancellationToken,
+    prepare: impl FnOnce(&Source, Target<'_>) -> Result<Arc<analysis::Prepared>, crate::Error>,
 ) -> Result<(BindingData<'d>, Arc<analysis::Prepared>, usize), Stop> {
     let data = binding.value().get("data").ok_or_else(data_absent)?;
     let source = binding.source();
@@ -966,15 +1023,10 @@ fn bound<'d, T>(
             .unwrap_or(""),
         data.get("additionalMethod").is_some(),
     );
-    let p = provider
-        .prepare_scope(source.kind(), source.data().as_ref(), Some(target), control)
-        .map_err(|error| {
-            if control.is_cancelled() {
-                Stop::from(InvocationError::cancelled())
-            } else {
-                Stop::Refused(error.refusal().expect("a denied source"))
-            }
-        })?;
+    let p = prepare(&source, Some(target)).map_err(|error| match error.refusal() {
+        Some(refusal) if !control.is_cancelled() => Stop::Refused(refusal),
+        _ => InvocationError::cancelled().into(),
+    })?;
     let data = BindingData::for_kind(data, p.graph.kind)
         .map_err(|unacted| unacted_refusal(data, unacted))?;
     let target = p.selected_unit(data.path, data.method, data.additional);
@@ -1016,7 +1068,7 @@ fn bound<'d, T>(
         .as_ref()
         .map_err(|failure| unprofiled(&p, unit, failure, control))?;
     if let Some(failure) = &profile.server_failure
-        && !(provider.options.caller_base_url
+        && !(options.caller_base_url
             && request
                 .context
                 .as_ref()
@@ -1065,14 +1117,14 @@ fn destination<'s, 'c>(
 /// What a preflight predicts from the binding and the context alone, without input: the
 /// server or credential challenge a call would complete with, `None` when it needs neither,
 /// or the refusal every call of the binding with this context meets, whatever its input.
-fn preflight<T>(
-    provider: &OpenApi<T>,
+fn preflight(
+    options: &crate::Options,
     request: &BindingRequest,
     control: &CancellationToken,
+    prepare: impl FnOnce(&Source, Target<'_>) -> Result<Arc<analysis::Prepared>, crate::Error>,
 ) -> Result<(), Stop> {
-    let options = &provider.options;
     let binding = admit(request)?;
-    let (data, p, unit_index) = bound(provider, request, &binding, control)?;
+    let (data, p, unit_index) = bound(options, request, &binding, control, prepare)?;
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
     // A member map's constants are in every call, so one a call refuses at step 3
@@ -1141,7 +1193,9 @@ fn prepare_request<T>(
 ) -> Result<(PreparedRequest, Plan), Stop> {
     let options = &provider.options;
     let binding = binding(request)?;
-    let (data, p, unit_index) = bound(provider, request, &binding, control)?;
+    let (data, p, unit_index) = bound(options, request, &binding, control, |source, target| {
+        provider.prepare_scope(source.kind(), source.data().as_ref(), target, control)
+    })?;
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
     let prepare = || {

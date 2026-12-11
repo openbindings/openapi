@@ -1646,7 +1646,9 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
         &document,
         &[Edit::set(
             &["bindings", binding, "data", "input"],
-            value(&json!({"path": {"owner": "account", "repo": "repository"}})),
+            value(
+                &json!({"path": {"owner": "account", "repo": "repository"}, "query": {"labels": "tags"}}),
+            ),
         )],
     );
     let (result, _) = report(settled.clone()).await;
@@ -1657,7 +1659,8 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
         list["proposal"],
         json!({"input": {"type": "object", "properties": {
             "account": {"type": "string", "description": "The account owner."},
-            "repository": {"type": "string"}
+            "repository": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}}
         }, "required": ["account", "repository"], "additionalProperties": false}})
     );
     // Once the author takes that input, the binding is current, and the pull complete.
@@ -4283,6 +4286,28 @@ async fn missing_references_relax_only_the_constraints_that_can_become_stricter(
             "[1,2]",
         ),
     ];
+    let components = json!({
+        "Incomplete":{"allOf":[{"$ref":"a.json"},{"type":"number"}]},
+        "IncompleteObject":{"allOf":[{"$ref":"a.json"}]}
+    });
+    for loss in relaxed(KIND_31, &components, &cases).await {
+        assert_eq!(
+            loss["reasonCode"],
+            "openbindings.openapi.referenced-resource-missing"
+        );
+        assert!(loss.to_string().contains("a.json"), "{loss}");
+        assert!(loss.to_string().contains("/$ref"), "{loss}");
+    }
+}
+
+/// Pull an operation for each case's schema. What pull writes for it must accept the first
+/// value, which the source accepts, and still reject the second. Returns what each operation
+/// says it leaves out.
+async fn relaxed(
+    kind: &str,
+    components: &Value,
+    cases: &[(&str, Value, &str, &str)],
+) -> Vec<Value> {
     let paths: serde_json_compat::Map<String, Value> = cases
         .iter()
         .map(|(name, schema, ..)| {
@@ -4294,47 +4319,252 @@ async fn missing_references_relax_only_the_constraints_that_can_become_stricter(
             )
         })
         .collect();
-    let description = json!({"openapi":"3.1.2","info":{"title":"Partial","version":"1"},
-    "servers":[{"url":"https://example.test"}],"paths":paths,
-    "components":{"schemas":{
-        "Incomplete":{"allOf":[{"$ref":"a.json"},{"type":"number"}]},
-        "IncompleteObject":{"allOf":[{"$ref":"a.json"}]}
-    }}});
+    let version = if kind == KIND_30 { "3.0.4" } else { "3.1.2" };
+    let description = json!({"openapi":version,"info":{"title":"Partial","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":paths,
+        "components":{"schemas":components}});
     let pulled = sdk::pull_new(
         &OpenApi::default(),
-        KIND_31,
+        kind,
         &sdk::source_data(&description, Some("https://example.test/openapi.json")),
     )
     .await
     .ok()
     .unwrap();
     let offer = Offer::new(&pulled);
+    let written = offer.result["additions"].to_string();
+    for key in offer.schema_keys() {
+        let reference = format!(r##""#/schemas/{key}""##);
+        assert!(written.contains(&reference), "nothing needs {key}");
+    }
+    let mut losses = Vec::new();
     for (name, _, accepted, rejected) in cases {
-        for (output, accepted, rejected) in [
-            (true, accepted.to_owned(), rejected.to_owned()),
-            (
-                false,
-                format!(r#"{{"payload":{accepted}}}"#),
-                format!(r#"{{"payload":{rejected}}}"#),
-            ),
-        ] {
+        for output in [true, false] {
+            let value = |value: &str| match output {
+                true => value.to_owned(),
+                false => format!(r#"{{"payload":{value}}}"#),
+            };
             assert!(
-                satisfies(&pulled.document, name, output, &accepted),
-                "{name} {output}: {accepted}"
+                satisfies(&pulled.document, name, output, &value(accepted)),
+                "{name} {output} rejects {accepted}"
             );
             assert!(
-                !satisfies(&pulled.document, name, output, &rejected),
-                "{name} {output}: {rejected}"
+                !satisfies(&pulled.document, name, output, &value(rejected)),
+                "{name} {output} accepts {rejected}"
             );
         }
-        let loss = offer
-            .loss_entries(name)
-            .iter()
-            .find(|entry| entry["reasonCode"] == "openbindings.openapi.referenced-resource-missing")
-            .expect("the missing reference is reported");
-        assert!(loss.to_string().contains("a.json"), "{loss}");
-        assert!(loss.to_string().contains("/$ref"), "{loss}");
+        let loss = offer.loss_entries(name).iter().find(|entry| {
+            let code = entry["reasonCode"].as_str().unwrap();
+            code.ends_with(".schema-not-projected")
+                || code.ends_with(".referenced-resource-missing")
+        });
+        losses.push(
+            loss.unwrap_or_else(|| panic!("{name} says nothing"))
+                .clone(),
+        );
     }
+    losses
+}
+
+#[tokio::test]
+async fn a_keyword_left_out_never_makes_a_schema_stricter() {
+    // No pattern pull writes can say the first in OpenAPI 3.0. The second is no pattern.
+    for (kind, pattern) in [(KIND_30, r"[^\s]"), (KIND_31, "[")] {
+        let text = json!({"type":"string","pattern":pattern});
+        let components =
+            json!({"Text":text,"Nested":{"allOf":[{"$ref":"#/components/schemas/Text"}]}});
+        let nested = json!({"$ref":"#/components/schemas/Nested"});
+        let mut cases = vec![
+            (
+                "negated",
+                json!({"type":"string","not":text}),
+                r#"" ""#,
+                "5",
+            ),
+            (
+                "negatedReference",
+                json!({"type":"string","not":nested}),
+                r#"" ""#,
+                "5",
+            ),
+            (
+                "negatedTwice",
+                json!({"type":"string","not":{"not":text}}),
+                r#""a""#,
+                "5",
+            ),
+            (
+                "negatedDeeper",
+                json!({"type":"object","not":{"properties":{"a":text},"required":["a"]}}),
+                r#"{"a":" "}"#,
+                "5",
+            ),
+            (
+                "negatedDisjunction",
+                json!({"not":{"anyOf":[text,{"type":"boolean"}]}}),
+                r#"" ""#,
+                "true",
+            ),
+            (
+                "exclusive",
+                json!({"type":"string","maxLength":2,"oneOf":[text,{"maxLength":1}]}),
+                r#"" ""#,
+                r#""abc""#,
+            ),
+            (
+                "exclusiveReference",
+                json!({"type":"string","maxLength":2,"oneOf":[nested,{"maxLength":1}]}),
+                r#"" ""#,
+                r#""abc""#,
+            ),
+            (
+                "badMember",
+                json!({"type":"object","properties":{"id":17},"required":["id"],"additionalProperties":false}),
+                r#"{"id":1}"#,
+                r#"{"id":1,"x":2}"#,
+            ),
+            (
+                "badProperties",
+                json!({"type":"object","properties":17,"additionalProperties":false}),
+                r#"{"x":1}"#,
+                "5",
+            ),
+            (
+                "badConjunct",
+                json!({"allOf":[{"type":"string"},17]}),
+                r#""a""#,
+                "5",
+            ),
+            (
+                "badBranch",
+                json!({"type":"string","oneOf":[{"type":"string"},17]}),
+                r#""a""#,
+                "5",
+            ),
+            (
+                "badNegation",
+                json!({"type":"string","not":17}),
+                r#""a""#,
+                "5",
+            ),
+            (
+                "badNegatedKeyword",
+                json!({"type":"string","not":{"minLength":"3"}}),
+                r#""a""#,
+                "5",
+            ),
+        ];
+        if kind == KIND_30 {
+            cases.push((
+                "badNullable",
+                json!({"type":"string","nullable":"true","minLength":2}),
+                "null",
+                r#""a""#,
+            ));
+        } else {
+            cases.extend([
+                (
+                    "negatedDependencies",
+                    json!({"type":"object","not":{"dependencies":{"a":["b"]}}}),
+                    r#"{"a":1}"#,
+                    "5",
+                ),
+                (
+                    "conditional",
+                    json!({"type":"string","if":text,"then":{"maxLength":1},"else":{"maxLength":3}}),
+                    r#""   ""#,
+                    r#""    ""#,
+                ),
+                (
+                    "badCondition",
+                    json!({"type":"string","if":17,"then":{"maxLength":1},"else":{"maxLength":3}}),
+                    r#""abc""#,
+                    r#""abcd""#,
+                ),
+                (
+                    "contains",
+                    json!({"type":"array","contains":text,"maxContains":1}),
+                    r#"["a"," "]"#,
+                    "[]",
+                ),
+                (
+                    "badMinContains",
+                    json!({"type":"array","contains":{"type":"integer"},"minContains":"0"}),
+                    "[]",
+                    "5",
+                ),
+                (
+                    "badPatternProperty",
+                    json!({"type":"object","patternProperties":{"[":{}},"additionalProperties":false}),
+                    r#"{"x":1}"#,
+                    "5",
+                ),
+                (
+                    "badPatternUnevaluated",
+                    json!({"type":"object","allOf":[{"patternProperties":{"[":{}}}],"unevaluatedProperties":false}),
+                    r#"{"x":1}"#,
+                    "5",
+                ),
+                (
+                    "badPropertiesUnevaluated",
+                    json!({"type":"object","anyOf":[{"properties":17}],"unevaluatedProperties":false}),
+                    r#"{"x":1}"#,
+                    "5",
+                ),
+                (
+                    "badConjunctUnevaluated",
+                    json!({"type":"object","allOf":[17],"unevaluatedProperties":false}),
+                    r#"{"x":1}"#,
+                    "5",
+                ),
+                (
+                    "badPrefixItem",
+                    json!({"type":"array","prefixItems":[{},17],"items":false}),
+                    "[1,2]",
+                    "[1,2,3]",
+                ),
+                (
+                    "badPrefixItems",
+                    json!({"type":"array","prefixItems":17,"items":false}),
+                    "[1]",
+                    "5",
+                ),
+                (
+                    "badPrefixItemsUnevaluated",
+                    json!({"type":"array","prefixItems":[],"unevaluatedItems":false}),
+                    "[1]",
+                    "5",
+                ),
+                (
+                    // A value left unchecked is still evaluated.
+                    "unevaluatedIndependent",
+                    json!({"type":"object","allOf":[{"properties":{"x":text}}],"unevaluatedProperties":false}),
+                    r#"{"x":" "}"#,
+                    r#"{"y":2}"#,
+                ),
+            ]);
+        }
+        for loss in relaxed(kind, &components, &cases).await {
+            assert_eq!(
+                loss["reasonCode"],
+                "openbindings.openapi.schema-not-projected"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_choice_of_one_stays_as_written_when_its_branch_leaves_a_keyword_out() {
+    let description = json!({"openapi":"3.1.2","info":{"title":"Choice","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":{"/read":{"get":{"operationId":"read",
+            "responses":{"200":{"description":"ok","content":{"application/json":{
+                "schema":{"oneOf":[{"$ref":"#/components/schemas/Text"}]}}}}}}}},
+        "components":{"schemas":{"Text":{"type":"string","pattern":"["}}}});
+    let pulled = pulled(KIND_31, &description.to_string()).await;
+    assert_eq!(
+        Offer::new(&pulled).operation("read")["output"],
+        json!({"oneOf":[{"$ref":"#/schemas/Text"}]})
+    );
 }
 
 #[tokio::test]
@@ -4561,28 +4791,44 @@ async fn refresh_keeps_held_parameter_output_and_named_schema_when_constraints_a
     }}}});
     let saved = adopted(KIND_31, &api.to_string()).await;
     let original = parse(saved.value().text());
-    for site in ["parameter", "output", "named schema"] {
-        let external = json!({"$ref":"https://example.test/unavailable.json"});
-        let mut revised = api.clone();
-        match site {
-            "parameter" => {
-                revised["paths"]["/records"]["get"]["parameters"][0]["schema"] = external
+    let sites = [
+        ("records.api", "/paths/~1records/get/parameters/0/schema"),
+        (
+            "records.api",
+            "/paths/~1records/get/responses/200/content/application~1json/schema",
+        ),
+        ("Record", "/components/schemas/Record"),
+    ];
+    for (key, site) in sites {
+        for (unreadable, at) in [
+            (
+                json!({"$ref":"https://example.test/unavailable.json"}),
+                "/$ref",
+            ),
+            (
+                json!({"type":"object","properties":{"id":17},"required":["id"],"additionalProperties":false}),
+                "/properties/id",
+            ),
+            (json!({"type":"object","properties":17}), "/properties"),
+            (json!({"allOf":[{"type":"string"},17]}), "/allOf/1"),
+            (json!({"not":{"items":[]}}), "/not/items"),
+            (json!({"type":"string","minLength":"7"}), "/minLength"),
+        ] {
+            let mut revised = api.clone();
+            *revised.pointer_mut(site).unwrap() = unreadable;
+            let (result, after) = report(described(&saved, &revised)).await;
+            let rows = result["report"]["existing"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|r| r["binding"] == key || r["schema"] == key);
+            let row = row.unwrap_or_else(|| panic!("{site}{at}: {rows:?}"));
+            assert_eq!(row["status"], "unassessed", "{site}{at}: {row}");
+            let said = |part: &Value| part.to_string().contains(&format!("{site}{at}"));
+            assert!(said(&row["message"]) || said(&row["notices"]), "{row}");
+            let updated = parse(after.document.value().text());
+            for key in ["bindings", "operations", "schemas"] {
+                assert_eq!(updated[key], original[key], "{site}{at} {key}: {rows:?}");
             }
-            "output" => {
-                revised["paths"]["/records"]["get"]["responses"]["200"]["content"]["application/json"]
-                    ["schema"] = external
-            }
-            _ => revised["components"]["schemas"]["Record"] = external,
-        }
-        let (result, after) = report(described(&saved, &revised)).await;
-        let rows = result["report"]["existing"].as_array().unwrap();
-        assert!(
-            rows.iter().any(|r| r["status"] == "unassessed"),
-            "{site}: {rows:?}"
-        );
-        let updated = parse(after.document.value().text());
-        for key in ["bindings", "operations", "schemas"] {
-            assert_eq!(updated[key], original[key], "{site} {key}: {rows:?}");
         }
     }
 }
