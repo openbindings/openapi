@@ -17,6 +17,11 @@
 
 - The `operation-contract-shared` message begins with what the source changed. It
   used to say only that the operation is shared (AL-242).
+- A refresh keeps the schemas of an operation it cannot read. A local Path Item
+  reference that does not resolve, or a Path Item or method that is not an object,
+  now leaves its binding `unassessed` with `operation-description-unavailable`. It
+  counted as a removed endpoint (`unmatched`, `target-absent`), so a refresh could
+  remove a constraint from a schema that the operation still used.
 
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds

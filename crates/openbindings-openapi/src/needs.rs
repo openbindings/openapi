@@ -31,7 +31,7 @@ pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
 pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
 
 pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
-    let remedy = needs.resource_remedy().expect("missing Path Item resource");
+    let remedy = needs.remedy().expect("what the Path Item needs");
     let message = message!(
         "The source cannot establish the binding's target at {:?}. {}",
         path,
@@ -205,6 +205,13 @@ impl Needs {
         }
     }
 
+    pub fn unread(&mut self, pointer: &str) {
+        self.first_pointer.get_or_insert_with(|| pointer.to_owned());
+        self.fact(message!(
+            "The declaration at {:?} could not be read.",
+            pointer
+        ));
+    }
     pub fn text_parameter(&mut self, pointer: &str) {
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(

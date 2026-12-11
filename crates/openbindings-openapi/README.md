@@ -2033,6 +2033,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
 | A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
 | A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |
+| A binding whose target sits under a local Path Item reference that does not resolve, or whose Path Item or method is not an object | `unassessed`, `operation-description-unavailable`, naming the declaration to correct |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |

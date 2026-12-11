@@ -481,3 +481,49 @@ async fn a_shared_operation_says_what_changed_and_that_it_is_shared() {
         "The operation's output changes \"/$ref\". Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations."
     );
 }
+
+#[tokio::test]
+async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
+    let target = json!({"post":{"responses":{"200":{"description":"ok",
+        "content":{"application/json":{"schema":reference("Record")}}}}}});
+    let mut before = empty("before");
+    let document = &mut before["sources"]["api"]["data"]["document"];
+    document["paths"] = json!({"/one":target,"/two/{key}":target});
+    document["paths"]["/one"]["post"]["operationId"] = json!("one");
+    document["paths"]["/two/{key}"]["post"]["operationId"] = json!("two");
+    document["paths"]["/two/{key}"]["parameters"] =
+        json!([{"in":"path","name":"key","required":true,"schema":{"type":"string"}}]);
+    document["components"]["schemas"] = json!({"Record":{"type":"string","minLength":4}});
+    let (_, held) = pull(&before).await;
+    for (path, unread, at) in [
+        ("/two/{key}", json!({"$ref":"#/x-unread"}), "{key}/$ref"),
+        ("/two/{id}", json!({"$ref":"#/x-unread"}), "{id}/$ref"),
+        ("/two/{key}", json!({"$ref":"#/info/title"}), "{key}/$ref"),
+        ("/two/{key}", json!(null), "{key}"),
+        ("/two/{key}", json!({"post":5}), "{key}/post"),
+    ] {
+        let mut changed = held.clone();
+        let document = &mut changed["sources"]["api"]["data"]["document"];
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.remove("/two/{key}");
+        paths.insert(path.into(), unread);
+        document["components"]["schemas"]["Record"] = json!({"type":"string"});
+        let (report, mut after) = pull(&changed).await;
+        let rows = report["report"]["existing"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["binding"] == "two.api").unwrap();
+        assert_eq!(row["status"], "unassessed", "{report}");
+        assert_eq!(
+            row["reasonCode"],
+            "openbindings.openapi.operation-description-unavailable"
+        );
+        assert_eq!(
+            row["details"]["remedy"]["target"],
+            format!("/paths/~1two~1{at}")
+        );
+        for row in rows.iter().filter(|row| row.get("proposal").is_some()) {
+            apply(&mut after, row);
+        }
+        assert_eq!(contract(&after, "two"), contract(&held, "two"), "{after}");
+        assert_eq!(contract(&after, "one")[1], json!({"type":"string"}));
+    }
+}

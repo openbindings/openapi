@@ -1275,7 +1275,7 @@ impl<'a> Pull<'a> {
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),
                 ),
-                targets::Bound::UnreadPathItem(needs) => {
+                targets::Bound::Unread(needs) => {
                     let data = binding.data().expect("matched binding has target data");
                     let path = data
                         .get("path")
@@ -1285,7 +1285,12 @@ impl<'a> Pull<'a> {
                     self.round
                         .missing_files
                         .extend(needs.resources.iter().cloned());
-                    unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, &remedy)
+                    let code = if needs.resources.is_empty() {
+                        "operation-description-unavailable"
+                    } else {
+                        crate::needs::PATH_ITEM_RESOURCE_MISSING
+                    };
+                    unassessed(code, &message, &remedy)
                 }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
