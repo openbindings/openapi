@@ -590,9 +590,8 @@ struct Proposal {
     /// What could not be judged, each part once, in the order found: the first reason labels
     /// an unassessed entry, and a stale entry's message names every part.
     unjudged: Vec<Unjudged>,
-    /// The relocated keys the entry relies on, and those its proposal needs.
+    /// The relocated keys the entry relies on.
     reached: BTreeSet<String>,
-    needed: BTreeSet<String>,
 }
 impl Proposal {
     fn change(&mut self, change: Change) {
@@ -807,7 +806,7 @@ struct Round {
     /// The relocated keys a report entry relies on: each is added, or listed in `existing`
     /// when the document already has an entry under it.
     reached: BTreeSet<String>,
-    /// The relocated keys an addition or a proposal needs in the pulled document.
+    /// The relocated keys an added operation or a proposed schema refers to.
     needed: BTreeSet<String>,
     /// Reference correspondences observed while judging existing entries. An active pair
     /// is one a proposal or its comparison actually relies on under the document's name.
@@ -2352,8 +2351,7 @@ impl<'a> Pull<'a> {
                 proposal.sides[1] = Some(side.value);
                 proposal.change(Change::Dangerous);
                 let reached = self.reach(index, false, true);
-                proposal.reached.extend(reached.iter().cloned());
-                proposal.needed.extend(reached);
+                proposal.reached.extend(reached);
             }
             Ok(Some(side)) => {
                 if !maps_output
@@ -2388,7 +2386,6 @@ impl<'a> Pull<'a> {
             )
         });
         self.round.reached.append(&mut proposal.reached);
-        self.round.needed.append(&mut proposal.needed);
         if let Some(row) = external {
             return Ok((row, None));
         }
@@ -2675,8 +2672,7 @@ impl<'a> Pull<'a> {
         // A proposed side relies on every schema it reaches.
         let refs = projection::closure(refs, &self.relocated);
         proposal.sides[usize::from(output)] = Some(value);
-        proposal.reached.extend(refs.iter().cloned());
-        proposal.needed.extend(refs);
+        proposal.reached.extend(refs);
         Ok(())
     }
 
@@ -2859,7 +2855,9 @@ impl<'a> Pull<'a> {
                 self.round
                     .operations
                     .insert(key.to_owned(), (index, operation));
-                self.round.needed.extend(reached.iter().cloned());
+                let refs = projection.input_refs.iter().chain(&projection.output_refs);
+                let named = |key: &&String| !self.round.names.contains_key(*key);
+                self.round.needed.extend(refs.filter(named).cloned());
                 (key.to_owned(), false)
             }
             Some(existing) => {
@@ -3546,10 +3544,10 @@ impl<'a> Pull<'a> {
                         schema.view(),
                         self.control,
                     );
-                    let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.text().len())?;
                     let proposal = Row::from([("schema", J::Raw(schema.text().to_owned()))]);
-                    work.extend(refs.iter().map(|key| (key.clone(), key.clone())));
+                    let reached = projection::closure(refs.iter().cloned(), &self.relocated);
+                    work.extend(reached.into_iter().map(|key| (key.clone(), key)));
                     self.round.needed.extend(refs);
                     let mut entry = Row::from([
                         ("status", J::str("stale")),
@@ -3569,25 +3567,39 @@ impl<'a> Pull<'a> {
         Ok(schemas)
     }
 
+    /// Each schema the document lacks that an added operation or a proposal the guards left
+    /// reaches. A schema the document holds is followed only into its own proposal.
     fn added_schemas(&self) -> Result<BTreeMap<String, J>, Error> {
-        let mut added_schemas = BTreeMap::new();
-        for key in &self.round.needed {
-            if !self.has_schema(key)
-                && let Some(relocated) = self.relocated.get(key)
-            {
-                let schema = self
-                    .offered
-                    .at(&format!("/schemas/{key}"))
-                    .expect("relocated schema");
-                let named =
-                    renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
-                added_schemas.insert(
-                    key.clone(),
-                    J::Raw(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
-                );
+        let mut pending = self.round.needed.clone();
+        for row in &self.round.existing {
+            if !row.contains(r#""proposal":"#) {
+                continue;
             }
+            let row =
+                JsonValue::parse_with_limits(row, crate::admitted_json_limits()).map_err(limit)?;
+            let proposal = row.get("proposal");
+            let sides = ["input", "output"].map(|side| proposal?.get(side));
+            pending.extend(self.refs(sides.into_iter().flatten())?);
         }
-        Ok(added_schemas)
+        let mut added = BTreeMap::new();
+        while let Some(key) = pending.pop_first() {
+            if added.contains_key(&key) || self.has_schema(&key) {
+                continue;
+            }
+            let Some(relocated) = self.relocated.get(&key) else {
+                continue;
+            };
+            let schema = self
+                .offered
+                .at(&format!("/schemas/{key}"))
+                .expect("relocated schema");
+            let named = renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
+            let refs = relocated.refs.iter();
+            pending.extend(refs.filter(|k| !self.round.names.contains_key(*k)).cloned());
+            let text = named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned());
+            added.insert(key, J::Raw(text));
+        }
+        Ok(added)
     }
 
     fn finish(

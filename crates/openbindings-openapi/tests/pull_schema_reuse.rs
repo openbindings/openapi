@@ -442,3 +442,29 @@ async fn a_binding_to_a_removed_endpoint_does_not_rename_a_schema_still_in_use()
 async fn another_source_keeps_the_schema_of_an_operation_whose_endpoint_was_removed() {
     check_removed_endpoint(true).await;
 }
+
+/// Two sources share an operation, and one of them moves its reply to a new schema.
+async fn changed_shared_operation() -> (Value, Value) {
+    let (_, mut held) = pull(&empty("before")).await;
+    held["sources"]["other"] = held["sources"]["api"].clone();
+    held["bindings"]["direct.other"] = held["bindings"]["direct.api"].clone();
+    held["bindings"]["direct.other"]["source"] = json!("other");
+    let document = &mut held["sources"]["api"]["data"]["document"];
+    document["components"]["schemas"]["New"] = json!({"type":"array","items":reference("Deeper")});
+    document["components"]["schemas"]["Deeper"] = json!({"type":"boolean"});
+    let reply = &mut document["paths"]["/direct"]["post"]["responses"]["200"];
+    reply["content"]["application/json"]["schema"] = reference("New");
+    let (report, after) = pull(&held).await;
+    let rows = report["report"]["existing"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["binding"] == "direct.api");
+    (row.unwrap().clone(), after)
+}
+
+#[tokio::test]
+async fn a_withdrawn_proposal_adds_none_of_its_schemas() {
+    let (row, after) = changed_shared_operation().await;
+    assert!(row.get("proposal").is_none(), "{row}");
+    for name in ["New", "Deeper"] {
+        assert!(after["schemas"].get(name).is_none(), "{after}");
+    }
+}

@@ -11,6 +11,10 @@
   leave every binding that reaches it unassessed, moved paths included. A schema
   pull cannot read still keeps what the document holds (AL-250).
 
+- A pull adds only the schemas that its added operations and the proposals it
+  offers reach. It used to add those of a proposal it then withdrew, because the
+  operation is shared or a schema it reaches could not be judged (AL-241).
+
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.
