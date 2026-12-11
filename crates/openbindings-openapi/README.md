@@ -489,16 +489,20 @@ There is nothing to set up. The evaluator comes with the adapter on every target
 | --- | --- | --- | --- |
 | `input` | `$`, the operation's input value | The native request | The native request `{}` |
 | `output` | `$`, the value a final 2xx's content becomes, with `$status` and `$headers` | The output value | A success with no value |
-| `failure` | The same of a final 3xx, 4xx or 5xx except 407. `$` is undefined when its content cannot be read | The output value, `null` and `false` included | `openbindings.openapi.status` |
+| `failure` | The same of a final 3xx, 4xx or 5xx except 407, and except a 401 that asks for credentials (see Outcomes). `$` is undefined when its content cannot be read | The output value, `null` and `false` included | `openbindings.openapi.status` |
 
-- `$headers` holds each response header under its lowercase name. The expressions see
-  nothing of the context, the credentials or the request.
+- `$headers` holds the response view's headers under their lowercase names: repeated field
+  lines joined with `, `, and `set-cookie`, `connection`, `keep-alive`, `transfer-encoding`,
+  `te`, `trailer`, `upgrade`, `content-length`, `content-encoding` and every field
+  `Connection` nominates left out. The expressions see nothing of the context, the
+  credentials or the request.
 - The syntax of all three is checked before the call reads its input. `input` is evaluated
   before any server or credential challenge, and a call it stops sends nothing.
-- An `input` expression that gives no result refuses the call. An `output` or `failure` one
-  ends it with `openbindings.openapi.response`, after the request was sent. The reason is
-  `expression-failed`, `expression-limit` or `expression-declined`, and the message names
-  the member. It never shows the value the expression read.
+- An `input` expression that fails, hits a limit or is declined refuses the call. An
+  `output` or `failure` one ends it with `openbindings.openapi.response`, after the request
+  was sent. The reason is `expression-failed`, `expression-limit` or `expression-declined`,
+  and the message names the member. It never shows the value the expression read. A result
+  that is undefined is no failure: the table above says what it means in each member.
 - When the request an `input` expression makes cannot be sent, the message says what is
   wrong with that request and points to the expression.
 - The operation's schemas apply to the operation's values: the input before the expression
@@ -1052,12 +1056,13 @@ most one value.
 
 | Final response | Outcome |
 | --- | --- |
-| An unsolicited 101 (OA31-117) | `ERR_EXECUTION_FAILED` |
+| An unsolicited 101 (OA31-117), or any status below 200 delivered as final | `ERR_EXECUTION_FAILED` |
 | Any 2xx | Success with the value its content becomes, none without content, or the object an `output` member map makes of it |
 | A 401 answering the invocation's only transmission, with no redirect followed and either a safe method or a host that resends nothing, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
 | A 407 | `openbindings.openapi.status` |
 | Any other non-2xx that a `failure` key matches | Success with the value its content becomes, none without content |
-| Any other non-2xx | `openbindings.openapi.status` |
+| Any other non-2xx, when a string `failure` expression gives a result | Success with that result, `null` and `false` included |
+| Any other non-2xx, with no result from `failure` | `openbindings.openapi.status` |
 
 - **An `output` member map** has the response view's shape, each value naming the output
   member that holds it: `{"body": "parcel", "header": {"ETag": "etag"}}` turns a 200 into

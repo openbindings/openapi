@@ -96,6 +96,9 @@ struct Called {
     /// The sentence for people, and its reason code.
     said: Option<(String, String)>,
     class: Option<&'static str>,
+    /// The diagnostic as `Debug` prints it, and its remedy's target.
+    debug: String,
+    target: Option<String>,
     sent: Vec<(String, String)>,
 }
 impl Called {
@@ -120,6 +123,10 @@ async fn call((kind, version): (&str, &str), data: Value, inputs: &[&str], reply
             Some((code.to_owned(), why.to_string()))
         }),
         class: why.and_then(|why| why.class()).map(|class| class.as_str()),
+        debug: format!("{why:?}"),
+        target: why
+            .and_then(|why| why.refusal())
+            .map(|refusal| refusal.remedy().target().to_owned()),
         sent: sent.take(),
     }
 }
@@ -329,15 +336,24 @@ async fn a_failed_expression_is_said_by_member_and_never_shows_a_value() {
             "{}",
             short.stopped().3
         );
-        // One the expression spells is the author's.
-        let authored = orders("get", "input", "{'query': {'nope': word}}");
-        let called = call(kind, authored, &[&input], json_reply(200, "1")).await;
-        assert!(
-            called.stopped().3.contains("nope"),
-            "{}",
-            called.stopped().3
-        );
-        assert!(!called.stopped().3.contains(SECRET));
+        // Where a name came from is not told by its spelling: one the expression writes,
+        // one the input holds and one the description declares are all masked.
+        for (expression, input) in [
+            ("{'query': {'nope': word}}", input.as_str()),
+            ("{'query': {$keys($)[0]: 1}}", r#"{"zz-name": 1}"#),
+            (
+                "{'query': {$keys(deep)[0]: 1}}",
+                r#"{"deep": {"zz-name": 1}, "zz-name": 2}"#,
+            ),
+        ] {
+            let data = orders("get", "input", expression);
+            let called = call(kind, data, &[input], json_reply(200, "1")).await;
+            for shown in [called.stopped().3, &called.debug] {
+                for name in ["nope", "zz-name", SECRET] {
+                    assert!(!shown.contains(name), "{expression}: {shown}");
+                }
+            }
+        }
     }
 }
 
@@ -378,5 +394,46 @@ async fn an_output_that_fails_the_operation_schema_is_delivered_marked() {
         let (values, outcome) = sdk::operate(&invoker, request, &[]).await;
         outcome.unwrap();
         assert_eq!(values, [r#"ERR_OPERATION_VALIDATION_FAILED "o-1""#]);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_member_is_said_without_a_name_of_the_input() {
+    for kind in KINDS {
+        let data = orders("get", "input", "$");
+        let repeated = r#"{"query": {"q": 1}, "zz-name": {"zz-name": 1, "zz-name": 2}}"#;
+        let called = call(kind, data, &[repeated], json_reply(200, "1")).await;
+        let (_, code, _, sentence) = called.stopped();
+        assert_eq!(code, "input-duplicate-name");
+        assert!(!sentence.contains("zz-name"), "{sentence}");
+        assert!(!called.debug.contains("zz-name"), "{}", called.debug);
+        assert_eq!(called.target.as_deref(), Some(""));
+    }
+}
+
+#[tokio::test]
+async fn querystring_is_a_member_of_the_native_request_only_in_3_2() {
+    for kind in KINDS {
+        let data = orders("get", "input", "{'querystring': {}}");
+        let called = call(kind, data, &["{}"], json_reply(200, "1")).await;
+        if kind.0 == KIND_32 {
+            assert!(called.result.is_ok(), "{}", kind.0);
+        } else {
+            assert_eq!(called.stopped().1, "input-not-native", "{}", kind.0);
+            assert!(called.sent.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_response_that_is_only_informational_never_reaches_an_expression() {
+    for kind in KINDS {
+        for member in ["output", "failure"] {
+            let data = orders("get", member, "$status");
+            let called = call(kind, data, &["{}"], (103, vec![], "")).await;
+            assert!(called.said.is_none(), "{member}");
+            let error = called.result.unwrap_err();
+            assert_eq!(error.code(), InvocationError::execution_failed().code());
+        }
     }
 }

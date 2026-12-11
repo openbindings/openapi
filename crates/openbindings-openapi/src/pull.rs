@@ -1954,8 +1954,10 @@ impl<'a> Pull<'a> {
         if let Err(stop) = crate::expression::check(data.expressions, self.control) {
             return refused(stop);
         }
-        if let Some(row) = expression_unjudged(binding, data.expressions) {
-            return Ok(Err(row));
+        if data.expressions.each().next().is_some()
+            && let Err(unacted) = BindingData::for_kind(original.view(), self.prepared.graph.kind)
+        {
+            return refused(crate::invocation::unacted_refusal(unacted));
         }
         let profile = match unit.pull_profile() {
             Ok(profile) => profile,
@@ -1969,6 +1971,13 @@ impl<'a> Pull<'a> {
                 return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
         };
+        if let Some(row) = expression_unjudged(binding, data.expressions) {
+            // A call refuses what no input can repair, so no expression is worth keeping there.
+            return Ok(Err(match data.unusable_because(profile) {
+                Some((code, said, remedy)) => unassessed(code, &said, &remedy),
+                None => row,
+            }));
+        }
         let body_slot = data
             .input
             .and_then(|map| Slot::read(map.get("body")?, true));

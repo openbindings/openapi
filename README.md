@@ -33,7 +33,8 @@ setup. A call reads context `server` and `security`,
 and credentials at `credentials[<destination origin>][<scheme name>]`, keyed by the
 canonical origin of the request's actual destination; a missing value is asked for with a
 `{message, schema}` challenge. A final non-2xx completes with
-`openbindings.openapi.status` unless the binding's `failure` keys map it, and a response
+`openbindings.openapi.status` unless the binding's `failure` keys or `failure` expression
+map it, and a response
 that cannot become a value with `openbindings.openapi.response`; a 401 answering the
 call's only transmission asks for the destination's credentials again. A pull offers each
 operation it can represent as a natural operation that runs with no evaluator: a closed

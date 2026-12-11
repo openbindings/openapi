@@ -790,6 +790,20 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
                 binding(json!({"path": "/health", "method": "get", "output": "$"})),
             ),
             Edit::set(
+                &["bindings", "adapted-bodyless"],
+                binding(json!({
+                    "path": "/health", "method": "get", "output": "$",
+                    "input": {"body": "payload"}
+                })),
+            ),
+            Edit::set(
+                &["bindings", "adapted-unmatched"],
+                binding(json!({
+                    "path": "/health", "method": "get", "output": "$",
+                    "responseMedia": "image/png"
+                })),
+            ),
+            Edit::set(
                 &["bindings", "unparsed"],
                 binding(json!({"path": "/health", "method": "get", "output": "$ +"})),
             ),
@@ -848,6 +862,21 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
         status("adapted"),
         ("unassessed", Some("openbindings.openapi.output-adapted"))
     );
+    // A binding that every call refuses, whatever its input, is not told to keep an expression.
+    assert_eq!(
+        status("adapted-bodyless"),
+        (
+            "unassessed",
+            Some("openbindings.openapi.member-map-unusable")
+        )
+    );
+    assert_eq!(
+        status("adapted-unmatched"),
+        (
+            "unassessed",
+            Some("openbindings.openapi.response-media-unmatched")
+        )
+    );
     assert_eq!(
         status("unparsed"),
         (
@@ -894,7 +923,7 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
         ("unmatched", Some("openbindings.openapi.target-absent"))
     );
     assert_eq!(status("health.api"), ("current", None));
-    assert_eq!(entries.len(), 13);
+    assert_eq!(entries.len(), 15);
     assert!(sdk::added(&pulled.result).is_empty());
 }
 

@@ -5,7 +5,6 @@
 //! the text or a value.
 use crate::{
     Message, Remedy,
-    analysis::Profile,
     binding::{Expressions, Unacted},
     request,
     response::{self, ResponseReason, Unread},
@@ -35,7 +34,7 @@ pub(crate) fn input(
     control: &CancellationToken,
 ) -> Result<Option<JsonValue>, Stop> {
     if let Some(value) = value.filter(|value| value.has_duplicate_names()) {
-        return Err(request::duplicate_name(value.view(), limits));
+        return Err(request::duplicate_name(value.view(), limits, false));
     }
     run(control, || openbindings_jsonata::evaluate(text, value, &[]))?
         .map_err(|error| refusal("/input", error))
@@ -134,29 +133,14 @@ fn stopped(at: &'static str, error: Error) -> Message {
     }
 }
 
-/// A refusal of the request `made` by the `input` expression `text`, said of the expression
-/// where it asks for another input. A name the expression took from a value of the `given`
-/// input is masked: one that is no name in the input, no string literal of the expression
-/// and no declared parameter.
-pub(crate) fn made(
-    mut stop: Stop,
-    text: &str,
-    given: Option<&JsonValue>,
-    made: Option<&JsonValue>,
-    profile: &Profile,
-) -> Stop {
+/// A refusal of the request `made` by the `input` expression, said of the expression where
+/// it asks for another input. Every name of the made request is masked, wherever it shows:
+/// its spelling does not tell where the expression took it from.
+pub(crate) fn made(mut stop: Stop, made: Option<&JsonValue>) -> Stop {
     let Stop::Refused(refusal) = &mut stop else {
         return stop;
     };
-    let mut names = names(made);
-    let own = self::names(given);
-    let written = literals(text);
-    names.retain(|name| {
-        let declared = |names: &std::collections::BTreeMap<String, bool>| {
-            names.contains_key(*name) || names.contains_key(&name.to_ascii_lowercase())
-        };
-        !written.contains(name) && !own.contains(name) && !profile.parameters.values().any(declared)
-    });
+    let names = names(made);
     refusal.of_expression(|shown| request::spells(shown, &names));
     stop
 }
@@ -175,35 +159,9 @@ fn names(value: Option<&JsonValue>) -> BTreeSet<&str> {
     names
 }
 
-/// The string literals of an expression, as written between their quotes.
-fn literals(text: &str) -> BTreeSet<&str> {
-    let mut found = BTreeSet::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(['\'', '"']) {
-        let quote = rest.as_bytes()[start];
-        rest = &rest[start + 1..];
-        let mut escaped = false;
-        let end = rest.bytes().position(|byte| {
-            let ends = byte == quote && !escaped;
-            escaped = byte == b'\\' && !escaped;
-            ends
-        });
-        let Some(end) = end else { break };
-        found.insert(&rest[..end]);
-        rest = &rest[end + 1..];
-    }
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_whole_literals_count_as_written() {
-        let written = literals(r#"{'a': word, "b c": 'it\'s' & x}"#);
-        assert_eq!(written, BTreeSet::from(["a", "b c", r"it\'s"]));
-    }
 
     #[test]
     fn a_cancelled_call_ends_before_its_evaluation_and_after_it() {

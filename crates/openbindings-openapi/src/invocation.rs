@@ -1189,7 +1189,7 @@ fn prepare_request<T>(
     })?;
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
-    let (given, made) = (value, data.expressions.input);
+    let made = data.expressions.input;
     let evaluated = made
         .map(|text| expression::input(text, value, &options.limits, control))
         .transpose()?;
@@ -1232,7 +1232,7 @@ fn prepare_request<T>(
                 }
                 request::mapped(map, value, &options.limits)?
             }
-            None => request::identity(value, &options.limits)?,
+            None => request::identity(value, &options.limits, profile.kind)?,
         };
         let input = unit.operation.request().cancellation(cancellation.clone());
         let (mut input, mut totals) = request::parameters(
@@ -1455,7 +1455,7 @@ fn prepare_request<T>(
     };
     let (prepared, reauthentication) = prepare().map_err(|stop| {
         let stop = match made {
-            Some(text) => expression::made(stop, text, given, value, profile),
+            Some(_) => expression::made(stop, value),
             None => stop,
         };
         request::protect_credentials(stop, data.input, value, profile)
@@ -2265,7 +2265,7 @@ mod tests {
     use super::*;
 
     fn empty_native() -> request::Native<'static> {
-        request::identity(None, &crate::Limits::default()).unwrap()
+        request::identity(None, &crate::Limits::default(), crate::Kind::OpenApi32).unwrap()
     }
 
     #[test]

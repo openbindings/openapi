@@ -40,6 +40,12 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)>
             Remedy::service("the unexpected 101 response"),
         ));
     }
+    if status < 200 {
+        return Err((
+            "The transport delivered an interim response as the final one.",
+            Remedy::implementation("final response delivery"),
+        ));
+    }
     if outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
