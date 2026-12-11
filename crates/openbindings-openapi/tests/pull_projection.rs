@@ -2673,6 +2673,31 @@ async fn both_kinds_select_json_and_refuse_an_ndjson_success() {
     }
 }
 
+#[tokio::test]
+async fn a_sequential_response_is_refused_in_one_well_formed_sentence() {
+    let api = json!({"openapi":"3.2.0","info":{"title":"Media","version":"1"},
+        "servers":[{"url":"https://stream.example"}],"paths":{"/items":{"get":{"operationId":"items",
+            "responses":{"200":{"description":"ok"}}}}}});
+    let pulled = pulled(KIND_32, &api.to_string()).await;
+    let provider = OpenApi::default().with_transport(host(
+        Seen::default(),
+        reply(200, Some("application/jsonl"), "{}\n"),
+    ));
+    let request = BindingRequest::new(pulled.document.clone(), "items.api");
+    let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
+    assert_eq!(
+        result.unwrap_err().code(),
+        openbindings_openapi::CODE_RESPONSE
+    );
+    let sentence = diagnostic.unwrap().to_string();
+    assert!(
+        sentence.contains(
+            "because a response in a sequential media type has no single output value (OA32-021)"
+        ),
+        "{sentence}"
+    );
+}
+
 async fn check_selected_json(kind: &str, version: &str) {
     let mut api = json!({"openapi":version,"info":{"title":"Media","version":"1"},
     "servers":[{"url":"https://wild.example"}],"paths":{"/items":{"get":{"operationId":"items","responses":{
@@ -4637,7 +4662,7 @@ async fn an_optional_range_only_part_does_not_hide_another_parts_refusal() {
         (
             "doc",
             "text/plain; charset=koi8-r",
-            "charset other than UTF-8",
+            "charset other than utf-8 or us-ascii (OA31-074)",
         ),
         ("café", "text/plain", "OA31-082"),
     ] {

@@ -140,9 +140,13 @@ impl Needs {
             )
         } else {
             message!(
-                "The reference {:?} at {} could not be resolved.",
+                "The reference {:?} at {} {}.",
                 display_uri(spelling),
-                pointer
+                pointer,
+                Message::from(match diagnostic.code() {
+                    Code::ReferenceCycle => "leads into a reference cycle",
+                    _ => "could not be resolved",
+                })
             )
         };
         self.fact(reason);

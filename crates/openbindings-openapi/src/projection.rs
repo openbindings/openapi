@@ -285,6 +285,7 @@ pub(crate) const COOKIE_API_KEY: &str = "A declared cookie API key takes the coo
 pub(crate) const COOKIE_NOT_PROJECTED: &str =
     "The operation's output never carries the cookie that Set-Cookie sets (OA31-123).";
 pub(crate) const HEADERS_NOT_PROJECTED: &str = "The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123).";
+pub(crate) const HEADERS_STEP: &str = "The binding's output map can add headers at /output/header.";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
@@ -462,14 +463,16 @@ pub(crate) struct Projection {
     pub octets: Vec<String>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
-    pub body_reason: Option<String>,
+    /// Why the optional body is left out, and what to do unless the kind rules it out.
+    pub body_reason: Option<(String, Option<crate::Remedy>)>,
     pub notes: Vec<(&'static str, String, Option<crate::Remedy>)>,
     pub request_media_note: Option<(String, crate::Remedy)>,
     pub input_notes: Vec<InputNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
     pub cookie_context: Option<&'static str>,
-    pub other_success_headers: bool,
+    /// When a success response declares another header, whether the response view exposes one.
+    pub other_success_headers: Option<bool>,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -511,7 +514,7 @@ struct SuccessView {
     content: bool,
     required_headers: BTreeSet<String>,
     set_cookie: bool,
-    other_headers: bool,
+    other_headers: Option<bool>,
 }
 
 /// A schema's identity in the resource graph: its resource's position and its pointer.
@@ -2079,9 +2082,10 @@ impl<'a> Projector<'a> {
                 {
                     (crate::pull::form_reason(defect.rule), defect.remedy)
                 } else {
+                    let remedy = requested.form_unprojected(written, parts).and_then(|w| w.1);
                     (
                         FORM_UNIMPLEMENTED,
-                        crate::Remedy::implementation("the declared form"),
+                        remedy.unwrap_or_else(|| unit.body_content()),
                     )
                 };
                 return Ok(Err(Omission::new(code, remedy)));
@@ -2112,15 +2116,12 @@ impl<'a> Projector<'a> {
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
                         if non_object_forms {
-                            Some(
-                                crate::reason::of(crate::pull::FORM_NON_OBJECT)
-                                    .said()
-                                    .to_owned(),
-                            )
+                            let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
+                            Some((said.to_owned(), None))
                         } else {
                             requested
                                 .form_unprojected(written.as_deref(), parts)
-                                .map(String::from)
+                                .map(|(why, remedy)| (why.into(), remedy))
                         }
                     });
                     losses.insert(BODY_LOSS);
@@ -2168,14 +2169,12 @@ impl<'a> Projector<'a> {
                             "The multipart member {} is sent as encoded text with Content-Transfer-Encoding: {coding} (OA31-084, OA30-019).",
                             crate::stop::quoted(field)
                         );
-                        notes.push((
-                            "part-transfer-encoding",
-                            message,
-                            Some(crate::Remedy::description(format!(
-                                "{}/requestBody/content",
-                                unit.source_ref
-                            ))),
-                        ));
+                        notes.push(("part-transfer-encoding", message, None));
+                    }
+                    for name in &form.missing_part_media {
+                        let (message, remedy) = crate::form::part_media_required(name);
+                        self.charge(message.len())?;
+                        notes.push(("part-media-required", message.into(), Some(remedy)));
                     }
                     for (name, issue, remedy) in form.unusable_members {
                         notes.push((
@@ -2414,7 +2413,7 @@ impl<'a> Projector<'a> {
         } else {
             None
         };
-        if set_cookie || other_success_headers {
+        if set_cookie || other_success_headers.is_some() {
             losses.insert(HEADERS_LOSS);
         }
         // What the relocated schemas each side reaches leave out counts for that side.
@@ -2832,7 +2831,7 @@ impl<'a> Projector<'a> {
             };
             let slot = (location, compared);
             let unsent = profile.unsendable.get(&slot);
-            let supplied = (param.required() && unsent == Some(&analysis::UNSENT_CODING_HEADER))
+            let supplied = (param.required() && unsent == Some(&analysis::UNSENT_OWN_HEADER))
                 .then_some("the request supplies it (OA31-104)");
             if let Some(why) = profile.unavailable.get(&slot).copied().or(supplied) {
                 let message = format!(
@@ -3111,7 +3110,7 @@ impl<'a> Projector<'a> {
         let mut content = !head && !chosen.is_empty();
         let mut headers: Option<BTreeSet<String>> = None;
         let mut set_cookie = false;
-        let mut other_headers = false;
+        let mut other_headers = None;
         for response in chosen {
             check(self.control)?;
             if matches!(response.status.as_str(), "204" | "205") || response.media.is_empty() {
@@ -3120,7 +3119,9 @@ impl<'a> Projector<'a> {
             let mut required = BTreeSet::new();
             let declared = response.declaration.target.get("headers");
             // Preserve the header disclosure if a malformed declaration has no members.
-            other_headers |= declared.as_ref().is_some_and(|h| h.members().is_none());
+            if declared.as_ref().is_some_and(|h| h.members().is_none()) {
+                other_headers.get_or_insert(false);
+            }
             for (name, header) in declared
                 .iter()
                 .flat_map(|h| h.members().into_iter().flatten())
@@ -3130,9 +3131,10 @@ impl<'a> Projector<'a> {
                     set_cookie = true;
                     continue;
                 }
-                other_headers = true;
                 let name = name.to_ascii_lowercase();
-                if crate::response::ABSENT.contains(&name.as_str()) {
+                let exposed = !crate::response::ABSENT.contains(&name.as_str());
+                other_headers = Some(exposed || other_headers == Some(true));
+                if !exposed {
                     continue;
                 }
                 let header =

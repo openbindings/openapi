@@ -4,8 +4,9 @@
 use crate::{Error, Message, RefusalClass, analysis, check, form::referenced, projection::J};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Limits,
+    diagnostics::DiagnosticReason,
     exact::{Value, ValueKind},
-    schema::{SchemaDescription, SchemaHandle, SchemaProfile},
+    schema::{SchemaDescription, SchemaHandle, SchemaProfile, SchemaReason},
 };
 use openbindings::WorkControl;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,12 +50,12 @@ impl SchemaIssue {
         }))
     }
 
-    fn dialect(at: &Value) -> Issue {
+    fn dialect(pointer: String) -> Issue {
         Self::issue(
             crate::pull::BODY_DIALECT,
             RefusalClass::Unusable,
-            dialect_message(&at.location().pointer),
-            crate::Remedy::description(at.location().pointer),
+            dialect_message(&pointer),
+            crate::Remedy::description(pointer),
         )
     }
 
@@ -113,6 +114,12 @@ pub(crate) fn dialect_message(pointer: &str) -> Message {
 
 impl From<Diagnostic> for Issue {
     fn from(d: Diagnostic) -> Self {
+        // A composed schema may declare a dialect only where it starts a resource.
+        if let Some(DiagnosticReason::Schema(SchemaReason::InvalidDialectSite)) = d.reason()
+            && let Some(at) = d.location()
+        {
+            return SchemaIssue::dialect(at.pointer.clone());
+        }
         analysis::stopped(&d, "description-limit").map_or_else(
             || Self::Unreadable(analysis::declaration_class(&d)),
             Self::Stopped,
@@ -187,11 +194,11 @@ fn type_bit(value: &Value, openapi30: bool) -> Result<u8, Issue> {
 fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
     if let Some(declaration) = schema.get("$schema") {
         if schema.get("$id").is_none() && !schema.location().pointer.is_empty() {
-            return Err(SchemaIssue::dialect(&declaration));
+            return Err(SchemaIssue::dialect(declaration.location().pointer));
         }
         let dialect = declaration.as_str().ok_or(DEFECT)?;
         if !DIALECTS.contains(&dialect) {
-            return Err(SchemaIssue::dialect(&declaration));
+            return Err(SchemaIssue::dialect(declaration.location().pointer));
         }
     }
     Ok(())
@@ -245,9 +252,8 @@ impl Reader<'_> {
                 if DIALECTS.contains(&dialect_uri.as_str()) {
                     Ok(())
                 } else if form && (position != Position::Body || declares_property(value)) {
-                    Err(SchemaIssue::dialect(
-                        &value.get("$schema").unwrap_or_else(|| value.clone()),
-                    ))
+                    let at = value.get("$schema").unwrap_or_else(|| value.clone());
+                    Err(SchemaIssue::dialect(at.location().pointer))
                 } else {
                     Err(UNSUPPORTED)
                 }

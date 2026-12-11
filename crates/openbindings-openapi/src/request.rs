@@ -1067,22 +1067,15 @@ fn checked<'n>(
         let slot = (*location, compared.to_string());
         let content = profile.content.get(&slot).copied();
         let unsent = profile.unsendable.get(&slot);
-        if *location == "header"
-            && value.kind() == JsonKind::Null
-            && unsent == Some(&crate::analysis::UNSENT_CODING_HEADER)
-        {
+        let owned = unsent.is_some_and(|why| why.rule == "OA31-104");
+        if owned && value.kind() == JsonKind::Null {
             continue;
         }
         // OA31-061 defines empty values only for the style branch.
         if *location != "querystring"
             && content.is_none()
-            && !matches!(
-                unsent,
-                Some(
-                    &crate::analysis::UNSENT_MISSING_DESCRIPTION
-                        | &crate::analysis::UNSENT_CODING_HEADER
-                )
-            )
+            && !owned
+            && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
             && undefined(*value, profile.query_styles.get(*name))
         {
             if value.kind() == JsonKind::Object {

@@ -1330,7 +1330,7 @@ impl<'a> Pull<'a> {
                                 )?;
                                 notices.push(body_loss_notice(
                                     unit,
-                                    projection.body_reason.as_deref(),
+                                    projection.body_reason.as_ref(),
                                     &body_needs,
                                     "code",
                                 ));
@@ -1404,6 +1404,7 @@ impl<'a> Pull<'a> {
                                         | "content-key-ignored"
                                         | "response-media-excluded"
                                         | "form-item-not-sendable"
+                                        | "part-media-required"
                                         | "security-alternative-unavailable"
                                         | "response-key-ignored"
                                         | "text-body-type"
@@ -1756,28 +1757,24 @@ impl<'a> Pull<'a> {
 
     fn absent(&self, binding: &openbindings::Binding, candidates: Vec<String>) -> Row {
         let data = binding.data();
-        let path = data
-            .as_ref()
-            .and_then(|d| d.get("path"))
-            .and_then(|p| p.as_str())
-            .unwrap_or_default();
-        let method = data
-            .as_ref()
-            .and_then(|d| d.get("method"))
-            .and_then(|m| m.as_str())
-            .unwrap_or_default();
-        let (mut message, remedy) =
-            if let Some((message, remedy)) = self.prepared.missing_method(path, method) {
-                (message.into(), remedy)
-            } else {
-                (
-                    format!(
-                        "The source has no operation at path {} and method {method}.",
-                        crate::stop::quoted(path)
-                    ),
-                    Remedy::binding_data("/path"),
-                )
-            };
+        let text = |name| data.as_ref()?.get(name)?.as_str();
+        let path = text("path").unwrap_or_default();
+        let method = text("method").unwrap_or_default();
+        let (mut message, remedy) = if let Some(token) = text("additionalMethod")
+            && let crate::stop::Stop::Refused(why) = self.prepared.additional_method(path, token)
+        {
+            (why.cause().to_owned(), why.remedy().clone())
+        } else if let Some((message, remedy)) = self.prepared.missing_method(path, method) {
+            (message.into(), remedy)
+        } else {
+            (
+                format!(
+                    "The source has no operation at path {} and method {method}.",
+                    crate::stop::quoted(path)
+                ),
+                Remedy::binding_data("/path"),
+            )
+        };
         if candidates.len() > 1 {
             message.push_str(" Possible renames are ");
             message.push_str(
@@ -2002,7 +1999,9 @@ impl<'a> Pull<'a> {
             .as_ref()
             .and_then(|body| body.excluded_choice(data.media))
         {
-            notices.push(notice("code", MEDIA_EXCLUDED, &cause, &remedy, Row::new()));
+            // Only another choice is a step. A description that declares no other is not wrong.
+            let remedy = Some(&remedy).filter(|remedy| remedy.kind() == "bindingData");
+            notices.push(notice("code", MEDIA_EXCLUDED, &cause, remedy, Row::new()));
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
@@ -2045,7 +2044,7 @@ impl<'a> Pull<'a> {
                         })
                         .or_else(|| {
                             body.form_unprojected(data.media, Some(parts))
-                                .map(|message| (message, reason.remedy.clone()))
+                                .map(|(message, _)| (message, reason.remedy.clone()))
                         })
                 } else {
                     None
@@ -2077,11 +2076,15 @@ impl<'a> Pull<'a> {
             && projection.losses.contains(&projection::BODY_LOSS)
             && form_choice.is_none()
         {
-            let reason = projection
-                .body_reason
-                .as_deref()
-                .unwrap_or("Pull cannot represent the saved request body.");
-            let remedy = Remedy::implementation("the declared request body");
+            let (reason, limited) = match &projection.body_reason {
+                Some((reason, step)) => (reason.as_str(), step.is_some()),
+                None => ("Pull cannot represent the saved request body.", false),
+            };
+            let remedy = if limited {
+                Remedy::implementation("the declared request body")
+            } else {
+                unit.body_content()
+            };
             return Ok(Err(unassessed(projection::BODY_LOSS, reason, &remedy)));
         }
         let mut proposal = Proposal {
@@ -2787,21 +2790,21 @@ impl<'a> Pull<'a> {
             | "paths-key-components"
             | "content-key-ignored"
             | "response-media-excluded"
-            | "form-item-not-sendable" => None,
+            | "form-item-not-sendable"
+            | "path-template-shared"
+            | "parameter-bound-as-constant"
+            | "part-transfer-encoding" => None,
             code => Some(remedy.clone().unwrap_or_else(|| match code {
                 "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
                 "relative-server-url" if self.options.caller_base_url => {
                     Remedy::context("/server/baseUrl")
                 }
                 "relative-server-url" => Remedy::description("/servers"),
-                "path-template-shared" => Remedy::description("/paths"),
                 "response-key-ignored" => {
                     Remedy::description(format!("{}/responses", unit.source_ref))
                 }
-                "text-body-type" => {
-                    Remedy::description(format!("{}/requestBody/content", unit.source_ref))
-                }
-                "parameter-bound-as-constant" => Remedy::binding_data("/input"),
+                // The schema admits no string, so no value satisfies it and the media type.
+                "text-body-type" => unit.body_content(),
                 _ => unreachable!("projection notes have a designated remedy"),
             })),
         };
@@ -3000,12 +3003,11 @@ impl<'a> Pull<'a> {
                     crate::stop::quoted(key)
                 ))
             };
-            let remedy = Remedy::description(format!("{}/operationId", unit.source_ref));
             entries.push(notice(
                 FIELD,
                 "operation-id-not-used",
                 &note,
-                &remedy,
+                None,
                 Row::new(),
             ));
         }
@@ -3078,7 +3080,7 @@ impl<'a> Pull<'a> {
                         self.prepared.kind,
                         self.control,
                     )?;
-                    let reason = projection.body_reason.as_deref();
+                    let reason = projection.body_reason.as_ref();
                     entries.push(body_loss_notice(unit, reason, &needs, FIELD));
                     missing.extend(needs.resources);
                 }
@@ -3088,27 +3090,30 @@ impl<'a> Pull<'a> {
                     entries.push(schema_loss_notice("reasonCode", &needs));
                     missing.extend(needs.resources);
                 }
-                projection::HEADERS_LOSS if let Some(context) = projection.cookie_context => {
-                    let (said, remedy) = if projection.other_success_headers {
-                        let remedy = Remedy::binding_data("/output/header");
-                        (projection::HEADERS_NOT_PROJECTED, remedy)
-                    } else {
-                        (projection::COOKIE_NOT_PROJECTED, cookie_remedy(context))
+                projection::HEADERS_LOSS => {
+                    let cookie = projection.cookie_context;
+                    let said = match (cookie, projection.other_success_headers) {
+                        (None, _) => projection::loss_message(code),
+                        (_, Some(_)) => projection::HEADERS_NOT_PROJECTED,
+                        (_, None) => projection::COOKIE_NOT_PROJECTED,
                     };
-                    let message = format!("{said} {context}");
+                    let mut message = vec![said];
+                    let mut remedy = cookie.and_then(cookie_remedy);
+                    if projection.other_success_headers == Some(true) {
+                        message.push(projection::HEADERS_STEP);
+                        remedy = Some(Remedy::binding_data("/output/header").stated());
+                    }
+                    message.extend(cookie);
+                    let message = message.join(" ");
                     entries.push(notice(FIELD, code, &message, &remedy, Row::new()));
                 }
                 _ => {
                     let remedy = match *code {
-                        projection::DEFAULT_RESPONSE | projection::DEFAULT_ONLY => None,
-                        projection::HEADERS_LOSS => Some(Remedy::binding_data("/output/header")),
+                        projection::DEFAULT_RESPONSE
+                        | projection::DEFAULT_ONLY
+                        | projection::MEDIA_LOSS
+                        | projection::CALLBACKS_LOSS => None,
                         projection::SERVER_LOSS => Some(Remedy::context("/server/baseUrl")),
-                        projection::MEDIA_LOSS => Some(Remedy::implementation(
-                            "projection of the declared response media",
-                        )),
-                        projection::CALLBACKS_LOSS => {
-                            Some(Remedy::implementation("OpenAPI callbacks"))
-                        }
                         _ => unreachable!("every projection loss is disclosed"),
                     };
                     let message = projection::loss_message(code);
@@ -3880,7 +3885,7 @@ pub(crate) fn explained(
             | projection::FORM_UNIMPLEMENTED => body
                 .form_defect(None, None)
                 .map(|defect| defect.sentence)
-                .or_else(|| body.form_unprojected(None, None)),
+                .or_else(|| Some(body.form_unprojected(None, None)?.0)),
             CHARSET_UNSENDABLE => body.unsendable_charset().map(|key| {
                 message!(
                     "The required request body declares only text in a charset that cannot be sent, such as {:?} (OA31-074).",
@@ -4142,29 +4147,25 @@ fn schema_changes(
 
 fn body_loss_notice(
     unit: &analysis::Unit,
-    reason: Option<&str>,
+    reason: Option<&(String, Option<Remedy>)>,
     needs: &crate::needs::Needs,
     field: &'static str,
 ) -> Row {
     let message = if let Some(cause) = needs.sentence() {
         cause.into()
-    } else if let Some(reason) = reason {
+    } else if let Some((reason, _)) = reason {
         format!("{reason} Pull leaves the optional body out.")
     } else {
         projection::loss_message(projection::BODY_LOSS).to_owned()
     };
-    let remedy = needs.remedy().unwrap_or_else(|| {
-        unit.pull_profile()
-            .ok()
-            .and_then(|p| p.body.as_ref())
-            .and_then(|body| {
-                body.form_schema_issue(None)
-                    .map(|issue| issue.remedy.clone())
-                    .or_else(|| body.form_defect(None, None).map(|defect| defect.remedy))
-            })
-            .unwrap_or_else(|| {
-                Remedy::description(format!("{}/requestBody/content", unit.source_ref))
-            })
+    let remedy = needs.remedy().or_else(|| {
+        let body = unit.pull_profile().ok()?.body.as_ref()?;
+        body.form_schema_issue(None)
+            .map(|issue| issue.remedy.clone())
+            .or_else(|| body.form_defect(None, None).map(|defect| defect.remedy))
+            .or_else(|| body.faulty().then(|| unit.body_content()))
+            // Where the kind leaves the declared body out, nothing in the description is wrong.
+            .or_else(|| reason?.1.clone())
     });
     notice(
         field,
@@ -5061,6 +5062,11 @@ fn parameter_notice(
     if let Some(rule) = parameter.rule {
         details.insert("rule", J::str(rule));
     }
+    // The kind leaves these out whatever the description says, so nothing in it is wrong.
+    let ruled = matches!(
+        parameter.rule,
+        Some("OA31-063" | "OA31-074" | "OA31-104" | "OA31-108" | "OA31-109")
+    );
     let code = if constant {
         projection::CONSTANT_LOSS
     } else {
@@ -5070,17 +5076,14 @@ fn parameter_notice(
         field,
         code,
         &parameter.sentence(constant),
-        &Remedy::description(pointer),
+        &(!ruled).then(|| Remedy::description(pointer)),
         details,
     )
 }
 
-fn cookie_remedy(context: &str) -> Remedy {
-    if context == projection::COOKIE_API_KEY {
-        Remedy::context("/credentials")
-    } else {
-        Remedy::description("/components/securitySchemes")
-    }
+/// The context that can hold the cookie, which `context` already says.
+fn cookie_remedy(context: &str) -> Option<Remedy> {
+    (context == projection::COOKIE_API_KEY).then(|| Remedy::context("/credentials").stated())
 }
 
 /// What a report says of one thing: a code, a sentence with the next step, and details.
@@ -5110,35 +5113,11 @@ fn notice<'r>(
 
 fn input_notice(note: &projection::InputNote, data: JsonRef<'_>, field: &'static str) -> Row {
     let pointer = input_pointer(note, data);
-    let remedy = match note.code {
-        "deep-object-reading" => None,
-        "parameter-supplied-or-ignored"
-            if note.location == "header"
-                && ["Accept-Encoding", "Content-Length"]
-                    .iter()
-                    .any(|name| note.name.eq_ignore_ascii_case(name)) =>
-        {
-            None
-        }
-        "parameter-supplied-or-ignored" | "parameter-credential" => {
-            Some(Remedy::binding_data("/input"))
-        }
-        "form-member-not-sendable" => Some(Remedy::implementation(
-            "the declared form member's serialization",
-        )),
-        "style-member-not-sendable" | "cookie-collection-not-sendable" => {
-            Some(pointer.as_ref().map_or_else(
-                || Remedy::binding_data("/input"),
-                |at| Remedy::input(at.clone()),
-            ))
-        }
-        _ => unreachable!("input notes have a designated remedy"),
-    };
     let mut details = Row::new();
     if let Some(pointer) = pointer {
         details.insert("inputPointer", J::Str(pointer));
     }
-    notice(field, note.code, &note.message, &remedy, details)
+    notice(field, note.code, &note.message, None, details)
 }
 
 fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<String> {

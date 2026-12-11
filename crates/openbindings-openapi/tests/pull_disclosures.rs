@@ -5,7 +5,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi, Refusal};
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
@@ -479,7 +479,7 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
         );
         assert_eq!(
             note["message"],
-            r#"The multipart member "f" is sent as encoded text with Content-Transfer-Encoding: base64 (OA31-084, OA30-019). Correct the description at /paths/~1upload/post/requestBody/content."#
+            r#"The multipart member "f" is sent as encoded text with Content-Transfer-Encoding: base64 (OA31-084, OA30-019)."#
         );
     }
 }
@@ -684,7 +684,7 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             added(&report_with_trace, "signIn")["lossy"],
             json!([{
                 "reasonCode":"openbindings.openapi.response-headers-not-projected",
-                "message":format!("The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123). {context} Correct binding data at /output/header."),
+                "message":format!("The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123). The binding's output map can add headers at /output/header. {context}"),
                 "details":{"remedy":{"kind":"bindingData","target":"/output/header"}}
             }])
         );
@@ -697,23 +697,19 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             .ok()
             .unwrap();
         let has_cookie_key = context.starts_with("A declared cookie API key");
-        let (action, kind, target) = if has_cookie_key {
-            (" Set context at /credentials.", "context", "/credentials")
-        } else {
-            (
-                " Correct the description at /components/securitySchemes.",
-                "description",
-                "/components/securitySchemes",
-            )
+        // The message already says where the cookie goes. Without a key, nothing is wrong.
+        let expected = |field: &str, code: &str| {
+            let mut notice = json!({"message":format!("{omitted} {context}")});
+            notice[field] = json!(format!("openbindings.openapi.{code}"));
+            if has_cookie_key {
+                notice["details"] = json!({"remedy":{"kind":"context","target":"/credentials"}});
+            }
+            json!([notice])
         };
         let first_report = sdk::result_json(&first.result);
         assert_eq!(
             added(&first_report["report"], "signIn")["lossy"],
-            json!([{
-                "reasonCode":"openbindings.openapi.response-headers-not-projected",
-                "message":format!("{omitted} {context}{action}"),
-                "details":{"remedy":{"kind":kind,"target":target}}
-            }])
+            expected("reasonCode", "response-headers-not-projected")
         );
         let second = sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
             .await
@@ -729,11 +725,7 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
         assert_eq!(sign_in["status"], "current");
         assert_eq!(
             sign_in["notices"],
-            json!([{
-                "code":"openbindings.openapi.response-cookie-not-projected",
-                "message":format!("{omitted} {context}{action}"),
-                "details":{"remedy":{"kind":kind,"target":target}}
-            }])
+            expected("code", "response-cookie-not-projected")
         );
         assert!(second.complete());
     }
@@ -947,7 +939,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
         assert!(omitted["details"].get("partMediaRequired").is_none());
-        let range_message = "The form member \"photo\" has a contentType with no concrete part media type (OA31-078, OA31-132).";
+        let range_message = "The form member \"photo\" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132).";
         assert_eq!(omitted["message"], range_message);
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
@@ -1054,7 +1046,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             assert_eq!(row["status"], "unassessed", "{row}");
             assert_eq!(
                 row["message"],
-                "The form member \"cover\" has a contentType with no concrete part media type (OA31-078, OA31-132)."
+                "The form member \"cover\" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132)."
             );
             obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
             let row = refresh(obi).await;
@@ -1099,14 +1091,24 @@ async fn kind_owned_headers_are_disclosed_and_the_request_supplies_two_when_requ
         let row = added(&result["report"], "putRecord");
         let disclosures = row["lossy"].as_array().unwrap();
         assert_eq!(disclosures.len(), 3, "{row}");
-        for (index, name) in ["Accept-Encoding", "Content-Encoding", "Content-Length"]
-            .into_iter()
-            .enumerate()
+        let own = "only the request itself sets that field (OA31-104).";
+        let coding = "the request content is sent without a content coding (OA31-104).";
+        for (index, (name, why)) in [
+            ("Accept-Encoding", own),
+            ("Content-Encoding", coding),
+            ("Content-Length", own),
+        ]
+        .into_iter()
+        .enumerate()
         {
             assert!(
                 disclosures.iter().any(|note| {
                     note["reasonCode"] == "openbindings.openapi.parameter-not-sendable"
-                        && note["details"] == json!({"in":"header","name":name,"rule":"OA31-104","remedy":{"kind":"description","target":format!("/paths/~1record/put/parameters/{index}")}})
+                        && note["details"] == json!({"in":"header","name":name,"rule":"OA31-104"})
+                        && note["message"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(&format!("\"{name}\": {why}"))
                 }),
                 "{row}"
             );
@@ -1131,12 +1133,7 @@ async fn kind_owned_headers_are_disclosed_and_the_request_supplies_two_when_requ
             let refusal = checked["omitted"][0].clone();
             assert_eq!(refusal["status"], "excluded", "{refusal}");
             assert_eq!(refusal["rule"], "OA31-104");
-            assert!(
-                refusal["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("the kind owns that field")
-            );
+            assert!(refusal["message"].as_str().unwrap().contains(why));
             assert!(
                 refusal["message"].as_str().unwrap().contains(name),
                 "{refusal}"
@@ -1176,7 +1173,7 @@ async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
     );
     assert_eq!(
         loss["details"],
-        json!({"in": "header", "name": "Connection", "rule": "OA31-108", "remedy":{"kind":"description","target":"/paths/~1items/get/parameters/0"}})
+        json!({"in": "header", "name": "Connection", "rule": "OA31-108"})
     );
     assert!(
         loss["message"].as_str().unwrap().starts_with(
@@ -2463,4 +2460,531 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
         assert_eq!(row["rule"], rule);
         assert!(result.report().is_complete(), "{row}");
     }
+}
+
+/// The report of a later pull over a source and one binding, `target`, with `data`.
+async fn recheck(kind: &str, document: &Value, data: &Value) -> Value {
+    let source = sdk::source_data(document, None);
+    let obi = sdk::document(kind, Some(&source), Some(&data.to_string()));
+    let pulled = sdk::pull_document(&OpenApi::default(), obi, sdk::SOURCE).await;
+    let report = &sdk::result_json(&pulled.ok().unwrap().result)["report"];
+    report["existing"][0].clone()
+}
+
+/// What a call of `binding` refuses with, before any request.
+async fn refusal(kind: &str, document: &Value, binding: &Value, input: &Value) -> Refusal {
+    let request = sdk::request(kind, &sdk::source_data(document, None), binding, None);
+    match OpenApi::default()
+        .call_result(&request, Some(&sdk::value(input)))
+        .await
+    {
+        Ok(Call::Refused(refusal)) => refusal,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn remedy(kind: &str, target: &str) -> Value {
+    json!({"kind": kind, "target": target})
+}
+
+#[tokio::test]
+async fn an_absent_additional_method_is_named_as_the_binding_wrote_it() {
+    let doc = description(
+        "3.2.0",
+        json!({"/a": {"additionalOperations": {"SELECT": {"responses": empty()}}}}),
+        json!({}),
+    );
+    for (path, message, target) in [
+        (
+            "/a",
+            r#"The Path Item at "/a" declares no additional method named "select". It declares "SELECT" (OA32-013). Correct binding data at /additionalMethod."#,
+            "/additionalMethod",
+        ),
+        (
+            "/b",
+            r#"The source has no operation at path "/b" and additional method "select". Correct binding data at /path."#,
+            "/path",
+        ),
+    ] {
+        let data = json!({"path": path, "additionalMethod": "select"});
+        let row = recheck(KIND_32, &doc, &data).await;
+        assert_eq!(row["status"], "unmatched", "{row}");
+        assert_eq!(row["message"], message);
+        assert_eq!(row["details"]["remedy"], remedy("bindingData", target));
+        let refused = refusal(KIND_32, &doc, &data, &json!({})).await;
+        assert_eq!(refused.code(), "target-absent");
+        assert_eq!(refused.message(), Some(message));
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_path_item_is_not_a_missing_additional_method() {
+    let doc = description(
+        "3.2.0",
+        json!({"/bad": 10, "/ref": {"$ref": 10}}),
+        json!({}),
+    );
+    for (path, message, target) in [
+        (
+            "/bad",
+            r#"The Path Item at "/bad" could not be read. Correct the description at /paths/~1bad."#,
+            "/paths/~1bad",
+        ),
+        (
+            "/ref",
+            r#"The Path Item reference for "/ref" must be a string (OA31-023). Correct the description at /paths/~1ref/$ref."#,
+            "/paths/~1ref/$ref",
+        ),
+    ] {
+        let data = json!({"path": path, "additionalMethod": "SELECT"});
+        let row = recheck(KIND_32, &doc, &data).await;
+        assert_eq!(row["status"], "unassessed", "{row}");
+        let refused = refusal(KIND_32, &doc, &data, &json!({})).await;
+        assert_eq!(refused.code(), "target-absent");
+        assert_eq!(refused.message(), Some(message));
+        // A host reads this as a fault of the description, not as a binding without a target.
+        let step = refused.remedy();
+        assert_eq!((step.kind(), step.target()), ("description", target));
+    }
+}
+
+#[tokio::test]
+async fn a_dialect_outside_a_resource_root_has_one_cause_in_every_composition() {
+    let schema = |dialect: &str| json!({"$schema": dialect, "type": "object", "properties": {"a": {"type": "string"}}});
+    let read = schema("https://json-schema.org/draft/2020-12/schema");
+    for (name, form) in [
+        ("allOf", json!({"allOf": [read]})),
+        ("anyOf", json!({"type": "object", "anyOf": [read]})),
+    ] {
+        let doc = description(
+            "3.1.2",
+            json!({"/x": {"post": {"responses": empty(), "requestBody": {"required": true,
+                "content": {"application/x-www-form-urlencoded": {"schema": form}}}}}}),
+            json!({}),
+        );
+        let pointer = format!(
+            "/paths/~1x/post/requestBody/content/application~1x-www-form-urlencoded/schema/{name}/0/$schema"
+        );
+        let row = omitted(&report(KIND_31, &doc).await, "/paths/~1x/post");
+        assert_eq!(row["status"], "excluded", "{row}");
+        assert_eq!(row["rule"], "OA31-079");
+        assert_eq!(
+            row["reasonCode"],
+            "openbindings.openapi.request-body-dialect-unusable"
+        );
+        assert_eq!(row["details"]["remedy"], remedy("description", &pointer));
+        let message = row["message"].as_str().unwrap();
+        assert!(
+            message.contains("unsupported or misplaced dialect"),
+            "{message}"
+        );
+        assert!(!message.contains("does not read"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_servers_declaration_is_named_with_its_place() {
+    let doc = description(
+        "3.1.2",
+        json!({
+            "/p": {"servers": {"url": "x"}, "get": {"responses": empty()}},
+            "/o": {"get": {"servers": [{"description": "no url"}], "responses": empty()}}
+        }),
+        json!({}),
+    );
+    let rows = report(KIND_31, &doc).await;
+    for (path, at, why) in [
+        ("/p", "/paths/~1p/servers", "is not an array"),
+        (
+            "/o",
+            "/paths/~1o/get/servers/0",
+            "is not a Server Object with a string url",
+        ),
+    ] {
+        let message = format!(
+            r#"The servers declaration at "{at}" {why} (OA31-023). Correct the description at {at}."#
+        );
+        let row = omitted(&rows, &format!("/paths/~1{}/get", &path[1..]));
+        assert_eq!(row["message"], message);
+        assert_eq!(row["details"]["remedy"], remedy("description", at));
+        let data = json!({"path": path, "method": "get"});
+        let refused = refusal(KIND_31, &doc, &data, &json!({})).await;
+        assert_eq!(refused.code(), "operation-description-unavailable");
+        assert_eq!(refused.message(), Some(message.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn a_cyclic_path_item_reference_says_that_it_is_cyclic() {
+    let doc = description(
+        "3.1.2",
+        json!({"/c": {"$ref": "#/paths/~1d"}, "/d": {"$ref": "#/paths/~1c"}}),
+        json!({}),
+    );
+    let data = json!({"path": "/c", "method": "get"});
+    let row = recheck(KIND_31, &doc, &data).await;
+    let refused = refusal(KIND_31, &doc, &data, &json!({})).await;
+    for message in [row["message"].as_str().unwrap(), refused.message().unwrap()] {
+        assert!(
+            message.contains("leads into a reference cycle"),
+            "{message}"
+        );
+        assert!(!message.contains("resolve"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_member_whose_content_type_is_a_range_asks_for_part_media_in_one_sentence() {
+    let cause = r#"The form member "pic" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132)."#;
+    for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+        let doc = description(
+            "3.1.2",
+            json!({"/x": {"post": {"responses": empty(), "requestBody": {"content": {media: {
+                "schema": {"type": "object", "properties": {"a": {"type": "string"}, "pic": {"type": "string"}}},
+                "encoding": {"pic": {"contentType": "image/*"}}
+            }}}}}}),
+            json!({}),
+        );
+        let offered = added(&report(KIND_31, &doc).await, "post_x");
+        // The same notice tells the author of an existing binding.
+        let data = json!({"path": "/x", "method": "post", "input": {"body": "body"}});
+        let existing = recheck(KIND_31, &doc, &data).await;
+        for (notices, code) in [
+            (&offered["lossy"], "reasonCode"),
+            (&existing["notices"], "code"),
+        ] {
+            let notice = notices
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|note| note[code] == "openbindings.openapi.part-media-required")
+                .unwrap_or_else(|| panic!("{media}: {notices}"));
+            assert_eq!(notice["message"], cause);
+            assert_eq!(
+                notice["details"]["remedy"],
+                remedy("bindingData", "/partMedia/pic")
+            );
+        }
+        // The call that sends the member refuses with the same reason.
+        let refused = refusal(KIND_31, &doc, &data, &json!({"body": {"pic": "AAAA"}})).await;
+        assert_eq!(refused.code(), "body-unsendable");
+        let (_, reason) = cause.split_once(": ").unwrap();
+        assert!(refused.message().unwrap().ends_with(reason), "{refused}");
+        // A concrete choice settles it.
+        let mut chosen = data.clone();
+        chosen["partMedia"] = json!({"pic": "image/png"});
+        let settled = recheck(KIND_31, &doc, &chosen).await;
+        assert!(
+            !settled.to_string().contains("part-media-required"),
+            "{settled}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn part_media_is_asked_for_only_where_a_call_is_refused_without_it() {
+    let string = json!({"type": "string"});
+    let typed = |pic: Value| json!({"type": "object", "properties": {"a": string, "pic": pic}});
+    let url = "application/x-www-form-urlencoded";
+    let multipart = "multipart/form-data";
+    let pattern = json!({"type": "object", "properties": {"a": string}, "patternProperties": {"^pic$": string}});
+    let list = "application/json, application/problem+json";
+    let base64 = json!({"type": "string", "contentEncoding": "base64"});
+    let null = json!({"type": "null"});
+    let cases = [
+        // Both types write the same field, so the list needs no choice.
+        (KIND_31, url, typed(string.clone()), list, json!("A"), false),
+        // A null member contributes nothing.
+        (
+            KIND_31,
+            url,
+            typed(null.clone()),
+            "image/*",
+            json!(null),
+            false,
+        ),
+        (
+            KIND_31,
+            multipart,
+            typed(null),
+            "image/*",
+            json!(null),
+            false,
+        ),
+        (
+            KIND_31,
+            multipart,
+            typed(base64),
+            "image/*",
+            json!("QQ=="),
+            true,
+        ),
+        (
+            KIND_32,
+            url,
+            pattern.clone(),
+            "image/*",
+            json!("QQ=="),
+            true,
+        ),
+        (KIND_32, multipart, pattern, "image/*", json!("QQ=="), true),
+    ];
+    let expected = cases.clone().map(|case| (case.5, false, case.5));
+    let mut seen = Vec::new();
+    for (kind, media, schema, types, sent, _) in cases {
+        let doc = description(
+            if kind == KIND_31 { "3.1.2" } else { "3.2.0" },
+            json!({"/x": {"post": {"responses": empty(), "requestBody": {"content": {media: {
+                "schema": schema, "encoding": {"pic": {"contentType": types}}
+            }}}}}}),
+            json!({}),
+        );
+        let offered = added(&report(kind, &doc).await, "post_x").to_string();
+        let data = json!({"path": "/x", "method": "post", "input": {"body": "body"}});
+        let request = sdk::request(kind, &sdk::source_data(&doc, None), &data, None);
+        let input = sdk::value(&json!({"body": {"a": "x", "pic": sent}}));
+        let refused = match OpenApi::default().call_result(&request, Some(&input)).await {
+            Ok(Call::Refused(why)) => why.message().unwrap().contains("partMedia must choose"),
+            Ok(Call::Sent) => false,
+            other => panic!("{other:?}"),
+        };
+        seen.push((
+            offered.contains("part-media-required"),
+            // A part that waits for a choice is not also said to be sent as encoded text.
+            offered.contains("part-transfer-encoding"),
+            refused,
+        ));
+    }
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn a_form_whose_only_member_needs_a_choice_is_not_offered() {
+    let form = json!({"schema": {"type": "object", "properties": {"pic": {"type": "string"}}},
+        "encoding": {"pic": {"contentType": "image/*"}}});
+    for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+        let doc = description(
+            "3.1.2",
+            json!({
+                "/alone": {"post": {"responses": empty(), "requestBody": {"required": true, "content": {media: form}}}},
+                "/text": {"post": {"responses": empty(), "requestBody": {"required": true, "content": {
+                    media: form, "text/plain": {"schema": {"type": "string"}}
+                }}}}
+            }),
+            json!({}),
+        );
+        let data = sdk::source_data(&doc, None);
+        let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_31, &data).await);
+        let row = omitted(&result["report"], "/paths/~1alone/post");
+        assert_eq!(
+            row["reasonCode"],
+            "openbindings.openapi.form-content-type-unusable"
+        );
+        assert_eq!(
+            row["details"]["remedy"],
+            remedy("bindingData", "/partMedia/pic")
+        );
+        let added = &result["additions"]["bindings"]["post_text.api"]["data"];
+        assert_eq!(added["media"], "text/plain", "{added}");
+    }
+}
+
+#[tokio::test]
+async fn a_form_member_the_kind_rules_out_states_its_rule_and_no_other_implementation() {
+    let string = json!({"type": "string"});
+    let form = |name: &str, types: &str| {
+        json!({"multipart/form-data": {
+            "schema": {"type": "object", "properties": {name: string}},
+            "encoding": {name: {"contentType": types}}
+        }})
+    };
+    for (content, why, limit) in [
+        (
+            form("pïc", "text/plain"),
+            "its part name contains a character outside printable ASCII (OA31-082)",
+            false,
+        ),
+        (
+            form("pic", "text/plain; charset=iso-8859-1"),
+            "its media type names a charset other than utf-8 or us-ascii (OA31-074)",
+            false,
+        ),
+        (
+            form("pic", "text/plain; charset=us-ascii"),
+            "its contentType names a charset other than UTF-8, which the client does not write",
+            true,
+        ),
+    ] {
+        let doc = description(
+            "3.1.2",
+            json!({
+                "/optional": {"post": {"responses": empty(), "requestBody": {"content": content}}},
+                "/required": {"post": {"responses": empty(), "requestBody": {"required": true, "content": content}}}
+            }),
+            json!({}),
+        );
+        let at = |path: &str| format!("/paths/~1{path}/post/requestBody/content");
+        let other = remedy("implementation", "the declared form");
+        let rows = report(KIND_31, &doc).await;
+        let row = omitted(&rows, "/paths/~1required/post");
+        let change = remedy("description", &at("required"));
+        assert_eq!(
+            row["details"]["remedy"],
+            if limit { other.clone() } else { change }
+        );
+        let entry = added(&rows, "post_optional");
+        let note = &entry["lossy"][0];
+        let none = Value::Null;
+        assert_eq!(
+            note["details"]["remedy"],
+            if limit { other } else { none },
+            "{entry}"
+        );
+        for message in [&row["message"], &note["message"]] {
+            assert!(message.as_str().unwrap().contains(why), "{message}");
+        }
+        // A saved binding that sends the body names the same place.
+        let data = json!({"path": "/optional", "method": "post", "input": {"body": "payload"}});
+        let saved = recheck(KIND_31, &doc, &data).await;
+        assert_eq!(saved["status"], "unassessed", "{saved}");
+        let change = remedy("description", &at("optional"));
+        let other = remedy("implementation", "the declared request body");
+        assert_eq!(
+            saved["details"]["remedy"],
+            if limit { other } else { change }
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_output_map_is_named_only_for_a_header_it_can_carry() {
+    let without =
+        "The success responses declare headers, which the operation's output does not carry.";
+    let cookie = "The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123).";
+    let only = "The operation's output never carries the cookie that Set-Cookie sets (OA31-123).";
+    let step = " The binding's output map can add headers at /output/header.";
+    let key = " No declared cookie API key can send the cookie back.";
+    let mut seen = Vec::new();
+    for names in [
+        vec!["X-Trace", "Content-Encoding"],
+        vec!["Content-Length"],
+        vec!["X-Trace", "Set-Cookie"],
+        vec!["Content-Length", "Set-Cookie"],
+        vec!["Set-Cookie"],
+    ] {
+        let mut headers = json!({});
+        for name in names {
+            headers[name] = json!({"schema": {"type": "string"}});
+        }
+        let doc = description(
+            "3.1.2",
+            json!({"/h": {"get": {"responses": {"200": {"description": "ok", "headers": headers}}}}}),
+            json!({}),
+        );
+        let entry = added(&report(KIND_31, &doc).await, "get_h").clone();
+        let note = &entry["lossy"][0];
+        let message = note["message"].as_str().unwrap().to_owned();
+        seen.push((message, note["details"]["remedy"].clone()));
+    }
+    let mapped = remedy("bindingData", "/output/header");
+    assert_eq!(
+        seen,
+        [
+            (format!("{without}{step}"), mapped.clone()),
+            (without.to_owned(), Value::Null),
+            (format!("{cookie}{step}{key}"), mapped),
+            (format!("{cookie}{key}"), Value::Null),
+            (format!("{only}{key}"), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_notice_states_a_step_only_where_a_declared_part_needs_one() {
+    let string = json!({"type": "string"});
+    let parameter = |place: &str, name: &str, required: bool| json!({"in": place, "name": name, "required": required, "schema": string});
+    let doc = description(
+        "3.1.2",
+        json!({
+            "/d/{id}": {"get": {"operationId": "bad id", "security": [{"Key": []}], "parameters": [
+                parameter("path", "id", true),
+                parameter("query", "key", true),
+                {"in": "header", "name": "X-V", "required": true, "schema": {"const": "2"}},
+                {"in": "header", "name": "X-N", "schema": {"type": "object", "properties": {"o": {"type": "object"}, "n": string}}},
+                parameter("header", "Connection", false),
+                parameter("header", "Accept", false),
+                parameter("header", "a b", false)
+            ], "responses": empty(), "callbacks": {"done": {}}}},
+            "/d/{other}": {"put": {"operationId": "put", "parameters": [parameter("path", "other", true)], "responses": {
+                "200": {"description": "text", "headers": {"X-Trace": {"schema": string}}, "content": {"text/xml": {"schema": {"type": "object"}}}}
+            }}},
+            "/form": {"post": {"operationId": "form", "responses": empty(), "requestBody": {"content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"f": {"type": "string", "contentEncoding": "base64"}}}
+            }}}}},
+            "/mixed": {"post": {"operationId": "mixed", "responses": empty(), "requestBody": {"content": {"multipart/mixed": {}}}}},
+            "/empty": {"post": {"operationId": "empty", "responses": empty(), "requestBody": {"content": {}}}},
+            "/text": {"post": {"operationId": "text", "responses": empty(), "requestBody": {"content": {"text/plain": {"schema": {"type": "object"}}}}}}
+        }),
+        json!({"securitySchemes": {"Key": {"type": "apiKey", "in": "query", "name": "key"}}}),
+    );
+    let rows = report(KIND_31, &doc).await;
+    let mut seen: Vec<_> = rows["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row["lossy"].as_array().into_iter().flatten())
+        .map(|note| {
+            let remedy = &note["details"]["remedy"];
+            let message = note["message"].as_str().unwrap();
+            let step = ["Correct ", "Set context", "Use an implementation"]
+                .iter()
+                .any(|step| message.contains(step));
+            let code = note["reasonCode"].as_str().unwrap();
+            (
+                code.trim_start_matches("openbindings.openapi."),
+                step,
+                remedy["target"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            // The description is right and the binding can be called: nothing to do.
+            ("callbacks-not-represented", false, ""),
+            ("operation-id-not-used", false, ""),
+            ("parameter-bound-as-constant", false, ""),
+            ("parameter-credential", false, ""),
+            // "Connection" is the kind's rule, and "a b" is a name no request can carry.
+            ("parameter-not-sendable", false, ""),
+            (
+                "parameter-not-sendable",
+                true,
+                "/paths/~1d~1{id}/get/parameters/6/name"
+            ),
+            ("parameter-supplied-or-ignored", false, ""),
+            ("part-transfer-encoding", false, ""),
+            ("path-template-shared", false, ""),
+            ("path-template-shared", false, ""),
+            // The kind excludes multipart/mixed, and an empty content map declares no body.
+            ("request-body-not-sendable", false, ""),
+            (
+                "request-body-not-sendable",
+                true,
+                "/paths/~1empty/post/requestBody/content"
+            ),
+            // An offer in the message's own words.
+            ("response-headers-not-projected", false, "/output/header"),
+            ("response-schema-not-projected", false, ""),
+            ("style-member-not-sendable", false, ""),
+            // The body is sent as a string and the schema admits none, so one of them is wrong.
+            (
+                "text-body-type",
+                true,
+                "/paths/~1text/post/requestBody/content"
+            ),
+        ],
+        "{rows}"
+    );
 }

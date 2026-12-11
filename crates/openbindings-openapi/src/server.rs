@@ -13,10 +13,10 @@
 //! declarations of a URL that elect as the first does collapse into it, and a call builds
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
-use crate::Message;
 use crate::analysis::{charge, kept};
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
+use crate::{Message, Remedy};
 use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
@@ -467,10 +467,7 @@ impl Lists {
                 variables: None,
                 description: None,
             }]),
-            Some(list) => declared(&list).map_err(|code| crate::analysis::ProfileFailure {
-                class: Some(crate::RefusalClass::Unusable),
-                ..code.into()
-            }),
+            Some(list) => declared(&list),
         };
         let analyzed = match declarations {
             Ok(declarations) => {
@@ -682,16 +679,28 @@ struct Declaration {
     description: Option<String>,
 }
 /// The Server Objects of a list: each needs a string `url`.
-fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
-    let unavailable = "operation-description-unavailable";
+fn declared(list: &Value) -> Result<Vec<Declaration>, crate::analysis::ProfileFailure> {
+    let malformed = |at: &Value, why: &'static str| crate::analysis::ProfileFailure {
+        class: Some(crate::RefusalClass::Unusable),
+        message: Some(Arc::new(message!(
+            "The servers declaration at {:?} {} (OA31-023).",
+            at.location().pointer,
+            Message::from(why)
+        ))),
+        complete: true,
+        remedy: Some(Box::new(Remedy::description(at.location().pointer))),
+        .."operation-description-unavailable".into()
+    };
     list.elements()
-        .ok_or(unavailable)?
+        .ok_or_else(|| malformed(list, "is not an array"))?
         .map(|server| {
             Ok(Declaration {
                 url: server
                     .get("url")
                     .and_then(|url| url.as_str().map(str::to_owned))
-                    .ok_or(unavailable)?,
+                    .ok_or_else(|| {
+                        malformed(&server, "is not a Server Object with a string url")
+                    })?,
                 url_pointer: format!("{}/url", server.location().pointer),
                 variables: server.get("variables"),
                 description: server

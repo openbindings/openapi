@@ -198,7 +198,7 @@ The table lists the refusal codes and the facts each message explains.
 | `server-unusable` | The server context names and why it cannot be used |
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
-| `target-absent` | The binding's path and method |
+| `target-absent` | The binding's path and its method or additional method, or the Path Item reference that does not lead to one |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
 | `trace-unsendable` | That a TRACE request carries no content or credential, with the alternative elected (OA31-109) |
@@ -308,8 +308,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 556 vectors give 491 passes and 65 refusals,
-the 3.2 delta corpus's 179 vectors give 167 passes and 12 refusals,
+the 3.1 corpus's 558 vectors give 493 passes and 65 refusals,
+the 3.2 delta corpus's 182 vectors give 170 passes and 12 refusals,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1672,7 +1672,9 @@ list and writes it in `partMedia`. The `part-media-chosen` disclosure names the 
 the choice and the other declared types. An author can change the choice, and pull keeps
 a matching authored entry on refresh. A range-only declaration needs an authored choice
 when that member is sent. Pull offers a body with an optional range-only member when
-another member can supply a part.
+another member can supply a part. The `part-media-required` disclosure names each member
+that a call cannot send without a choice, and its remedy is the `partMedia` entry to
+write. Under 3.2 that includes a member which only its Encoding Object names.
 With a matching entry, pull can propose the body schema and its input map even
 after a template or operationId move. A remaining projection failure identifies the
 unsatisfied choice or form constraint. If one
@@ -1780,6 +1782,11 @@ optional request body left out because no body could be sent under its form, or 
 media it declares; and `server-base-url-required` for a target whose every effective server
 names a scheme the kinds exclude (OA31-093), offered because a base URL of the caller's own
 (`server.baseUrl`) reaches it, which a call without one refuses rather than asks for.
+
+A disclosure says what pull did or what a caller should know. It carries `details.remedy`
+only where an action makes a declared part work: a declaration to correct, or binding
+data or context to supply. A parameter or optional body left out by a kind rule, such as
+`Content-Length` (OA31-104), carries none, and one whose declaration is malformed does.
 
 When a success response declares `Set-Cookie`, `response-headers-not-projected` explains
 that the cookie never reaches the operation's output (OA31-123) and says whether the

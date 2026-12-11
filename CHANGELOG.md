@@ -40,7 +40,7 @@
   gives a free member name (AL-244).
 
 - Apply the OpenAPI kind rules from specification commit
-  `cbff32f51af249820335e34bb32642b29ec5fd8a`. The first request supplies required
+  `fe13f0b2f6520e476adabfeabebc759654ca72fb`. The first request supplies required
   Accept-Encoding and Content-Length. Styled values omit null items and members
   where their serialization allows it.
 - OpenAPI 3.2 sends query keys after whole-query forms, reads properties through
@@ -68,9 +68,44 @@
 - A message says what is wrong and where, and gives at most one next step. Text
   that listed other choices, gave conditional advice or explained a rule is gone,
   with the code that searched for it. A list of names shows five and counts the
-  rest. Codes, classes and remedies are unchanged.
+  rest. Codes, classes and remedies are unchanged but for the entries below.
 - A malformed `servers` list refuses with the class `unusable` whichever level
-  declares it. It had no class when the client elected the list.
+  declares it. It had no class when the client elected the list. The message now
+  names the declaration and its place.
+- A binding whose `additionalMethod` is absent is reported with that method, as the
+  binding wrote it, and points to `/additionalMethod`, or to `/path` when the path
+  is absent. Pull named an empty method, and a call pointed to the description. With
+  an absent path, `ob invoke` now finds no binding to call and exits 2, as it does for
+  an absent path with a `method`. It exited 3. A Path Item that cannot be read still
+  refuses and points to the description, and a `$ref` that is not a string is named.
+- A `$schema` outside a resource root has the code `request-body-dialect-unusable`
+  in every composition of a form schema, and pull reports it as `excluded` under
+  OA31-079. In an `allOf` it was `form-body-unimplemented` and
+  `implementation-unsupported`, which said that a supported dialect is not read.
+- A form member whose `contentType` needs a choice has one reason in every message,
+  which names the binding's `partMedia`. Pull gives it in the new notice
+  `part-media-required`, on an offered or a saved binding, for each member that a
+  call cannot send without a choice. Such a member no longer has
+  `part-transfer-encoding` as well. A call refuses with `body-unsendable`, class
+  `excluded` and the remedy `/partMedia/<member>`. In a URL-encoded or a multipart
+  form, a refusal that came from the client was `request-unbuildable` with the
+  remedy `/partMedia`.
+- A refused `Accept-Encoding` or `Content-Length` says that only the request itself
+  sets the field, and `Content-Encoding` that the content has no coding. A Path Item
+  reference that leads into a cycle says so.
+- A multipart member whose name or charset the kind rules out states the rule
+  (OA31-082, OA31-074), and no longer asks for another implementation. A required
+  body points to the description, and an optional one has no step. The row of a saved
+  binding that sends an optional body the kind rules out points to the description.
+- A notice on a binding that can be called gives a step only where a declared part
+  needs one. These no longer carry a remedy: `callbacks-not-represented`,
+  `cookie-collection-not-sendable`, `operation-id-not-used`, `parameter-bound-as-constant`,
+  `parameter-credential`, `parameter-supplied-or-ignored`, `part-transfer-encoding`,
+  `path-template-shared`, `response-schema-not-projected` and
+  `style-member-not-sendable`. `parameter-not-sendable`, `request-body-not-sendable`,
+  `request-media-excluded` and the two cookie notices keep one only where something
+  can be corrected or supplied. `response-headers-not-projected` says that the
+  binding's output map can add headers, where a declared one is a header it can carry.
 
 - Request preparation borrows the binding data and shares scalar conversion and input accounting across parameter representations.
 
