@@ -157,7 +157,7 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                 };
                 assert!(
                     why.to_string()
-                        .ends_with(&format!("the form has no part. {remedy}")),
+                        .ends_with(&format!("the form yields no parts (OA31-082). {remedy}")),
                     "{why}"
                 );
             }

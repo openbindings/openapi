@@ -408,6 +408,25 @@ pub(crate) struct InputNote {
     pub nested: Option<String>,
 }
 
+impl InputNote {
+    fn credential(location: &'static str, parameter: &str, member: Option<&str>) -> Self {
+        let subject = member.map_or_else(
+            || format!("{location} parameter"),
+            |_| "query form member".into(),
+        );
+        Self {
+            code: "parameter-credential",
+            message: format!(
+                "The {subject} {} is optional in the operation's input, because a credential can supply it (OA31-098).",
+                crate::stop::quoted(member.unwrap_or(parameter))
+            ),
+            location,
+            name: parameter.into(),
+            nested: member.map(str::to_owned),
+        }
+    }
+}
+
 /// What a pull offers for one target.
 pub(crate) struct Projection {
     /// Fresh pull omitted the selector because every success representation projects alike.
@@ -2863,18 +2882,14 @@ impl<'a> Projector<'a> {
                 continue;
             }
             if !param.api_keys.is_empty() {
-                let message = format!(
-                    "The {location} parameter {} is optional in the operation's input, because a credential can supply it (OA31-098).",
-                    crate::stop::quoted(param.name())
-                );
-                notes.push(InputNote {
-                    code: "parameter-credential",
-                    message,
-                    location,
-                    name: param.name().into(),
-                    nested: None,
-                });
+                notes.push(InputNote::credential(location, param.name(), None));
             }
+            notes.extend(
+                param
+                    .form_keys
+                    .keys()
+                    .map(|name| InputNote::credential(location, param.name(), Some(name))),
+            );
             let description = param.schema_description();
             let deep = declaration
                 .get("style")

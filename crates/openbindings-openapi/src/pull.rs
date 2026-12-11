@@ -5112,6 +5112,14 @@ fn input_notice(note: &projection::InputNote, data: JsonRef<'_>, field: &'static
     let pointer = input_pointer(note, data);
     let remedy = match note.code {
         "deep-object-reading" => None,
+        "parameter-supplied-or-ignored"
+            if note.location == "header"
+                && ["Accept-Encoding", "Content-Length"]
+                    .iter()
+                    .any(|name| note.name.eq_ignore_ascii_case(name)) =>
+        {
+            None
+        }
         "parameter-supplied-or-ignored" | "parameter-credential" => {
             Some(Remedy::binding_data("/input"))
         }

@@ -58,7 +58,7 @@ impl SchemaIssue {
         )
     }
 
-    fn empty_types(value: &Value) -> Issue {
+    fn empty_types(value: &Value, openapi32: bool) -> Issue {
         let subject = if value.as_bool() == Some(false) {
             "The false form schema at "
         } else {
@@ -66,11 +66,16 @@ impl SchemaIssue {
         };
         Self::issue(
             crate::pull::FORM_SCHEMA,
-            RefusalClass::Unusable,
+            if openapi32 {
+                RefusalClass::CannotBeSent
+            } else {
+                RefusalClass::Unusable
+            },
             message!(
-                "{}{:?} admits no JSON type (OA31-079).",
+                "{}{:?} admits no JSON type ({}).",
                 Message::from(subject),
-                value.location().pointer
+                value.location().pointer,
+                Message::from(if openapi32 { "OA32-020" } else { "OA31-079" })
             ),
             crate::Remedy::description(value.location().pointer),
         )
@@ -893,7 +898,7 @@ impl View<'_, '_> {
         }
         let mask = masks[0];
         if mask == 0 {
-            return Err(SchemaIssue::empty_types(&roots[0]));
+            return Err(SchemaIssue::empty_types(&roots[0], self.reader.openapi32));
         }
         if mask != ALL {
             let mut names: Vec<_> = TYPE_NAMES

@@ -463,25 +463,10 @@ pub(crate) fn protect_credentials(
                     .as_str()
                     .and_then(|member| input.view().get(member)),
             };
-            let mut pending: Vec<_> = if location == "querystring" {
-                value
-                    .and_then(|value| value.members())
-                    .into_iter()
-                    .flatten()
-                    .filter(|entry| {
-                        entry.name.as_str().is_some_and(|name| {
-                            profile
-                                .shared_keys
-                                .contains_key(&(location, name.to_owned()))
-                        })
-                    })
-                    .map(|entry| entry.value)
-                    .collect()
-            } else if profile.shared_keys.contains_key(&(location, key)) {
-                value.into_iter().collect()
-            } else {
+            if !profile.shared_keys.contains_key(&(location, key)) || location == "querystring" {
                 continue;
-            };
+            }
+            let mut pending: Vec<_> = value.into_iter().collect();
             while let Some(value) = pending.pop() {
                 if let Some(text) = value.as_str() {
                     tokens.insert(text);
@@ -739,6 +724,17 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
         })
 }
 
+fn form_member_defined(value: JsonRef<'_>, style: Option<&QueryStyle>) -> bool {
+    if style.is_some() {
+        !undefined(value, style)
+    } else {
+        value.kind() != JsonKind::Null
+            && value
+                .elements()
+                .is_none_or(|mut a| a.any(|v| v.kind() != JsonKind::Null))
+    }
+}
+
 /// Credential groups already supplied by the request.
 pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security::SuppliedFields {
     let mut fields = crate::security::SuppliedFields {
@@ -749,7 +745,7 @@ pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security
             for member in value.members().into_iter().flatten() {
                 if let Some(name) = member.name.as_str()
                     && let Some(groups) = profile.shared_keys.get(&("querystring", name.to_owned()))
-                    && !undefined(member.value, false)
+                    && form_member_defined(member.value, profile.query_styles.get(name))
                 {
                     fields.keys.extend(groups.iter().cloned());
                 }
@@ -764,13 +760,8 @@ pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security
             },
         );
         if let Some(groups) = profile.shared_keys.get(&slot)
-            && (!undefined(
-                *value,
-                profile
-                    .query_styles
-                    .get(*name)
-                    .is_some_and(|q| q.style == QueryKind::DeepObject),
-            ) || profile.content.contains_key(&slot))
+            && (!undefined(*value, profile.query_styles.get(*name))
+                || profile.content.contains_key(&slot))
             && !(*location == "query"
                 && value.members().is_some()
                 && profile
@@ -1079,6 +1070,12 @@ fn checked<'n>(
         let slot = (*location, compared.to_string());
         let content = profile.content.get(&slot).copied();
         let unsent = profile.unsendable.get(&slot);
+        if *location == "header"
+            && value.kind() == JsonKind::Null
+            && unsent == Some(&crate::analysis::UNSENT_CODING_HEADER)
+        {
+            continue;
+        }
         // OA31-061 defines empty values only for the style branch.
         if *location != "querystring"
             && content.is_none()
@@ -1089,13 +1086,7 @@ fn checked<'n>(
                         | &crate::analysis::UNSENT_CODING_HEADER
                 )
             )
-            && undefined(
-                *value,
-                profile
-                    .query_styles
-                    .get(*name)
-                    .is_some_and(|q| q.style == QueryKind::DeepObject),
-            )
+            && undefined(*value, profile.query_styles.get(*name))
         {
             if value.kind() == JsonKind::Object {
                 values
@@ -1175,7 +1166,12 @@ fn checked<'n>(
                 .shared_keys
                 .contains_key(&(*location, slot.key().1.to_string()))
             {
-                why.message = "the credential value cannot be serialized for this parameter".into();
+                why.message = if why.message.to_string().contains("OA31-059") {
+                    "the credential value cannot be written in the parameter's style (OA31-059)"
+                        .into()
+                } else {
+                    "the credential value cannot be serialized for this parameter".into()
+                };
                 why.remedy = None;
             }
             value_problem(location, declared, why, origin.remedy(location, name))
@@ -1195,6 +1191,28 @@ fn checked<'n>(
             place_value(parameter_location, name, &value);
             continue;
         }
+        if *location == "querystring"
+            && profile.trace
+            && let Some(member_name) = value.members().into_iter().flatten().find_map(|member| {
+                let name = member.name.as_str()?;
+                (profile
+                    .shared_keys
+                    .contains_key(&("querystring", name.to_owned()))
+                    && form_member_defined(member.value, profile.query_styles.get(name)))
+                .then_some(name)
+            })
+        {
+            return Err(refused_because(
+                crate::analysis::TRACE_UNSENDABLE,
+                message!(
+                    "TRACE cannot send the query form member {:?}, which is also an API key (OA31-109).",
+                    member_name
+                ),
+                origin
+                    .remedy(location, name)
+                    .member(&pointer_token(member_name)),
+            ));
+        }
         if *location == "querystring" && value.kind() != JsonKind::Object {
             return Err(unsendable(
                 "a whole query takes a form object (OA32-014)".into(),
@@ -1203,28 +1221,20 @@ fn checked<'n>(
         if *location == "querystring"
             || *location == "cookie" && profile.raw_cookies.contains(*name)
             || *location == "query"
-                && profile
-                    .query_styles
-                    .get(*name)
-                    .is_some_and(|q| q.style == QueryKind::DeepObject)
-                && value
-                    .members()
-                    .is_some_and(|mut members| members.any(|m| m.value.kind() == JsonKind::Null))
-            || *location == "query"
                 && profile.query_formats.contains_key(*name)
                 && profile.query_styles.get(*name).is_none_or(|style| {
                     query_accepts_kind(style.style, value.kind())
-                        && (value
-                            .elements()
-                            .into_iter()
-                            .flatten()
-                            .any(|v| matches!(v.kind(), JsonKind::Array | JsonKind::Object))
-                            || value.members().into_iter().flatten().any(|v| {
-                                matches!(
-                                    v.value.kind(),
-                                    JsonKind::Array | JsonKind::Object | JsonKind::Null
-                                )
-                            }))
+                        && (value.elements().into_iter().flatten().any(|v| {
+                            matches!(
+                                v.kind(),
+                                JsonKind::Array | JsonKind::Object | JsonKind::Null
+                            )
+                        }) || value.members().into_iter().flatten().any(|v| {
+                            matches!(
+                                v.value.kind(),
+                                JsonKind::Array | JsonKind::Object | JsonKind::Null
+                            )
+                        }))
                 })
         {
             let value = client_value(value.text(), limits).map_err(unsendable)?;
@@ -1238,7 +1248,8 @@ fn checked<'n>(
                 .get(*name)
                 .is_some_and(|path| path.style == Style::Simple)
             && (value.as_str() == Some("")
-                || value.elements().is_some_and(|mut items| {
+                || value.elements().is_some_and(|items| {
+                    let mut items = items.filter(|i| i.kind() != JsonKind::Null);
                     items.next().and_then(|i| i.as_str()) == Some("") && items.next().is_none()
                 }))
         {
@@ -1263,8 +1274,7 @@ fn checked<'n>(
         {
             return Err(unsendable(why));
         }
-        let reserved = query.is_some_and(|query| query.reserved);
-        let value = canonical(*value, location, reserved, limits, budget, limit)
+        let value = canonical(*value, location, query, limits, budget, limit)
             .and_then(|text| client_value(&text, limits))
             .map_err(unsendable)?;
         place_value(parameter_location, name, &value);
@@ -1313,7 +1323,7 @@ pub(crate) fn value_problem(
     )
 }
 /// Why an item or member value under a style cannot be sent.
-const NESTED: &str = "an item is an array, an object or null, which no style can write (OA31-059)";
+const NESTED: &str = "an item is an array or object that its style cannot write (OA31-059)";
 /// Why a header item or member holding a delimiter cannot be sent.
 const HEADER_DELIMITER: &str =
     "an item or member holds , or =, which delimit the header's value (OA31-067)";
@@ -1513,11 +1523,13 @@ fn reserved_escaped(text: &str) -> Option<String> {
 fn canonical<'v>(
     value: JsonRef<'v>,
     location: &str,
-    reserved: bool,
+    query: Option<QueryStyle>,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
 ) -> Result<String, ValueProblem> {
+    let deep = query.is_some_and(QueryStyle::keeps_nulls);
+    let reserved = query.is_some_and(|q| q.reserved);
     let chars = limits.number_conversion_chars;
     let header = location == "header";
     let delimited = |text: &str| header && text.contains([',', '=']);
@@ -1527,12 +1539,11 @@ fn canonical<'v>(
             .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
         Ok(())
     };
-    // A scalar's text, escaped under `allowReserved` when it is a string that holds a kept
-    // character, and the JSON text the client reads for it: a string's own token unless
-    // escaping changed it, then the escaped string's.
-    let scalar_of = |value: JsonRef<'v>,
-                     member: Option<&str>|
-     -> Result<(Cow<'v, str>, Option<String>), ValueProblem> {
+    let mut pieces = Vec::new();
+    let mut append = |out: &mut String,
+                      value: JsonRef<'v>,
+                      member: Option<&'v str>|
+     -> Result<(), ValueProblem> {
         let nested = |message: Message| {
             if location == "query" {
                 ValueProblem::from(message)
@@ -1545,41 +1556,28 @@ fn canonical<'v>(
             JsonKind::String => SURROGATE.into(),
             _ => match member {
                 Some(name) => nested(message!(
-                    "the object member {:?} is an array, an object or null, which no style can write (OA31-059)",
+                    "the object member {:?} cannot be written in its style (OA31-059)",
                     name
                 )),
                 None => nested(NESTED.into()),
             },
         })?;
-        if reserved
-            && value.kind() == JsonKind::String
-            && let Some(escaped) = reserved_escaped(&scalar)
-        {
-            let json = serde_json_compat::to_string(&escaped).map_err(|_| SURROGATE)?;
-            return Ok((Cow::Owned(escaped), Some(json)));
-        }
-        Ok((scalar, None))
-    };
-    let mut pieces = Vec::new();
-    let mut append = |out: &mut String,
-                      value: JsonRef<'v>,
-                      member: Option<&'v str>|
-     -> Result<(), ValueProblem> {
-        let (scalar, json) = scalar_of(value, member)?;
         if let Some(name) = member {
             charge(name)?;
             if header {
                 pieces.push(Cow::Borrowed(name));
             }
         }
-        charge(&scalar)?;
-        out.push_str(json.as_deref().unwrap_or_else(|| {
-            if value.kind() == JsonKind::String {
-                value.text()
-            } else {
-                &scalar
-            }
-        }));
+        if value.kind() != JsonKind::String {
+            charge(&scalar)?;
+            out.push_str(&scalar);
+        } else if let Some(escaped) = reserved.then(|| reserved_escaped(&scalar)).flatten() {
+            charge(&escaped)?;
+            out.push_str(&serde_json_compat::to_string(&escaped).map_err(|_| SURROGATE)?);
+        } else {
+            charge(&scalar)?;
+            out.push_str(value.text());
+        }
         if header {
             pieces.push(scalar);
         }
@@ -1593,7 +1591,7 @@ fn canonical<'v>(
                 .elements()
                 .into_iter()
                 .flatten()
-                .filter(|item| item.kind() != JsonKind::Null)
+                .filter(|item| deep || item.kind() != JsonKind::Null)
                 .enumerate()
             {
                 if i > 0 {
@@ -1611,7 +1609,7 @@ fn canonical<'v>(
                 .members()
                 .into_iter()
                 .flatten()
-                .filter(|member| member.value.kind() != JsonKind::Null)
+                .filter(|member| deep || member.value.kind() != JsonKind::Null)
                 .collect();
             for member in &members {
                 let name = member.name.as_str().ok_or(SURROGATE)?;
@@ -1638,24 +1636,10 @@ fn canonical<'v>(
         }
         _ => append(&mut text, value, None)?,
     }
-    if header && !field_pieces(&pieces) {
+    if header && !ascii_field_value(pieces.join(",").as_bytes()) {
         return Err(FIELD_VALUE.into());
     }
     Ok(text)
-}
-
-/// Whether the pieces of a `simple` header value, joined by its delimiters `,` and `=`, make
-/// a field value a header parameter can carry: visible US-ASCII characters, space and tab,
-/// not beginning or ending with space or tab (RFC 9110 section 5.5, without obs-text). The
-/// delimiters are visible, so only the first and last pieces can put space at an edge.
-fn field_pieces(pieces: &[Cow<'_, str>]) -> bool {
-    let edge = |b: Option<&u8>| b.is_some_and(|b| b" \t".contains(b));
-    pieces.iter().all(|piece| {
-        piece
-            .bytes()
-            .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
-    }) && !pieces.first().is_some_and(|p| edge(p.as_bytes().first()))
-        && !pieces.last().is_some_and(|p| edge(p.as_bytes().last()))
 }
 
 /// Whether a header parameter's value can be sent: visible US-ASCII characters, space and
@@ -1771,15 +1755,17 @@ fn representation<'v>(
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
-fn undefined(value: JsonRef<'_>, deep: bool) -> bool {
+fn undefined(value: JsonRef<'_>, query: Option<&QueryStyle>) -> bool {
+    // `deepObject`, and a delimited style that explodes, leave none of their nulls out.
+    let whole = query.copied().is_some_and(QueryStyle::keeps_nulls);
     match value.kind() {
         JsonKind::Null => true,
         JsonKind::Array => value
             .elements()
-            .is_some_and(|mut e| e.all(|item| !deep && item.kind() == JsonKind::Null)),
+            .is_some_and(|mut e| e.all(|item| !whole && item.kind() == JsonKind::Null)),
         JsonKind::Object => value
             .members()
-            .is_some_and(|mut m| m.all(|member| !deep && member.value.kind() == JsonKind::Null)),
+            .is_some_and(|mut m| m.all(|member| !whole && member.value.kind() == JsonKind::Null)),
         _ => false,
     }
 }
@@ -2012,11 +1998,11 @@ mod tests {
         let limits = Limits::default();
         let mut budget = 100 * 201;
         let limit = ("limits.target_bytes", limits.target_bytes);
-        assert!(canonical(value.view(), "query", false, &limits, &mut budget, limit).is_ok());
+        assert!(canonical(value.view(), "query", None, &limits, &mut budget, limit).is_ok());
         assert_eq!(budget, 0);
         let mut short = 100 * 201 - 1;
         assert_eq!(
-            canonical(value.view(), "query", false, &limits, &mut short, limit),
+            canonical(value.view(), "query", None, &limits, &mut short, limit),
             Err(crate::content::past(
                 "limits.target_bytes",
                 limits.target_bytes

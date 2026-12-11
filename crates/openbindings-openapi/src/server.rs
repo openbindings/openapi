@@ -49,7 +49,7 @@ pub(crate) struct Server {
     /// The rule that makes this declaration unusable for all variable choices.
     defect_rule: Option<&'static str>,
     defect_pointer: Option<String>,
-    missing_variable: Option<String>,
+    defect_variable: Option<String>,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -85,8 +85,12 @@ impl Server {
                 self.unusable
             })
         );
-        if let Some(name) = &self.missing_variable {
-            message.push(&message!(" The undeclared variable is {:?}.", name));
+        if let Some(name) = &self.defect_variable {
+            message.push(&if self.variables.contains_key(name) {
+                message!(" The variable is {:?}.", name)
+            } else {
+                message!(" The undeclared variable is {:?}.", name)
+            });
         }
         message
     }
@@ -96,16 +100,7 @@ impl Server {
     }
 
     fn defect_remedy(&self) -> Option<crate::Remedy> {
-        self.defect_pointer.as_ref().map(|pointer| {
-            let target = if let (Some(name), Some(server)) =
-                (&self.missing_variable, pointer.strip_suffix("/url"))
-            {
-                format!("{server}/variables/{}", crate::request::pointer_token(name))
-            } else {
-                pointer.clone()
-            };
-            crate::Remedy::description(target)
-        })
+        self.defect_pointer.clone().map(crate::Remedy::description)
     }
 
     /// A dotted host in the first path segment is a common missing scheme.
@@ -140,7 +135,7 @@ impl Server {
         64 + self.url.len()
             + kept(&self.description, 0)
             + kept(&self.defect_pointer, 0)
-            + kept(&self.missing_variable, 0)
+            + kept(&self.defect_variable, 0)
             + target.map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
             + variables(&self.variables)
     }
@@ -173,33 +168,29 @@ impl Server {
             return Ok(target.clone());
         }
         let expanded = substitute(&self.url, |name| self.value(choice, name), target_bytes);
-        if expanded.as_deref().is_some_and(|url| {
-            !dynamic_openapi_client::advanced::server_expansion_is_safe(&self.url, url)
+        if let Some((name, defect)) = expanded.as_deref().and_then(|url| {
+            uri::server_expansion_defect(&self.url, url, |name| {
+                self.value(choice, name).map(str::len)
+            })
         }) {
             return Err(refused_because(
                 "server-url-unsendable",
                 message!(
-                    "The server {} expands to a URL with a dot segment or a second leading slash (OA31-089).",
-                    self.quoted_url()
+                    "The server {} expands with variable {:?} to {}.",
+                    self.quoted_url(),
+                    name,
+                    Message::from(expansion_cause(defect))
                 ),
-                crate::Remedy::context("/server/variables"),
+                crate::Remedy::context(format!(
+                    "/server/variables/{}",
+                    crate::request::pointer_token(name)
+                )),
             ));
         }
-        let absolute = expanded
+        expanded
             .as_deref()
-            .and_then(|url| resolved(url, self.base.as_deref()));
-        let target = absolute
-            .as_deref()
-            .and_then(normalized)
-            .and_then(Destination::of);
-        if let (Some(expanded), Some(absolute)) = (expanded.as_deref(), absolute.as_deref())
-            && target.is_none()
-            && !self.variables.is_empty()
-            && let Some(stop) = self.path_variable_refusal(choice, expanded, absolute)
-        {
-            return Err(stop);
-        }
-        target.ok_or_else(|| self.unsendable(target_bytes))
+            .and_then(|url| destination(url, self.base.as_deref()))
+            .ok_or_else(|| self.unsendable(target_bytes))
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
     fn unsendable(&self, target_bytes: usize) -> Stop {
@@ -219,73 +210,6 @@ impl Server {
             .or_else(|| self.variable(name).map(|v| v.default.as_str()))
     }
 
-    fn path_variable_refusal(
-        &self,
-        choice: &Choice<'_>,
-        expanded: &str,
-        absolute: &str,
-    ) -> Option<Stop> {
-        let parsed = url::Url::parse(absolute).ok()?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || expanded.contains('\\')
-        {
-            return None;
-        }
-        let (_, tail) = absolute.split_once("://")?;
-        let raw_path = tail.find('/').map_or("/", |at| &tail[at..]);
-        if raw_path == parsed.path() {
-            return None;
-        }
-        let authority = if self::absolute(expanded) {
-            Some(expanded.split_once("://")?.1)
-        } else {
-            expanded.strip_prefix("//")
-        };
-        let path = authority.map_or(expanded, |tail| tail.find('/').map_or("", |at| &tail[at..]));
-        let path_start = expanded.len() - path.len();
-        let mut offset = 0;
-        let mut spaces = BTreeSet::new();
-        for piece in pieces(&self.url)? {
-            match piece {
-                Piece::Literal(text) => offset += text.len(),
-                Piece::Variable(name) => {
-                    let end = offset + self.value(choice, name)?.len();
-                    if end > path_start && expanded[offset.max(path_start)..end].contains(' ') {
-                        spaces.insert(name);
-                    }
-                    offset = end;
-                }
-            }
-        }
-        if spaces.is_empty() || !parsed.path().contains("%20") {
-            return None;
-        }
-        let variables = spaces;
-        let change = "encode a space";
-        let pointers: Vec<_> = variables
-            .iter()
-            .map(|name| format!("/server/variables/{}", crate::request::pointer_token(name)))
-            .collect();
-        let message = message!(
-            "In the path of the server {}, the URL parser would {} given by {} (OA31-091, OA31-093).",
-            self.quoted_url(),
-            Message::from(change),
-            Message::list(variables)
-        );
-        let target = match pointers.as_slice() {
-            [pointer] => pointer.clone(),
-            _ => "/server/variables".to_owned(),
-        };
-        Some(refused_because(
-            "server-url-unsendable",
-            message,
-            crate::Remedy::context(target),
-        ))
-    }
     /// Try a plain value in each template position. For an enum, try its
     /// admitted values in the actual URL, keeping each choice for repeated
     /// occurrences. This probes one enum at a time, without multiplying them.
@@ -319,24 +243,22 @@ impl Server {
             }
         }
         let sendable = |values: &BTreeMap<&str, &str>| {
-            join(
-                &parts,
-                |name| {
-                    values
-                        .get(name)
-                        .copied()
-                        .filter(|v| !v.contains(['{', '}']))
-                },
-                target_bytes,
-            )
-            .ok()
-            .filter(|url| {
-                dynamic_openapi_client::advanced::server_expansion_is_safe(&self.url, url)
-            })
-            .and_then(|url| resolved(&url, base))
-            .and_then(|url| normalized(&url))
-            .and_then(Destination::of)
-            .is_some()
+            let chosen = |name: &str| {
+                values
+                    .get(name)
+                    .copied()
+                    .filter(|v| !v.contains(['{', '}']))
+            };
+            join(&parts, chosen, target_bytes)
+                .ok()
+                .filter(|url| {
+                    uri::server_expansion_defect(&self.url, url, |name| {
+                        values.get(name).map(|v| v.len())
+                    })
+                    .is_none()
+                })
+                .and_then(|url| destination(&url, base))
+                .is_some()
         };
         let mut valid = sendable(&values);
         let enums: Vec<_> = values
@@ -670,7 +592,22 @@ impl Lists {
             }
             server.description = declaration.description.clone();
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
-                server.defect_pointer = Some(declaration.url_pointer.clone());
+                server.defect_pointer = Some(match &server.defect_variable {
+                    Some(name) => {
+                        let parent = declaration
+                            .url_pointer
+                            .strip_suffix("/url")
+                            .expect("URL pointer");
+                        let name_token = crate::request::pointer_token(name);
+                        let default = if server.variables.contains_key(name) {
+                            "/default"
+                        } else {
+                            ""
+                        };
+                        format!("{parent}/variables/{name_token}{default}")
+                    }
+                    None => declaration.url_pointer.clone(),
+                });
             }
             if differing {
                 server.ambiguous = true;
@@ -816,7 +753,7 @@ fn declare(
         refusal_class: crate::RefusalClass::Unusable,
         defect_rule: None,
         defect_pointer: None,
-        missing_variable: None,
+        defect_variable: None,
         needs_base: false,
         excluded: false,
         live: false,
@@ -842,7 +779,7 @@ fn declare(
     let (resolved, templated) = match resolved? {
         Ok(result) => result,
         Err((rule, reason, class, missing)) => {
-            server.missing_variable = missing.map(str::to_owned);
+            server.defect_variable = missing.map(str::to_owned);
             server.refusal_class = class;
             server.unusable = reason;
             server.defect_rule = Some(rule);
@@ -855,8 +792,10 @@ fn declare(
     let relative = !absolute(&resolved);
     let base = if relative || templated { base() } else { None };
     // A URL without variables is checked once here; a template, once its values are known.
-    let safe = !templated
-        || dynamic_openapi_client::advanced::server_expansion_is_safe(&server.url, &resolved);
+    let defect = uri::server_expansion_defect(&server.url, &resolved, |name| {
+        server.variables.get(name).map(|v| v.default.len())
+    });
+    let safe = defect.is_none();
     let absolute = safe
         .then(|| self::resolved(&resolved, base.as_deref()))
         .flatten();
@@ -874,7 +813,10 @@ fn declare(
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
         let has_query = resolved.contains(['?', '#']);
-        let fixed_dot_segment = has_fixed_dot_segment(&server.url);
+        let fixed_dot_segment = absolute
+            .as_deref()
+            .and_then(|url| fluent_uri::UriRef::parse(url).ok())
+            .is_some_and(|u| u.path().as_str().split('/').any(uri::dot_segment));
         if templated
             && !server.excluded
             && !has_query
@@ -907,11 +849,16 @@ fn declare(
                 "its URL with its defaults has an invalid port (OA31-091, OA31-093)",
                 Some("OA31-093"),
             )
-        } else if !safe && !fixed_dot_segment {
+        } else if let Some((name, defect)) = defect {
+            server.defect_variable = Some(name.to_owned());
             (
                 crate::RefusalClass::CannotBeSent,
-                "its expanded URL has a dot segment or a second leading slash (OA31-089)",
-                Some("OA31-089"),
+                expansion_cause(defect),
+                Some(if defect == uri::ServerExpansionDefect::PathSpace {
+                    "OA31-091"
+                } else {
+                    "OA31-089"
+                }),
             )
         } else if fixed_dot_segment {
             (
@@ -937,30 +884,14 @@ fn declare(
     Ok(server)
 }
 
-/// Variables cannot remove a literal dot segment in a URL with a fixed HTTP(S) scheme.
-fn has_fixed_dot_segment(url: &str) -> bool {
-    let Some((scheme, tail)) = url.split_once("://") else {
-        return false;
-    };
-    if !["http", "https"]
-        .iter()
-        .any(|s| scheme.eq_ignore_ascii_case(s))
-    {
-        return false;
+fn expansion_cause(defect: uri::ServerExpansionDefect) -> &'static str {
+    match defect {
+        uri::ServerExpansionDefect::DotSegment => "a URL with a dot segment (OA31-089)",
+        uri::ServerExpansionDefect::LeadingSlash => "a URL with a second leading slash (OA31-089)",
+        uri::ServerExpansionDefect::PathSpace => {
+            "a path where the URL parser would encode a space (OA31-091, OA31-093)"
+        }
     }
-    let Some(parts) = pieces(tail) else {
-        return false;
-    };
-    // Replace variables with one ordinary character so only complete literal segments
-    // can match, even when a variable name itself contains a slash.
-    let shape: String = parts
-        .into_iter()
-        .map(|piece| match piece {
-            Piece::Literal(text) => text,
-            Piece::Variable(_) => "x",
-        })
-        .collect();
-    !dynamic_openapi_client::advanced::server_expansion_is_safe(url, &format!("{scheme}://{shape}"))
 }
 
 fn has_unsendable_literal(url: &str) -> bool {
@@ -1203,6 +1134,10 @@ fn substitute<'a>(
     )
     .ok()
 }
+fn destination(url: &str, base: Option<&str>) -> Option<Destination> {
+    Destination::of(normalized(&resolved(url, base)?)?)
+}
+
 /// A resolved server URL as the URL Standard's parser reads it and its serializer writes it,
 /// which is what the target URL starts with: lowercase scheme and host, IDNA A-labels, IPv4
 /// and IPv6 addresses in their one spelling, and no port when it is the scheme's default.

@@ -917,6 +917,12 @@ async fn trace_sends_an_anonymous_request_and_refuses_sensitive_fields() {
         assert!(wire.body.is_none());
         assert!(wire.headers.is_empty());
 
+        doc["paths"]["/echo"]["trace"]["parameters"] = json!([
+            {"name":"Content-Length","in":"header","required":true,"schema":{"type":"integer"}}
+        ]);
+        let required_length = source(kind, &doc, None);
+        assert!(send(&required_length, "/echo", "trace", "{}").await.is_ok());
+
         let op = &mut doc["paths"]["/echo"]["trace"];
         op["parameters"] = json!([
             {"name":"note","in":"header","schema":{"type":"string"}},

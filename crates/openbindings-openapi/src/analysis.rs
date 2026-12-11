@@ -242,6 +242,25 @@ pub(crate) enum QueryKind {
     PipeDelimited,
     DeepObject,
 }
+impl QueryStyle {
+    fn read(style: Option<&str>, explode: Option<bool>, reserved: bool) -> Self {
+        let style = match style {
+            Some("spaceDelimited") => QueryKind::SpaceDelimited,
+            Some("pipeDelimited") => QueryKind::PipeDelimited,
+            Some("deepObject") => QueryKind::DeepObject,
+            _ => QueryKind::Form,
+        };
+        Self {
+            style,
+            explode: explode.unwrap_or(style == QueryKind::Form),
+            reserved,
+        }
+    }
+
+    pub(crate) fn keeps_nulls(self) -> bool {
+        self.style == QueryKind::DeepObject || self.style != QueryKind::Form && self.explode
+    }
+}
 pub(crate) const QUOTED_JSON_COOKIE: &str =
     "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
 pub(crate) const QUERY_BODY_EXCLUDED: &str = "query-request-body-excluded";
@@ -2214,21 +2233,6 @@ fn profile(
             query_formats.insert(name.clone(), choice);
         }
         if location == "querystring" {
-            for alternative in &d.security {
-                for requirement in &alternative.requirements {
-                    if let dynamic_openapi_client::inspect::SecurityScheme::ApiKey {
-                        name,
-                        location: ParameterLocation::Query,
-                    } = &requirement.scheme
-                        && operation.querystring_declares(name).unwrap_or(false)
-                    {
-                        shared_keys
-                            .entry(("querystring", name.clone()))
-                            .or_default()
-                            .push(requirement.name.clone());
-                    }
-                }
-            }
             let media = raw
                 .get("content")
                 .and_then(|c| c.members()?.next().map(|(_, v)| v));
@@ -2236,6 +2240,21 @@ fn profile(
                 .as_ref()
                 .and_then(|m| m.get("schema")?.get("properties"));
             let encodings = media.and_then(|m| m.get("encoding"));
+            for (name, schemes) in &param.form_keys {
+                shared_keys.insert(("querystring", name.clone()), schemes.clone());
+                if let Some(e) = encodings.as_ref().and_then(|map| map.get(name)) {
+                    let style = e.get("style");
+                    let explode = e.get("explode");
+                    if style.is_some() || explode.is_some() || e.get("allowReserved").is_some() {
+                        let settings = QueryStyle::read(
+                            style.as_ref().and_then(Value::as_str),
+                            explode.and_then(|v| v.as_bool()),
+                            false,
+                        );
+                        query_styles.insert(name.clone(), settings);
+                    }
+                }
+            }
             for (field, _) in properties
                 .iter()
                 .chain(&encodings)
@@ -2331,27 +2350,14 @@ fn profile(
             let reserved = raw
                 .get("allowReserved")
                 .is_some_and(|v| v.as_bool() == Some(true));
-            let explode = explode.unwrap_or(style.as_deref() == Some("form"));
-            let style = match style.as_deref() {
-                Some("spaceDelimited") => QueryKind::SpaceDelimited,
-                Some("pipeDelimited") => QueryKind::PipeDelimited,
-                Some("deepObject") => QueryKind::DeepObject,
-                _ => QueryKind::Form,
-            };
-            if style == QueryKind::DeepObject && name.contains(['[', ']']) {
+            let query = QueryStyle::read(style.as_deref(), explode, reserved);
+            if query.style == QueryKind::DeepObject && name.contains(['[', ']']) {
                 if param.required() {
                     return Err("parameter-name-unusable".into());
                 }
                 unsent(("query", name.clone()), UNSENT_BRACKET);
             }
-            query_styles.insert(
-                name.clone(),
-                QueryStyle {
-                    style,
-                    explode,
-                    reserved,
-                },
-            );
+            query_styles.insert(name.clone(), query);
         }
         if location == "path"
             && raw.get("content").is_none()

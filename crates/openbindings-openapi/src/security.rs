@@ -192,8 +192,6 @@ pub(crate) struct Alternative {
     pub schemes: BTreeMap<String, Family>,
     pub deprecated: bool,
     pub groups: Vec<Vec<String>>,
-    /// Where its credentials go: each location and the name compared there (a header name
-    /// in lowercase).
     /// Facts for each OAuth or OpenID Connect credential, before server election.
     pub oauth2: BTreeMap<String, OAuth2>,
     pub descriptions: BTreeMap<String, String>,

@@ -1821,12 +1821,7 @@ fn body_remedy(at: Option<&str>, why: &crate::content::Unsendable) -> Remedy {
         return remedy.clone();
     }
     if let Some(setting) = why.reason.limit {
-        let remedy = Remedy::implementation_limit(setting);
-        return if setting.starts_with("limits.form_") {
-            remedy.stated()
-        } else {
-            remedy
-        };
+        return Remedy::implementation_limit(setting);
     }
     let member = match &why.subject {
         BodySubject::Member(name) => format!("/{}", request::pointer_token(name)),
@@ -1946,10 +1941,17 @@ fn unbuildable(
         let at = diagnostic.location().map(|at| at.pointer.clone());
         Remedy::description(at.unwrap_or_default())
     };
+    let query = diagnostic.query_form_credential();
     let given = |name: &str, item: Option<usize>| {
         let item = item.map_or(String::new(), |item| format!("/{item}"));
         let member = format!("/{}{item}", request::pointer_token(name));
-        body_place(native.body_at.as_deref(), &member)
+        match query {
+            Some(true) => Remedy::context("/credentials"),
+            Some(false) => native
+                .parameter_remedy("querystring", None)
+                .member(&member[1..]),
+            None => body_place(native.body_at.as_deref(), &member),
+        }
     };
     match (diagnostic.context(), diagnostic.reason()) {
         (_, Some(Why::ConcretePath { template, concrete })) => refused_because(
@@ -2006,7 +2008,9 @@ fn unbuildable(
         (
             Some(At::FormField { name, item, .. }),
             Some(
-                why @ (Why::Form(FormReason::ValueShape | FormReason::ItemPair)
+                why @ (Why::Form(
+                    FormReason::ValueShape | FormReason::ItemPair | FormReason::TypeIntersection,
+                )
                 | Why::UnsupportedStyleValue),
             ),
         ) => {
@@ -2017,6 +2021,9 @@ fn unbuildable(
                 Why::Form(FormReason::ItemPair) => {
                     "has an array item that does not make one pair under its name (OA32-030)."
                 }
+                Why::Form(FormReason::TypeIntersection) => {
+                    "has schemas with no type in common (OA32-020)."
+                }
                 _ => "has a value its declared representation cannot carry (OA31-084, OA30-019).",
             };
             classified(
@@ -2026,6 +2033,25 @@ fn unbuildable(
                 given(name, *item),
             )
         }
+        (_, Some(Why::Form(FormReason::EmptyMultipart))) => classified(
+            "body-unsendable",
+            "The supplied multipart form yields no parts (OA31-082).".into(),
+            CannotBeSent,
+            body_place(native.body_at.as_deref(), ""),
+        ),
+        (
+            Some(At::Parameter {
+                location: ParameterLocation::Query,
+                name,
+                ..
+            }),
+            Some(Why::UnsupportedStyleValue),
+        ) => request::value_problem(
+            "query",
+            name,
+            "an item or member cannot be written in its style and array format (OA31-059)".into(),
+            native.parameter_remedy("query", Some(name)),
+        ),
         (Some(At::PreparedRequest), None) if code == Code::InvalidDestination => refused_because(
             "path-dot-segment",
             message!(
@@ -2088,6 +2114,9 @@ fn unbuildable(
                 {
                     native.parameter_remedy(place(*location), Some(name))
                 }
+                _ if query.is_some() && code != Code::Limit => {
+                    native.parameter_remedy("querystring", None)
+                }
                 _ => crate::diagnostic::preparation_remedy(diagnostic),
             };
             unbuildable_refusal(diagnostic, class, remedy)
@@ -2109,38 +2138,31 @@ fn unbuildable_class(
     reason: Option<&crate::diagnostics::DiagnosticReason>,
 ) -> Option<crate::RefusalClass> {
     use crate::RefusalClass::*;
-    use crate::diagnostics::{Code, DiagnosticReason};
+    use crate::diagnostics::{Code, DiagnosticReason as Why};
     use dynamic_openapi_client::form::FormReason;
     match (code, reason) {
-        (_, Some(DiagnosticReason::Limit { .. })) => Some(NotSupported),
-        (
-            _,
-            Some(
-                DiagnosticReason::UnsupportedStyleCombination
-                | DiagnosticReason::Form(FormReason::PartMediaRequired),
-            ),
-        ) => Some(Excluded),
-        (_, Some(DiagnosticReason::UnsupportedStyleValue)) => Some(CannotBeSent),
-        (Code::InvalidDeclaration, Some(DiagnosticReason::Form(FormReason::UnsupportedCoding))) => {
+        (_, Some(Why::Limit { .. })) => Some(NotSupported),
+        (_, Some(Why::UnsupportedStyleCombination | Why::Form(FormReason::PartMediaRequired))) => {
+            Some(Excluded)
+        }
+        (Code::InvalidDeclaration, Some(Why::Form(FormReason::UnsupportedCoding))) => {
             Some(Unusable)
         }
-        (_, Some(DiagnosticReason::Form(FormReason::PartMediaMismatch))) => Some(Unusable),
-        (
-            _,
-            Some(DiagnosticReason::Form(
-                FormReason::EmptyMultipart
-                | FormReason::DuplicateField
-                | FormReason::UnknownField
-                | FormReason::ValueShape,
-            )),
-        ) => Some(CannotBeSent),
+        (_, Some(Why::Form(FormReason::PartMediaMismatch))) => Some(Unusable),
         (
             _,
             Some(
-                DiagnosticReason::AmbiguousStyleDelimiter
-                | DiagnosticReason::UnknownParameter
-                | DiagnosticReason::DuplicateParameter
-                | DiagnosticReason::MissingParameterValueDescription,
+                Why::Form(
+                    FormReason::EmptyMultipart
+                    | FormReason::DuplicateField
+                    | FormReason::UnknownField
+                    | FormReason::ValueShape,
+                )
+                | Why::UnsupportedStyleValue
+                | Why::AmbiguousStyleDelimiter
+                | Why::UnknownParameter
+                | Why::DuplicateParameter
+                | Why::MissingParameterValueDescription,
             ),
         ) => Some(CannotBeSent),
         (

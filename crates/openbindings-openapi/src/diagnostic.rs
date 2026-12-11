@@ -438,12 +438,7 @@ pub(crate) fn preparation_remedy(cause: &Diagnostic) -> Remedy {
     use crate::diagnostics::{Code, DiagnosticReason, SelectionKind};
     use dynamic_openapi_client::form::FormReason;
     if let Some(setting) = client_limit(cause) {
-        let remedy = Remedy::implementation_limit(setting);
-        return if setting.starts_with("limits.form_") {
-            remedy.stated()
-        } else {
-            remedy
-        };
+        return Remedy::implementation_limit(setting);
     }
     let description = || {
         Remedy::description(

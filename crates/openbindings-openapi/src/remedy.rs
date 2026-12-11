@@ -92,6 +92,12 @@ impl Remedy {
         &self.target
     }
 
+    pub(crate) fn member(mut self, pointer_token: &str) -> Self {
+        self.target.to_mut().push('/');
+        self.target.to_mut().push_str(pointer_token);
+        self
+    }
+
     /// Keep more specific wording already in the message.
     pub(crate) fn stated(mut self) -> Self {
         self.stated = true;
@@ -112,6 +118,12 @@ impl Remedy {
     pub(crate) fn render(&self, mut cause: Message) -> Message {
         if self.stated {
             return cause;
+        }
+        if self
+            .limit_setting()
+            .is_some_and(|setting| setting.starts_with("limits.form_"))
+        {
+            return cause.fixed(" Send fewer or smaller form members.");
         }
         let (prefix, suffix) = match self.kind {
             Kind::Description => ("Correct the description at ", "."),

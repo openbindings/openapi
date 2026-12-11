@@ -126,7 +126,7 @@ impl Unsendable {
         }
     }
     pub fn empty_multipart() -> Self {
-        Self::body("the form has no part")
+        Self::body("the form yields no parts (OA31-082)")
     }
     pub fn classified(mut self, class: crate::RefusalClass) -> Self {
         self.reason.class = Some(class);

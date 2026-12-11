@@ -566,6 +566,73 @@ async fn a_multipart_member_whose_item_holds_its_delimiter_is_refused_before_any
 }
 
 #[tokio::test]
+async fn nulls_that_an_array_format_would_have_to_write_are_refused() {
+    for style in ["deepObject", "spaceDelimited", "pipeDelimited"] {
+        let mut target = document(
+            Ask::Credential,
+            "/items",
+            "get",
+            query(json!([
+                {"in":"query","name":"c","style":style,"explode":true,"schema":{}}
+            ])),
+            Some(json!([])),
+        );
+        target["openapi"] = json!("3.2.1");
+        let data = sdk::source_data(&target, None);
+        for format in ["brackets", "indices", "repeat", "comma"] {
+            let binding =
+                json!({"path":"/items","method":"get","arrayFormat":{"query":{"c":format}}});
+            for field in [json!(["x", null]), json!([null]), json!({"a":null})] {
+                let input = JsonValue::parse(json!({"query":{"c":field}}).to_string()).unwrap();
+                let result = OpenApi::default()
+                    .call_result(
+                        &sdk::request(kind_of(&target), &data, &binding, None),
+                        Some(&input),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(result, Call::Refused(ref refused)
+                    if refused.class() == Some(openbindings_openapi::RefusalClass::CannotBeSent)
+                    && refused.message().is_some_and(|text| text.contains("OA31-059") && text.contains("\"c\""))),
+                    "{style} {format} {field}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn incompatible_pattern_types_refuse_the_supplied_form_member() {
+    let mut target = document(
+        Ask::Credential,
+        "/items",
+        "post",
+        json!({
+            "requestBody":{"required":true,"content":{"multipart/form-data":{"schema":{
+                "type":"object","patternProperties":{"^a":{"type":"string"},"a$":{"type":"number"}}
+            }}}},"responses":{"204":{"description":"empty"}}
+        }),
+        Some(json!([])),
+    );
+    target["openapi"] = json!("3.2.1");
+    let data = sdk::source_data(&target, None);
+    let binding = json!({"path":"/items","method":"post"});
+    let request = sdk::request(kind_of(&target), &data, &binding, None);
+    let input = JsonValue::parse(r#"{"body":{"a":"x"}}"#).unwrap();
+    let result = OpenApi::default()
+        .call_result(&request, Some(&input))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Call::Refused(ref refused)
+        if refused.class() == Some(openbindings_openapi::RefusalClass::CannotBeSent)
+        && refused.message().is_some_and(|text| text.contains("OA32-020"))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_credential_sharing_a_name_only_the_input_emits_still_needs_election() {
     let operation = query(json!([
         {"name": "filters", "in": "query", "schema": {"type": "object"}}
@@ -578,17 +645,24 @@ async fn a_credential_sharing_a_name_only_the_input_emits_still_needs_election()
             operation.clone(),
             Some(json!([{"Key": []}])),
         );
-        let request = sdk::request(
-            KIND_31,
-            &sdk::source_data(&target, None),
-            &json!({"path": "/items", "method": "get"}),
-            Some(&json!({"security": ["Key"]})),
+        let context = json!({"server":{"baseUrl":ORIGIN}, "security":["Key"],
+            "credentials":{ORIGIN:{"Key":"held"}}});
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        wire::call(
+            &provider,
+            &wire::source(KIND_31, &target, None),
+            "/items",
+            "get",
+            &[r#"{"query":{"filters":{"api_key":"input"}}}"#],
+            Some(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            format!("{ORIGIN}/items?api_key=input&api_key=held")
         );
-        let value = JsonValue::parse(r#"{"query":{"filters":{"api_key":"input"}}}"#).unwrap();
-        assert!(matches!(
-            OpenApi::default().call_result(&request, Some(&value)).await,
-            Ok(Call::Challenge(_))
-        ));
     }
 }
 
