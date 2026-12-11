@@ -1020,6 +1020,11 @@ fn checked<'n>(
         ));
     }
     let mut totals = Totals::default();
+    let mut place_value = |location, name: &str, value: &Value| {
+        totals.text(name.len());
+        totals.value(value);
+        place(location, name, value);
+    };
     // The parameters that contribute something: a null value, an empty array and an empty
     // object are undefined (RFC 6570 section 2.3) and contribute nothing. Remember empty
     // objects to explain why a required parameter supplied as one is still undefined.
@@ -1225,9 +1230,7 @@ fn checked<'n>(
             })
             .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(unsendable)?;
-            totals.text(name.len());
-            totals.value(&value);
-            place(parameter_location, name, &value);
+            place_value(parameter_location, name, &value);
             continue;
         }
         if *location == "querystring" && value.kind() != JsonKind::Object {
@@ -1255,9 +1258,7 @@ fn checked<'n>(
                 })
         {
             let value = client_value(value.text(), limits).map_err(unsendable)?;
-            totals.text(name.len());
-            totals.value(&value);
-            place(parameter_location, name, &value);
+            place_value(parameter_location, name, &value);
             continue;
         }
         // A `simple` path expansion that is empty names another resource.
@@ -1298,9 +1299,7 @@ fn checked<'n>(
         let value = canonical(declared, *value, location, reserved, limits, budget, limit)
             .and_then(|text| client_value(&text, limits))
             .map_err(unsendable)?;
-        totals.text(name.len());
-        totals.value(&value);
-        place(parameter_location, name, &value);
+        place_value(parameter_location, name, &value);
     }
     Ok((values, totals))
 }
@@ -1383,7 +1382,7 @@ fn numeral(limits: &Limits) -> ValueProblem {
 /// Why a value past `limit` cannot be sent.
 /// The exact value the client takes for a parameter's JSON text, or why it does not take
 /// it: JSON deeper or larger than its limits.
-fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
+pub(super) fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
     Value::parse(text.as_bytes(), limits.clone())
         .map_err(|cause| ValueProblem::json_limit(&cause, limits))
 }
@@ -1399,7 +1398,7 @@ fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
 
 /// A scalar's text under a style: a string's characters, a boolean, or a number's canonical
 /// numeral within the client's numeral limit. `None` for anything else.
-fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
+pub(super) fn scalar_text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     match value.kind() {
         JsonKind::String => value.as_str().map(Cow::Borrowed),
         JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
@@ -1593,7 +1592,7 @@ fn canonical<'v>(
                 ValueProblem::excluded(message)
             }
         };
-        let scalar = self::text(value, chars).ok_or_else(|| match value.kind() {
+        let scalar = scalar_text(value, chars).ok_or_else(|| match value.kind() {
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
             _ => match member {
@@ -1623,17 +1622,35 @@ fn canonical<'v>(
         }
         Ok((scalar, None))
     };
-    let push =
-        |text: &mut String, value: JsonRef<'_>, scalar: &str, json: Option<String>| match json {
-            Some(json) => text.push_str(&json),
-            None if value.kind() == JsonKind::String => text.push_str(value.text()),
-            None => text.push_str(scalar),
-        };
-    // The pieces in the order the field value writes them, for the header check.
-    let mut pieces: Vec<Cow<'_, str>> = Vec::new();
-    let text = match value.kind() {
+    let mut pieces = Vec::new();
+    let mut append = |out: &mut String,
+                      value: JsonRef<'v>,
+                      member: Option<&'v str>|
+     -> Result<(), ValueProblem> {
+        let (scalar, json) = scalar_of(value, member)?;
+        if let Some(name) = member {
+            charge(name)?;
+            if header {
+                pieces.push(Cow::Borrowed(name));
+            }
+        }
+        charge(&scalar)?;
+        out.push_str(json.as_deref().unwrap_or_else(|| {
+            if value.kind() == JsonKind::String {
+                value.text()
+            } else {
+                &scalar
+            }
+        }));
+        if header {
+            pieces.push(scalar);
+        }
+        Ok(())
+    };
+    let mut text = String::new();
+    match value.kind() {
         JsonKind::Array => {
-            let mut text = String::from("[");
+            text.push('[');
             for (i, item) in value.elements().into_iter().flatten().enumerate() {
                 if i > 0 {
                     text.push(',');
@@ -1641,15 +1658,9 @@ fn canonical<'v>(
                 if item.as_str().is_some_and(delimited) {
                     return Err(ValueProblem::delimiter(HEADER_DELIMITER));
                 }
-                let (scalar, json) = scalar_of(item, None)?;
-                charge(&scalar)?;
-                push(&mut text, item, &scalar, json);
-                if header {
-                    pieces.push(scalar);
-                }
+                append(&mut text, item, None)?;
             }
             text.push(']');
-            text
         }
         JsonKind::Object => {
             let mut members: Vec<_> = value.members().into_iter().flatten().collect();
@@ -1664,7 +1675,7 @@ fn canonical<'v>(
                 let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
                 a.encode_utf16().cmp(b.encode_utf16())
             });
-            let mut text = String::from("{");
+            text.push('{');
             for (i, member) in members.iter().enumerate() {
                 if i > 0 {
                     text.push(',');
@@ -1672,29 +1683,12 @@ fn canonical<'v>(
                 text.push_str(member.name.text());
                 text.push(':');
                 let name = member.name.as_str().unwrap_or_default();
-                let (scalar, json) = scalar_of(member.value, Some(name))?;
-                charge(name)?;
-                charge(&scalar)?;
-                push(&mut text, member.value, &scalar, json);
-                if header {
-                    pieces.push(Cow::Borrowed(name));
-                    pieces.push(scalar);
-                }
+                append(&mut text, member.value, Some(name))?;
             }
             text.push('}');
-            text
         }
-        _ => {
-            let (scalar, json) = scalar_of(value, None)?;
-            charge(&scalar)?;
-            let mut text = String::new();
-            push(&mut text, value, &scalar, json);
-            if header {
-                pieces.push(scalar);
-            }
-            text
-        }
-    };
+        _ => append(&mut text, value, None)?,
+    }
     if header && !field_pieces(&pieces) {
         return Err(FIELD_VALUE.into());
     }
@@ -1808,7 +1802,7 @@ fn representation<'v>(
             (Cow::Owned(text), true)
         }
         Representation::Text { utf8 } => {
-            let text = text(value, chars).ok_or_else(|| match value.kind() {
+            let text = scalar_text(value, chars).ok_or_else(|| match value.kind() {
                 JsonKind::Number => numeral(limits),
                 JsonKind::String => SURROGATE.into(),
                 _ => "its content media type is text, which represents a string, a number or a boolean, and the value is an array or object (OA31-063)".into(),

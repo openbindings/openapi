@@ -745,11 +745,8 @@ const LIVE_BASE_REFUSED: &str = "The operation's server comes from a referenced 
 /// What can be refused before any input is read or the source is prepared: an unknown
 /// kind, retired labels included, and binding data that is not valid under the kind or
 /// carries an expression, which needs an evaluator this implementation does not have.
-fn admit(request: &BindingRequest) -> Result<(), Stop> {
-    let binding = request
-        .interface
-        .binding(&request.binding)
-        .ok_or_else(InvocationError::binding_not_found)?;
+fn admit(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
+    let binding = binding(request)?;
     let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
         refused_because(
             "unsupported-kind",
@@ -763,10 +760,9 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
             crate::Remedy::implementation("the binding's kind"),
         )
     })?;
-    let data = binding.data().ok_or_else(data_absent)?;
-    BindingData::for_kind(data.view(), kind)
-        .map(|_| ())
-        .map_err(|unacted| unacted_refusal(data.view(), unacted))
+    let data = binding.value().get("data").ok_or_else(data_absent)?;
+    BindingData::for_kind(data, kind).map_err(|unacted| unacted_refusal(data, unacted))?;
+    Ok(binding)
 }
 
 /// The refusal of a binding with no data, which the kinds require.
@@ -966,14 +962,12 @@ fn unprofiled(
     }
 }
 
-/// The data of the binding a request names; binding data must be present.
-fn binding_data(request: &BindingRequest) -> Result<JsonValue, Stop> {
+/// The binding a request names.
+fn binding(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
     request
         .interface
         .binding(&request.binding)
-        .ok_or_else(InvocationError::binding_not_found)?
-        .data()
-        .ok_or_else(data_absent)
+        .ok_or_else(|| InvocationError::binding_not_found().into())
 }
 
 /// A binding's data and the prepared source and target it names, once what a call checks of
@@ -983,13 +977,10 @@ fn binding_data(request: &BindingRequest) -> Result<JsonValue, Stop> {
 fn bound<'d, T>(
     provider: &OpenApi<T>,
     request: &BindingRequest,
-    data: &'d JsonValue,
+    binding: &'d openbindings::Binding,
     control: &CancellationToken,
 ) -> Result<(BindingData<'d>, Arc<analysis::Prepared>, usize), Stop> {
-    let binding = request
-        .interface
-        .binding(&request.binding)
-        .ok_or_else(InvocationError::binding_not_found)?;
+    let data = binding.value().get("data").ok_or_else(data_absent)?;
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
     // reports it.
@@ -1020,8 +1011,8 @@ fn bound<'d, T>(
                 .with_limit(error.limit)
             }
         })?;
-    let data = BindingData::for_kind(data.view(), p.graph.kind)
-        .map_err(|unacted| unacted_refusal(data.view(), unacted))?;
+    let data = BindingData::for_kind(data, p.graph.kind)
+        .map_err(|unacted| unacted_refusal(data, unacted))?;
     let target = p.selected_unit(data.path, data.method, data.additional);
     if data.additional
         && (target.is_none_or(|(_, u)| {
@@ -1116,14 +1107,10 @@ fn preflight<T>(
     control: &CancellationToken,
 ) -> Result<(), Stop> {
     let options = &provider.options;
-    admit(request)?;
-    let data = binding_data(request)?;
-    let (data, p, unit_index) = bound(provider, request, &data, control)?;
+    let binding = admit(request)?;
+    let (data, p, unit_index) = bound(provider, request, &binding, control)?;
     let unit = &p.units[unit_index];
-    let profile = unit
-        .profile
-        .as_ref()
-        .map_err(|failure| unprofiled(&p, unit, failure, control))?;
+    let profile = unit.profile.as_ref().expect("bound checked the profile");
     // A member map's constants are in every call, so one a call refuses at step 3
     // refuses them all.
     let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
@@ -1189,13 +1176,10 @@ fn prepare_request<T>(
     cancellation: &Cancellation,
 ) -> Result<(PreparedRequest, Plan), Stop> {
     let options = &provider.options;
-    let data = binding_data(request)?;
-    let (data, p, unit_index) = bound(provider, request, &data, control)?;
+    let binding = binding(request)?;
+    let (data, p, unit_index) = bound(provider, request, &binding, control)?;
     let unit = &p.units[unit_index];
-    let profile = unit
-        .profile
-        .as_ref()
-        .map_err(|failure| unprofiled(&p, unit, failure, control))?;
+    let profile = unit.profile.as_ref().expect("bound checked the profile");
     let prepare = || {
         // The native request, and every check that needs no context, come before any
         // challenge: a request that can be refused is refused, never challenged first.

@@ -1091,8 +1091,7 @@ fn canonical_field(value: JsonRef<'_>, limits: &Limits) -> Result<Value, ValuePr
         ),
         Unwritten::Undecoded => crate::request::SURROGATE.into(),
     })?;
-    Value::parse(text.as_bytes(), limits.clone())
-        .map_err(|why| ValueProblem::json_limit(&why, limits))
+    crate::request::client_value(&text, limits)
 }
 
 /// What a media-branch member contributes in order: an array's items, each with the kind
@@ -2992,7 +2991,7 @@ fn member_octets(
                             .into(),
                     );
                 }
-                _ => scalar(value, chars).ok_or_else(|| {
+                _ => crate::request::scalar_text(value, chars).ok_or_else(|| {
                     ValueProblem::limited(
                         "limits.number_conversion_chars",
                         Message::from(concat!(
@@ -3030,16 +3029,6 @@ fn member_octets(
         }
         Kind::Octets => crate::content::decoded(value, remaining, limits.body_bytes),
         Kind::ByValue => Err("this implementation does not decide how it is written".into()),
-    }
-}
-
-/// A scalar as text: a string's characters, a boolean, or a number's canonical numeral.
-fn scalar(value: JsonRef<'_>, number_chars: usize) -> Option<Cow<'_, str>> {
-    match value.kind() {
-        JsonKind::String => value.as_str().map(Cow::Borrowed),
-        JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
-        JsonKind::Number => value.as_number()?.canonical_text(number_chars),
-        _ => None,
     }
 }
 

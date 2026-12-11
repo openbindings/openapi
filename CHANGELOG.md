@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Request preparation borrows the binding data and shares scalar conversion and input accounting across parameter representations.
+
 - URL-encoded forms use the client’s percent encoder. Multipart style fields reuse the checked pairs when the adapter frames the body.
 
 - Pull shares notice rendering between newly offered and saved bindings. It
