@@ -1284,11 +1284,24 @@ async fn a_pattern_pull_leaves_out_holds_back_neither_the_schema_nor_the_move() 
             "openbindings.openapi.schema-not-projected"
         );
     }
+    let rows = |result: &Value| {
+        let rows = result["report"]["existing"].as_array().unwrap();
+        ["read.api", "Item"].map(|key| {
+            let of = |row: &&Value| row["binding"] == key || row["schema"] == key;
+            assert_eq!(rows.len(), 2, "{result}");
+            rows.iter().find(of).expect(key).clone()
+        })
+    };
     apply(&mut doc, &moved);
     doc["schemas"]["Item"] = item["proposal"]["schema"].clone();
     let (result, _, _) = pull(&doc, None).await;
-    for row in result["report"]["existing"].as_array().unwrap() {
+    // What is left out is said for as long as it is, with nothing to change.
+    for row in rows(&result) {
         assert_eq!(row["status"], "current", "{result}");
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.schema-not-projected"
+        );
     }
 
     // A schema pull cannot read keeps what the document holds.
@@ -1299,7 +1312,7 @@ async fn a_pattern_pull_leaves_out_holds_back_neither_the_schema_nor_the_move() 
         true,
     );
     let (result, _, _) = pull(&doc, None).await;
-    for row in result["report"]["existing"].as_array().unwrap() {
+    for row in rows(&result) {
         assert_eq!(row["status"], "unassessed", "{result}");
         assert!(row.get("proposal").is_none());
     }

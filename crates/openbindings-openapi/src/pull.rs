@@ -1357,6 +1357,8 @@ impl<'a> Pull<'a> {
                             resource_details(&needs),
                         ));
                         self.round.missing_files.extend(needs.resources);
+                    } else if needs.omitted_constraint() {
+                        notices.push(schema_loss_notice("code", &needs));
                     }
                     if unit.deprecated() {
                         notices.push(deprecation_notice(unit, true));
@@ -2427,16 +2429,6 @@ impl<'a> Pull<'a> {
         };
         self.round.edits_slots |=
             proposal.sides.iter().any(Option::is_some) || proposal.remove_output;
-        let mut omits = crate::needs::Needs::default();
-        let sides = [&projection.input_needs, &projection.output_needs];
-        for (side, needs) in proposal.sides.iter().zip(sides) {
-            if side.is_some() && needs.omitted_constraint() {
-                omits.extend(needs);
-            }
-        }
-        if omits.omitted_constraint() && omits.resources.is_empty() {
-            notices.push(schema_loss_notice("code", &omits));
-        }
         let held = binding.data().expect("matched binding has target data");
         let message = proposal.said(&stale_said(
             held.view(),
@@ -3521,7 +3513,7 @@ impl<'a> Pull<'a> {
             work.extend(compared.leaves.iter().map(|key| (key.clone(), key.clone())));
             let at = format!("/schemas/{to}");
             compared.change_behind(self.changed_sites.contains(&at));
-            let entry = match compared.verdict {
+            let mut entry = match compared.verdict {
                 Verdict::Different if relocated.unread => unassessed(
                     "schema-contract-not-projected",
                     &relocated.needs.sentence().unwrap_or_else(|| {
@@ -3555,19 +3547,18 @@ impl<'a> Pull<'a> {
                     let reached = projection::closure(refs.iter().cloned(), &self.relocated);
                     work.extend(reached.into_iter().map(|key| (key.clone(), key)));
                     self.round.needed.extend(refs);
-                    let mut entry = Row::from([
+                    Row::from([
                         ("status", J::str("stale")),
                         ("change", J::str(change.label())),
                         ("proposal", proposal.into()),
                         ("message", J::Str(message)),
-                    ]);
-                    if relocated.needs.omitted_constraint() {
-                        let notice = schema_loss_notice("code", &relocated.needs);
-                        entry.insert("notices", rows(vec![notice]));
-                    }
-                    entry
+                    ])
                 }
             };
+            if relocated.needs.omitted_constraint() {
+                let notice = schema_loss_notice("code", &relocated.needs);
+                entry.insert("notices", rows(vec![notice]));
+            }
             schemas.push((from, to, entry));
         }
         Ok(schemas)

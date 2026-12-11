@@ -1972,8 +1972,9 @@ of them. `failure` maps other responses to values pull does not project, so besi
 output is judged only when it equals what the 2xx gives.
 
 A keyword pull leaves out, such as a `pattern`, stops no judgment: pull compares and proposes
-what a fresh pull writes. A proposal that leaves one out is at least `dangerous`, and its
-entry carries the `schema-not-projected` notice. Where a changed schema of an output leaves one
+what a fresh pull writes. A proposal that leaves one out is at least `dangerous`. Every entry
+whose schema leaves one out carries the `schema-not-projected` notice, a `current` one too.
+Where a changed schema of an output leaves one
 out, the change is never `breaking`, since the source's own schema may still fit. A keyword left
 out of a schema that did not change hides no break.
 

@@ -6,9 +6,9 @@
   which answers `preflight_details` for that source's bindings. A host that judges
   many bindings no longer compares the whole description for each one (AL-240).
 - A refresh proposes a changed schema that holds a keyword pull cannot carry, such
-  as the OpenAPI 3.0 pattern `[^\s]+`. It proposes what a fresh pull writes, marks
-  it at least `dangerous` and adds the `schema-not-projected` notice. Such a schema
-  used to leave every binding that reaches it unassessed, moved paths included. A
+  as the OpenAPI 3.0 pattern `[^\s]+`. It proposes what a fresh pull writes and marks
+  it at least `dangerous`. Every entry whose schema leaves a keyword out carries the
+  `schema-not-projected` notice, a `current` one too. Such a schema used to leave every binding that reaches it unassessed, moved paths included. A
   schema pull cannot read still keeps what the document holds (AL-250).
 
 - A pull adds only the schemas that its added operations and the proposals it
