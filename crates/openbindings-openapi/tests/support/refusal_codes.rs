@@ -79,16 +79,10 @@ fn direct_codes(include_classified: bool) -> BTreeSet<String> {
                 }
             }
         }
-        // Binding data's reasons: `BindingData::unusable_because`'s `Some(("<code>", ...))`
-        // and `Unacted::reason`'s `=> "<code>"`.
-        if text.contains("pub(crate) enum Unacted") {
-            for marker in ["Some((", "=> "] {
-                for (at, _) in text.match_indices(marker) {
-                    if let Some(value) = literal(&text[at + marker.len()..]).filter(|v| code(v)) {
-                        codes.insert(value.to_owned());
-                    }
-                }
-            }
+        // Binding data's reasons: `BindingData::unusable_because`'s `Some(("<code>", ...))`.
+        if text.contains("pub(crate) struct Unacted") {
+            let reasons = text.split("Some((").skip(1).filter_map(literal);
+            codes.extend(reasons.filter(|v| code(v)).map(str::to_owned));
         }
     }
     codes

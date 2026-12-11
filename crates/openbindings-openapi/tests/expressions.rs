@@ -1,0 +1,382 @@
+//! Bindings whose `input`, `output` or `failure` is a JSONata expression: what each one
+//! sees, what its result becomes, when it runs, and what a person reads when it does not
+//! give one.
+#[path = "support/sdk.rs"]
+mod sdk;
+use dynamic_openapi_client::{
+    Cancellation, Header,
+    transport::{
+        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
+        TransportResult, UploadState,
+    },
+};
+use openbindings_invocation::{
+    BindingInvokerExt, CancellationToken, InvocationError, OperationRequest, OutputEvent,
+};
+use openbindings_openapi::{
+    CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, KIND_32, MessageSpan, OpenApi, Preflight,
+};
+use serde_json_compat::{Value, json};
+use std::{cell::RefCell, rc::Rc};
+
+const KINDS: [(&str, &str); 3] = [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")];
+const ORIGIN: &str = "https://orders.example.test";
+
+fn source(version: &str) -> String {
+    let json_body = json!({"application/json": {}});
+    let document = json!({
+        "openapi": version,
+        "info": {"title": "Orders", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}},
+        "paths": {
+            "/orders": {
+                "get": {
+                    "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "ok", "content": json_body}}
+                },
+                "post": {
+                    "requestBody": {"required": true, "content": json_body},
+                    "responses": {"200": {"description": "ok", "content": json_body}}
+                }
+            },
+            "/secured": {"get": {
+                "security": [{"Token": []}],
+                "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "ok", "content": json_body}}
+            }}
+        }
+    });
+    json!({"document": document.to_string()}).to_string()
+}
+
+/// A reply, as a status, headers and octets.
+type Reply = (u16, Vec<(&'static str, &'static str)>, &'static str);
+/// Each request sent: its target and content.
+type Sent = Rc<RefCell<Vec<(String, String)>>>;
+
+fn json_reply(status: u16, body: &'static str) -> Reply {
+    (status, vec![("Content-Type", "application/json")], body)
+}
+
+fn answering(reply: Reply, sent: &Sent) -> OpenApi<impl openbindings_openapi::Transport + use<>> {
+    let sent = sent.clone();
+    OpenApi::default().with_transport(move |request: PreparedRequest, cancel: Cancellation| {
+        let ((status, headers, body), sent) = (reply.clone(), sent.clone());
+        async move {
+            let host = HostCapabilities::programmable();
+            request
+                .invoke(cancel, &host, move |wire, _| async move {
+                    let content = wire.body().map(|b| b.to_vec()).unwrap_or_default();
+                    sent.borrow_mut().push((
+                        wire.target().to_owned(),
+                        String::from_utf8(content).unwrap(),
+                    ));
+                    let headers = headers
+                        .into_iter()
+                        .map(|(name, value)| Header::new(name, value.as_bytes()))
+                        .collect();
+                    let (body, whole) = (body.as_bytes().into(), BodyState::Complete);
+                    let mut response =
+                        ResponseInput::new(status, headers, body, whole, Provenance::Wire);
+                    response.header_delivery = HeaderDelivery::Complete;
+                    TransportResult {
+                        response: Some(response),
+                        upload: UploadState::Complete,
+                        error_detail: None,
+                    }
+                })
+                .await
+        }
+    })
+}
+
+struct Called {
+    result: Result<Vec<String>, InvocationError>,
+    /// The sentence for people, and its reason code.
+    said: Option<(String, String)>,
+    class: Option<&'static str>,
+    sent: Vec<(String, String)>,
+}
+impl Called {
+    /// The terminal code, reason, OA31-135 class and sentence of a call with no result.
+    fn stopped(&self) -> (&str, &str, Option<&str>, &str) {
+        let (code, sentence) = self.said.as_ref().expect("a diagnostic");
+        let terminal = self.result.as_ref().unwrap_err().code();
+        (terminal, code, self.class, sentence)
+    }
+}
+
+async fn call((kind, version): (&str, &str), data: Value, inputs: &[&str], reply: Reply) -> Called {
+    let sent = Sent::default();
+    let request = sdk::request(kind, &source(version), &data, None);
+    let (result, why) = sdk::diagnosed(&answering(reply, &sent), request, inputs).await;
+    let why = why.as_ref().map(sdk::openapi);
+    Called {
+        result,
+        said: why.and_then(|why| {
+            let refused = why.refusal().map(|refusal| refusal.code());
+            let code = refused.or_else(|| why.response_reason().map(|reason| reason.code()))?;
+            Some((code.to_owned(), why.to_string()))
+        }),
+        class: why.and_then(|why| why.class()).map(|class| class.as_str()),
+        sent: sent.take(),
+    }
+}
+fn orders(method: &str, member: &str, expression: &str) -> Value {
+    let mut data = json!({"path": "/orders", "method": method});
+    data[member] = json!(expression);
+    data
+}
+
+#[tokio::test]
+async fn the_guide_example_reshapes_a_flat_input_into_a_nested_body() {
+    let guide = include_str!("../README.md");
+    let shown = |start: &str| {
+        let text = &guide[guide.find(start).expect("the guide shows the example")..];
+        text[..text.find("\n```").unwrap()].to_owned()
+    };
+    let data: Value =
+        serde_json_compat::from_str(&shown(r#"{"path": "/orders", "method": "post""#)).unwrap();
+    let input = shown(r#"{"sku": "A-1""#);
+    let body: Value = serde_json_compat::from_str(&shown(r#"{"item": {"sku": "A-1""#)).unwrap();
+    for kind in KINDS {
+        let called = call(
+            kind,
+            data.clone(),
+            &[&input],
+            json_reply(200, r#"{"id":"o-1"}"#),
+        )
+        .await;
+        assert_eq!(called.result.unwrap(), [r#"{"id":"o-1"}"#]);
+        let [(target, content)] = &called.sent[..] else {
+            panic!("one request")
+        };
+        assert_eq!(target, &format!("{ORIGIN}/orders"));
+        assert_eq!(serde_json_compat::from_str::<Value>(content).unwrap(), body);
+    }
+}
+
+#[tokio::test]
+async fn a_response_expression_sees_the_value_the_status_and_the_headers() {
+    let view = r#"{"id": id, "status": $status, "type": $headers."content-type"}"#;
+    for kind in KINDS {
+        for (member, status) in [("output", 201), ("failure", 404)] {
+            let reply = json_reply(status, r#"{"id":"o-1"}"#);
+            let called = call(kind, orders("get", member, view), &["{}"], reply).await;
+            let expected = format!(r#"{{"id":"o-1","status":{status},"type":"application/json"}}"#);
+            assert_eq!(called.result.unwrap(), [expected], "{member}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undefined_result_has_its_own_meaning_in_each_member() {
+    for kind in KINDS {
+        // No native input, no value, and a status the binding does not map.
+        let called = call(
+            kind,
+            orders("get", "input", "none"),
+            &["{}"],
+            json_reply(200, "1"),
+        )
+        .await;
+        assert_eq!(called.result.unwrap(), ["1"]);
+        assert_eq!(called.sent[0].0, format!("{ORIGIN}/orders"));
+        let called = call(
+            kind,
+            orders("get", "output", "none"),
+            &["{}"],
+            json_reply(200, "1"),
+        )
+        .await;
+        assert_eq!(called.result.unwrap(), [""; 0]);
+        let called = call(
+            kind,
+            orders("get", "failure", "none"),
+            &["{}"],
+            json_reply(404, "1"),
+        )
+        .await;
+        assert_eq!(called.result.unwrap_err().code(), CODE_STATUS);
+        // Null and false are values.
+        for value in ["null", "false"] {
+            for (member, status) in [("output", 200), ("failure", 500)] {
+                let reply = json_reply(status, "1");
+                let called = call(kind, orders("get", member, value), &["{}"], reply).await;
+                assert_eq!(called.result.unwrap(), [value], "{member}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failure_expression_can_map_a_response_whose_content_cannot_be_read() {
+    let data = orders("get", "failure", "$exists($) ? 'read' : $status");
+    for kind in KINDS {
+        for body in ["{", ""] {
+            let called = call(kind, data.clone(), &["{}"], json_reply(502, body)).await;
+            assert_eq!(called.result.unwrap(), ["502"], "{body:?}");
+        }
+        // A 407 comes from the proxy, so the expression never sees it.
+        let called = call(kind, data.clone(), &["{}"], json_reply(407, "1")).await;
+        assert_eq!(called.result.unwrap_err().code(), CODE_STATUS);
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_is_no_expression_refuses_before_the_input_is_read() {
+    for (kind, version) in KINDS {
+        for member in ["input", "output", "failure"] {
+            let data = orders("get", member, "$.secret +");
+            let sent = Sent::default();
+            let provider = answering(json_reply(200, "1"), &sent);
+            let request = sdk::request(kind, &source(version), &data, None);
+            let Preflight::Refused(refusal) = provider
+                .preflight_details(&request, &CancellationToken::new())
+                .unwrap()
+            else {
+                panic!("a preflight refuses the binding")
+            };
+            let sentence = format!(
+                "The binding data is not valid: {member} is not a JSONata expression (OA31-024). Correct binding data at /{member}."
+            );
+            assert_eq!(refusal.code(), "binding-data-invalid");
+            assert_eq!(refusal.message(), Some(sentence.as_str()));
+            // The call ends while its input is still open and nothing has been supplied.
+            let call = provider.invoke(request, CancellationToken::new()).unwrap();
+            let control = call.control();
+            let (_open, mut output) = call.split();
+            let Some(OutputEvent::Error(error)) = output.next().await else {
+                panic!("the call ends")
+            };
+            assert_eq!(error.code(), "ERR_REFUSED");
+            let why = control.diagnostic().unwrap();
+            assert_eq!(sdk::openapi(&why).to_string(), sentence);
+            assert!(sent.borrow().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_input_expression_runs_before_a_challenge() {
+    let data = |expression| json!({"path": "/secured", "method": "get", "input": expression});
+    for kind in KINDS {
+        let called = call(
+            kind,
+            data("{'query': {'q': word}}"),
+            &["{}"],
+            json_reply(200, "1"),
+        )
+        .await;
+        assert_eq!(called.result.unwrap_err().code(), "CONTEXT_REQUIRED");
+        assert!(called.sent.is_empty());
+        let called = call(kind, data("$error('no')"), &["{}"], json_reply(200, "1")).await;
+        assert_eq!(called.stopped().1, "expression-failed");
+        assert!(called.sent.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_expression_is_said_by_member_and_never_shows_a_value() {
+    const SECRET: &str = "hunter2-9";
+    let input = format!(r#"{{"word": "{SECRET}"}}"#);
+    for kind in KINDS {
+        let failing = orders("get", "input", "$error(word)");
+        let called = call(kind, failing, &[&input], json_reply(200, "1")).await;
+        assert_eq!(
+            called.stopped(),
+            (
+                "ERR_REFUSED",
+                "expression-failed",
+                Some("cannotBeSent"),
+                "The call cannot be sent because the binding's input expression failed (OA31-052). Correct the expression at /input, or the value it reads."
+            )
+        );
+        assert!(called.sent.is_empty());
+        for (member, status) in [("output", 200), ("failure", 404)] {
+            let reply = json_reply(status, r#"{"word": "hunter2-9"}"#);
+            let called = call(kind, orders("get", member, "$error(word)"), &["{}"], reply).await;
+            let (terminal, code, class, sentence) = called.stopped();
+            assert_eq!(
+                (terminal, code, class),
+                (CODE_RESPONSE, "expression-failed", None)
+            );
+            assert!(sentence.contains(&format!("the binding's {member} expression failed (OA31-052). Correct the expression at /{member}, or the value it reads.")), "{sentence}");
+            assert!(!sentence.contains(SECRET), "{sentence}");
+        }
+        // A name the expression takes from a value is a value.
+        let computed = orders("get", "input", "{'query': {word: 1}}");
+        let called = call(kind, computed, &[&input], json_reply(200, "1")).await;
+        let (_, code, _, sentence) = called.stopped();
+        assert_eq!(code, "parameter-undeclared");
+        assert!(
+            sentence.starts_with(
+                "The binding's input expression makes a request that cannot be sent. "
+            ),
+            "{sentence}"
+        );
+        assert!(
+            sentence.ends_with("Correct the expression at /input, or the value it reads."),
+            "{sentence}"
+        );
+        assert!(!sentence.contains(SECRET), "{sentence}");
+        // However short, and whatever else the expression holds.
+        let computed = orders("get", "input", "{'query': {word: 'for'}}");
+        let short = call(kind, computed, &[r#"{"word": "or"}"#], json_reply(200, "1")).await;
+        assert!(
+            !short.stopped().3.contains("\"or\""),
+            "{}",
+            short.stopped().3
+        );
+        // One the expression spells is the author's.
+        let authored = orders("get", "input", "{'query': {'nope': word}}");
+        let called = call(kind, authored, &[&input], json_reply(200, "1")).await;
+        assert!(
+            called.stopped().3.contains("nope"),
+            "{}",
+            called.stopped().3
+        );
+        assert!(!called.stopped().3.contains(SECRET));
+    }
+}
+
+#[tokio::test]
+async fn the_words_of_an_expression_refusal_are_fixed() {
+    let request = sdk::request(
+        KIND_31,
+        &source("3.1.2"),
+        &orders("get", "input", "$error('no')"),
+        None,
+    );
+    let provider = answering(json_reply(200, "1"), &Sent::default());
+    let (_, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+    let why = why.unwrap();
+    let spans = sdk::openapi(&why).message_spans().unwrap();
+    assert!(
+        spans
+            .iter()
+            .all(|span| matches!(span, MessageSpan::Fixed(_)))
+    );
+}
+
+#[tokio::test]
+async fn an_output_that_fails_the_operation_schema_is_delivered_marked() {
+    for (kind, version) in KINDS {
+        let sent = Sent::default();
+        let invoker = sdk::operations(answering(json_reply(200, r#"{"id":"o-1"}"#), &sent));
+        let source: Value = serde_json_compat::from_str(&source(version)).unwrap();
+        let document = json!({
+            "openbindings": "0.2.0",
+            "operations": {"read": {"output": {"type": "integer"}}},
+            "sources": {"api": {"kind": kind, "data": source}},
+            "bindings": {"read.api": {
+                "operation": "read", "source": "api", "data": orders("get", "output", "id")
+            }}
+        });
+        let request = OperationRequest::operation(sdk::conformant(&document.to_string()), "read");
+        let (values, outcome) = sdk::operate(&invoker, request, &[]).await;
+        outcome.unwrap();
+        assert_eq!(values, [r#"ERR_OPERATION_VALIDATION_FAILED "o-1""#]);
+    }
+}

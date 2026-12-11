@@ -163,7 +163,7 @@ fn not_native(why: impl Into<Message>) -> Stop {
     )
 }
 /// Check the full input budget before inspecting a duplicate-bearing value.
-fn duplicate_name(root: JsonRef<'_>, limits: &Limits) -> Stop {
+pub(crate) fn duplicate_name(root: JsonRef<'_>, limits: &Limits) -> Stop {
     let text = root.text();
     let totals = Totals {
         bytes: text.len(),
@@ -493,30 +493,33 @@ pub(crate) fn protect_credentials(
     }
     tokens.remove("");
     if !tokens.is_empty() {
-        refusal.mask_values(|text| {
-            let matches = |text: &str| tokens.iter().any(|secret| text.contains(secret));
-            if matches(text) {
-                return true;
-            }
-            // Authored keys can spell an input as percent escapes of either case.
-            // A remedy can also contain JSON Pointer escapes, and a name in a
-            // message can be a quoted JSON string.
-            let quoted = serde_json_compat::from_str::<String>(text).ok();
-            let unescaped = quoted
-                .as_deref()
-                .unwrap_or(text)
-                .replace("~1", "/")
-                .replace("~0", "~");
-            if matches(&unescaped) {
-                return true;
-            }
-            let encoded = format!("v={}", unescaped.replace('&', "%26"));
-            [encoded.replace('+', "%2B"), encoded].iter().any(|form| {
-                url::form_urlencoded::parse(form.as_bytes()).any(|(_, value)| matches(&value))
-            })
-        });
+        refusal.mask_values(|text| spells(text, &tokens));
     }
     stop
+}
+
+/// Whether a value shown in a refusal spells one of `tokens`, in any form it can take there.
+pub(crate) fn spells(text: &str, tokens: &BTreeSet<&str>) -> bool {
+    let matches = |text: &str| tokens.iter().any(|secret| text.contains(secret));
+    if matches(text) {
+        return true;
+    }
+    // Authored keys can spell an input as percent escapes of either case.
+    // A remedy can also contain JSON Pointer escapes, and a name in a
+    // message can be a quoted JSON string.
+    let quoted = serde_json_compat::from_str::<String>(text).ok();
+    let unescaped = quoted
+        .as_deref()
+        .unwrap_or(text)
+        .replace("~1", "/")
+        .replace("~0", "~");
+    if matches(&unescaped) {
+        return true;
+    }
+    let encoded = format!("v={}", unescaped.replace('&', "%26"));
+    [encoded.replace('+', "%2B"), encoded]
+        .iter()
+        .any(|form| url::form_urlencoded::parse(form.as_bytes()).any(|(_, value)| matches(&value)))
 }
 
 /// A name as one JSON Pointer reference token (RFC 6901): `~` written `~0`, `/` `~1`.

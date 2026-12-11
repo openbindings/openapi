@@ -26,7 +26,10 @@ media type, pull judges its body against the selected representation. Both sourc
 and binding data are closed but for `x-` members.
 An operation's input is the native request, or a member map in the binding names the
 input member that fills each slot; an output member map can likewise place a 2xx's
-content and header fields in one object. A call reads context `server` and `security`,
+content and header fields in one object. `input`, `output` and `failure` can each be a
+JSONata expression instead, which the
+[`openbindings-jsonata`](crates/openbindings-jsonata/README.md) crate evaluates with no
+setup. A call reads context `server` and `security`,
 and credentials at `credentials[<destination origin>][<scheme name>]`, keyed by the
 canonical origin of the request's actual destination; a missing value is asked for with a
 `{message, schema}` challenge. A final non-2xx completes with
@@ -52,9 +55,9 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 568 vectors give 503 passes and 65 refusals,
-the 3.2 delta corpus's 182 vectors give 170 passes and 12 refusals,
-and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals.
+the 3.1 corpus's 568 vectors give 553 passes and 11 refusals, with 4 known differences,
+the 3.2 delta corpus's 182 vectors give 172 passes and 9 refusals, with 1 known difference,
+and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,
@@ -64,7 +67,7 @@ received media, followed redirects, and
 caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID Connect
 tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
 automatic retry or full OpenAPI coverage is claimed. The adapter reads JSON and YAML entry
-documents. Bindings carrying JSONata expressions are refused. The client encodes literal Unicode
+documents. Pull does not judge a binding that carries a JSONata expression. The client encodes literal Unicode
 path text. OpenAPI 3.2 also offers the HTTP tokens declared under `additionalOperations`.
 A binding selects the exact case with `additionalMethod`. These calls carry no safe or idempotent retry assumption. Streaming delivery remains outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
@@ -99,8 +102,8 @@ python3 tools/verify-openapi-invocation-only.py
 The verifiers generate independent consumers under `target/`, preserve selected
 lockfile versions, and check a single source identity for each SDK package and the
 exact client revision. They run each consumer's tests and lints, check that the `openbindings`
-crate gains no OpenAPI dependency and that the minimal consumer needs no evaluator, reqwest, Tokio
-or Wasm runtime, and with `--wasm` run the consumer's Node/Wasm probe. Each writes a
+crate gains no OpenAPI dependency and that the minimal consumer needs no schema evaluator, reqwest,
+Tokio or wasm-bindgen, and with `--wasm` run the consumer's Node/Wasm probe. Each writes a
 receipt with the hashes of the inputs it tested, the commit checked out and its
 commands; with `--wasm` it also keeps the probe's summaries, such as the kinds the
 JSON-path probe exercised. They require no SDK checkout in the source-Git mode.
@@ -132,6 +135,9 @@ consumers, extracted Cargo archives, and both Node/Wasm probes. CI also runs
 `cargo deny check advisories`; vulnerabilities and yanked versions fail, and every
 advisory ignore requires an ID and a written reason in `deny.toml`. The fixture-specific
 `-text` attribute preserves literal CRUD exchanges on every host.
+The JSONata evaluator is a WebAssembly module in the `openbindings-jsonata` crate, built
+elsewhere. `DEPENDENCIES.json` records its hash, and its own inventory and notices ship in
+that crate.
 Regenerate `DEPENDENCIES.json` and `THIRD-PARTY-NOTICES.txt` after dependency changes
 with `python3 tools/attribution.py`; CI checks both against the offline locked
 Cargo graph and installed pinned TypeScript sources. Their `-text` attributes

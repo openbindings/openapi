@@ -29,7 +29,8 @@ Each use compares the source's whole data with the cached one's. To judge many b
 one source, `prepare_source(source, &cancellation)` reads it once, and the returned
 `PreparedSource` answers `preflight_details` for each binding key.
 Analysis is synchronous: the first call, check or pull of a source analyzes every
-operation inside one `poll`, which on Workers is request CPU. `kind_for(text)` picks
+operation inside one `poll`, which on Workers is request CPU. So is each
+[JSONata expression](#jsonata-expressions) a binding carries. `kind_for(text)` picks
 `KIND_31` or `KIND_30` from a JSON document's `openapi` version. A host importing YAML
 calls `check_description_yaml` on the original bytes before converting it to JSON. It
 can also pass through the original JSON or YAML text as `document`.
@@ -89,7 +90,8 @@ For an unmapped status or an unreadable final response, `response()` gives the
 OA31-134 facts. For a successful response, `OpenApiDiagnostic::response_reason()`
 distinguishes malformed JSON (`malformed-json`), a mismatch with declared media
 (`response-media-mismatch`), and a type the description does not declare for that status
-(`response-media-undeclared`). A complete redirect
+(`response-media-undeclared`). It also says why an `output` or `failure` expression gave no
+result (`expression-failed`, `expression-limit` or `expression-declined`). A complete redirect
 at the redirect limit also supplies its response.
 
 - `status()` gives the final status. `origin()` names the canonical origin the
@@ -151,7 +153,6 @@ The table lists the refusal codes and the facts each message explains.
 | `additional-method-excluded` | The excluded CONNECT method (OA32-013) |
 | `additional-operation-unusable` | An additional method whose declaration is not an Operation Object |
 | `ambiguous-path-item-merge` | A shared additional method and both declarations |
-| `adaptation-unimplemented` | The binding members that are JSONata expressions |
 | `base-url-invalid` | That context `server.baseUrl` is not an absolute `http` or `https` URL without userinfo, query or fragment (OA31-088) |
 | `binding-data-invalid` | The binding data's member at fault and what the kind admits there (OA31-024), or a member map this implementation cannot read |
 | `body-required-absent` | That the required request body is not given (OA31-055) |
@@ -168,6 +169,9 @@ The table lists the refusal codes and the facts each message explains.
 | `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
 | `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
 | `credentials-origin-invalid` | Which entry of context `credentials` has a key that is not a canonical origin (OA31-129), without the key |
+| `expression-declined` | The binding member whose expression the evaluator declines, and why (OA31-052) |
+| `expression-failed` | The binding member whose expression failed (OA31-052) |
+| `expression-limit` | The binding member whose expression needs more steps, nesting or memory than the evaluator allows (OA31-052) |
 | `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
 | `array-format-required` | The missing choice and the binding entry that supplies it (OA31-059) |
 | `array-format-unusable` | The binding field whose array format cannot carry its declared shape |
@@ -308,9 +312,9 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 568 vectors give 503 passes and 65 refusals,
-the 3.2 delta corpus's 182 vectors give 170 passes and 12 refusals,
-and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 568 vectors give 553 passes and 11 refusals, with 4 known differences,
+the 3.2 delta corpus's 182 vectors give 172 passes and 9 refusals, with 1 known difference,
+and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -413,10 +417,9 @@ none repeated ignoring case, and no output member is named twice. A `failure` ke
 operations. Component pointers, `operationId`, and generated operation keys do not;
 [pull](#pull-and-scope) states how keys are generated.
 
-The JSONata forms, a string `input`, `output` and `failure`, need an evaluator. None is
-adopted, so a binding carrying any of them is refused before any request. A call refuses
-binding data that is not valid under the kind, or that carries an expression, before it
-reads its input or prepares the source.
+A call refuses binding data that is not valid under the kind, the syntax of its
+[JSONata expressions](#jsonata-expressions) included, before it reads its input or prepares
+the source.
 
 ### The native request
 
@@ -454,8 +457,61 @@ each value, the name of the top-level input member that supplies it:
 - A literal is in every call, so one a call refuses (a header value it cannot carry, a
   `null` for a required parameter, a value for a parameter whose style OAS marks `n/a`,
   a body its media cannot carry) refuses every call, and a preflight refuses it too.
-- The map computes nothing: no defaults, nesting or computation. Anything more is the
-  JSONata string form, refused for now.
+- The map computes nothing: no defaults, nesting or computation. Anything more is a
+  [JSONata expression](#jsonata-expressions).
+
+#### JSONata expressions
+
+A string `input` is a JSONata expression whose result is the native request. This binding
+data takes a flat order and sends a nested body:
+
+```json
+{"path": "/orders", "method": "post",
+ "input": "{'body': {'item': {'sku': sku, 'count': count}, 'ship': {'to': {'city': city}}}}"}
+```
+
+For this operation input:
+
+```json
+{"sku": "A-1", "count": 2, "city": "Oslo"}
+```
+
+the request's JSON body is:
+
+```json
+{"item": {"sku": "A-1", "count": 2}, "ship": {"to": {"city": "Oslo"}}}
+```
+
+There is nothing to set up. The evaluator comes with the adapter on every target, and the
+[`openbindings-jsonata`](../openbindings-jsonata/README.md) crate holds it.
+
+| Member | The expression sees | Its result | An undefined result |
+| --- | --- | --- | --- |
+| `input` | `$`, the operation's input value | The native request | The native request `{}` |
+| `output` | `$`, the value a final 2xx's content becomes, with `$status` and `$headers` | The output value | A success with no value |
+| `failure` | The same of a final 3xx, 4xx or 5xx except 407. `$` is undefined when its content cannot be read | The output value, `null` and `false` included | `openbindings.openapi.status` |
+
+- `$headers` holds each response header under its lowercase name. The expressions see
+  nothing of the context, the credentials or the request.
+- The syntax of all three is checked before the call reads its input. `input` is evaluated
+  before any server or credential challenge, and a call it stops sends nothing.
+- An `input` expression that gives no result refuses the call. An `output` or `failure` one
+  ends it with `openbindings.openapi.response`, after the request was sent. The reason is
+  `expression-failed`, `expression-limit` or `expression-declined`, and the message names
+  the member. It never shows the value the expression read.
+- When the request an `input` expression makes cannot be sent, the message says what is
+  wrong with that request and points to the expression.
+- The operation's schemas apply to the operation's values: the input before the expression
+  and the output after it.
+- Each evaluation has fixed limits of steps, nesting and memory, which the evaluator's guide
+  gives. An evaluation blocks its thread. A cancelled call ends before an evaluation starts
+  or once it ends, not during it.
+- **Numbers.** The evaluator holds numbers as IEEE 754 binary64. It declines to copy a
+  number that binary64 cannot hold exactly. It rounds one that an expression computes with
+  or puts in a string, where the kinds say the evaluation fails (OA31-050): `'user-' & id`
+  turns the `id` 9007199254740993 into `user-9007199254740992`. Use a member map for such a
+  number, or have the operation carry it as a string.
+- On `wasm32-unknown-unknown` there is no clock, so `$now` and `$millis` are declined there.
 
 What the request carries:
 
@@ -1079,9 +1135,9 @@ How content becomes a value:
   `Provenance::Decoded`, or `Provenance::HostDelivered` from a Fetch host whose platform
   removes codings, are read as delivered. The adapter adds no `Accept-Encoding` header;
   [invocation details](#invocation-details) state the host's duty.
-- **Headers become values only through an `output` member map.** Nothing else from a
-  response header reaches the emitted value; the JSONata expression forms, which could
-  read one too, are refused.
+- **Headers become values only through `output` or `failure`.** An `output` member map names
+  the headers it takes, and a [JSONata expression](#jsonata-expressions) reads `$headers`.
+  Nothing else from a response header reaches the emitted value.
 
 A text or Base64 value, and JSON parsing, stay within the SDK's default JSON limits
 (32 MiB); JSON is also bounded by the client's `body_bytes`, `depth` and `nodes` limits,
@@ -1535,8 +1591,8 @@ the selector is a lowercase `method`. In 3.2 use exactly one of `method` and
 The schema also describes request `media`, form member `partMedia`, `arrayFormat`,
 success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
-beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
-JSONata expressions, which this adapter refuses until it has an evaluator.
+beginning `x-`, matching what the kinds admit. The schema does not check a JSONata
+string's syntax. A call and a pull do.
 
 A source check analyzes the proposed source exactly as a pull or a call would, without
 any request, and returns `{kind, data}` with the data exactly as proposed and no
@@ -2062,8 +2118,8 @@ The author decides whether to mark an existing operation or binding deprecated
 | A side that would be unassessed for a schema contract that pull cannot project because a file was not supplied | `unassessed`, `referenced-resource-missing`, naming the reference and its pointer and giving a `resource` remedy |
 | A side that differs, with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to five references per side and counting the rest |
 | A target this implementation cannot represent | `unassessed`, with its reason |
-| Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
-| Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
+| Data carrying a JSONata expression, which pull cannot judge since it does not say what it takes or gives | `unassessed`, `input-not-mapped` for an `input` expression and `output-adapted` for the others, with an `obiDocument` remedy to record a keep for the binding after review |
+| Data naming a target that is not valid under the kind, such as one with a member the kinds do not define or a string that is not a JSONata expression | `unassessed`, `binding-data-invalid` |
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
 | A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
 | A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |

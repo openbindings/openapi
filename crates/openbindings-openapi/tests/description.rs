@@ -237,8 +237,7 @@ async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
             },
         )
     };
-    // Data of the kind, each satisfying the schema. The expression forms need an evaluator,
-    // and this implementation refuses them before any request.
+    // Data of the kind, each satisfying the schema.
     for data in [
         json!({"path": "/ping", "method": "get", "x-note": "ignored"}),
         json!({"path": "/ping", "method": "get", "media": "application/json"}),
@@ -250,11 +249,13 @@ async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
     ] {
         assert!(satisfies(&schema, &data.to_string()), "{data}");
     }
+    // A schema cannot check an expression's syntax, which a call does before any request.
     for data in [
-        json!({"path": "/ping", "method": "get", "input": "{'query': $}"}),
-        json!({"path": "/ping", "method": "get", "output": "$"}),
-        json!({"path": "/ping", "method": "get", "failure": "$status = 404 ? {}"}),
+        json!({"path": "/ping", "method": "get", "input": "{'query': $"}),
+        json!({"path": "/ping", "method": "get", "output": "$ +"}),
+        json!({"path": "/ping", "method": "get", "failure": ""}),
     ] {
+        assert!(satisfies(&schema, &data.to_string()), "{data}");
         let request = sdk::request(
             KIND_31,
             &json!({"document": document("3.1.2")}).to_string(),

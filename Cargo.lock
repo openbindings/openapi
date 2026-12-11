@@ -1183,6 +1183,7 @@ dependencies = [
  "openbindings",
  "openbindings-invocation",
  "openbindings-json-schema-evaluator",
+ "openbindings-jsonata",
  "openbindings-kind-description",
  "openbindings-schema-comparison",
  "openbindings-source-pull",

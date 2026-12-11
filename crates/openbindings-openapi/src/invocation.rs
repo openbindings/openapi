@@ -4,6 +4,7 @@ use crate::{
     challenge,
     content::Content,
     context::{Destination, Supplied},
+    expression,
     projection::place,
     redirect, request, response,
     sealed::Slot,
@@ -191,6 +192,9 @@ struct Plan {
     response_media: Option<crate::media::Media>,
     /// The binding's output member map, which shapes a complete final 2xx.
     output: Option<response::Output>,
+    /// The binding's `output` and `failure`, where each is an expression.
+    output_expression: Option<String>,
+    failure_expression: Option<String>,
     /// What a final 401 to the first request asks for, when the target has a usable
     /// alternative that needs credentials at the destination.
     reauthentication: Option<Reauthentication>,
@@ -215,9 +219,9 @@ struct Reauthentication {
 pub struct InvocationFuture<'a, T: Transport> {
     provider: &'a OpenApi<T>,
     request: BindingRequest,
-    /// A refusal decided before any input is read: an unknown kind, retired labels
-    /// included, or binding data the kinds or this implementation cannot act on.
-    refusal: Option<Stop>,
+    /// Whether the kind and the binding's data passed the checks made before any input is
+    /// read.
+    admitted: bool,
     input: Option<ProviderInput>,
     value: Option<JsonValue>,
     output: Option<ProviderOutput>,
@@ -348,8 +352,17 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 |selected, received| self.media_mismatch(plan, status, selected, received),
             )
         };
+        let evaluate = |at, text: &str, body: Option<&JsonValue>| {
+            let headers = outcome
+                .headers()
+                .ok_or_else(InvocationError::execution_failed)?;
+            expression::response((at, text), body, status, headers, &self.work)
+        };
         if (200..300).contains(&status) {
             let value = content()?;
+            if let Some(text) = &plan.output_expression {
+                return evaluate("/output", text, value.as_ref());
+            }
             return match &plan.output {
                 Some(output) => {
                     let headers = outcome
@@ -399,6 +412,17 @@ impl<T: Transport> InvocationFuture<'_, T> {
         if plan.maps(status) {
             return content();
         }
+        if let Some(text) = &plan.failure_expression {
+            // Content that cannot be read is undefined here, and the expression can still
+            // map the status.
+            let body = match content() {
+                Err(unread) if unread.is_unreadable() => None,
+                content => content?,
+            };
+            if let Some(value) = evaluate("/failure", text, body.as_ref())? {
+                return Ok(Some(value));
+            }
+        }
         if status == 401
             && self.hops != 0
             && sent.credential_schemes().len() < self.initial_credentials
@@ -444,9 +468,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 break Poll::Ready(Err(InvocationError::cancelled()));
             }
             // An unknown kind or unusable binding data refuses before any input is read.
-            if let Some(refusal) = this.refusal.take() {
-                this.input = None;
-                break Poll::Ready(Err(this.stop(refusal)));
+            if !this.admitted {
+                if let Err(stop) = admit(&this.request, &this.work) {
+                    this.input = None;
+                    break Poll::Ready(Err(this.stop(stop)));
+                }
+                this.admitted = true;
             }
             if let Some(input) = &mut this.input {
                 let value = match Pin::new(input).poll_next(cx) {
@@ -646,7 +673,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         let (input, output) = io.split();
         InvocationFuture {
             provider: self,
-            refusal: admit(&request).err(),
+            admitted: false,
             request,
             input: Some(input),
             value: None,
@@ -785,9 +812,12 @@ const BASE_REFUSED: &str = "The operation's server has no absolute HTTP(S) URL, 
 const LIVE_BASE_REFUSED: &str = "The operation's server comes from a resource on another origin, and this host accepts no base URL to name it (OA31-130).";
 
 /// What can be refused before any input is read or the source is prepared: an unknown
-/// kind, retired labels included, and binding data that is not valid under the kind or
-/// carries an expression, which needs an evaluator this implementation does not have.
-fn admit(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
+/// kind, retired labels included, and binding data that is not valid under the kind, the
+/// syntax of its expressions included.
+fn admit(
+    request: &BindingRequest,
+    control: &CancellationToken,
+) -> Result<openbindings::Binding, Stop> {
     let binding = binding(request)?;
     let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
         refused_because(
@@ -800,7 +830,8 @@ fn admit(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
         )
     })?;
     let data = binding.value().get("data").ok_or_else(data_absent)?;
-    BindingData::for_kind(data, kind).map_err(|unacted| unacted_refusal(data, unacted))?;
+    let data = BindingData::for_kind(data, kind).map_err(unacted_refusal)?;
+    expression::check(data.expressions, control)?;
     Ok(binding)
 }
 
@@ -813,56 +844,16 @@ fn data_absent() -> Stop {
     )
 }
 
-/// The refusal of binding data a call cannot act on: data not valid under the kind, whose
-/// message says which member is at fault, or data carrying a JSONata expression, whose
-/// message names the members that carry one.
-pub(crate) fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
-    if let Unacted::Invalid(why, pointer) = unacted {
-        return refused_because(
-            "binding-data-invalid",
-            message!(
-                "The binding data is not valid: {} (OA31-024).",
-                Message::from(why)
-            ),
-            Remedy::binding_data(pointer),
-        );
-    }
-    let members: Vec<&str> = ["input", "output", "failure"]
-        .into_iter()
-        .filter(|member| {
-            data.get(member)
-                .is_some_and(|v| v.kind() == openbindings::JsonKind::String)
-        })
-        .collect();
-    let input = members.contains(&"input");
-    let output = members.contains(&"output");
-    let (members, verb) = match members.as_slice() {
-        [one] => (Message::from(*one), "is a JSONata expression"),
-        [first, second] => (
-            message!("{} and {}", Message::from(*first), Message::from(*second)),
-            "are JSONata expressions",
-        ),
-        _ => (
-            Message::from("input, output and failure"),
-            "are JSONata expressions",
-        ),
-    };
-    let expressions = || Remedy::implementation("JSONata expressions");
-    let (rule, remedy) = match (input, output) {
-        (true, true) => (" (OA31-043, OA31-045)", expressions()),
-        (true, false) => (" (OA31-043)", Remedy::binding_data("/input")),
-        (false, true) => (" (OA31-045)", Remedy::binding_data("/output")),
-        (false, false) => ("", expressions()),
-    };
+/// The refusal of binding data that is not valid under the kind, whose message says which
+/// member is at fault.
+pub(crate) fn unacted_refusal(unacted: Unacted) -> Stop {
     refused_because(
-        unacted.reason(),
+        "binding-data-invalid",
         message!(
-            "The binding's {} {}, which this implementation does not evaluate{}.",
-            members,
-            Message::from(verb),
-            Message::from(rule)
+            "The binding data is not valid: {} (OA31-024).",
+            Message::from(unacted.cause)
         ),
-        remedy,
+        Remedy::binding_data(unacted.pointer),
     )
 }
 
@@ -1029,8 +1020,7 @@ fn bound<'d>(
         Some(refusal) if !control.is_cancelled() => Stop::Refused(refusal),
         _ => InvocationError::cancelled().into(),
     })?;
-    let data = BindingData::for_kind(data, p.graph.kind)
-        .map_err(|unacted| unacted_refusal(data, unacted))?;
+    let data = BindingData::for_kind(data, p.graph.kind).map_err(unacted_refusal)?;
     let target = p.selected_unit(data.path, data.method, data.additional);
     if data.additional
         && (target.is_none_or(|(_, u)| {
@@ -1125,7 +1115,7 @@ fn preflight(
     control: &CancellationToken,
     prepare: impl FnOnce(&Source, Target<'_>) -> Result<Arc<analysis::Prepared>, crate::Error>,
 ) -> Result<(), Stop> {
-    let binding = admit(request)?;
+    let binding = admit(request, control)?;
     let (data, p, unit_index) = bound(options, request, &binding, control, prepare)?;
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
@@ -1199,6 +1189,14 @@ fn prepare_request<T>(
     })?;
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
+    let (given, made) = (value, data.expressions.input);
+    let evaluated = made
+        .map(|text| expression::input(text, value, &options.limits, control))
+        .transpose()?;
+    let value = match &evaluated {
+        Some(evaluated) => evaluated.as_ref(),
+        None => value,
+    };
     let prepare = || {
         // The native request, and every check that needs no context, come before any
         // challenge: a request that can be refused is refused, never challenged first.
@@ -1455,8 +1453,13 @@ fn prepare_request<T>(
         });
         Ok((prepared, reauthentication))
     };
-    let (prepared, reauthentication) =
-        prepare().map_err(|stop| request::protect_credentials(stop, data.input, value, profile))?;
+    let (prepared, reauthentication) = prepare().map_err(|stop| {
+        let stop = match made {
+            Some(text) => expression::made(stop, text, given, value, profile),
+            None => stop,
+        };
+        request::protect_credentials(stop, data.input, value, profile)
+    })?;
     Ok((
         prepared,
         Plan {
@@ -1465,6 +1468,8 @@ fn prepare_request<T>(
             failure: data.failure,
             response_media: data.response_media,
             output: data.output.as_ref().map(response::Output::of),
+            output_expression: data.expressions.output.map(str::to_owned),
+            failure_expression: data.expressions.failure.map(str::to_owned),
             reauthentication,
         },
     ))
