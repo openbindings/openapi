@@ -109,15 +109,8 @@ fn failure(error: JsonRef<'_>) -> Error {
         }
         "G0008" => "this host gives it no clock",
         "G0010" => "a date lies outside the years 1 to 9999",
-        "G0851" => "a number it reads has more digits than it can be sure to keep",
-        "G0852" => "a regular expression has a flag other than i and m, or repeats one",
-        "G0853" => "a regular expression would match half of a surrogate pair",
-        "G0854" => "two named groups of a regular expression have the same name",
-        "G0855" => "it cannot safely read a regular expression or a text given to $eval",
-        "G0856" => "the expression holds the reserved text $__obRegex",
-        "G0857" => "a regular expression has inline modifiers, which ECMAScript 2020 lacks",
-        "G0858" => "a string literal holds half of a surrogate pair",
-        "G0859" => "a regular expression has a Unicode escape that begins with a plus sign",
+        "G0850" => "it reads Base64 text outside the Latin-1 range, or text that is not Base64",
+        "G0851" => "a number it reads or gives cannot be carried exactly in binary64",
         _ => return Error::Failed,
     })
 }

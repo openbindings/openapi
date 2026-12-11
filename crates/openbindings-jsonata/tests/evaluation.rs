@@ -19,7 +19,7 @@ fn the_module_is_the_recorded_one() {
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         hex,
-        "106f253843eb9fa6d0284bea0587aa3623ab56ec643e0f707d06f1ce0e56e78b"
+        "e1715f09c2324b43600b6fa0b854f847e40638e6235d58cdacaa8bcf797374da"
     );
 }
 

@@ -31,39 +31,39 @@ An error says why there is no result and holds no part of the expression or its 
 | `Syntax` | The text is not a JSONata expression |
 | `Failed` | The evaluation failed, or its result is not a JSON value |
 | `Limit` | The call reached a limit below |
-| `Declined` | The evaluator declines to give a result it could get wrong, and says why |
+| `Declined` | The evaluator declines to read or give a number or text it cannot carry exactly, and says why |
 
 ## Limits
 
 Each call may take 65,000,000 steps, 200,000 bytes of evaluation stack and 8 MiB of memory,
 which holds the values given, the evaluation and the result. There is no setting for them.
-As a guide, copying a list of 1,400 records of about 100 bytes each stays within the steps,
-and one of 1,600 does not.
+As a guide, copying a list of 2,800 records of about 100 bytes each stays within the steps,
+and one of 3,000 does not.
 
 A call blocks its thread until it ends, and nothing interrupts it. In a release build on an
-Apple M-series laptop, a small reshape took about 1 ms, a check of its syntax about the
-same, and a reshape of 1,000 records of about 100 bytes each 270 ms. The first call in a
-process also reads the module, which took about 30 ms.
+Apple M-series laptop, a small reshape took about 0.7 ms, a check of its syntax about the
+same, and a reshape of 1,000 records of about 100 bytes each 110 ms. The first call in a
+process also reads the module, which took about 27 ms.
 
 ## Numbers
 
-The evaluator holds numbers as IEEE 754 binary64:
-
-- It declines to copy a number that binary64 cannot hold exactly, such as the integer
-  9007199254740993. It leaves one that the expression does not read alone.
-- **It rounds such a number where an expression computes with it or puts it in a string.**
-  `'user-' & id` over the `id` 9007199254740993 gives `user-9007199254740992`. Carry an
-  identifier that can pass 2^53 as a JSON string.
+Numbers are IEEE 754 binary64, as in jsonata-js. A number that binary64 cannot hold
+exactly, such as the integer 9007199254740993, fails the evaluation when the expression
+reads it, whether to copy, compare, compute or write it as text. It is declined, never
+rounded. A number the expression does not read does not matter. Carry an identifier that
+can pass 2^53 as a JSON string.
 
 ## Other limits of the evaluator
 
-It binds no variables but `status` and `headers`. On `wasm32-unknown-unknown` there is no
-clock, so it declines `$now` and `$millis` there.
+It binds no variables but `status` and `headers`. `$base64encode` and `$base64decode` take
+one byte for each character, so text outside the Latin-1 range, or text that is not
+Base64, is declined. On `wasm32-unknown-unknown` there is no clock, so it declines `$now`
+and `$millis` there.
 
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`106f253843eb9fa6d0284bea0587aa3623ab56ec643e0f707d06f1ce0e56e78b`, which a test checks. The
+`e1715f09c2324b43600b6fa0b854f847e40638e6235d58cdacaa8bcf797374da`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.
@@ -71,5 +71,4 @@ its memory. It cannot reach a file, the network or the host.
 [`BILL-OF-MATERIALS.json`](BILL-OF-MATERIALS.json) lists the packages it was built from,
 jlens-core 0.36.0 (MIT) among them, and
 [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt) holds their notices and those of the
-Rust standard library. The notices' header also names a second module, built beside this
-one, which this crate does not hold.
+Rust standard library.

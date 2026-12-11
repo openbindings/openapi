@@ -1,11 +1,4 @@
-Embedded portable JSONata guest, offline Linux arm64 release.
-Ordinary SHA-256: 106f253843eb9fa6d0284bea0587aa3623ab56ec643e0f707d06f1ce0e56e78b
-Workers SHA-256: 02af2edd4be21bcff215492b4ae37fc95d2ddbb33e5713f17dce474dd5f63492
-Image manifest: sha256:bd61df3270f144e8b72b5e6108cd3dcd8ff3e97ffa9bc05d27061e8e82f57728
-Compiler: rustc 1.99.0 (b940084d7 2026-09-28)
-Build network: none
-
-Portable JSONata guest v9. Registry notices include active and inactive guest-lock packages.
+Portable JSONata guest v16. Registry notices include active and inactive guest-lock packages.
 
 ========================================================================
 ar_archive_writer-0.5.5/LICENSE.txt
