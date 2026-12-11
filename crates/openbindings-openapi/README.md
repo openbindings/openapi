@@ -1977,9 +1977,13 @@ output is judged only when it equals what the 2xx gives.
 A keyword pull reads and cannot write, such as a `pattern`, stops no judgment: pull compares
 and proposes what a fresh pull writes. A proposal that leaves one out is at least `dangerous`.
 Every entry whose schema leaves one out carries the `schema-not-projected` notice, a `current`
-one too. Where a changed schema of an output leaves one out, the change is never `breaking`,
-since the source's own schema may still fit. A keyword left out of a schema that did not
-change hides no break.
+one too. Where a changed schema of an output leaves one out, the source's own schema may still
+fit where the written one does not. A `pattern` limits only strings, so pull doubts a break
+only when the comparison finds it in a string's length or in an `enum`, `const` or `anyOf`.
+That change is `dangerous`, also when the keyword stood elsewhere in the schema. Any other
+break, as in a type or a required name, is `breaking`. The comparison gives its first finding,
+so a doubtful one can stand before a break. A keyword left out of a schema that did not change
+hides no break.
 
 A side is judged around each member pull cannot judge: one whose projected schema, or a
 schema it reaches, holds one pull cannot read, such as a reference that does not resolve or a

@@ -1138,7 +1138,7 @@ impl<'a> Pull<'a> {
         })
     }
     /// Whether a schema that changed, among `keys` and those they reach, leaves a constraint
-    /// out. It is wider than its source, so as an output it proves no break.
+    /// out. It is wider than its source, so as an output it may show a break that is none.
     fn changed_omits(&self, keys: impl IntoIterator<Item = String>) -> bool {
         projection::closure(keys, &self.relocated)
             .iter()
@@ -2639,13 +2639,12 @@ impl<'a> Pull<'a> {
             && (projection.output_omits
                 || self.changed_omits(projection.output_refs.iter().cloned()));
         proposal.change(match &parts {
-            Some(_) if omits => Change::Dangerous,
             Some((offered, held)) => {
                 let members = side.unjudged.keys().cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
                 once(&self.round.classified, key, || {
                     let offered = self.offered_context.schema(offered.clone());
-                    self.schema_change(output, held, &offered)
+                    self.schema_change(output, held, &offered, omits)
                 })?
             }
             None => Change::Dangerous,
@@ -2702,12 +2701,17 @@ impl<'a> Pull<'a> {
         Ok(Some((through::parsed(offered)?, held)))
     }
 
+    /// What the change does to callers. `omits` says that `offered`, an output, leaves out a
+    /// keyword that its source has.
     fn schema_change(
         &self,
         output: bool,
         held: &SchemaInput,
         offered: &SchemaInput,
+        omits: bool,
     ) -> Result<Change, Error> {
+        // A `pattern` limits strings, so one left out can explain only these findings.
+        const VALUES: [&str; 5] = ["anyOf", "const", "enum", "maxLength", "minLength"];
         #[cfg(test)]
         self.compared.set(self.compared.get() + 1);
         let mut limits = ComparisonLimits::default();
@@ -2719,13 +2723,15 @@ impl<'a> Pull<'a> {
         };
         let result = compare_with_control(direction, held, offered, &limits, self.control);
         check(self.control)?;
-        Ok(
-            if result.is_ok_and(|answer| answer.verdict() == Compatibility::Incompatible) {
-                Change::Breaking
-            } else {
-                Change::Dangerous
-            },
-        )
+        let broken = result.is_ok_and(|answer| {
+            let doubtful = omits && answer.finding().is_some_and(|f| VALUES.contains(&f));
+            answer.verdict() == Compatibility::Incompatible && !doubtful
+        });
+        Ok(if broken {
+            Change::Breaking
+        } else {
+            Change::Dangerous
+        })
     }
 
     fn projection_notice(
@@ -3533,8 +3539,10 @@ impl<'a> Pull<'a> {
                     let mut change = Change::Dangerous;
                     let omits = self.changed_omits([from.clone()]);
                     for (output, uses) in [(false, &inputs), (true, &outputs)] {
-                        if uses.contains(&from) && !(output && omits) {
-                            change = change.max(self.schema_change(output, &held, &offered)?);
+                        if uses.contains(&from) {
+                            let omits = output && omits;
+                            change =
+                                change.max(self.schema_change(output, &held, &offered, omits)?);
                         }
                     }
                     let message = schema_differences(

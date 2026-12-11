@@ -1194,12 +1194,11 @@ async fn a_refreshed_side_brings_the_schema_of_a_property_named_as_a_keyword() {
 }
 
 #[tokio::test]
-async fn a_reply_that_loses_a_member_breaks_beside_a_pattern_pull_always_left_out() {
+async fn a_break_shown_without_the_pattern_pull_left_out_is_breaking() {
     let (kind, version) = KINDS[1];
-    let source = |inline: bool, pattern: &str, properties: Value| {
-        let item = json!({"type": "object", "properties": properties});
+    let source = |inline: bool, name: &Value, item: &Value| {
         let reference = json!({"$ref": "#/components/schemas/Item"});
-        let schema = if inline { &item } else { &reference };
+        let schema = if inline { item } else { &reference };
         let mut doc = document(
             kind,
             version,
@@ -1207,30 +1206,73 @@ async fn a_reply_that_loses_a_member_breaks_beside_a_pattern_pull_always_left_ou
                 "description": "Item", "content": {"application/json":
                     {"schema": schema}}}}}}}),
         );
-        doc["sources"]["api"]["data"]["document"]["components"] = json!({"schemas": {
-            "Name": {"type": "string", "pattern": pattern},
-            "Item": item
-        }});
+        doc["sources"]["api"]["data"]["document"]["components"] =
+            json!({"schemas": {"Name": name, "Item": item}});
         doc
     };
-    let name = json!({"$ref": "#/components/schemas/Name"});
-    // Only a constraint pull newly leaves out can explain the wider reply.
-    for (before, change) in [(r"[^\s]+", "breaking"), ("^a$", "dangerous")] {
+    let object = |properties: Value| json!({"type": "object", "properties": properties});
+    let (number, flag) = (json!({"type": "integer"}), json!({"type": "boolean"}));
+    let text = |pattern: &str| json!({"type": "string", "pattern": pattern});
+    // Pull cannot write this pattern. It takes at least one character that is no space.
+    let word = text(r"[^\s]+");
+    let named = json!({"$ref": "#/components/schemas/Name"});
+    let nullable = json!({"type": "string", "nullable": true, "pattern": r"[^\s]+"});
+    let some = json!({"type": "string", "minLength": 1});
+    // The schemas before, those after, and a reply that only the later ones allow.
+    for (before, after, reply) in [
+        (
+            (&word, object(json!({"tag": word, "n": number}))),
+            (&word, object(json!({"tag": word, "n": flag}))),
+            Some(json!({"tag": "x", "n": true})),
+        ),
+        (
+            (&word, object(json!({"tag": named, "n": number}))),
+            (&word, object(json!({"tag": named}))),
+            Some(json!({"tag": "x", "n": "y"})),
+        ),
+        (
+            (&text("^a$"), object(json!({"tag": named, "n": number}))),
+            (&word, object(json!({"tag": named}))),
+            Some(json!({"tag": "x", "n": "y"})),
+        ),
+        (
+            (&word, object(json!({"tag": word}))),
+            (&word, object(json!({"tag": nullable}))),
+            Some(json!({"tag": null})),
+        ),
+        // The source's own pattern still asks for a character, so no reply changes.
+        (
+            (&word, object(json!({"tag": some}))),
+            (&word, object(json!({"tag": word}))),
+            None,
+        ),
+    ] {
         for (inline, entry) in [(false, "Item"), (true, "read.api")] {
-            let held = source(
-                inline,
-                before,
-                json!({"name": name, "size": {"type": "integer"}}),
-            );
-            let (_, mut doc, _) = pull(&held, None).await;
-            doc["sources"] = source(inline, r"[^\s]+", json!({"name": name}))["sources"].clone();
+            let (_, mut doc, _) = pull(&source(inline, before.0, &before.1), None).await;
+            doc["sources"] = source(inline, after.0, &after.1)["sources"].clone();
             let (result, _, _) = pull(&doc, None).await;
             let rows = result["report"]["existing"].as_array().unwrap();
             let row = rows
                 .iter()
                 .find(|row| row["schema"] == entry || row["binding"] == entry)
-                .unwrap();
-            assert_eq!(row["change"], change, "{row}");
+                .unwrap_or_else(|| panic!("{entry}: {result}"));
+            let label = if reply.is_some() {
+                "breaking"
+            } else {
+                "dangerous"
+            };
+            assert_eq!(row["change"], label, "{} to {}: {row}", before.1, after.1);
+            if let Some(reply) = &reply {
+                let none = json!({});
+                let held = json!({"$defs": doc.get("schemas").unwrap_or(&none),
+                    "allOf": [doc["operations"]["read"]["output"]]});
+                let held = held.to_string().replace("#/schemas/", "#/$defs/");
+                let held = openbindings::JsonValue::parse(held).unwrap();
+                assert!(
+                    !sdk::satisfies(&held, &reply.to_string()),
+                    "{held:?} {reply}"
+                );
+            }
         }
     }
 }
