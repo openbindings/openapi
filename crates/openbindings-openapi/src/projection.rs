@@ -2831,7 +2831,10 @@ impl<'a> Projector<'a> {
                 param.name().to_owned()
             };
             let slot = (location, compared);
-            if let Some(why) = profile.unavailable.get(&slot) {
+            let unsent = profile.unsendable.get(&slot);
+            let supplied = (param.required() && unsent == Some(&analysis::UNSENT_CODING_HEADER))
+                .then_some("the request supplies it (OA31-104)");
+            if let Some(why) = profile.unavailable.get(&slot).copied().or(supplied) {
                 let message = format!(
                     "Pull omits the {location} parameter {} because {why}.",
                     crate::stop::quoted(param.name())
@@ -2845,7 +2848,7 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
-            if let Some(unsent) = profile.unsendable.get(&slot) {
+            if let Some(unsent) = unsent {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),

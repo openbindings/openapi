@@ -205,11 +205,8 @@ pub(crate) struct Alternative {
     pub certificate: bool,
 }
 
-/// Field names only. No input values are retained for a later challenge.
-#[derive(Default)]
-pub(crate) struct SuppliedFields {
-    pub keys: BTreeSet<String>,
-}
+/// The schemes whose API keys the request already supplies, without their values.
+pub(crate) type SuppliedFields = BTreeSet<String>;
 /// What security is selected for: the target, the checked context, where the request goes,
 /// the server fields this attempt applied, which a challenge asks for again, the supplied
 /// credential fields, and what the client
@@ -345,7 +342,7 @@ pub(crate) fn select<'p>(
         })
         .collect();
     let groups = |i: usize| profile.security[i].groups.iter();
-    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
+    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.contains(n));
     let alternatives = alternatives(profile);
     // The client counts each credential's scheme name, its value and the origin it is
     // released to with the call's other values against `document_bytes`. The names and the
@@ -379,9 +376,7 @@ pub(crate) fn select<'p>(
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if !emitted.keys.contains(name)
-                    && entry.get(name).is_some_and(|v| !family.in_form(v))
-                {
+                if !emitted.contains(name) && entry.get(name).is_some_and(|v| !family.in_form(v)) {
                     return Err(refused_because(
                         "credential-form-invalid",
                         message!(
@@ -501,7 +496,7 @@ pub(crate) fn select<'p>(
         let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
             continue;
         };
-        if keys.iter().any(|k| emitted.keys.contains(k)) {
+        if keys.iter().any(|k| emitted.contains(k)) {
             continue;
         }
         if index.is_some_and(|i| {
@@ -580,7 +575,7 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
-        if emitted.keys.contains(name) || credential(name).is_none() {
+        if emitted.contains(name) || credential(name).is_none() {
             continue;
         }
         let value = selected_credential(*family, name, credential(name), destination)?;
@@ -657,7 +652,7 @@ pub(crate) fn reauthentication_options(
                 && alternative
                     .groups
                     .iter()
-                    .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
+                    .any(|g| g.iter().all(|k| !emitted.contains(k)))
         })
         .collect()
 }
@@ -747,7 +742,7 @@ fn challenge(
         }
         let schemes: Vec<_> = groups
             .iter()
-            .filter(|(g, _)| !g.iter().any(|n| emitted.keys.contains(n)))
+            .filter(|(g, _)| !g.iter().any(|n| emitted.contains(n)))
             .map(|(group, alt)| {
                 let name = group
                     .iter()

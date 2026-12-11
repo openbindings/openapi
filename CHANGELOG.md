@@ -55,6 +55,12 @@
 - The adapter also uses JSON for `text/json` content parameters. OpenAPI 3.2
   reports repeated expressions and empty interior segments at the Paths key.
   A repeated server variable explains why a replacement base URL is needed.
+- A whole-query form sends its members in name order, and refuses a member whose
+  schemas have no type in common. A value for an API key's own query parameter
+  supplies the key under every style.
+- Property name patterns in an OpenAPI 3.2 form match in linear time within
+  `limits.schema_fact_work`. A pattern with a lookaround or a backreference is
+  not supported.
 
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
@@ -189,7 +195,7 @@
 - Refusals name the deciding condition and the action a host can take. Source check data, pull details, challenge schemas and invocation diagnostics expose the remedy as a kind and target. Proved malformed encoding and server declarations are ruled omissions (adoption-loop bar B5).
 - Refusals name the deciding condition and the action a host can take. Source check data, pull details and invocation diagnostics expose the remedy as a kind and target. Challenge schemas name the required context members. Proved malformed encoding and server declarations are ruled omissions. Duplicate-name diagnostics stay within the configured input budgets (adoption-loop bar B5).
 
-- Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule and includes a `partMediaRequired` detail (AL-135, AL-193, AL-137).
+- Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule (AL-135, AL-193, AL-137).
 
 - Malformed JSON response diagnostics expose the parser's line and byte column (AL-145).
 

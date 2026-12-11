@@ -602,67 +602,184 @@ async fn nulls_that_an_array_format_would_have_to_write_are_refused() {
     }
 }
 
-#[tokio::test]
-async fn incompatible_pattern_types_refuse_the_supplied_form_member() {
-    let mut target = document(
-        Ask::Credential,
-        "/items",
-        "post",
-        json!({
-            "requestBody":{"required":true,"content":{"multipart/form-data":{"schema":{
-                "type":"object","patternProperties":{"^a":{"type":"string"},"a$":{"type":"number"}}
-            }}}},"responses":{"204":{"description":"empty"}}
-        }),
-        Some(json!([])),
-    );
-    target["openapi"] = json!("3.2.1");
-    let data = sdk::source_data(&target, None);
-    let binding = json!({"path":"/items","method":"post"});
-    let request = sdk::request(kind_of(&target), &data, &binding, None);
-    let input = JsonValue::parse(r#"{"body":{"a":"x"}}"#).unwrap();
-    let result = OpenApi::default()
-        .call_result(&request, Some(&input))
-        .await
-        .unwrap();
-    assert!(
-        matches!(result, Call::Refused(ref refused)
-        if refused.class() == Some(openbindings_openapi::RefusalClass::CannotBeSent)
-        && refused.message().is_some_and(|text| text.contains("OA32-020"))),
-        "{result:?}"
-    );
+/// The refusals of one OpenAPI 3.2 form with `members`: as a body in both form media types
+/// and as a whole query.
+async fn form_refusals(
+    schema: &Value,
+    members: &Value,
+    form_parts: usize,
+) -> Vec<(openbindings_openapi::RefusalClass, String)> {
+    let body = |media: &str| {
+        let mut operation = query(json!([]));
+        operation["requestBody"] = json!({"content": {media: {"schema": schema}}});
+        operation
+    };
+    let urlencoded = "application/x-www-form-urlencoded";
+    let filter = json!([{"name": "filter", "in": "querystring",
+        "content": {urlencoded: {"schema": schema}}}]);
+    let mut refusals = vec![];
+    for (operation, input) in [
+        (body(urlencoded), json!({"body": members})),
+        (body("multipart/form-data"), json!({"body": members})),
+        (query(filter), json!({"querystring": {"filter": members}})),
+    ] {
+        let mut target = document(
+            Ask::Credential,
+            "/items",
+            "post",
+            operation,
+            Some(json!([])),
+        );
+        target["openapi"] = json!("3.2.1");
+        let data = sdk::source_data(&target, None);
+        let binding = json!({"path": "/items", "method": "post"});
+        let request = sdk::request(kind_of(&target), &data, &binding, None);
+        let input = JsonValue::parse(input.to_string()).unwrap();
+        let mut options = openbindings_openapi::Options::default();
+        options.limits.form_parts = form_parts;
+        match OpenApi::new(options)
+            .unwrap()
+            .call_result(&request, Some(&input))
+            .await
+        {
+            Ok(Call::Refused(why)) => {
+                refusals.push((why.class().unwrap(), why.message().unwrap().to_owned()))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    refusals
 }
 
 #[tokio::test]
-async fn a_styled_query_array_with_only_undefined_items_uses_the_held_key() {
-    let mut target = document(
-        Ask::Credential,
-        "/items",
-        "get",
-        query(
-            json!([{"name":"filters","in":"querystring","content":{"application/x-www-form-urlencoded":{
-                "schema":{"properties":{"api_key":{"type":"array","items":{"type":"array"}}}},
-                "encoding":{"api_key":{"style":"form","explode":false}}
-            }}}]),
+async fn forms_in_bodies_and_whole_queries_name_the_member_they_cannot_send() {
+    use openbindings_openapi::RefusalClass::{CannotBeSent, NotSupported};
+    let wide = (200..232).map(|most| {
+        (
+            format!(r"^[\p{{L}}\p{{N}}_.-]{{1,{most}}}$"),
+            json!({"type": "string"}),
+        )
+    });
+    for (schema, class, message) in [
+        (
+            json!({"patternProperties": {"^a": {"type": "string"}, "a$": {"type": "number"}}}),
+            CannotBeSent,
+            "The form member \"a\" has schemas with no type in common (OA32-020).",
         ),
-        Some(json!([{"Key": []}])),
+        (
+            json!({"patternProperties": {"[": {"type": "string"}}}),
+            CannotBeSent,
+            "A pattern needed to read the form member \"a\" cannot be evaluated (OA32-020).",
+        ),
+        (
+            json!({"patternProperties": {"^(?!x-)": {"type": "string"}}}),
+            NotSupported,
+            "A pattern needed to read the form member \"a\" needs a lookaround or a backreference.",
+        ),
+        (
+            json!({"patternProperties": Value::Object(wide.collect())}),
+            NotSupported,
+            "The form member \"a\" cannot be sent: it passes the client's limits.schema_fact_work, 500000.",
+        ),
+    ] {
+        for refusal in form_refusals(&schema, &json!({"a": "x"}), 1024).await {
+            assert_eq!(refusal.0, class, "{refusal:?}");
+            assert!(refusal.1.starts_with(message), "{refusal:?}");
+        }
+    }
+    for refusal in form_refusals(&json!({}), &json!({"a": "1", "b": "2", "c": "3"}), 2).await {
+        assert_eq!(refusal, (NotSupported, "The form member \"c\" cannot be sent: it passes the client's limits.form_parts, 2. Send fewer or smaller form members.".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn trace_refuses_a_whole_query_member_that_is_also_an_api_key() {
+    let form = json!({"application/x-www-form-urlencoded": {
+        "schema": {"properties": {"api_key": {"type": "string"}}}}});
+    let mut target = document(
+        Ask::Server,
+        "/items",
+        "trace",
+        query(json!([{"name": "filter", "in": "querystring", "content": form}])),
+        Some(json!([{"Key": []}, {}])),
     );
     target["openapi"] = json!("3.2.1");
-    let seen = Seen::default();
-    let provider = OpenApi::default().with_transport(host(seen.clone()));
-    wire::call(
-        &provider,
-        &wire::source(kind_of(&target), &target, None),
-        "/items",
-        "get",
-        &[r#"{"querystring":{"filters":{"api_key":[[null]]}}}"#],
-        Some(&json!({"credentials":{ORIGIN:{"Key":"held"}}})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        seen.borrow()[0].target,
-        format!("{ORIGIN}/items?api_key=held")
-    );
+    check(Case {
+        name: "a key in a whole query",
+        document: target,
+        binding: json!({"path": "/items", "method": "trace"}),
+        context: Some(json!({"security": []})),
+        refused: Some(r#"{"querystring":{"filter":{"api_key":"in"}}}"#),
+        challenged: Some(r#"{"querystring":{"filter":{"b":"in"}}}"#),
+        reason: "trace-unsendable",
+        every_input: false,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_whole_query_supplies_only_the_keys_its_members_name() {
+    let held = json!({"credentials": {ORIGIN: {"Key": "held"}}});
+    for (name, members, optional, context, sent) in [
+        // A member with the key's name supplies it, and no credential is needed (OA31-098).
+        (
+            "filters",
+            json!({"api_key": ["in"]}),
+            false,
+            None,
+            "?api_key=in",
+        ),
+        // The parameter's own name supplies nothing.
+        (
+            "api_key",
+            json!({"z": "1", "b": "2"}),
+            false,
+            Some(&held),
+            "?api_key=held&b=2&z=1",
+        ),
+        ("api_key", json!({"b": "2"}), true, None, "?b=2"),
+        // Neither does a member whose items are all undefined.
+        (
+            "filters",
+            json!({"api_key": [[null]]}),
+            false,
+            Some(&held),
+            "?api_key=held",
+        ),
+        (
+            "filters",
+            json!({"deep": "1", "api_key": [[]]}),
+            true,
+            None,
+            "?deep=1",
+        ),
+    ] {
+        let form = json!({"application/x-www-form-urlencoded": {
+            "schema": {"properties": {"api_key": {"type": "array", "items": {"type": "array"}}}},
+            "encoding": {"api_key": {"style": "form", "explode": false}}
+        }});
+        let security = if optional {
+            json!([{"Key": []}, {}])
+        } else {
+            json!([{"Key": []}])
+        };
+        let mut target = document(
+            Ask::Credential,
+            "/items",
+            "get",
+            query(json!([{"name": name, "in": "querystring", "content": form}])),
+            Some(security),
+        );
+        target["openapi"] = json!("3.2.1");
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let input = json!({"querystring": {name: members}}).to_string();
+        let source = wire::source(kind_of(&target), &target, None);
+        wire::call(&provider, &source, "/items", "get", &[&input], context)
+            .await
+            .unwrap();
+        assert_eq!(seen.borrow()[0].target, format!("{ORIGIN}/items{sent}"));
+    }
 }
 
 #[tokio::test]

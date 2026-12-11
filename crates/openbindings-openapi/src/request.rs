@@ -725,25 +725,17 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
 }
 
 fn form_member_defined(value: JsonRef<'_>, style: Option<&QueryStyle>) -> bool {
-    if let Some(query) = style {
-        !undefined(value, style)
-            && (query.keeps_nulls()
-                || value
-                    .elements()
-                    .is_none_or(|mut items| items.any(|item| !undefined(item, style))))
-    } else {
-        value.kind() != JsonKind::Null
-            && value
-                .elements()
-                .is_none_or(|mut a| a.any(|v| v.kind() != JsonKind::Null))
-    }
+    // The media branch leaves out only a null.
+    let empty =
+        |v: JsonRef<'_>| v.kind() == JsonKind::Null || style.is_some() && undefined(v, style);
+    let nulls = style.copied().is_some_and(QueryStyle::keeps_nulls);
+    let written = |v: JsonRef<'_>| !empty(v) || nulls && v.kind() == JsonKind::Null;
+    !empty(value) && value.elements().is_none_or(|mut items| items.any(written))
 }
 
 /// Credential groups already supplied by the request.
 pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security::SuppliedFields {
-    let mut fields = crate::security::SuppliedFields {
-        keys: profile.fixed_keys.clone(),
-    };
+    let mut fields = profile.fixed_keys.clone();
     for (location, name, value, _) in &native.parameters {
         if *location == "querystring" {
             for member in value.members().into_iter().flatten() {
@@ -751,9 +743,10 @@ pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security
                     && let Some(groups) = profile.shared_keys.get(&("querystring", name.to_owned()))
                     && form_member_defined(member.value, profile.query_styles.get(name))
                 {
-                    fields.keys.extend(groups.iter().cloned());
+                    fields.extend(groups.iter().cloned());
                 }
             }
+            continue;
         }
         let slot = (
             *location,
@@ -776,7 +769,7 @@ pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security
                     .get(name)
                     .is_none_or(|member| member.kind() == JsonKind::Null))
         {
-            fields.keys.extend(groups.iter().cloned());
+            fields.extend(groups.iter().cloned());
         }
     }
     fields
@@ -1170,12 +1163,7 @@ fn checked<'n>(
                 .shared_keys
                 .contains_key(&(*location, slot.key().1.to_string()))
             {
-                why.message = if why.message.to_string().contains("OA31-059") {
-                    "the credential value cannot be written in the parameter's style (OA31-059)"
-                        .into()
-                } else {
-                    "the credential value cannot be serialized for this parameter".into()
-                };
+                why.message = "the credential value cannot be serialized for this parameter".into();
                 why.remedy = None;
             }
             value_problem(location, declared, why, origin.remedy(location, name))
@@ -1194,28 +1182,6 @@ fn checked<'n>(
             let value = represented.map_err(unsendable)?;
             place_value(parameter_location, name, &value);
             continue;
-        }
-        if *location == "querystring"
-            && profile.trace
-            && let Some(member_name) = value.members().into_iter().flatten().find_map(|member| {
-                let name = member.name.as_str()?;
-                (profile
-                    .shared_keys
-                    .contains_key(&("querystring", name.to_owned()))
-                    && form_member_defined(member.value, profile.query_styles.get(name)))
-                .then_some(name)
-            })
-        {
-            return Err(refused_because(
-                crate::analysis::TRACE_UNSENDABLE,
-                message!(
-                    "TRACE cannot send the query form member {:?}, which is also an API key (OA31-109).",
-                    member_name
-                ),
-                origin
-                    .remedy(location, name)
-                    .member(&pointer_token(member_name)),
-            ));
         }
         if *location == "querystring" && value.kind() != JsonKind::Object {
             return Err(unsendable(
@@ -1352,13 +1318,8 @@ pub(super) fn client_value(text: &str, limits: &Limits) -> Result<Value, ValuePr
         .map_err(|cause| ValueProblem::json_limit(&cause, limits))
 }
 fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
-    match style {
-        QueryKind::DeepObject => true,
-        QueryKind::SpaceDelimited | QueryKind::PipeDelimited => {
-            matches!(kind, JsonKind::Object | JsonKind::Array)
-        }
-        QueryKind::Form => true,
-    }
+    matches!(style, QueryKind::DeepObject | QueryKind::Form)
+        || matches!(kind, JsonKind::Object | JsonKind::Array)
 }
 
 /// A scalar's text under a style: a string's characters, a boolean, or a number's canonical

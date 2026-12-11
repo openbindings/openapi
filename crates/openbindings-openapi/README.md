@@ -224,11 +224,12 @@ not offered, with `openbindings.openapi.*` codes.
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, separately what authored member maps copy, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
-| `limits.headers` | 256 | Request and retained response header lines, and separately a multipart body's part header lines: two for each media-branch part, one for each style-branch part | the call is refused or fails |
+| `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
 | `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
+| `limits.schema_fact_work` | 500,000 | The steps the adapter takes to read one form body's schema, and separately the client's work reading a form's schemas in one call. In OpenAPI 3.2 the client's work includes compiling each `patternProperties` pattern and matching member names; a pattern with a lookaround or a backreference refuses the call whatever this limit is | `description-limit`; a call is refused |
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
@@ -1505,7 +1506,7 @@ serialization, without the fragment, as the kinds do (OA31-114).
   a part's schema charges the length of that schema's `format`. The adapter does not model
   the client's fact engine, so a contrived document whose part schemas carry `format`
   values thousands of characters long, over many parts, can meet a challenge and then be
-  refused (`request-unbuildable`). Only that document's callers meet it, and nothing is
+  refused (`body-unsendable`). Only that document's callers meet it, and nothing is
   sent.
 
 ## Description and source checking

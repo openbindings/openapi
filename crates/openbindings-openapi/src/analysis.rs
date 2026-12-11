@@ -2144,18 +2144,14 @@ fn profile(
             "cookie" => style == "form" || raw_cookie,
             _ => style == "simple",
         });
+        // The request itself supplies a required one of these headers (OA31-104).
+        let required = param.required()
+            && !(location == "header"
+                && matches!(compared.as_str(), "accept-encoding" | "content-length"));
         // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
-            let supplied_by_request =
-                param.required() && matches!(lower.as_str(), "accept-encoding" | "content-length");
-            if supplied_by_request {
-                unavailable.insert(
-                    (location, lower.clone()),
-                    "the request supplies it (OA31-104)",
-                );
-            }
-            if let Some(why) = header_rule(&lower, param.required() && !supplied_by_request) {
+            if let Some(why) = header_rule(&lower, required) {
                 let pointer = raw.location().pointer;
                 return Err(ProfileFailure::unsent(
                     "header-parameter-unusable",
@@ -2214,7 +2210,7 @@ fn profile(
             unsent((location, name.clone()), UNSENT_MISSING_DESCRIPTION);
         }
         if trace && (matches!(location, "header" | "cookie") || !param.api_keys.is_empty()) {
-            if param.required() && !unavailable.contains_key(&(location, compared.clone())) {
+            if required {
                 return Err(ProfileFailure::explained(
                     TRACE_UNSENDABLE,
                     message!(
@@ -2382,10 +2378,8 @@ fn profile(
                 format!("{}/content", raw.location().pointer),
             );
         }
-        parameters.entry(location).or_default().insert(
-            name,
-            param.required() && !unavailable.contains_key(&(location, compared)),
-        );
+        let declared = parameters.entry(location).or_default();
+        declared.insert(name, required);
     }
     if let Some(code) = unusable(&security) {
         // No alternative is usable at this destination, including when all need a

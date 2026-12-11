@@ -1275,6 +1275,14 @@ fn prepare_request<T>(
             options.context_bytes,
         )?;
         let emitted = request::emitted(&native, profile);
+        // Every other parameter that is also an API key was refused with its own name.
+        if profile.trace && emitted.len() > profile.fixed_keys.len() {
+            return Err(refused_because(
+                analysis::TRACE_UNSENDABLE,
+                "TRACE cannot send a query form member that is also an API key (OA31-109).".into(),
+                native.parameter_remedy("querystring", None),
+            ));
+        }
         match body {
             Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
             Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
@@ -1889,12 +1897,7 @@ pub(crate) fn constant_defects<'d>(
             }
             (request::emitted(&constants, profile), totals)
         }
-        None => (
-            security::SuppliedFields {
-                keys: profile.fixed_keys.clone(),
-            },
-            request::Totals::default(),
-        ),
+        None => (profile.fixed_keys.clone(), request::Totals::default()),
     };
     let accept = p
         .selected_unit(data.path, data.method, data.additional)
@@ -1994,15 +1997,41 @@ fn unbuildable(
                 declared(),
             )
         }
-        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PropertyPattern))) => {
+        (Some(At::FormField { name, .. }), Some(Why::Limit { maximum, .. }))
+            if let Some(setting) = crate::diagnostic::client_limit(diagnostic) =>
+        {
             classified(
                 "body-unsendable",
                 message!(
-                    "A pattern needed to read the form member {:?} cannot be evaluated (OA32-020).",
-                    name
+                    "The form member {:?} cannot be sent: it passes the client's {}, {}.",
+                    name,
+                    Message::from(setting),
+                    *maximum
                 ),
-                CannotBeSent,
-                declared(),
+                NotSupported,
+                Remedy::implementation_limit(setting),
+            )
+        }
+        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PropertyPattern))) => {
+            let (why, class, remedy) = if diagnostic.code() == Code::InvalidDeclaration {
+                ("cannot be evaluated (OA32-020).", CannotBeSent, declared())
+            } else {
+                let remedy = Remedy::implementation("lookarounds and backreferences in patterns");
+                (
+                    "needs a lookaround or a backreference.",
+                    NotSupported,
+                    remedy,
+                )
+            };
+            classified(
+                "body-unsendable",
+                message!(
+                    "A pattern needed to read the form member {:?} {}",
+                    name,
+                    Message::from(why)
+                ),
+                class,
+                remedy,
             )
         }
         (

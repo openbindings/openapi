@@ -900,6 +900,43 @@ async fn a_path_item_conflict_makes_every_method_of_the_path_item_unusable() {
     }
 }
 
+/// The request supplies these two fields, so a parameter for one takes no value (OA31-104).
+#[tokio::test]
+async fn a_parameter_for_a_field_the_request_supplies_takes_no_value() {
+    for (kind, version) in KINDS {
+        for name in ["Accept-Encoding", "Content-Length"] {
+            for required in [true, false] {
+                let mut doc = document(version);
+                doc["paths"]["/none"]["get"]["parameters"] =
+                    json!([{"name": name, "in": "header", "required": required, "schema": {}}]);
+                let src = source(kind, &doc, None);
+                let mapped = json!({"path": "/none", "method": "get",
+                    "input": {"header": {name: "mapped"}}});
+                let plain = json!({"path": "/none", "method": "get"});
+                for (binding, input, sent) in [
+                    (&plain, json!({}), true),
+                    (&plain, json!({"header": {name: null}}), true),
+                    (&plain, json!({"header": {name: "5"}}), false),
+                    (&mapped, json!({}), true),
+                    (&mapped, json!({"mapped": null}), true),
+                    (&mapped, json!({"mapped": "5"}), false),
+                ] {
+                    let seen = Seen::default();
+                    let provider = OpenApi::default().with_transport(host(seen.clone()));
+                    let input = input.to_string();
+                    let result = wire::call_bound(&provider, &src, binding, &[&input], None).await;
+                    let case = format!("{version} {name} {required} {binding} {input}");
+                    match result {
+                        Ok(()) => assert!(sent, "{case}"),
+                        Err(error) => assert!(!sent && error.code() == "ERR_REFUSED", "{case}"),
+                    }
+                    assert_eq!(seen.borrow().len(), usize::from(sent), "{case}");
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn trace_sends_an_anonymous_request_and_refuses_sensitive_fields() {
     for (kind, version) in KINDS {
