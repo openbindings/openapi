@@ -14,13 +14,14 @@
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
 use crate::Message;
+use crate::analysis::{charge, kept};
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
-use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
+use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -135,27 +136,21 @@ impl Server {
     }
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
-        let variables = |declared: &BTreeMap<String, Variable>, n: usize| {
-            declared.iter().fold(n, |n, (name, v)| {
-                v.allowed.iter().flatten().fold(
-                    n.saturating_add(name.len() + v.default.len() + 64),
-                    |n, (a, _)| n.saturating_add(a.len() + 40),
-                )
-            })
+        let variables = |declared: &BTreeMap<String, Variable>| {
+            let values = declared
+                .values()
+                .map(|v| v.default.len() + kept(v.allowed.iter().flat_map(BTreeMap::keys), 40));
+            kept(declared.keys(), 64) + values.sum::<usize>()
         };
-        let duplicates = self.duplicates.iter().fold(0usize, |n, declared| {
-            variables(declared, n.saturating_add(64))
-        });
-        let own = self.url.len()
-            + self.description.as_ref().map_or(0, String::len)
-            + self.defect_pointer.as_ref().map_or(0, String::len)
-            + self.missing_variable.as_ref().map_or(0, String::len)
-            + self
-                .target
-                .as_ref()
-                .map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
-            + 64;
-        variables(&self.variables, duplicates.saturating_add(own))
+        let duplicates = self.duplicates.iter().map(|d| 64 + variables(d));
+        let target = self.target.as_ref();
+        64 + self.url.len()
+            + kept(&self.description, 0)
+            + kept(&self.defect_pointer, 0)
+            + kept(&self.missing_variable, 0)
+            + target.map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
+            + variables(&self.variables)
+            + duplicates.sum::<usize>()
     }
     /// The server as a challenge offers it, with the variables a caller may give it: each
     /// its URL substitutes, by name, with the values every declaration of the URL allows and
@@ -680,9 +675,6 @@ pub(crate) struct Lists {
     /// Server declarations examined, the unit server analysis is linear in.
     #[cfg(test)]
     pub examined: usize,
-    /// Server descriptions the client built.
-    #[cfg(test)]
-    pub described: usize,
 }
 impl Lists {
     /// No list analyzed yet, under the client's request-target budget, for a source read
@@ -697,8 +689,6 @@ impl Lists {
             document_servers: None,
             #[cfg(test)]
             examined: 0,
-            #[cfg(test)]
-            described: 0,
         }
     }
     /// The effective servers in election order, one entry per distinct URL. Two
@@ -707,9 +697,9 @@ impl Lists {
     /// the whole source's analysis, for its budget or for cancellation. `path_item` is
     /// the operation's resolved Path Item chain, when the analysis established it.
     ///
-    /// The effective list is found first, and the client describes its servers only when
-    /// that list has not been analyzed yet, so each distinct list is described once however
-    /// many operations inherit it.
+    /// The effective list is found first, and its servers are read only when that list has
+    /// not been analyzed yet, so each distinct list is read once however many operations
+    /// inherit it.
     pub fn effective(
         &mut self,
         document: &Document,
@@ -717,7 +707,6 @@ impl Lists {
         path_item: Option<&[Value]>,
         budget: &mut usize,
         control: &dyn WorkControl,
-        cancellation: &Cancellation,
     ) -> Result<Analyzed, Error> {
         // A declared list is identified by its value; the implied `/` by the entry
         // document. That value's document is also the one a relative URL resolves against.
@@ -736,53 +725,21 @@ impl Lists {
                 variables: None,
                 description: None,
             }]),
-            // The list the client elects for this operation, which it describes.
-            Some(_)
-                if operation
-                    .inspect()
-                    .servers
-                    .is_some_and(|elected| identity(&elected) == key) =>
-            {
-                match operation.servers_with_cancellation(cancellation) {
-                    Ok(described) => {
-                        #[cfg(test)]
-                        {
-                            self.described += described.len();
-                        }
-                        Ok(described
-                            .into_iter()
-                            .map(|d| Declaration {
-                                description: d.authored.first().and_then(description),
-                                url_pointer: d.authored.first().map_or_else(
-                                    || "/servers".to_owned(),
-                                    |v| format!("{}/url", v.location().pointer),
-                                ),
-                                url: d.url,
-                                variables: d.variables,
-                            })
-                            .collect())
-                    }
-                    Err(diagnostic) => {
-                        match crate::analysis::stopped(&diagnostic, "description-limit") {
-                            Some(error) => return Err(error),
-                            None => Err(crate::analysis::ProfileFailure {
-                                class: crate::analysis::declaration_class(&diagnostic),
-                                .."operation-description-unavailable".into()
-                            }),
-                        }
-                    }
+            Some(list) => declared(&list).map_err(|code| {
+                // A list a later level supplies because an earlier one is empty is not the
+                // one the client elects, and only that one's refusal names a class.
+                let elected = operation.inspect().servers;
+                crate::analysis::ProfileFailure {
+                    class: elected
+                        .is_none_or(|elected| identity(&elected) != key)
+                        .then_some(crate::RefusalClass::Unusable),
+                    ..code.into()
                 }
-            }
-            // A list a later level supplies because an earlier one is empty. The client
-            // elects the first list present, so its Server Objects are read here.
-            Some(list) => declared(&list).map_err(|code| crate::analysis::ProfileFailure {
-                class: Some(crate::RefusalClass::Unusable),
-                ..code.into()
             }),
         };
         let analyzed = match declarations {
             Ok(declarations) => {
-                self.analyze(document, &declaring, declarations, budget, control)?
+                self.analyze(document, &declaring, &declarations, budget, control)?
             }
             Err(failure) => Err(failure),
         };
@@ -818,42 +775,37 @@ impl Lists {
         &mut self,
         document: &Document,
         declaring: &Value,
-        described: Vec<Declaration>,
+        declarations: &[Declaration],
         budget: &mut usize,
         control: &dyn WorkControl,
     ) -> Result<Analyzed, Error> {
-        // The first declaration of each URL, and the later declarations of that URL whose
-        // variables are not the same JSON value. Later ones are dropped from the list.
-        let mut consistent: Vec<Option<Vec<usize>>> = vec![None; described.len()];
+        // The first declaration of each URL, with the later ones whose variables are not the
+        // same JSON value. The others are dropped from the list. The first one's variables
+        // are parsed once, when a later declaration writes them differently.
         let mut first = BTreeMap::new();
-        // A first declaration's variables as exact JSON, parsed once when a later
-        // declaration of its URL is written differently.
-        let mut parsed = BTreeMap::new();
-        for (index, description) in described.iter().enumerate() {
+        let mut distinct: Vec<(&Declaration, Vec<&Declaration>, _)> = Vec::new();
+        for declaration in declarations {
             check(control)?;
             #[cfg(test)]
             {
                 self.examined += 1;
             }
-            match first.entry(description.url.as_str()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(index);
-                    consistent[index] = Some(Vec::new());
-                }
-                Entry::Occupied(entry) => {
-                    let earlier = *entry.get();
-                    let same = same_variables(
-                        described[earlier].variables.as_ref(),
-                        description.variables.as_ref(),
-                        parsed.entry(earlier).or_default(),
-                    );
-                    if !same && let Some(differing) = &mut consistent[earlier] {
-                        differing.push(index);
-                    }
-                }
+            let at = *first
+                .entry(declaration.url.as_str())
+                .or_insert(distinct.len());
+            if at == distinct.len() {
+                distinct.push((declaration, Vec::new(), None));
+                continue;
+            }
+            let (earlier, differing, parsed) = &mut distinct[at];
+            if !same_variables(
+                earlier.variables.as_ref(),
+                declaration.variables.as_ref(),
+                parsed,
+            ) {
+                differing.push(declaration);
             }
         }
-        drop((first, parsed));
         // A list declared outside the entry document came from a resource obtained by
         // reference, whose servers are live input.
         let live = declaring.source_context().id != document.root().source_context().id;
@@ -864,29 +816,10 @@ impl Lists {
                 .clone()
         };
         let mut servers = Vec::new();
-        // Each differing later declaration's variables, read before the list is consumed.
-        let mut duplicates = BTreeMap::new();
-        for (index, differing) in consistent.iter().enumerate() {
-            for later in differing.iter().flatten() {
-                check(control)?;
-                duplicates.entry(index).or_insert_with(Vec::new).push(
-                    declared_variables(
-                        described[*later].variables.as_ref(),
-                        self.openapi30,
-                        control,
-                    )?
-                    .map(|variables| (described[*later].url_pointer.clone(), variables)),
-                );
-            }
-        }
-        for ((index, declaration), consistent) in described.into_iter().enumerate().zip(consistent)
-        {
-            if consistent.is_none() {
-                continue;
-            }
+        for (declaration, differing, _) in distinct {
             check(control)?;
             let mut server = declare(
-                declaration.url,
+                declaration.url.clone(),
                 declaration.variables.as_ref(),
                 &mut lookup,
                 self.target_bytes,
@@ -914,19 +847,22 @@ impl Lists {
                     server.defect_rule = Some("OA32-025");
                 }
             }
-            server.description = declaration.description;
+            server.description = declaration.description.clone();
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
-                server.defect_pointer = Some(declaration.url_pointer);
+                server.defect_pointer = Some(declaration.url_pointer.clone());
             }
             // A later declaration whose variables cannot be read leaves the URL unusable; one
             // that elects as the first does is the same server, so the common case compares
             // nothing on a call.
-            match duplicates
-                .remove(&index)
-                .map(|d| d.into_iter().collect::<Result<Vec<_>, _>>())
-            {
-                None => {}
-                Some(Ok(differing)) => {
+            let mut later = Vec::new();
+            for declaration in differing {
+                check(control)?;
+                let variables = declaration.variables.as_ref();
+                let variables = declared_variables(variables, self.openapi30, control)?;
+                later.push(variables.map(|read| (&declaration.url_pointer, read)));
+            }
+            match later.into_iter().collect::<Result<Vec<_>, _>>() {
+                Ok(differing) => {
                     if let Some((pointer, name)) = differing.iter().find_map(|(pointer, later)| {
                         server
                             .variables
@@ -939,7 +875,7 @@ impl Lists {
                         server.refusal_class = crate::RefusalClass::CannotBeSent;
                         server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
                         server.defect_rule = Some("OA31-089");
-                        server.defect_pointer = Some(pointer.clone());
+                        server.defect_pointer = Some((*pointer).clone());
                         server.missing_variable = Some(name.clone());
                     }
                     server.duplicates = differing
@@ -949,7 +885,7 @@ impl Lists {
                         })
                         .collect();
                 }
-                Some(Err((rule, cause, pointer))) => {
+                Err((rule, cause, pointer)) => {
                     server.usable = false;
                     server.needs_base = false;
                     server.refusal_class = crate::RefusalClass::Unusable;
@@ -1012,6 +948,7 @@ impl Lists {
                     message: Some(Arc::new(message)),
                     rule,
                     remedy: servers.iter().find_map(Server::defect_remedy).map(Box::new),
+                    complete: false,
                 })
             },
         )
@@ -1044,13 +981,7 @@ struct Declaration {
     variables: Option<Value>,
     description: Option<String>,
 }
-/// A Server Object's `description`, when it is a string.
-fn description(server: &Value) -> Option<String> {
-    server
-        .get("description")
-        .and_then(|d| d.as_str().map(str::to_owned))
-}
-/// The Server Objects of a list, as the client describes them: each needs a string `url`.
+/// The Server Objects of a list: each needs a string `url`.
 fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
     let unavailable = "operation-description-unavailable";
     list.elements()
@@ -1063,7 +994,9 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
                     .ok_or(unavailable)?,
                 url_pointer: format!("{}/url", server.location().pointer),
                 variables: server.get("variables"),
-                description: description(&server),
+                description: server
+                    .get("description")
+                    .and_then(|said| said.as_str().map(str::to_owned)),
             })
         })
         .collect()
@@ -1093,16 +1026,6 @@ fn same_variables(
 fn identity(value: &Value) -> (usize, usize) {
     let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
     (value.source_context().id, offset)
-}
-fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
-    *budget = budget.checked_sub(bytes).ok_or_else(|| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })?;
-    Ok(())
 }
 fn retrieval(document: &Document, value: &Value) -> Option<String> {
     let id = value.source_context().id;
@@ -1931,10 +1854,8 @@ mod tests {
             "paths": paths
         });
         let prepared = prepare(&document, &Asked::default()).unwrap();
-        // Every declaration is examined once, however many operations inherit its list, and
-        // the client describes each list once too.
+        // Every declaration is examined once, however many operations inherit its list.
         assert_eq!(prepared.servers_examined, 40 + 5 + 5 + 3);
-        assert_eq!(prepared.servers_described, 40 + 5 + 5 + 3);
         let shared = servers(&prepared, "/r0", "get");
         assert_eq!(shared.len(), 30);
         for n in 0..300 {

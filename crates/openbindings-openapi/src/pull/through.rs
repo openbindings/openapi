@@ -22,22 +22,19 @@
 //! source schema out, and a body member pull has no schema for, written as any value.
 use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
-    Error, ErrorKind,
+    Error,
     analysis::Profile,
     binding::{OutputMap, Slot},
 };
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{
-    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
 };
 
 /// A side as pull would write it for a binding: through an author's member map, or the
-/// projection's own, whose text it borrows.
-pub(super) struct Side<'a> {
-    /// Its JSON text.
-    pub text: Cow<'a, str>,
+/// projection's own.
+pub(super) struct Side {
     /// Its value, whose references `#/schemas/<key>` resolve in the offered document.
     pub value: JsonValue,
     /// The members whose schema pull cannot judge, each with why.
@@ -45,6 +42,13 @@ pub(super) struct Side<'a> {
     /// Whether a schema it carries leaves part of a source schema out where no member can
     /// be told apart, so nothing can be judged around it.
     pub whole: bool,
+}
+impl Side {
+    /// Whether pull has no schema for a member, which is then never judged, even where it
+    /// compares equal.
+    pub fn unseen(&self) -> bool {
+        self.unjudged.values().any(|why| *why != Why::Lossy)
+    }
 }
 
 /// What a report says of a member map this implementation does not project the input
@@ -60,15 +64,18 @@ const REST: &str = "The binding's body slot gathers the input's other members wi
 /// `Options.result_bytes`, so authored maps naming large schemas from many slots cannot
 /// copy more than it.
 pub(super) fn charge(budget: &Cell<usize>, bytes: usize) -> Result<(), Error> {
-    let left = budget.get().checked_sub(bytes).ok_or_else(|| {
-        Error::new(
-            ErrorKind::Limit,
-            "pull-result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })?;
+    let left = budget.get().checked_sub(bytes).ok_or_else(over_limit)?;
     budget.set(left);
     Ok(())
+}
+
+pub(super) fn over_limit() -> Error {
+    Error::over_results("pull-result-limit")
+}
+
+/// The value of a schema pull writes, whose copies were charged as they were made.
+pub(super) fn parsed(text: String) -> Result<JsonValue, Error> {
+    JsonValue::parse_with_limits(text, crate::admitted_json_limits()).map_err(|_| over_limit())
 }
 
 /// The members a map gives, in the order a slot first names each, with the distinct schemas
@@ -162,26 +169,10 @@ fn spread(offered: &JsonValue, schema: JsonRef<'_>, members: &Members<'_>) -> Op
 
 /// A side of `written`, parsed for comparison. A spread holds its members under `allOf`,
 /// so a member left unjudged there leaves the whole side so.
-fn side(
-    written: J,
-    members: Members<'_>,
-    spread: bool,
-    lossy: bool,
-) -> Result<Side<'static>, Error> {
-    let text = written.text();
-    // Every schema it copies was charged as it was copied.
-    let unbounded = crate::admitted_json_limits();
-    let value = JsonValue::parse_with_limits(text.as_bytes(), unbounded).map_err(|_| {
-        Error::new(
-            ErrorKind::Limit,
-            "pull-result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })?;
+fn side(written: J, members: Members<'_>, spread: bool, lossy: bool) -> Result<Side, Error> {
     let whole = lossy || (spread && !members.unjudged.is_empty());
     Ok(Side {
-        text: Cow::Owned(text),
-        value,
+        value: parsed(written.text())?,
         unjudged: if whole {
             BTreeMap::new()
         } else {
@@ -203,7 +194,7 @@ pub(super) fn input(
     index: usize,
     body_unjudged: Option<Why>,
     budget: &Cell<usize>,
-) -> Result<Result<Side<'static>, &'static str>, Error> {
+) -> Result<Result<Side, &'static str>, Error> {
     let projected = projection.data.get("input");
     let input = offered.at(&format!("/operations/u{index}/input"));
     let schema = |member: &str| input.and_then(|i| i.get("properties")?.get(member));
@@ -329,7 +320,7 @@ pub(super) fn output(
     offered: &JsonValue,
     index: usize,
     budget: &Cell<usize>,
-) -> Result<Result<Side<'static>, &'static str>, Error> {
+) -> Result<Result<Side, &'static str>, Error> {
     // The value content is read as; none when no success response declares content.
     let read = offered.at(&format!("/operations/u{index}/output"));
     let mut members = Members {
@@ -431,40 +422,6 @@ pub(super) fn rewrite(
     }
     out.push('}');
     Some(out)
-}
-
-/// The relocated keys a schema refers to, as `#/schemas/<key>`, wherever it holds a
-/// schema; values it carries as data (`const`, `enum`, `default`, examples) are not read.
-pub(super) fn refs(
-    schema: JsonRef<'_>,
-    relocated: &std::collections::BTreeMap<String, crate::projection::Relocated>,
-) -> BTreeSet<String> {
-    const DATA: [&str; 5] = ["const", "enum", "default", "examples", "example"];
-    let mut keys = BTreeSet::new();
-    let mut pending = vec![schema];
-    while let Some(node) = pending.pop() {
-        match node.kind() {
-            JsonKind::Object => {
-                for member in node.members().into_iter().flatten() {
-                    let name = member.name.as_str().unwrap_or_default();
-                    if name == "$ref"
-                        && let Some(key) = member
-                            .value
-                            .as_str()
-                            .and_then(|r| r.strip_prefix("#/schemas/"))
-                            .filter(|key| relocated.contains_key(*key))
-                    {
-                        keys.insert(key.to_owned());
-                    } else if !DATA.contains(&name) {
-                        pending.push(member.value);
-                    }
-                }
-            }
-            JsonKind::Array => pending.extend(node.elements().into_iter().flatten()),
-            _ => {}
-        }
-    }
-    keys
 }
 
 /// Keywords that describe a schema without constraining a value.

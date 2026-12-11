@@ -182,10 +182,8 @@ pub(crate) struct OAuth2 {
 
 impl OAuth2 {
     pub fn retained_bytes(&self) -> usize {
-        self.endpoints.iter().fold(
-            self.scopes.as_ref().map_or(0, String::len),
-            |n, (_, url)| n.saturating_add(url.len() + 48),
-        )
+        crate::analysis::kept(&self.scopes, 0)
+            + crate::analysis::kept(self.endpoints.iter().map(|(_, url)| url), 48)
     }
 }
 

@@ -23,7 +23,7 @@
 //!   2020-12. No `$id`, anchor or network reference is ever written: what cannot be carried
 //!   is left out and disclosed.
 use crate::{
-    Error, ErrorKind, Kind,
+    Error, Kind,
     analysis::{self, Profile, Unit},
     check,
     media::{Media, Row},
@@ -53,13 +53,53 @@ struct StyleShape {
     nested: Vec<String>,
 }
 
+/// The values a schema is asked whether it rules out.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TypeDomain {
-    Values,
-    Empty,
-    Octet,
-    ArrayItems,
+enum Values {
+    Null,
+    Boolean,
+    Number,
+    Integer,
+    String,
+    Array,
+    Object,
+    EmptyObject,
+    /// The null of a member sent as octets, which a simple `not` can rule out too.
+    OctetNull,
+    /// An array with such a null. A schema admitting no array rules it out.
+    OctetNullItem,
 }
+impl Values {
+    /// The name `type` gives them and the kind of JSON value they are.
+    fn typed(self) -> (&'static str, ValueKind) {
+        match self {
+            Self::Null | Self::OctetNull => ("null", ValueKind::Null),
+            Self::Boolean => ("boolean", ValueKind::Boolean),
+            Self::Number => ("number", ValueKind::Number),
+            Self::Integer => ("integer", ValueKind::Number),
+            Self::String => ("string", ValueKind::String),
+            Self::Array | Self::OctetNullItem => ("array", ValueKind::Array),
+            Self::Object | Self::EmptyObject => ("object", ValueKind::Object),
+        }
+    }
+}
+/// The values a style can write as one text.
+const SCALARS: [Values; 4] = [
+    Values::String,
+    Values::Boolean,
+    Values::Number,
+    Values::Integer,
+];
+/// The values whose JSON can hold no quotation mark, which a cookie cannot carry. Strings
+/// and objects with a member always hold one.
+const UNQUOTED: [Values; 6] = [
+    Values::Null,
+    Values::Boolean,
+    Values::Number,
+    Values::Integer,
+    Values::Array,
+    Values::EmptyObject,
+];
 
 /// A simple negated assertion rules out null only when null satisfies the whole
 /// subschema. An unexamined assertion could make the negation admit null.
@@ -719,13 +759,10 @@ impl<'a> Projector<'a> {
 
     /// Charge output bytes or reference-analysis work to the projection's budget.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
-        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "pull-result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        self.budget = self
+            .budget
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::over_results("pull-result-limit"))?;
         Ok(())
     }
 
@@ -1109,11 +1146,7 @@ impl<'a> Projector<'a> {
             key
         } else {
             if self.key_prefix.len().saturating_add(key.len()) > self.budget {
-                return Err(Error::new(
-                    ErrorKind::Limit,
-                    "pull-result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                ));
+                return Err(Error::over_results("pull-result-limit"));
             }
             format!("{}{key}", self.key_prefix)
         };
@@ -1352,13 +1385,7 @@ impl<'a> Projector<'a> {
                             self.charge(list.raw().len())?;
                             let parse = |v: &Value| {
                                 JsonValue::parse_with_limits(v.raw(), crate::admitted_json_limits())
-                                    .map_err(|_| {
-                                        Error::new(
-                                            ErrorKind::Limit,
-                                            "pull-result-limit",
-                                            crate::Remedy::implementation_limit("result_bytes"),
-                                        )
-                                    })
+                                    .map_err(|_| Error::over_results("pull-result-limit"))
                             };
                             let sample = parse(&member)?;
                             for item in items {
@@ -2056,14 +2083,12 @@ impl<'a> Projector<'a> {
                                 .filter_map(|root| root.get("properties")?.get(name))
                             {
                                 if *nullable {
-                                    *nullable =
-                                        !self.excludes_octet_null(&property, TypeDomain::Octet)?;
+                                    *nullable = !self.excludes(&property, Values::OctetNull)?;
                                 }
                                 if let Some(items) = nullable_items.as_deref_mut()
                                     && *items
                                 {
-                                    *items = !self
-                                        .excludes_octet_null(&property, TypeDomain::ArrayItems)?;
+                                    *items = !self.excludes(&property, Values::OctetNullItem)?;
                                 }
                             }
                         }
@@ -2136,7 +2161,7 @@ impl<'a> Projector<'a> {
                 // more than that is left out, and disclosed.
                 (Row::Text, schema, _) => {
                     if let Some(schema) = schema {
-                        if self.excludes_type(&schema.value, "string", ValueKind::String)? {
+                        if self.excludes(&schema.value, Values::String)? {
                             let message = "This media type sends the body as a string (OA31-073). The declared schema excludes strings.";
                             self.charge(message.len())?;
                             notes.push(("text-body-type", message.into(), None));
@@ -2322,13 +2347,7 @@ impl<'a> Projector<'a> {
         self.charge(data.len())?;
         let data =
             JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
-                .map_err(|_| {
-                    Error::new(
-                        ErrorKind::Limit,
-                        "pull-result-limit",
-                        crate::Remedy::implementation_limit("result_bytes"),
-                    )
-                })?;
+                .map_err(|_| Error::over_results("pull-result-limit"))?;
         let SuccessView {
             content,
             required_headers: headers,
@@ -2532,47 +2551,32 @@ impl<'a> Projector<'a> {
     /// Facts that establish why a style cannot serialize a non-empty value.
     fn style_shape(&self, schema: &Value, deep: bool) -> Result<StyleShape, Error> {
         let mut shape = StyleShape::default();
-        if deep && self.excludes_type(schema, "object", ValueKind::Object)? {
+        if deep && self.excludes(schema, Values::Object)? {
             shape.reason = Some(NO_DEEP_OBJECT.into());
             return Ok(shape);
         }
         let mut value = schema.clone();
         for _ in 0..self.limits.schema_fact_depth {
-            let reference = value.get("$ref").is_some();
-            if !reference
-                && value.get("type").is_some_and(|t| {
-                    matches!(
-                        t.as_str(),
-                        Some("boolean" | "integer" | "number" | "string" | "null")
-                    )
-                })
-            {
-                break;
-            }
-            let items = value.get("items");
-            let properties = value.get("properties");
-            let extra = value.get("additionalProperties");
-            if !deep && !reference && items.is_none() && properties.is_none() && extra.is_none() {
-                break;
-            }
             let Some(handle) = self.handle(&value).filter(SchemaHandle::keywords_supported) else {
                 break;
             };
-            if reference {
+            if value.get("$ref").is_some() {
                 let Some(target) = self.target(&handle)? else {
                     break;
                 };
                 value = target.authored();
                 continue;
             }
-            if let Some(items) = items
+            let properties = value.get("properties");
+            let extra = value.get("additionalProperties");
+            if let Some(items) = value.get("items")
                 && value.get("prefixItems").is_none()
                 && (value
                     .get("type")
                     .is_some_and(|t| t.as_str() == Some("array"))
                     || self.kind != Kind::OpenApi30
                         && crate::form::property_type(Some(&value)).as_deref() == Some("array"))
-                && self.excludes_style_scalar(&items)?
+                && self.excludes_all(&items, &SCALARS)?
             {
                 shape.reason = Some("every array item is an array, object or null".into());
                 break;
@@ -2580,7 +2584,7 @@ impl<'a> Projector<'a> {
             // A required member can rule out the whole parameter only if every
             // defined value must be an object. Otherwise narrow just its object branch.
             if (properties.is_none() && extra.is_none())
-                || (!deep && self.excludes_type(&value, "object", ValueKind::Object)?)
+                || (!deep && self.excludes(&value, Values::Object)?)
             {
                 break;
             }
@@ -2597,7 +2601,7 @@ impl<'a> Projector<'a> {
                 .iter()
                 .flat_map(|p| p.members().into_iter().flatten())
             {
-                if self.excludes_style_scalar(&member)? {
+                if self.excludes_all(&member, &SCALARS)? {
                     if object_only && required.contains(name) && shape.reason.is_none() {
                         shape.reason = Some(format!(
                             "the required member {} admits only arrays, objects or null",
@@ -2614,7 +2618,7 @@ impl<'a> Projector<'a> {
                 && !sendable
                 && value.get("patternProperties").is_none()
                 && let Some(extra) = extra
-                && (extra.as_bool() == Some(false) || self.excludes_style_scalar(&extra)?)
+                && (extra.as_bool() == Some(false) || self.excludes_all(&extra, &SCALARS)?)
             {
                 shape.reason = Some("no member admits a scalar that a style can write".into());
             }
@@ -2623,87 +2627,33 @@ impl<'a> Projector<'a> {
         Ok(shape)
     }
 
-    fn excludes_style_scalar(&self, value: &Value) -> Result<bool, Error> {
-        for (name, kind) in [
-            ("string", ValueKind::String),
-            ("boolean", ValueKind::Boolean),
-            ("number", ValueKind::Number),
-            ("integer", ValueKind::Number),
-        ] {
-            if !self.excludes_type(value, name, kind)? {
+    fn excludes_all(&self, schema: &Value, values: &[Values]) -> Result<bool, Error> {
+        for values in values {
+            if !self.excludes(schema, *values)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn excludes_type(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
+    /// Whether `schema` admits none of `values`, as far as its keywords show.
+    fn excludes(&self, schema: &Value, values: Values) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(
-            schema,
-            name,
-            kind,
-            TypeDomain::Values,
-            &mut BTreeSet::new(),
-            &mut work,
-        )
+        self.excludes_within(schema, values, &mut BTreeSet::new(), &mut work)
     }
 
-    fn excludes_octet_null(&self, schema: &Value, domain: TypeDomain) -> Result<bool, Error> {
-        let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(
-            schema,
-            "null",
-            ValueKind::Null,
-            domain,
-            &mut BTreeSet::new(),
-            &mut work,
-        )
-    }
-
-    fn excludes_empty(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
-        let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(
-            schema,
-            name,
-            kind,
-            TypeDomain::Empty,
-            &mut BTreeSet::new(),
-            &mut work,
-        )
-    }
-
-    // JSON strings and nonempty objects always contain quotation marks. An empty
-    // object and some arrays (for example [1]) are valid cookie-octets.
-    fn json_cookie_unsendable(&self, schema: &Value) -> Result<bool, Error> {
-        for (name, kind) in [
-            ("null", ValueKind::Null),
-            ("boolean", ValueKind::Boolean),
-            ("number", ValueKind::Number),
-            ("integer", ValueKind::Number),
-            ("array", ValueKind::Array),
-        ] {
-            if !self.excludes_type(schema, name, kind)? {
-                return Ok(false);
-            }
-        }
-        self.excludes_empty(schema, "object", ValueKind::Object)
-    }
-
-    fn schema_excludes_type(
+    fn excludes_within(
         &self,
         schema: &Value,
-        name: &str,
-        kind: ValueKind,
-        domain: TypeDomain,
-        active: &mut BTreeSet<(usize, usize, TypeDomain)>,
+        values: Values,
+        active: &mut BTreeSet<(usize, usize, Values)>,
         work: &mut usize,
     ) -> Result<bool, Error> {
         check(self.control)?;
         let Some(handle) = self.handle(schema).filter(SchemaHandle::keywords_supported) else {
             return Ok(false);
         };
-        let id = (schema.source_context().id, schema.location().start, domain);
+        let id = (schema.source_context().id, schema.location().start, values);
         if !active.insert(id) {
             return Ok(false);
         }
@@ -2728,50 +2678,31 @@ impl<'a> Projector<'a> {
         }
         *work -= 1;
         let reference = schema.get("$ref").is_some();
-        // A branch admitting no array cannot contribute a nullable array item.
-        let (value_name, value_kind) = if domain == TypeDomain::ArrayItems {
-            ("array", ValueKind::Array)
-        } else {
-            (name, kind)
-        };
+        let (name, kind) = values.typed();
         let matches = |v: &Value| {
-            v.kind() == value_kind
-                && (domain != TypeDomain::Empty
-                    || match value_kind {
-                        ValueKind::Array => v.elements().is_some_and(|e| e.len() == 0),
-                        ValueKind::Object => v.members().is_some_and(|m| m.len() == 0),
-                        _ => true,
-                    })
+            v.kind() == kind
+                && (values != Values::EmptyObject || v.members().is_some_and(|m| m.len() == 0))
         };
         let mut excludes = false;
         if !(self.kind == Kind::OpenApi30 && reference) {
             excludes = schema.as_bool() == Some(false)
                 || schema.get("type").is_some_and(|ty| {
                     !(self.kind == Kind::OpenApi30
-                        && value_name == "null"
+                        && name == "null"
                         && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
-                        && ty.as_str() != Some(value_name)
+                        && ty.as_str() != Some(name)
                         && !ty
                             .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(value_name)))
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
                 })
-                || domain == TypeDomain::Empty
-                    && match value_kind {
-                        ValueKind::Array => schema
-                            .get("minItems")
-                            .and_then(|n| n.number()?.to_i64().ok())
-                            .is_some_and(|n| n > 0),
-                        ValueKind::Object => {
-                            schema
-                                .get("minProperties")
-                                .and_then(|n| n.number()?.to_i64().ok())
-                                .is_some_and(|n| n > 0)
-                                || schema
-                                    .get("required")
-                                    .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
-                        }
-                        _ => false,
-                    }
+                || values == Values::EmptyObject
+                    && (schema
+                        .get("minProperties")
+                        .and_then(|n| n.number()?.to_i64().ok())
+                        .is_some_and(|n| n > 0)
+                        || schema
+                            .get("required")
+                            .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0)))
                 || schema.get("enum").is_some_and(|v| {
                     v.elements()
                         .is_some_and(|mut items| items.all(|i| !matches(&i)))
@@ -2779,16 +2710,15 @@ impl<'a> Projector<'a> {
                 || self.kind != Kind::OpenApi30
                     && schema.get("const").is_some_and(|v| !matches(&v))
                 || self.kind != Kind::OpenApi30
-                    && domain == TypeDomain::Octet
+                    && values == Values::OctetNull
                     && schema
                         .get("not")
                         .is_some_and(|negated| accepts_null(&negated));
             if !excludes
-                && domain == TypeDomain::ArrayItems
+                && values == Values::OctetNullItem
                 && let Some(items) = schema.get("items")
             {
-                excludes =
-                    self.schema_excludes_type(&items, name, kind, TypeDomain::Octet, active, work)?;
+                excludes = self.excludes_within(&items, Values::OctetNull, active, work)?;
             }
             for key in ["allOf", "anyOf", "oneOf"] {
                 if excludes {
@@ -2804,8 +2734,7 @@ impl<'a> Projector<'a> {
                 let conjunction = key == "allOf";
                 excludes = !conjunction;
                 for child in items {
-                    excludes =
-                        self.schema_excludes_type(&child, name, kind, domain, active, work)?;
+                    excludes = self.excludes_within(&child, values, active, work)?;
                     if excludes == conjunction {
                         break;
                     }
@@ -2816,8 +2745,7 @@ impl<'a> Projector<'a> {
             && (reference || self.kind != Kind::OpenApi30 && schema.get("$dynamicRef").is_some())
             && let Some(target) = self.target(&handle)?
         {
-            excludes =
-                self.schema_excludes_type(&target.authored(), name, kind, domain, active, work)?;
+            excludes = self.excludes_within(&target.authored(), values, active, work)?;
         }
         active.remove(&id);
         Ok(excludes)
@@ -2900,7 +2828,7 @@ impl<'a> Projector<'a> {
                 && let Some(schema) = declaration
                     .get("content")
                     .and_then(|c| c.members()?.next()?.1.get("schema"))
-                && self.json_cookie_unsendable(&schema)?
+                && self.excludes_all(&schema, &UNQUOTED)?
             {
                 let why = analysis::QUOTED_JSON_COOKIE;
                 if param.required() {
@@ -2961,8 +2889,8 @@ impl<'a> Projector<'a> {
             } else if location == "cookie"
                 && let Some(schema) = &description
             {
-                if !self.excludes_type(&schema.value, "array", ValueKind::Array)?
-                    || !self.excludes_type(&schema.value, "object", ValueKind::Object)?
+                if !self.excludes(&schema.value, Values::Array)?
+                    || !self.excludes(&schema.value, Values::Object)?
                 {
                     let message = format!(
                         "The cookie parameter {} must expand to one pair with its declared name. A one-item array of scalars can be sent (OA31-072, OA31-133).",
@@ -3051,11 +2979,8 @@ impl<'a> Projector<'a> {
                                     if matches!(
                                         representation,
                                         analysis::Representation::Text { .. }
-                                    ) && self.excludes_type(
-                                        &schema,
-                                        "string",
-                                        ValueKind::String,
-                                    )? {
+                                    ) && self.excludes(&schema, Values::String)?
+                                    {
                                         own.lossy = true;
                                         own.needs.text_parameter(&schema.location().pointer);
                                         J::any()
@@ -3358,13 +3283,7 @@ impl<'a> Projector<'a> {
                 if matches!(media, OutputMedia::Common(_)) {
                     let value =
                         JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
-                            .map_err(|_| {
-                                Error::new(
-                                    ErrorKind::Limit,
-                                    "pull-result-limit",
-                                    crate::Remedy::implementation_limit("result_bytes"),
-                                )
-                            })?;
+                            .map_err(|_| Error::over_results("pull-result-limit"))?;
                     if let Some(first) = &common {
                         if first.semantic_eq(&value) != Some(true) {
                             return Ok(None);
@@ -3450,27 +3369,22 @@ impl<'a> Projector<'a> {
             if !(reference && self.kind == Kind::OpenApi30)
                 && let Some(ty) = value.get("type")
             {
-                let json_type = |name: &str| {
-                    matches!(name, "object" | "array" | "number" | "integer" | "boolean")
+                let listed = ty.elements().filter(|_| self.kind != Kind::OpenApi30);
+                let listed: Option<Vec<_>> = listed.map(Iterator::collect);
+                let names = listed.unwrap_or_else(|| vec![ty]);
+                let mut typed = names
+                    .iter()
+                    .map(Value::as_str)
+                    .filter(|name| *name != Some("null"))
+                    .peekable();
+                let json = |name: Option<&str>| {
+                    matches!(
+                        name,
+                        Some("object" | "array" | "number" | "integer" | "boolean")
+                    )
                 };
-                if ty.as_str().is_some_and(json_type) {
+                if typed.peek().is_some() && typed.all(json) {
                     return Ok(true);
-                }
-                if self.kind != Kind::OpenApi30
-                    && let Some(mut types) = ty.elements()
-                {
-                    let mut typed = false;
-                    if types.all(|item| match item.as_str() {
-                        Some("null") => true,
-                        Some(name) if json_type(name) => {
-                            typed = true;
-                            true
-                        }
-                        _ => false,
-                    }) && typed
-                    {
-                        return Ok(true);
-                    }
                 }
             }
             if !reference || !seen.insert(self.identity(&handle)) {
@@ -4292,7 +4206,7 @@ mod tests {
         let error = cancelled
             .as_base64(&mut root, &source, &members)
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
         let written = J::string(true).text().len();
         let mut short = Projector::new(&prepared, &NEVER, &cancellation, written - 1, &limits);
         let error = short

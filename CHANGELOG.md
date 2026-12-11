@@ -6,6 +6,16 @@
 
 - URL-encoded forms use the client’s percent encoder. Multipart style fields reuse the checked pairs when the adapter frames the body.
 
+- Refresh compares every saved binding one way, whether its maps are the ones
+  pull writes or an author's. A refreshed input or output whose property is named
+  `default`, `enum`, `const`, `example` or `examples` now brings the schema that
+  property references. Refreshing an OpenAPI 3.2 additional method keeps the
+  binding's `media` (OA31-024, OA32-013).
+
+- Analysis words a declaration refusal where it finds it, so a report and a
+  refusal name the same declaration. `parameter-style-unusable`, which no
+  description could reach, is gone.
+
 - Pull shares notice rendering between newly offered and saved bindings. It
   reads projection notes directly when reporting an offer.
 

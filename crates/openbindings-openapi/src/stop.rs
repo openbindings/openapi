@@ -189,7 +189,6 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "additional-method-excluded"
         | "querystring-media-excluded"
         | "unqualified-description"
-        | "parameter-style-unusable"
         | "server-scheme-excluded"
         | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
         "transport-refused"
