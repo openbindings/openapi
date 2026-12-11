@@ -887,6 +887,24 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
                     "{version} {servers} {context:?}"
                 );
             }
+            // The step as printed supplies one, as above.
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path": "/ping", "method": "get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
+            else {
+                panic!("{version} {servers}");
+            };
+            assert_eq!(
+                why.message(),
+                Some(
+                    "No effective server is http or https (OA31-093). Set context at /server/baseUrl."
+                )
+            );
+            assert_eq!(why.remedy().target(), "/server/baseUrl");
             // A host refusing a caller's base URL leaves the target excluded.
             let result = sdk::pulled(&strict, &src.kind, &src.data).await;
             let entry = sdk::result_json(&result)["report"]["omitted"]
@@ -1840,6 +1858,48 @@ async fn each_failed_server_retains_its_cause_at_election() {
 #[tokio::test]
 async fn a_malformed_server_list_is_unusable_at_whichever_level_declares_it() {
     for (kind, version) in KINDS {
+#[tokio::test]
+async fn an_excluded_server_is_corrected_where_it_is_declared() {
+    let mut options = openbindings_openapi::Options::default();
+    options.caller_base_url = false;
+    let strict = OpenApi::new(options).unwrap();
+    let excluded = json!([{"url":"ftp://files.example.test"}]);
+    let usable = json!([{"url":"https://ok.example.test"}]);
+    for (kind, version) in KINDS {
+        for level in ["", "/paths/~1ping", "/paths/~1ping/get"] {
+            let mut api = ping(version, Some(usable.clone()));
+            api.pointer_mut(level).unwrap()["servers"] = excluded.clone();
+            let src = source(kind, &api, None);
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path":"/ping","method":"get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = strict.call_result(&request, None).await else {
+                panic!("{version} {level}: expected a server refusal");
+            };
+            let at = format!("{level}/servers");
+            assert_eq!(
+                (why.code(), why.remedy().kind(), why.remedy().target()),
+                ("server-scheme-excluded", "description", at.as_str())
+            );
+            let pull = sdk::pulled(&strict, kind, &src.data).await;
+            let omitted = &sdk::result_json(&pull)["report"]["omitted"][0];
+            assert_eq!(
+                omitted["details"]["remedy"],
+                json!({"kind":"description","target":at})
+            );
+            *api.pointer_mut(&at).unwrap() = usable.clone();
+            assert!(
+                targets(&source(kind, &api, None), "/ping", "get", None)
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+}
+
         for servers in [json!([{"description":"no URL"}]), json!({"url":"/v1"})] {
             for elected in [true, false] {
                 let mut api = ping(version, Some(servers.clone()));

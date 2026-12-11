@@ -831,7 +831,11 @@ impl Lists {
             {
                 Ok(Arc::from(servers))
             } else if excluded {
-                Err("server-scheme-excluded".into())
+                let at = declaring.location().pointer.clone();
+                Err(crate::analysis::ProfileFailure {
+                    remedy: Some(Box::new(crate::Remedy::description(at))),
+                    .."server-scheme-excluded".into()
+                })
             } else {
                 let rule = servers
                     .iter()
@@ -1507,8 +1511,8 @@ pub(crate) fn choose<'s, 'c>(
     if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
         return Err(refused_because(
             "server-scheme-excluded",
-            "No effective server is http or https (OA31-093).".into(),
-            crate::Remedy::description("/servers"),
+            crate::reason::of("server-scheme-excluded").said().into(),
+            crate::Remedy::context("/server/baseUrl"),
         ));
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
