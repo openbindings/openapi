@@ -57,7 +57,7 @@
   A repeated server variable explains why a replacement base URL is needed.
 - A whole-query form sends its members in name order, and refuses a member whose
   schemas have no type in common. A value for an API key's own query parameter
-  supplies the key under every style.
+  supplies the key also when its style writes bracketed names.
 - Property name patterns in an OpenAPI 3.2 form match in linear time within
   `limits.schema_fact_work`. A pattern with a lookaround or a backreference is
   not supported.
