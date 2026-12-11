@@ -468,3 +468,16 @@ async fn a_withdrawn_proposal_adds_none_of_its_schemas() {
         assert!(after["schemas"].get(name).is_none(), "{after}");
     }
 }
+
+#[tokio::test]
+async fn a_shared_operation_says_what_changed_and_that_it_is_shared() {
+    let (row, _) = changed_shared_operation().await;
+    assert_eq!(
+        row["reasonCode"],
+        "openbindings.openapi.operation-contract-shared"
+    );
+    assert_eq!(
+        row["message"],
+        "The operation's output changes \"/$ref\". Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations."
+    );
+}

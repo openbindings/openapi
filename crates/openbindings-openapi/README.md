@@ -2064,7 +2064,9 @@ path that changes generated numbers. When corresponding references establish a n
 the author chose, a proposal keeps that name and reports the schema change there.
 Competing names or shapes leave the change `unassessed` (`schema-reference-ambiguous`).
 When a schema reference change could change a contract that shares the operation slot and
-pull cannot establish that the edit works for both, the binding is `unassessed` (`operation-contract-shared`).
+pull cannot establish that the edit works for both, the binding is `unassessed`
+(`operation-contract-shared`). Its message names what the source changed and says that the
+operation is shared.
 Pull updates a held schema in place when every binding that reaches it still
 uses its source counterpart. A binding whose endpoint the source no longer
 declares has no counterpart and does not count. A reference may move within a contract and keep

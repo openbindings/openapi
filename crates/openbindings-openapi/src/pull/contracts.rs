@@ -115,9 +115,13 @@ impl Pull<'_> {
                 continue;
             }
             self.round.expected.remove(binding.key());
+            let changed = value.get("message").and_then(JsonRef::as_str);
             let mut guarded = unassessed(
                 "operation-contract-shared",
-                "Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations.",
+                &format!(
+                    "{} Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations.",
+                    changed.unwrap_or("Another binding changes this operation.")
+                ),
                 &Remedy::obi_document(format!("/operations/{}", binding.operation_key())).stated(),
             );
             guarded.insert("binding", J::str(binding.key()));

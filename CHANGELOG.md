@@ -15,6 +15,9 @@
   offers reach. It used to add those of a proposal it then withdrew, because the
   operation is shared or a schema it reaches could not be judged (AL-241).
 
+- The `operation-contract-shared` message begins with what the source changed. It
+  used to say only that the operation is shared (AL-242).
+
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.
