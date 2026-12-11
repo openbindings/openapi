@@ -235,13 +235,7 @@ fn binding_data(kind: Kind) -> Value {
 }
 
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
-    let limit = |_| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    };
+    let limit = |_| Error::over_results("result-limit");
     let mut builder = KindDescription::builder(kind.label(), kind.description(caller_base_url))
         .supports(supports::<T>())
         .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
@@ -279,13 +273,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                         .description(format!("OpenAPI {} descriptions.", kind.versions().0))
                         .supports(supports::<T>())
                         .build()
-                        .map_err(|_| {
-                            Error::new(
-                                ErrorKind::Limit,
-                                "result-limit",
-                                crate::Remedy::implementation_limit("result_bytes"),
-                            )
-                        })
+                        .map_err(|_| Error::over_results("result-limit"))
                 })
                 .collect()
         };
@@ -344,11 +332,7 @@ impl<T> SourceChecker for OpenApi<T> {
     }
 }
 fn limit<E>(_: E) -> CheckFailure<Error> {
-    CheckFailure::Operational(Error::new(
-        ErrorKind::Limit,
-        "result-limit",
-        crate::Remedy::implementation_limit("result_bytes"),
-    ))
+    CheckFailure::Operational(Error::over_results("result-limit"))
 }
 /// A source the kinds or this implementation cannot stand behind is rejected with its
 /// code; an exhausted budget or unreadable resources are operational failures.

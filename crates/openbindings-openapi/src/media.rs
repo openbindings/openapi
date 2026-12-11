@@ -341,16 +341,8 @@ impl ResponseMedia {
         })
     }
     pub fn retained_bytes(&self) -> usize {
-        self.keys.iter().fold(
-            self.all.as_ref().map_or(0, String::len),
-            |n, (key, ranges)| {
-                ranges
-                    .iter()
-                    .fold(n.saturating_add(key.len() + 64), |n, s| {
-                        n.saturating_add(s.len() + 24)
-                    })
-            },
-        )
+        use crate::analysis::kept;
+        kept(&self.all, 0) + kept(self.keys.keys(), 64) + kept(self.keys.values().flatten(), 24)
     }
 }
 
@@ -1076,13 +1068,9 @@ impl RequestMedia {
         }
     }
     pub fn retained_bytes(&self) -> usize {
-        self.keys.iter().fold(
-            self.unreadable_keys
-                .iter()
-                .map(|(_, key)| key.len() + 32)
-                .sum::<usize>(),
-            |n, key| n.saturating_add(2 * key.written.len() + 64),
-        )
+        use crate::analysis::kept;
+        let keys = self.keys.iter().map(|key| 2 * key.written.len() + 64);
+        kept(self.unreadable_keys.iter().map(|(_, key)| key), 32) + keys.sum::<usize>()
     }
     /// The position of the most specific declared key matching a concrete media type.
     /// `Err` for a tie between equally specific keys, `Ok(None)` when none matches.

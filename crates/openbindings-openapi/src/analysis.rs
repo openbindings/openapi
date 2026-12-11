@@ -140,11 +140,21 @@ impl Metadata {
         }
     }
     fn retained_bytes(&self) -> usize {
-        self.tags.iter().flatten().fold(
-            self.description.as_ref().map_or(0, String::len),
-            |n, tag| n.saturating_add(tag.len()).saturating_add(32),
-        )
+        kept(&self.description, 0) + kept(self.tags.iter().flatten(), 32)
     }
+}
+/// What kept texts count against `Options::result_bytes`, with `each` more bytes apiece.
+pub(crate) fn kept<'a>(texts: impl IntoIterator<Item = &'a String>, each: usize) -> usize {
+    texts.into_iter().fold(0, |n, text| {
+        n.saturating_add(text.len()).saturating_add(each)
+    })
+}
+/// Take what is kept from what remains of `Options::result_bytes`.
+pub(crate) fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or_else(|| Error::over_results("result-limit"))?;
+    Ok(())
 }
 /// How a `content` parameter's media type represents its value (OA31-063): as compact JSON
 /// text, or as text, a string's characters or a number's or boolean's text.
@@ -745,43 +755,23 @@ impl Profile {
     }
     /// What the operation retains of its own; its shared servers are charged with their list.
     fn retained_bytes(&self) -> usize {
-        let media = self
-            .body
-            .as_ref()
-            .map_or(0, crate::media::RequestMedia::retained_bytes)
-            .saturating_add(self.responses.retained_bytes());
-        let security = self.security.iter().fold(media, |n, a| {
-            let annotations = a
-                .oauth2
-                .values()
-                .map(crate::security::OAuth2::retained_bytes)
-                .chain(
-                    a.descriptions
-                        .iter()
-                        .map(|(name, text)| name.len() + text.len() + 64),
-                )
-                .sum::<usize>();
-            a.schemes
-                .keys()
-                .fold(n.saturating_add(72 + annotations), |n, k| {
-                    n.saturating_add(k.len()).saturating_add(64)
-                })
+        let body = self.body.as_ref();
+        let security = self.security.iter().map(|a| {
+            let oauth2 = a.oauth2.values();
+            let oauth2 = oauth2.map(crate::security::OAuth2::retained_bytes);
+            72 + kept(a.schemes.keys(), 64)
+                + kept(a.descriptions.keys(), 64)
+                + kept(a.descriptions.values(), 0)
+                + oauth2.sum::<usize>()
         });
-        let retained = self.header_names.iter().fold(security, |n, (key, name)| {
-            n.saturating_add(key.len() + name.len() + 64)
-        });
-        let retained = self
-            .parameter_repairs
-            .iter()
-            .fold(retained, |n, ((_, name), pointer)| {
-                n.saturating_add(name.len() + pointer.len() + 64)
-            });
-        self.parameters
-            .values()
-            .flat_map(|p| p.keys())
-            .fold(retained, |n, name| {
-                n.saturating_add(name.len()).saturating_add(128)
-            })
+        body.map_or(0, crate::media::RequestMedia::retained_bytes)
+            + self.responses.retained_bytes()
+            + security.sum::<usize>()
+            + kept(self.header_names.keys(), 64)
+            + kept(self.header_names.values(), 0)
+            + kept(self.parameter_repairs.keys().map(|(_, name)| name), 64)
+            + kept(self.parameter_repairs.values(), 0)
+            + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
     }
 }
 impl Prepared {
@@ -1476,13 +1466,7 @@ pub(crate) fn prepare_operations(
             })
             .saturating_add(metadata.retained_bytes())
             .saturating_add(512);
-        remaining = remaining.checked_sub(cost).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        charge(&mut remaining, cost)?;
         if target.is_none() {
             names.push((method, value.get("operationId")));
         }
@@ -1514,16 +1498,7 @@ pub(crate) fn prepare_operations(
         let note = unused
             .zip(id.as_ref().and_then(Value::as_str))
             .map(|(unused, id)| unused.sentence(id, key.as_deref()));
-        remaining = remaining
-            .checked_sub(key.as_ref().map_or(0, String::len))
-            .and_then(|n| n.checked_sub(note.as_ref().map_or(0, String::len)))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })?;
+        charge(&mut remaining, kept(key.iter().chain(&note), 0))?;
         unit.key = key;
         unit.key_note = note;
     }
@@ -1560,13 +1535,7 @@ pub(crate) fn prepare_operations(
                 .map(|(key, _)| crate::stop::quoted(&crate::needs::display_uri(key))),
             ", ",
         );
-        remaining = remaining.checked_sub(names.len()).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        charge(&mut remaining, names.len())?;
         conflicts.insert(template, names.into());
     }
     for unit in &mut units {

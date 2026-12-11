@@ -1110,11 +1110,7 @@ impl<'a> Pull<'a> {
     /// Whether `bytes` more fit the report's budget, checked before they are copied.
     fn room(&self, bytes: usize) -> Result<(), Error> {
         if bytes > self.round.report {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "pull-report-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            ));
+            return Err(Error::over_results("pull-report-limit"));
         }
         Ok(())
     }
@@ -3616,11 +3612,7 @@ impl<'a> Pull<'a> {
     fn operation(&self, index: usize) -> Result<Json, Error> {
         let unit = &self.prepared.units[index];
         let Some(Ok(projection)) = &self.projections[index] else {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            ));
+            return Err(Error::over_results("result-limit"));
         };
         let metadata = &unit.metadata;
         let mut fields = BTreeMap::new();
@@ -4111,11 +4103,7 @@ impl<'a> Pull<'a> {
         }
         let additions = object(additions)?;
         if additions.0.len() > limit {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "pull-result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            ));
+            return Err(Error::over_results("pull-result-limit"));
         }
         let exhaustive = self.prepared.exhaustive && self.round.missing_files.is_empty();
         let limitation = if exhaustive {
@@ -4138,11 +4126,7 @@ impl<'a> Pull<'a> {
         // encoded report, with its keys, arrays and separators, is held to the budget too.
         let report = object(report)?;
         if report.0.len() > limit {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "pull-report-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            ));
+            return Err(Error::over_results("pull-report-limit"));
         }
         let result = object(BTreeMap::from([
             ("additions", additions),
@@ -4155,13 +4139,7 @@ impl<'a> Pull<'a> {
         )
         .ok()
         .and_then(|result| PullResult::from_json(result).ok())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })
+        .ok_or_else(|| Error::over_results("result-limit"))
     }
 }
 
@@ -5657,11 +5635,7 @@ fn remedy_details(remedy: &Remedy) -> Result<Json, Error> {
 }
 
 fn limit<E>(_: E) -> Error {
-    Error::new(
-        ErrorKind::Limit,
-        "result-limit",
-        crate::Remedy::implementation_limit("result_bytes"),
-    )
+    Error::over_results("result-limit")
 }
 
 /// The exact JSON text of one part of a pull result. Parts are encoded once and composed

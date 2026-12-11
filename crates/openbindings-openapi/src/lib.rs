@@ -294,6 +294,11 @@ impl Error {
             remedy: Some(Box::new(remedy)),
         }
     }
+    /// What was built passed `Options::result_bytes`.
+    pub(crate) fn over_results(code: &'static str) -> Self {
+        let remedy = Remedy::implementation_limit("result_bytes");
+        Self::new(ErrorKind::Limit, code, remedy)
+    }
     pub(crate) fn cancelled() -> Self {
         Self {
             kind: ErrorKind::Cancelled,
@@ -645,13 +650,7 @@ fn check(control: &dyn WorkControl) -> Result<(), Error> {
     }
 }
 fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
-    JsonValue::parse(value.to_string()).map_err(|_| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })
+    JsonValue::parse(value.to_string()).map_err(|_| Error::over_results("result-limit"))
 }
 
 /// Limits for reparsing JSON whose bounds were already checked.

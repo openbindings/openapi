@@ -14,6 +14,7 @@
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
 use crate::Message;
+use crate::analysis::{charge, kept};
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
@@ -135,27 +136,21 @@ impl Server {
     }
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
-        let variables = |declared: &BTreeMap<String, Variable>, n: usize| {
-            declared.iter().fold(n, |n, (name, v)| {
-                v.allowed.iter().flatten().fold(
-                    n.saturating_add(name.len() + v.default.len() + 64),
-                    |n, (a, _)| n.saturating_add(a.len() + 40),
-                )
-            })
+        let variables = |declared: &BTreeMap<String, Variable>| {
+            let values = declared
+                .values()
+                .map(|v| v.default.len() + kept(v.allowed.iter().flat_map(BTreeMap::keys), 40));
+            kept(declared.keys(), 64) + values.sum::<usize>()
         };
-        let duplicates = self.duplicates.iter().fold(0usize, |n, declared| {
-            variables(declared, n.saturating_add(64))
-        });
-        let own = self.url.len()
-            + self.description.as_ref().map_or(0, String::len)
-            + self.defect_pointer.as_ref().map_or(0, String::len)
-            + self.missing_variable.as_ref().map_or(0, String::len)
-            + self
-                .target
-                .as_ref()
-                .map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
-            + 64;
-        variables(&self.variables, duplicates.saturating_add(own))
+        let duplicates = self.duplicates.iter().map(|d| 64 + variables(d));
+        let target = self.target.as_ref();
+        64 + self.url.len()
+            + kept(&self.description, 0)
+            + kept(&self.defect_pointer, 0)
+            + kept(&self.missing_variable, 0)
+            + target.map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
+            + variables(&self.variables)
+            + duplicates.sum::<usize>()
     }
     /// The server as a challenge offers it, with the variables a caller may give it: each
     /// its URL substitutes, by name, with the values every declaration of the URL allows and
@@ -1052,16 +1047,6 @@ fn same_variables(
 fn identity(value: &Value) -> (usize, usize) {
     let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
     (value.source_context().id, offset)
-}
-fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
-    *budget = budget.checked_sub(bytes).ok_or_else(|| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })?;
-    Ok(())
 }
 fn retrieval(document: &Document, value: &Value) -> Option<String> {
     let id = value.source_context().id;

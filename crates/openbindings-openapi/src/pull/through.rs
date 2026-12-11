@@ -22,7 +22,7 @@
 //! source schema out, and a body member pull has no schema for, written as any value.
 use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
-    Error, ErrorKind,
+    Error,
     analysis::Profile,
     binding::{OutputMap, Slot},
 };
@@ -70,8 +70,7 @@ pub(super) fn charge(budget: &Cell<usize>, bytes: usize) -> Result<(), Error> {
 }
 
 pub(super) fn over_limit() -> Error {
-    let remedy = crate::Remedy::implementation_limit("result_bytes");
-    Error::new(ErrorKind::Limit, "pull-result-limit", remedy)
+    Error::over_results("pull-result-limit")
 }
 
 /// The value of a schema pull writes, whose copies were charged as they were made.
