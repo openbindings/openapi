@@ -801,7 +801,7 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
                 &["bindings", "mapped"],
                 value(
                     &json!({"operation": "get_parcels_parcelId", "source": sdk::SOURCE, "data":
-                    {"path": "/parcels/{parcelId}", "method": "get", "responseMedia":"application/json", "input": {"path": {"parcelId": "id"}}}}),
+                    {"path": "/parcels/{parcelId}", "method": "get", "responseMedia":"application/json", "input": {"path": {"parcelId": "id"}, "query": {"parcelId": "near"}}}}),
                 ),
             ),
             Edit::set(
@@ -857,7 +857,7 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
         )
     );
     // A member map an author shaped is left as written, since the wire requires nothing new
-    // here, and judged through itself: it gives the operation an input of `id` alone,
+    // here, and judged through itself: it gives the operation an input of `id` and `near`,
     // which the operation's input, written for pull's own map, is not.
     assert_eq!(status("mapped"), ("stale", None));
     let mapped = result["report"]["existing"]
@@ -868,7 +868,8 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
         .unwrap();
     assert_eq!(
         mapped["proposal"],
-        json!({"input": {"type": "object", "properties": {"id": {"type": "string"}},
+        json!({"input": {"type": "object",
+            "properties": {"id": {"type": "string"}, "near": {"type": "string"}},
             "required": ["id"], "additionalProperties": false}})
     );
     assert_eq!(mapped["change"], "breaking");

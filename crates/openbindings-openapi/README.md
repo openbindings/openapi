@@ -1940,6 +1940,12 @@ including parameters such as `charset=utf-8`, and proposes input changes under t
 member named by that binding's `body` slot. The output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
+A map that is pull's except for the member names of its path slots is what pull leaves after
+a path parameter's rename. Pull keeps every slot it has and also proposes each optional
+parameter and body it lacks, as it would for its own map. One whose member name another slot
+already uses is not proposed, and the `parameters-not-mapped` notice names it. A saved binding
+cannot say that such an omission was deliberate, so a host that wants to keep one records that.
+
 An author's member map is also judged through itself: the input it gives the target now is
 the input pull would write for that binding, compared with the operation's input as a
 pull-written input is. Each member a slot names takes the schema pull projects for that

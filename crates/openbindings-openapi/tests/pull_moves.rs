@@ -173,40 +173,49 @@ async fn a_path_rename_keeps_the_callers_input() {
 }
 
 #[tokio::test]
-async fn a_path_rename_discloses_an_unmapped_new_query_before_and_after_apply() {
+async fn a_renamed_path_still_gains_each_new_optional_input() {
+    let optional =
+        |location: &str, name: &str| json!({"in":location,"name":name,"schema":{"type":"string"}});
     for (kind, version) in KINDS {
-        let paths = json!({"/pots/{pot}":{"get":target("read", &["pot"])}});
+        let paths = json!({"/pots/{pot}":{"post":target("read", &["pot"])}});
         let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
         let mut op = target("read", &["id"]);
-        op["parameters"].as_array_mut().unwrap().push(json!({
-            "in":"query","name":"pageToken","schema":{"type":"string"}
-        }));
-        replace_paths(&mut doc, json!({"/pots/{id}":{"get":op}}));
-        for status in ["stale", "current"] {
-            let (result, _, _) = pull(&doc, None).await;
+        let mut map = json!({"path":{"id":"pot"}});
+        // The rename and the first addition come together, the others after it is applied.
+        // Pull's own `pot` names the path member already, so that query parameter waits.
+        for (location, name) in [("query", "page"), ("header", "X-Trace"), ("query", "pot")] {
+            let parameters = op["parameters"].as_array_mut().unwrap();
+            parameters.push(optional(location, name));
+            replace_paths(&mut doc, json!({"/pots/{id}":{"post":op}}));
+            let (result, _, complete) = pull(&doc, None).await;
+            assert!(complete, "{result}");
             let row = existing(&result, "read.api");
-            assert_eq!(row["status"], status);
-            let notices: Vec<_> = row["notices"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|n| n["code"] == "openbindings.openapi.parameters-not-mapped")
-                .map(|n| &n["message"])
-                .collect();
-            assert_eq!(
-                notices,
-                [&json!(
-                    r#"The member map leaves out the declared query "pageToken" parameter. Correct binding data at /input."#
-                )]
-            );
-            if status == "stale" {
+            if name == "pot" {
+                assert_eq!(row["status"], "current", "{row}");
                 assert_eq!(
-                    row["proposal"]["data"]["input"],
-                    json!({"path":{"id":"pot"}})
+                    row["notices"][0]["details"]["parameters"],
+                    json!([{"in":"query","name":"pot"}])
                 );
-                apply(&mut doc, row);
+                break;
             }
+            map[location][name] = json!(name);
+            assert_eq!(row["change"], "dangerous", "{row}");
+            assert!(row.get("notices").is_none(), "{row}");
+            assert_eq!(row["proposal"]["data"]["input"], map);
+            let input = &row["proposal"]["input"];
+            assert_eq!(input["properties"][name], json!({"type":"string"}));
+            assert_eq!(input["required"], json!(["pot"]));
+            apply(&mut doc, row);
         }
+        op["requestBody"] = json!({"content":{"application/json":{"schema":{"type":"integer"}}}});
+        op["parameters"].as_array_mut().unwrap().pop();
+        replace_paths(&mut doc, json!({"/pots/{id}":{"post":op}}));
+        let row = existing(&pull(&doc, None).await.0, "read.api").clone();
+        map["body"] = json!("payload");
+        assert_eq!(row["proposal"]["data"]["input"], map, "{row}");
+        apply(&mut doc, &row);
+        let (result, _, _) = pull(&doc, None).await;
+        assert_eq!(existing(&result, "read.api")["status"], "current");
     }
 }
 
@@ -722,10 +731,6 @@ async fn a_rename_cannot_turn_an_authored_subset_into_a_generated_map() {
         doc["operations"]["read"]["input"] = json!({"type":"object","properties":{
             "id":{"type":"string"}
         },"required":["id"],"additionalProperties":false});
-        assert_eq!(
-            existing(&pull(&doc, None).await.0, "read.api")["status"],
-            "current"
-        );
         replace_paths(&mut doc, paths("id"));
         let (result, _, _) = pull(&doc, None).await;
         assert_unstable_repair(&result);

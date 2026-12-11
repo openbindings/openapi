@@ -1646,7 +1646,9 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
         &document,
         &[Edit::set(
             &["bindings", binding, "data", "input"],
-            value(&json!({"path": {"owner": "account", "repo": "repository"}})),
+            value(
+                &json!({"path": {"owner": "account", "repo": "repository"}, "query": {"labels": "tags"}}),
+            ),
         )],
     );
     let (result, _) = report(settled.clone()).await;
@@ -1657,7 +1659,8 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
         list["proposal"],
         json!({"input": {"type": "object", "properties": {
             "account": {"type": "string", "description": "The account owner."},
-            "repository": {"type": "string"}
+            "repository": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}}
         }, "required": ["account", "repository"], "additionalProperties": false}})
     );
     // Once the author takes that input, the binding is current, and the pull complete.

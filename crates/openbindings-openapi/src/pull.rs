@@ -4346,6 +4346,17 @@ fn schema_differences(
 /// whoever wrote it. Any other constant may be an author's restriction of the request,
 /// whose ownership pull cannot establish: the map is then the author's, and kept.
 fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::Profile) -> bool {
+    generated_but(map, projection, profile, false)
+}
+
+/// [`generated_map`], where a `renamed` path slot can also keep the member name it had before
+/// the source renamed its parameter, as pull's own proposal leaves it.
+fn generated_but(
+    map: JsonRef<'_>,
+    projection: &Projection,
+    profile: &analysis::Profile,
+    renamed: bool,
+) -> bool {
     let projected = projection.data.get("input");
     if projected
         .is_some_and(|projected| map.to_owned().semantic_eq(&projected.to_owned()) == Some(true))
@@ -4379,6 +4390,7 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
                 };
                 let qualified = format!("{location}_{name}");
                 member == name
+                    || renamed && location == "path"
                     || member == qualified
                     || member.strip_prefix(&qualified).is_some_and(|rest| {
                         rest.strip_prefix('_')
@@ -4585,7 +4597,9 @@ fn moved_slots<'a>(map: JsonRef<'a>, profile: &analysis::Profile) -> MovedSlots<
 /// when it needs nothing: slots naming parameters the target no longer declares, and a
 /// `body` slot without a request body, are removed; each required parameter without a slot,
 /// and a required body, gets the slot pull would write; `media` is set or removed where
-/// the declarations now need or reject it, and removed with the request body.
+/// the declarations now need or reject it, and removed with the request body. A map that is
+/// pull's but for renamed path slots also gets the optional ones, as any map of pull's does,
+/// where no slot uses the member already.
 fn wire(
     raw: JsonRef<'_>,
     data: &BindingData<'_>,
@@ -4597,7 +4611,17 @@ fn wire(
     let mut changed = false;
     let mut members: Vec<(String, J)> = Vec::new();
     let mut map_written = None;
+    let mut adds_body = false;
     if let Some(map) = data.input {
+        let renamed = generated_but(map, projection, profile, true);
+        let adds = |member: JsonRef<'_>| {
+            let uses = |value: JsonRef<'_>| value.as_str() == member.as_str();
+            renamed
+                && !map.members().into_iter().flatten().any(|location| {
+                    let mut slots = location.value.members().into_iter().flatten();
+                    uses(location.value) || slots.any(|slot| uses(slot.value))
+                })
+        };
         let mut locations: Vec<(String, J)> = Vec::new();
         for member in map.members().into_iter().flatten() {
             let location = member.name.as_str().unwrap_or_default().to_owned();
@@ -4635,7 +4659,7 @@ fn wire(
                     continue;
                 };
                 let moved = moves.get(&(location, slot_name(location, name)));
-                if moved.is_none() && !requires(profile, location, name) {
+                if moved.is_none() && !requires(profile, location, name) && !adds(slot.value) {
                     continue;
                 }
                 if projected_slot(Some(map), location, name).is_some() {
@@ -4650,7 +4674,9 @@ fn wire(
                 }
             }
         }
-        if profile.body_required && map.get("body").is_none() {
+        let body = projected.and_then(|m| m.get("body"));
+        adds_body = map.get("body").is_none() && (profile.body_required || body.is_some_and(adds));
+        if adds_body {
             changed = true;
             locations.push(("body".into(), J::Str(PAYLOAD_MEMBER.into())));
         }
@@ -4660,7 +4686,7 @@ fn wire(
     let content = profile.body.is_some()
         && data
             .input
-            .is_none_or(|map| map.get("body").is_some() || profile.body_required);
+            .is_none_or(|map| map.get("body").is_some() || adds_body);
     let projected_media = projection.data.get("media").and_then(|m| m.as_str());
     // A `media` no declared key matches makes the binding unusable, so it goes, with the
     // request body or alone; where content can still be sent, pull's own choice replaces it.
