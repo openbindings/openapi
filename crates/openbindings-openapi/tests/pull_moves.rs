@@ -193,8 +193,11 @@ async fn a_renamed_path_still_gains_each_new_optional_input() {
             if name == "pot" {
                 assert_eq!(row["status"], "current", "{row}");
                 assert_eq!(
-                    row["notices"][0]["details"]["parameters"],
-                    json!([{"in":"query","name":"pot"}])
+                    row["notices"],
+                    json!([{"code":"openbindings.openapi.parameters-not-mapped",
+                        "message":"The member map leaves out the declared query \"pot\" parameter. An input member has the name pull would use. Free names are \"query_pot\" for query \"pot\". Correct binding data at /input.",
+                        "details":{"parameters":[{"in":"query","name":"pot","member":"query_pot"}],
+                            "remedy":{"kind":"bindingData","target":"/input"}}}])
                 );
                 break;
             }
@@ -202,9 +205,9 @@ async fn a_renamed_path_still_gains_each_new_optional_input() {
             assert_eq!(row["change"], "dangerous", "{row}");
             assert!(row.get("notices").is_none(), "{row}");
             assert_eq!(row["proposal"]["data"]["input"], map);
-            let input = &row["proposal"]["input"];
-            assert_eq!(input["properties"][name], json!({"type":"string"}));
-            assert_eq!(input["required"], json!(["pot"]));
+            let mut input = doc["operations"]["read"]["input"].clone();
+            input["properties"][name] = json!({"type":"string"});
+            assert_eq!(row["proposal"]["input"], input);
             apply(&mut doc, row);
         }
         op["requestBody"] = json!({"content":{"application/json":{"schema":{"type":"integer"}}}});
@@ -213,9 +216,75 @@ async fn a_renamed_path_still_gains_each_new_optional_input() {
         let row = existing(&pull(&doc, None).await.0, "read.api").clone();
         map["body"] = json!("payload");
         assert_eq!(row["proposal"]["data"]["input"], map, "{row}");
+        let mut input = doc["operations"]["read"]["input"].clone();
+        input["properties"]["payload"] = json!({"type":"integer"});
+        assert_eq!(row["proposal"]["input"], input);
         apply(&mut doc, &row);
+        assert_eq!(doc["operations"]["read"]["input"], input);
         let (result, _, _) = pull(&doc, None).await;
         assert_eq!(existing(&result, "read.api")["status"], "current");
+    }
+}
+
+#[tokio::test]
+async fn a_new_optional_input_never_takes_a_member_name_the_input_holds() {
+    for (kind, version) in KINDS {
+        for named in [false, true] {
+            for (member, held, location, free) in [
+                ("personKey", "limit", "query", "query_limit"),
+                ("personKey", "payload", "body", "body_payload"),
+                // The path slot itself names `payload`.
+                ("payload", "payload", "body", "body_payload"),
+            ] {
+                let mut op = target("read", &["key"]);
+                let paths = |op: &Value| json!({"/pots/{key}":{"post":op}});
+                let (_, mut doc, _) = pull(&document(kind, version, paths(&op)), None).await;
+                doc["bindings"]["read.api"]["data"]["input"]["path"]["key"] = json!(member);
+                let mut properties = json!({(held):{"type":"boolean"}});
+                properties[member] = json!({"type":"string"});
+                let input = json!({"type":"object","properties":properties,
+                    "required":[member],"additionalProperties":false});
+                doc["operations"]["read"]["input"] = input.clone();
+                if named {
+                    doc["operations"]["read"]["input"] = json!({"$ref":"#/schemas/ReadInput"});
+                    doc["schemas"]["ReadInput"] = input;
+                }
+                let schema = json!({"schema":{"type":"integer"}});
+                if location == "body" {
+                    op["requestBody"] = json!({"content":{"application/json":schema}});
+                } else {
+                    let parameter = json!({"in":"query","name":held,"schema":{"type":"integer"}});
+                    op["parameters"].as_array_mut().unwrap().push(parameter);
+                }
+                replace_paths(&mut doc, paths(&op));
+                let (result, _, _) = pull(&doc, None).await;
+                let row = existing(&result, "read.api");
+                // The member stays as the author wrote it, and no slot reads it.
+                assert!(row["proposal"].get("data").is_none(), "{row}");
+                let details = &row["notices"][0]["details"];
+                let expected = if location == "body" {
+                    assert_eq!(details["parameters"], json!([]));
+                    &details["body"]["member"]
+                } else {
+                    &details["parameters"][0]["member"]
+                };
+                assert_eq!(expected, free, "{row}");
+                // The free name works: the input then gains it.
+                let input = &mut doc["bindings"]["read.api"]["data"]["input"];
+                if location == "body" {
+                    input["body"] = json!(free);
+                } else {
+                    input["query"] = json!({(held):free});
+                }
+                let (result, _, _) = pull(&doc, None).await;
+                let row = existing(&result, "read.api");
+                assert_eq!(
+                    row["proposal"]["input"]["properties"][free]["type"],
+                    "integer"
+                );
+                assert!(row.get("notices").is_none(), "{row}");
+            }
+        }
     }
 }
 

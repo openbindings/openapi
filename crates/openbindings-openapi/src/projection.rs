@@ -3060,14 +3060,8 @@ impl<'a> Projector<'a> {
         }
         for i in qualify {
             let p = &parameters[i];
-            let base = format!("{}_{}", LOCATIONS[p.location], p.name);
-            let mut candidate = base.clone();
-            let mut n = 2usize;
-            while !taken.insert(candidate.clone()) {
-                candidate = format!("{base}_{n}");
-                n += 1;
-            }
-            names.insert(i, candidate);
+            let name = qualified(LOCATIONS[p.location], &p.name, &mut taken);
+            names.insert(i, name);
         }
         let mut members = Vec::new();
         let mut slots = Vec::new();
@@ -3875,6 +3869,19 @@ fn base_name(name: &str) -> String {
 fn escape(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
+/// The first member name not in `taken` for the parameter `name`, qualified by its location.
+/// It joins `taken`.
+pub(crate) fn qualified(location: &str, name: &str, taken: &mut BTreeSet<String>) -> String {
+    let base = format!("{location}_{name}");
+    let mut candidate = base.clone();
+    let mut n = 2usize;
+    while !taken.insert(candidate.clone()) {
+        candidate = format!("{base}_{n}");
+        n += 1;
+    }
+    candidate
+}
+
 fn unescape(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }

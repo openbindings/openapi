@@ -1373,7 +1373,8 @@ impl<'a> Pull<'a> {
                             && let Some(map) = effective.and_then(|data| data.get("input"))
                             && map.kind() == JsonKind::Object
                             && !generated_map(map, projection, profile)
-                            && let Some(notice) = self.unmapped_parameters(map, profile)?
+                            && let Some(notice) =
+                                self.unmapped_parameters(map, profile, &binding.operation())?
                         {
                             notices.push(notice);
                         }
@@ -1507,7 +1508,17 @@ impl<'a> Pull<'a> {
         &self,
         map: JsonRef<'_>,
         profile: &analysis::Profile,
+        operation: &openbindings::Operation,
     ) -> Result<Option<Row>, Error> {
+        let mut taken = self.taken_members(operation, map);
+        let mut free = Vec::new();
+        // A free member name for an optional part whose own name is taken.
+        let mut other = |part: &str, location: &str, name: &str| {
+            let own = taken.contains(name);
+            let member = own.then(|| projection::qualified(location, name, &mut taken))?;
+            free.push(format!("{} for {part}", crate::stop::quoted(&member)));
+            Some(J::Str(member))
+        };
         let mut parameters = Vec::new();
         let mut names = Vec::new();
         let mut bytes = 0usize;
@@ -1527,38 +1538,75 @@ impl<'a> Pull<'a> {
                     }
                 })
                 .collect();
-            for name in declared
-                .keys()
-                .filter(|name| !slots.contains(name.as_str()))
+            for (name, required) in declared
+                .iter()
+                .filter(|(name, _)| !slots.contains(name.as_str()))
             {
                 check(self.control)?;
                 let name = profile.declared_name(location, name);
                 let label = format!("{location} {}", crate::stop::quoted(name));
-                let parameter = J::from(Row::from([
-                    ("in", J::str(location)),
-                    ("name", J::str(name)),
-                ]));
+                let mut parameter = Row::from([("in", J::str(location)), ("name", J::str(name))]);
+                let member = (!required).then(|| other(&label, location, name)).flatten();
+                parameter.extend(member.map(|member| ("member", member)));
+                let parameter = J::from(parameter);
                 bytes = bytes.saturating_add(label.len() + parameter.text().len() + 2);
                 self.room(bytes)?;
                 names.push(label);
                 parameters.push(parameter);
             }
         }
-        let message = match names.as_slice() {
-            [] => return Ok(None),
+        let mut details = Row::from([("parameters", J::Arr(parameters))]);
+        if profile.body.is_some()
+            && !profile.body_required
+            && map.get("body").is_none()
+            && let Some(member) = other("the request body", "body", PAYLOAD_MEMBER)
+        {
+            details.insert("body", Row::from([("member", member)]).into());
+        }
+        let mut message = match names.as_slice() {
+            [] if free.is_empty() => return Ok(None),
+            [] => "The member map leaves out the declared request body.".into(),
             [name] => format!("The member map leaves out the declared {name} parameter."),
             _ => format!(
                 "The member map leaves out the declared parameters {}.",
                 names.join(", ")
             ),
         };
+        if !free.is_empty() {
+            let free = free.join(", ");
+            message +=
+                &format!(" An input member has the name pull would use. Free names are {free}.");
+        }
         Ok(Some(notice(
             "code",
             "parameters-not-mapped",
             &message,
             &Remedy::binding_data("/input"),
-            Row::from([("parameters", J::Arr(parameters))]),
+            details,
         )))
+    }
+
+    /// The input member names an added slot of `map` cannot take: those `map` names, and
+    /// those the operation's input holds.
+    fn taken_members(
+        &self,
+        operation: &openbindings::Operation,
+        map: JsonRef<'_>,
+    ) -> BTreeSet<String> {
+        let input = operation.input().map(|input| input.json());
+        let input = input.as_ref().map(JsonValue::view);
+        let named = input.and_then(|input| {
+            let key = input.get("$ref")?.as_str()?.strip_prefix("#/schemas/")?;
+            self.original.document().view().get("schemas")?.get(key)
+        });
+        let held = named.or(input).and_then(|schema| schema.get("properties"));
+        let held = held.and_then(|held| held.members()).into_iter().flatten();
+        crate::binding::mapped_members(map)
+            .names
+            .into_iter()
+            .chain(held.filter_map(|member| member.name.as_str()))
+            .map(String::from)
+            .collect()
     }
 
     /// Prefer matches in both directions. A new target can fit several old maps,
@@ -2210,6 +2258,7 @@ impl<'a> Pull<'a> {
                 projection,
                 own_response,
                 !matches!(identity, targets::Identity::Template),
+                &binding.operation(),
             )?;
             match repaired
                 .map(|fixed| checked_repair(&fixed, profile))
@@ -2472,14 +2521,18 @@ impl<'a> Pull<'a> {
         projection: &Projection,
         keep_response: bool,
         exact: bool,
+        operation: &openbindings::Operation,
     ) -> Result<Option<String>, Error> {
+        let taken = data.input.map(|map| self.taken_members(operation, map));
+        let taken = taken.unwrap_or_default();
         let moves = data
             .input
             .filter(|_| exact)
             .map(|map| moved_slots(map, profile))
             .unwrap_or_default();
         let repair = |moves: &MovedSlots<'_>| {
-            wire(raw, data, profile, projection, keep_response, moves).map(|f| f.text())
+            let fixed = wire(raw, data, profile, projection, keep_response, moves, &taken);
+            fixed.map(|fixed| fixed.text())
         };
         let moved = if moves.is_empty() {
             None
@@ -4602,7 +4655,7 @@ fn moved_slots<'a>(map: JsonRef<'a>, profile: &analysis::Profile) -> MovedSlots<
 /// and a required body, gets the slot pull would write; `media` is set or removed where
 /// the declarations now need or reject it, and removed with the request body. A map that is
 /// pull's but for renamed path slots also gets the optional ones, as any map of pull's does,
-/// where no slot uses the member already.
+/// but for those whose member name is in `taken`.
 fn wire(
     raw: JsonRef<'_>,
     data: &BindingData<'_>,
@@ -4610,6 +4663,7 @@ fn wire(
     projection: &Projection,
     keep_response: bool,
     moves: &MovedSlots<'_>,
+    taken: &BTreeSet<String>,
 ) -> Option<J> {
     let mut changed = false;
     let mut members: Vec<(String, J)> = Vec::new();
@@ -4618,12 +4672,7 @@ fn wire(
     if let Some(map) = data.input {
         let renamed = generated_but(map, projection, profile, true);
         let adds = |member: JsonRef<'_>| {
-            let uses = |value: JsonRef<'_>| value.as_str() == member.as_str();
-            renamed
-                && !map.members().into_iter().flatten().any(|location| {
-                    let mut slots = location.value.members().into_iter().flatten();
-                    uses(location.value) || slots.any(|slot| uses(slot.value))
-                })
+            renamed && member.as_str().is_none_or(|name| !taken.contains(name))
         };
         let mut locations: Vec<(String, J)> = Vec::new();
         for member in map.members().into_iter().flatten() {

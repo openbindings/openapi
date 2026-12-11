@@ -30,10 +30,12 @@
   remove a constraint from a schema that the operation still used. The same holds
   when a renamed path could be any of several and one of them cannot be read.
 - After pull follows a renamed path parameter, later refreshes still propose new
-  optional parameters and an optional body, and rename or remove nothing. The map
-  used to count as the author's, so they were only listed in the
-  `parameters-not-mapped` notice. The same holds for a hand-written map that
-  differs from pull's only in the member names of its path slots (AL-244).
+  optional parameters and an optional body. The map used to count as the author's,
+  so they were only listed in the `parameters-not-mapped` notice. The same holds
+  for a hand-written map that differs from pull's only in the member names of its
+  path slots. The additions change no slot or member the document has. Where the
+  input already holds the name pull would use, pull adds nothing and the notice
+  gives a free member name (AL-244).
 
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds

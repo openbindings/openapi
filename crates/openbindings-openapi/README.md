@@ -1944,10 +1944,14 @@ member named by that binding's `body` slot. The output side is pull's when the b
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
 A map that is pull's except for the member names of its path slots is what pull leaves after
-a path parameter's rename. Pull keeps every slot it has and also proposes each optional
-parameter and body it lacks, as it would for its own map. One whose member name another slot
-already uses is not proposed, and the `parameters-not-mapped` notice names it. A saved binding
-cannot say that such an omission was deliberate, so a host that wants to keep one records that.
+a path parameter's rename. Pull keeps each of its slots while the target declares the
+parameter, and also proposes each optional parameter and body it lacks, as it would for its
+own map. A slot for a parameter the target no longer declares goes, as from every map, and
+the proposed input loses its member. Pull adds no optional slot whose member name another slot
+or the operation's input already has. The `parameters-not-mapped` notice names that parameter
+or body, with a free member name for it. A path slot named as pull qualifies one, such as
+`path_key` for `key`, counts as pull's own, so a refresh can rename it. A saved binding
+cannot say that an omission was deliberate, so a host that wants to keep one records that.
 
 An author's member map is also judged through itself: the input it gives the target now is
 the input pull would write for that binding, compared with the operation's input as a
@@ -2052,7 +2056,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |
-| An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
+| An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name. An optional one whose own member name is taken has a free name in `member`, and an optional body in `details.body.member` |
 | A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
