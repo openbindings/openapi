@@ -1758,7 +1758,10 @@ resolve here, a dynamic reference that needs runtime scope, a schema in a dialec
 than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
 2020-12's meta-schemas reject. Pull translates legacy pattern escapes such as `\_` to
 `_` when they mean the same thing in Unicode mode. When it cannot preserve the
-pattern it leaves it out and names the `pattern` pointer. A schema whose only content is such a reference is written
+pattern it leaves it out and names the `pattern` pointer. What is written never admits less
+than the source does: where a part left out would make the keyword that holds it, or one
+beside it, admit less, as in `not` or `properties` beside `additionalProperties`, that
+keyword is left out too. A schema whose only content is such a reference is written
 as `{}`, which every value satisfies, so the projection claims nothing the source does not:
 the kinds read the request by each value's own JSON type and a response by its media
 (OA31-121), and a response schema is not among a target's dependencies (OA31-023).
@@ -1971,16 +1974,16 @@ declare content and the content's schema to provably admit those members and dec
 of them. `failure` maps other responses to values pull does not project, so beside it an
 output is judged only when it equals what the 2xx gives.
 
-A keyword pull leaves out, such as a `pattern`, stops no judgment: pull compares and proposes
-what a fresh pull writes. A proposal that leaves one out is at least `dangerous`. Every entry
-whose schema leaves one out carries the `schema-not-projected` notice, a `current` one too.
-Where a changed schema of an output leaves one
-out, the change is never `breaking`, since the source's own schema may still fit. A keyword left
-out of a schema that did not change hides no break.
+A keyword pull reads and cannot write, such as a `pattern`, stops no judgment: pull compares
+and proposes what a fresh pull writes. A proposal that leaves one out is at least `dangerous`.
+Every entry whose schema leaves one out carries the `schema-not-projected` notice, a `current`
+one too. Where a changed schema of an output leaves one out, the change is never `breaking`,
+since the source's own schema may still fit. A keyword left out of a schema that did not
+change hides no break.
 
 A side is judged around each member pull cannot judge: one whose projected schema, or a
-schema it reaches, stands for one pull cannot read, such as a reference that does not
-resolve, and a body member pull has no schema for because it cannot project the selected
+schema it reaches, holds one pull cannot read, such as a reference that does not resolve or a
+keyword whose value its dialect does not admit, and a body member pull has no schema for because it cannot project the selected
 representation or send the optional body. Pull compares the side with each such member's
 schema set to `{}` on both, where the operation's schema is an object holding no reference
 or applicator that could also describe it. When only those members differ, the binding is

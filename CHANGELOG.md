@@ -8,13 +8,18 @@
 - A refresh proposes a changed schema that holds a keyword pull cannot carry, such
   as the OpenAPI 3.0 pattern `[^\s]+`. It proposes what a fresh pull writes and marks
   it at least `dangerous`. Every entry whose schema leaves a keyword out carries the
-  `schema-not-projected` notice, a `current` one too. Such a schema used to leave every binding that reaches it unassessed, moved paths included. A
-  schema pull cannot read still keeps what the document holds (AL-250).
-
+  `schema-not-projected` notice, a `current` one too. Such a schema used to leave
+  every binding that reaches it unassessed, moved paths included. A schema pull
+  cannot read, or a keyword with a value its dialect does not admit, still keeps
+  what the document holds (AL-250).
+- What pull writes for a schema never admits less than the source does. Where
+  leaving a part out would make the keyword around it stricter, pull leaves that
+  keyword out too. `not` around a pattern pull cannot write became `not` of
+  nothing, which no value satisfies, and a malformed property was dropped while
+  `additionalProperties: false` stayed. Both a first pull and a refresh did this.
 - A pull adds only the schemas that its added operations and the proposals it
   offers reach. It used to add those of a proposal it then withdrew, because the
   operation is shared or a schema it reaches could not be judged (AL-241).
-
 - The `operation-contract-shared` message begins with what the source changed. It
   used to say only that the operation is shared (AL-242).
 - A refresh keeps the schemas of an operation it cannot read. A local Path Item
