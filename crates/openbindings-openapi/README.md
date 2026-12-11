@@ -1761,7 +1761,8 @@ than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON
 pattern it leaves it out and names the `pattern` pointer. What is written never admits less
 than the source does: where a part left out would make the keyword that holds it, or one
 beside it, admit less, as in `not` or `properties` beside `additionalProperties`, that
-keyword is left out too. A schema whose only content is such a reference is written
+keyword is left out too. A `oneOf` with such a branch asks for exactly one match only among
+its other branches. A schema whose only content is such a reference is written
 as `{}`, which every value satisfies, so the projection claims nothing the source does not:
 the kinds read the request by each value's own JSON type and a response by its media
 (OA31-121), and a response schema is not among a target's dependencies (OA31-023).

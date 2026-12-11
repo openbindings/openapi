@@ -17,6 +17,8 @@
   keyword out too. `not` around a pattern pull cannot write became `not` of
   nothing, which no value satisfies, and a malformed property was dropped while
   `additionalProperties: false` stayed. Both a first pull and a refresh did this.
+  In a `oneOf` with several branches, one match is asked for only among those pull
+  writes in full, so a document that holds such a `oneOf` is `stale` once.
 - A pull adds only the schemas that its added operations and the proposals it
   offers reach. It used to add those of a proposal it then withdrew, because the
   operation is shared or a schema it reaches could not be judged (AL-241). It also

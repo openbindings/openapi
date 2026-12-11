@@ -4554,6 +4554,20 @@ async fn a_keyword_left_out_never_makes_a_schema_stricter() {
 }
 
 #[tokio::test]
+async fn a_choice_of_one_stays_as_written_when_its_branch_leaves_a_keyword_out() {
+    let description = json!({"openapi":"3.1.2","info":{"title":"Choice","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":{"/read":{"get":{"operationId":"read",
+            "responses":{"200":{"description":"ok","content":{"application/json":{
+                "schema":{"oneOf":[{"$ref":"#/components/schemas/Text"}]}}}}}}}},
+        "components":{"schemas":{"Text":{"type":"string","pattern":"["}}}});
+    let pulled = pulled(KIND_31, &description.to_string()).await;
+    assert_eq!(
+        Offer::new(&pulled).operation("read")["output"],
+        json!({"oneOf":[{"$ref":"#/schemas/Text"}]})
+    );
+}
+
+#[tokio::test]
 async fn a_required_multipart_body_can_send_an_independent_part_without_a_media_choice() {
     let operation = |properties, required| {
         json!({"post":{"operationId":"upload",

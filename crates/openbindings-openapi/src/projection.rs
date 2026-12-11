@@ -1559,7 +1559,7 @@ impl<'a> Projector<'a> {
                         }
                         written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
                     }
-                    if name == "oneOf" && known.len() != written.len() {
+                    if name == "oneOf" && written.len() > 1 && known.len() != written.len() {
                         // Widening a branch can make a second branch match. Keep the
                         // requirement that some branch matches. If any known branch
                         // matches, exactly one known branch must match.
