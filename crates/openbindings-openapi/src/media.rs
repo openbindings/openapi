@@ -280,11 +280,13 @@ impl ResponseMedia {
             .flat_map(|key| self.keys[key].iter().map(String::as_str))
             .collect()
     }
-    /// The most specific declaration for this status and received media, made
-    /// concrete when a range matched. Extra received parameters are unnecessary.
+    /// The most specific declaration for this status and received media, the binding's
+    /// `selected` one included, made concrete when a range matched. Extra received
+    /// parameters are unnecessary.
     pub fn representation(
         &self,
         status: u16,
+        selected: &Media,
         received: MediaType,
         has_parameter: impl Fn(&str, &str) -> bool,
     ) -> Option<Media> {
@@ -295,8 +297,9 @@ impl ResponseMedia {
         let (_, selector) = self
             .covering(std::iter::once(status))
             .into_iter()
-            .filter_map(|key| {
-                let media = Media::parse(key)?;
+            .filter_map(Media::parse)
+            .chain([selected.clone()])
+            .filter_map(|media| {
                 let rank = media.type_rank(&received)?;
                 let missing = media.parameters().filter(|(n, v)| !has_parameter(n, v));
                 let missing = missing.count();
@@ -304,9 +307,11 @@ impl ResponseMedia {
                 Some(((missing == 0, rank, count), media))
             })
             .max_by_key(|(rank, _)| *rank)?;
-        // Keep the constraints that both the declaration and the received type satisfy.
-        let kept = selector.parameters().filter(|(n, v)| has_parameter(n, v));
-        Some(Media(received.with_parameters(kept)))
+        // Keep the constraints that both the declaration and the received type satisfy, but
+        // for a `*`, which responseMedia cannot hold.
+        let kept = (selector.parameters())
+            .filter(|(n, v)| has_parameter(n, v) && !n.contains('*') && !v.contains('*'));
+        received.with_parameters(kept).map(Media)
     }
     fn matching_keys(
         &self,
@@ -1038,7 +1043,7 @@ impl RequestMedia {
         }
         let parameters = sent.parameters().filter(|(name, _)| *name != "charset");
         let selector = sent
-            .with_parameters(parameters.chain([("charset", "utf-8")]))
+            .with_parameters(parameters.chain([("charset", "utf-8")]))?
             .to_string();
         self.elect_key(Some(&selector))
             .filter(|(_, key)| *key == index)?;

@@ -282,28 +282,32 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
     }
 
-    /// The next step after a service answers with a different type or subtype.
+    /// The next step after a service answers with other media than the binding's.
     fn media_mismatch(
         &self,
         plan: &Plan,
         status: u16,
+        selected: &crate::media::Media,
         received: &[u8],
     ) -> (response::ResponseReason, Message, Remedy) {
         let unit = &plan.prepared.units[plan.unit];
         let profile = unit.profile.as_ref().expect("prepared request's profile");
-        if response::declared_representation(received, &profile.responses, status).is_none() {
-            return (
+        match response::accepting(selected, received, &profile.responses, status) {
+            Some(media) => (
+                response::ResponseReason::ResponseMediaMismatch,
+                message!(
+                    "To accept this response, set responseMedia to {:?}",
+                    media.canonical()
+                ),
+                Remedy::binding_data("/responseMedia").stated(),
+            ),
+            None => (
                 response::ResponseReason::ResponseMediaUndeclared,
                 "The description does not declare this media type for this status (OA31-105)"
                     .into(),
                 Remedy::description(format!("{}/responses", unit.source_ref)),
-            );
+            ),
         }
-        (
-            response::ResponseReason::ResponseMediaMismatch,
-            "The description declares this media type for this status".into(),
-            Remedy::binding_data("/responseMedia"),
-        )
     }
 
     /// The outcome of a complete final response of `status`.
@@ -339,7 +343,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 plan.response_media.as_ref(),
                 &options.limits,
                 self.transport_report.has_invalid_content_coding(),
-                |received| self.media_mismatch(plan, status, received),
+                |selected, received| self.media_mismatch(plan, status, selected, received),
             )
         };
         if (200..300).contains(&status) {

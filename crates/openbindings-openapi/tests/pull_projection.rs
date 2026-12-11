@@ -3300,71 +3300,62 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             "/fallback":get(json!({"200":content("string"),"default":{"description":"fallback","content":{"application/*+json; profile=v2":{"schema":{"type":"object"}}}}}))
         }});
         let pulled = pulled(kind, &api.to_string()).await;
-        let elsewhere = "The description declares this media type for this status. Correct binding data at /responseMedia.";
         let undeclared = "The description does not declare this media type for this status (OA31-105). Correct the description at ";
-        for (path, status, selected, received, remedy) in [
-            ("same", 200, "application/json", declared, elsewhere),
-            ("separate", 201, "application/json", declared, elsewhere),
-            ("same", 200, "application/json", "text/csv", undeclared),
-            (
-                "charset",
-                200,
-                "application/json",
-                "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.",
-            ),
-            ("charset", 200, "application/json", "text/plain", elsewhere),
+        let charset = "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.";
+        let (json, text, latin) = (
+            "application/json",
+            "text/plain; charset=utf-8",
+            "text/plain; charset=iso-8859-1",
+        );
+        for (path, status, selected, received, next) in [
+            ("same", 200, json, declared, Ok(declared)),
+            ("separate", 201, json, declared, Ok(declared)),
+            ("same", 200, json, "text/csv", Err(undeclared)),
+            ("charset", 200, json, latin, Err(charset)),
+            ("charset", 200, json, "text/plain", Ok("text/plain")),
             (
                 "profile",
                 200,
-                "application/json",
+                json,
                 "text/html; charset=utf-8; profile=v2",
-                elsewhere,
+                Ok("text/html; charset=utf-8"),
             ),
-            ("range", 200, "application/json", declared, undeclared),
-            ("range", 201, "application/json", declared, elsewhere),
-            ("range", 201, "application/json", "text/plain", undeclared),
+            ("range", 200, json, declared, Err(undeclared)),
+            ("range", 201, json, declared, Ok(declared)),
+            ("range", 201, json, "text/plain", Err(undeclared)),
             (
                 "fallback",
                 201,
-                "application/json",
+                json,
                 "application/vnd.stock+json; charset=utf-8; profile=v2",
-                elsewhere,
+                Ok("application/vnd.stock+json; profile=v2"),
             ),
             (
                 "fallback",
                 201,
-                "application/json",
+                json,
                 "application/vnd.stock+json; profile=v1",
-                elsewhere,
+                Ok(declared),
             ),
-            (
-                "charset",
-                200,
-                "text/plain; charset=utf-8",
-                "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.",
-            ),
-            (
-                "charset",
-                200,
-                "text/plain; charset=utf-8",
-                "text/plain",
-                r#""text/plain; charset=utf-8" (OA31-117). Correct binding data at /responseMedia."#,
-            ),
+            ("charset", 200, text, latin, Err(charset)),
+            ("charset", 200, text, "text/plain", Ok("text/plain")),
+            // The binding's own type, at a status that does not declare it.
+            ("separate", 201, "application/json; v=1", json, Ok(json)),
         ] {
             let binding = format!("get_{path}.api");
-            let held = edit(
-                &pulled.document,
-                &[Edit::set(
-                    &["bindings", &binding, "data", "responseMedia"],
-                    value(&json!(selected)),
-                )],
-            );
             let provider = OpenApi::default()
                 .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
-            let (result, diagnostic) =
-                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
+            let call = async |selected: &str| {
+                let held = edit(
+                    &pulled.document,
+                    &[Edit::set(
+                        &["bindings", &binding, "data", "responseMedia"],
+                        value(&json!(selected)),
+                    )],
+                );
+                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await
+            };
+            let (result, diagnostic) = call(selected).await;
             assert_eq!(
                 result.unwrap_err().code(),
                 openbindings_openapi::CODE_RESPONSE
@@ -3372,22 +3363,26 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             let diagnostic = diagnostic.unwrap();
             assert_eq!(
                 sdk::openapi(&diagnostic).response_reason().unwrap().code(),
-                if remedy == undeclared {
+                if next == Err(undeclared) {
                     "response-media-undeclared"
                 } else {
                     "response-media-mismatch"
                 }
             );
             let message = diagnostic.to_string();
-            let ending = if remedy == undeclared {
-                format!("{remedy}/paths/~1{path}/get/responses.")
-            } else {
-                remedy.to_owned()
+            assert!(message.contains(received), "{message}");
+            let ending = match next {
+                Ok(accepted) => {
+                    // The step works as printed.
+                    assert!(call(accepted).await.0.is_ok(), "{path} {received}");
+                    format!(
+                        "(OA31-117). To accept this response, set responseMedia to {accepted:?}."
+                    )
+                }
+                Err(why) if why == undeclared => format!("{why}/paths/~1{path}/get/responses."),
+                Err(why) => why.to_owned(),
             };
-            assert!(
-                message.contains(received) && message.ends_with(&ending),
-                "{message}"
-            );
+            assert!(message.ends_with(&ending), "{message}");
         }
     }
 }
@@ -3485,6 +3480,10 @@ async fn pull_keeps_a_broader_response_media_and_the_service_can_send_a_new_prof
         let message = why.unwrap().to_string();
         assert!(
             message.contains(received) && message.contains(full),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!("set responseMedia to {shorter:?}.")),
             "{message}"
         );
         for choice in [shorter, "application/json"] {

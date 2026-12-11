@@ -473,7 +473,7 @@ pub(crate) fn content(
     selected: Option<&crate::media::Media>,
     limits: &Limits,
     invalid_content_coding: bool,
-    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
+    mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
@@ -686,7 +686,7 @@ fn value(
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
+    mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
@@ -710,36 +710,28 @@ fn value(
         )
     })?;
     // Extra received parameters are no mismatch.
-    let missing: BTreeSet<_> = selected
-        .iter()
-        .flat_map(|selected| selected.parameters())
-        .filter(|(name, value)| !carried(name, value))
-        .map(|(name, _)| name)
-        .collect();
     if let Some(selected) = selected
-        && (!missing.is_empty() || selected.essence() != media.essence())
+        && (selected.essence() != media.essence()
+            || !(selected.parameters()).all(|(name, value)| carried(name, value)))
     {
         let mut why = message!(
             "its media type {:?} does not match the binding's responseMedia {:?} (OA31-117)",
             octets(received),
             selected.canonical()
         );
-        let mut reason = ResponseReason::ResponseMediaMismatch;
-        let mut action = Remedy::binding_data("/responseMedia");
         if !media.is_json()
             && let Some(reason) = unreadable_charset(&media)
         {
-            action = Remedy::service("the response charset");
             why.push_str(". The text cannot be decoded: ");
             why.push_str(reason);
             why.push_str(" (OA31-121)");
-        } else if selected.essence() != media.essence() {
-            why.push_str(". ");
-            let (cause, sentence, correction) = mismatch(received);
-            reason = cause;
-            action = correction;
-            why.push(&sentence);
+            let action = Remedy::service("the response charset");
+            let reason = ResponseReason::ResponseMediaMismatch;
+            return Err(Unread::Content(reason, why, action));
         }
+        why.push_str(". ");
+        let (reason, sentence, action) = mismatch(selected, received);
+        why.push(&sentence);
         return Err(Unread::Content(reason, why, action));
     }
     if media.is_json() {
@@ -761,15 +753,16 @@ fn value(
 }
 
 /// A concrete selector for the received representation, using the most specific
-/// matching key for this status. Extra parameters sent by the service need not be
-/// copied into the binding. Compare parameter values as octets, as a call does.
-pub(crate) fn declared_representation(
+/// matching key for this status or the binding's own. Extra parameters sent by the service
+/// need not be copied into the binding. Compare parameter values as octets, as a call does.
+pub(crate) fn accepting(
+    selected: &crate::media::Media,
     received: &[u8],
     declarations: &crate::media::ResponseMedia,
     status: u16,
 ) -> Option<crate::media::Media> {
     let (media, carried) = received_media(received)?;
-    declarations.representation(status, media, carried)
+    declarations.representation(status, selected, media, carried)
 }
 
 /// Octets as text, one character for each, so that no two values become equal.
@@ -1178,7 +1171,10 @@ mod tests {
                 b"{}",
                 Some(&selected),
                 &Limits::default(),
-                |_| unreachable!("only media parameters differ"),
+                |_, _| {
+                    let reason = super::ResponseReason::ResponseMediaMismatch;
+                    (reason, Message::default(), Remedy::binding_data(""))
+                },
             )
             .is_ok()
         };
@@ -1256,7 +1252,7 @@ mod tests {
                         None,
                         &Limits::default(),
                         false,
-                        |_| unreachable!("no responseMedia"),
+                        |_, _| unreachable!("no responseMedia"),
                     )
                     .map_err(|u| u.completion(status, None).0)
                 });
