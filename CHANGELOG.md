@@ -7,9 +7,11 @@
   `openbindings-jsonata` crate, which the adapter brings on every target with nothing to set
   up. A string that is not an expression is `binding-data-invalid` before the call reads
   its input. `expression-failed`, `expression-limit` and `expression-declined` say why an
-  expression gave no result, and never show the value it read. The evaluator holds numbers
-  as binary64: it declines to copy a number that binary64 cannot hold exactly, and rounds
-  one that an expression computes with or puts in a string.
+  expression gave no result, and never show the value it read. JSONata means what
+  jsonata-js 2.2.2 does, with the kinds' departures. An expression that reads a number
+  binary64 cannot hold exactly is declined, never rounded.
+- The conformance corpora are taken from specification commit
+  `47c72ce5c507149cdcdf9bfcd5c3717edb10682b`.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output
