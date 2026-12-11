@@ -13,6 +13,7 @@ use crate::{
     analysis::Profile,
     security::{Family, credential_pointer},
 };
+use base64::Engine as _;
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     inspect::MediaType,
@@ -1003,33 +1004,16 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
 /// within the SDK's default JSON byte limit.
 fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
     let limits = JsonLimits::default();
-    let length = content
-        .len()
-        .div_ceil(3)
-        .checked_mul(4)
+    let length = base64::encoded_len(content.len(), true)
         .and_then(|n| n.checked_add(2))
+        .filter(|n| *n <= limits.max_bytes)
         .ok_or(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))?;
-    if length > limits.max_bytes {
-        return Err(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes));
-    }
-    let mut out = Vec::with_capacity(length);
-    out.push(b'"');
-    base64_into(content, &mut out);
-    out.push(b'"');
-    JsonValue::parse_owned_with_limits(out, limits)
+    let mut out = String::with_capacity(length);
+    out.push('"');
+    base64::engine::general_purpose::STANDARD.encode_string(content, &mut out);
+    out.push('"');
+    JsonValue::parse_owned_with_limits(out.into_bytes(), limits)
         .map_err(|_| Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))
-}
-fn base64_into(content: &[u8], out: &mut Vec<u8>) {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for chunk in content.chunks(3) {
-        let octet = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let group = (octet(0) << 16) | (octet(1) << 8) | octet(2);
-        let sextet = |shift: u32| ALPHABET[((group >> shift) & 0x3F) as usize];
-        out.push(sextet(18));
-        out.push(sextet(12));
-        out.push(if chunk.len() > 1 { sextet(6) } else { b'=' });
-        out.push(if chunk.len() > 2 { sextet(0) } else { b'=' });
-    }
 }
 
 fn ows_trim(value: &[u8]) -> &[u8] {
@@ -1184,17 +1168,13 @@ mod tests {
             ("fooba", "Zm9vYmE="),
             ("foobar", "Zm9vYmFy"),
         ] {
-            let mut out = Vec::new();
-            base64_into(input.as_bytes(), &mut out);
-            assert_eq!(out, encoded.as_bytes(), "{input}");
             assert_eq!(
                 base64(input.as_bytes()).ok().unwrap().text(),
                 format!("\"{encoded}\"")
             );
         }
-        let mut out = Vec::new();
-        base64_into(&[0x00, 0xFF, 0xFE, 0x3E, 0x3F], &mut out);
-        assert_eq!(out, b"AP/+Pj8=");
+        let octets = base64(&[0x00, 0xFF, 0xFE, 0x3E, 0x3F]).ok().unwrap();
+        assert_eq!(octets.text(), r#""AP/+Pj8=""#);
     }
 
     #[test]
