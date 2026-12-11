@@ -561,12 +561,6 @@ async fn each_catalogued_cause_names_the_action() {
         count += 1;
         let expected = &row["expect"];
         let mut actual = observe(&row["case"], expected).await;
-        // A hash of the pulled schemas says nothing about the cause.
-        for at in ["/details", "/offer/report/existing/0/details"] {
-            if let Some(details) = actual.pointer_mut(at).and_then(Value::as_object_mut) {
-                details.remove("fingerprint");
-            }
-        }
         if row["absent"] == true {
             if !actual.is_null() {
                 failed.push(format!("row {number} {name}: unexpected notice {actual}"));

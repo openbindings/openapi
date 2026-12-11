@@ -28,7 +28,6 @@ url = "2.5.8"
 base64 = "0.23.1"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 futures-core = "0.3.32"
-sha2 = "0.10.9"
 
 [dev-dependencies]
 tokio = { version = "1.53.2", features = ["rt", "macros", "time", "net", "io-util"] }

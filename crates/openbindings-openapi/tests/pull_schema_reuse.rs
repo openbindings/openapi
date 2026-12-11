@@ -480,7 +480,6 @@ async fn a_shared_operation_says_what_changed_and_that_it_is_shared() {
         row["message"],
         "The operation's output changes \"/$ref\". Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations."
     );
-    assert!(row["details"]["fingerprint"].is_string(), "{row}");
 }
 
 #[tokio::test]
@@ -521,7 +520,6 @@ async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
             row["details"]["remedy"]["target"],
             format!("/paths/~1two~1{at}")
         );
-        assert!(row["details"].get("fingerprint").is_none(), "{row}");
         for row in rows.iter().filter(|row| row.get("proposal").is_some()) {
             apply(&mut after, row);
         }

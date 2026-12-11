@@ -124,7 +124,6 @@ impl Pull<'_> {
                 ),
                 &Remedy::obi_document(format!("/operations/{}", binding.operation_key())).stated(),
             );
-            self.fingerprint_binding(&mut guarded, binding.key())?;
             guarded.insert("binding", J::str(binding.key()));
             if let Some(notices) = value.get("notices") {
                 guarded.insert("notices", J::Raw(notices.text().to_owned()));
