@@ -495,18 +495,24 @@ async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
         json!([{"in":"path","name":"key","required":true,"schema":{"type":"string"}}]);
     document["components"]["schemas"] = json!({"Record":{"type":"string","minLength":4}});
     let (_, held) = pull(&before).await;
-    for (path, unread, at) in [
-        ("/two/{key}", json!({"$ref":"#/x-unread"}), "{key}/$ref"),
-        ("/two/{id}", json!({"$ref":"#/x-unread"}), "{id}/$ref"),
-        ("/two/{key}", json!({"$ref":"#/info/title"}), "{key}/$ref"),
-        ("/two/{key}", json!(null), "{key}"),
-        ("/two/{key}", json!({"post":5}), "{key}/post"),
+    let unread = json!({"$ref":"#/x-unread"});
+    for (replacements, at) in [
+        (json!({"/two/{key}":unread}), "{key}/$ref"),
+        (json!({"/two/{id}":unread}), "{id}/$ref"),
+        (json!({"/two/{key}":{"$ref":"#/info/title"}}), "{key}/$ref"),
+        (json!({"/two/{key}":null}), "{key}"),
+        (json!({"/two/{key}":{"post":5}}), "{key}/post"),
+        // The path may have moved to either of these.
+        (json!({"/two/{a}":unread,"/two/{b}":unread}), "{a}/$ref"),
+        (json!({"/two/{a}":null,"/two/{b}":4}), "{a}"),
+        (json!({"/two/{a}":target,"/two/{b}":unread}), "{b}/$ref"),
+        (json!({"/two/{a}":{},"/two/{b}":{"post":5}}), "{b}/post"),
     ] {
         let mut changed = held.clone();
         let document = &mut changed["sources"]["api"]["data"]["document"];
         let paths = document["paths"].as_object_mut().unwrap();
         paths.remove("/two/{key}");
-        paths.insert(path.into(), unread);
+        paths.extend(replacements.as_object().unwrap().clone());
         document["components"]["schemas"]["Record"] = json!({"type":"string"});
         let (report, mut after) = pull(&changed).await;
         let rows = report["report"]["existing"].as_array().unwrap();
@@ -526,4 +532,12 @@ async fn a_refresh_keeps_the_schema_of_an_operation_it_cannot_read() {
         assert_eq!(contract(&after, "two"), contract(&held, "two"), "{after}");
         assert_eq!(contract(&after, "one")[1], json!({"type":"string"}));
     }
+    // Both paths it may have moved to can be read, and neither is known to be the one.
+    let mut changed = held;
+    let paths = &mut changed["sources"]["api"]["data"]["document"]["paths"];
+    *paths = json!({"/one":target,"/two/{a}":target,"/two/{b}":target});
+    let (report, _) = pull(&changed).await;
+    let rows = report["report"]["existing"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["binding"] == "two.api").unwrap();
+    assert_eq!(row["status"], "unmatched", "{report}");
 }

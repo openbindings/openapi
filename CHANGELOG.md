@@ -21,7 +21,8 @@
   reference that does not resolve, or a Path Item or method that is not an object,
   now leaves its binding `unassessed` with `operation-description-unavailable`. It
   counted as a removed endpoint (`unmatched`, `target-absent`), so a refresh could
-  remove a constraint from a schema that the operation still used.
+  remove a constraint from a schema that the operation still used. The same holds
+  when a renamed path could be any of several and one of them cannot be read.
 - After pull follows a renamed path parameter, later refreshes still propose new
   optional parameters and an optional body, and rename or remove nothing. The map
   used to count as the author's, so they were only listed in the

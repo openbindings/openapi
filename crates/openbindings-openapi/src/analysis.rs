@@ -29,8 +29,8 @@ pub(crate) struct Prepared {
     /// Each unit's position, ordered by its binding data's path and method, so a target
     /// is found by binary search however many operations the source has.
     index: Vec<usize>,
-    /// The Paths key of each unambiguous template, even without methods, for a pull.
-    pub(crate) path_templates: BTreeMap<String, String>,
+    /// The Paths keys of each template, even without methods, for a pull.
+    pub(crate) path_templates: BTreeMap<String, Vec<String>>,
     pub exhaustive: bool,
     /// The names of the entry document's webhooks, which are never targets.
     pub webhooks: Vec<String>,
@@ -1520,10 +1520,11 @@ pub(crate) fn prepare_operations(
     let mut conflicts = BTreeMap::<String, Arc<Message>>::new();
     let mut path_templates = BTreeMap::new();
     for (template, keys) in hierarchies {
-        if let [key] = keys.as_slice() {
-            if target.is_none() {
-                path_templates.insert(template, (*key).to_owned());
-            }
+        if target.is_none() {
+            let keys = keys.iter().map(|key| (*key).to_owned()).collect();
+            path_templates.insert(template.clone(), keys);
+        }
+        if keys.len() == 1 {
             continue;
         }
         check(control)?;

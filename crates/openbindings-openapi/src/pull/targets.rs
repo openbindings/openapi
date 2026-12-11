@@ -135,11 +135,12 @@ fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Bind
         let template = analysis::hierarchy(path);
         if let Some(&index) = templates.get(&(template.clone(), method, additional)) {
             Bound::Target(index, Identity::Template)
-        } else if let Some(needs) = prepared
-            .path_templates
-            .get(&template)
-            .and_then(|key| prepared.unread_target(key, method, additional))
-        {
+        // Any path it may have moved to that cannot be read leaves its target unknown.
+        } else if let Some(needs) = prepared.path_templates.get(&template).and_then(|keys| {
+            keys.iter()
+                .filter(|key| prepared.selected_unit(key, method, additional).is_none())
+                .find_map(|key| prepared.unread_target(key, method, additional))
+        }) {
             Bound::Unread(Box::new(needs))
         } else {
             Bound::Absent
