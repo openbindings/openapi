@@ -1508,35 +1508,19 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
-                        for dropped in &projection.dropped {
-                            let mut details = BTreeMap::from([
-                                ("in", text(dropped.location)?),
-                                ("name", text(&dropped.name)?),
-                            ]);
-                            if let Some(rule) = dropped.rule {
-                                details.insert("rule", text(rule)?);
-                            }
-                            let remedy = parameter_remedy(unit, dropped);
-                            details.insert("remedy", Json::serde(&remedy.details()));
-                            notices.push(object(BTreeMap::from([
-                                ("code", text(&crate::qualified(projection::PARAMETER_LOSS))?),
-                                (
-                                    "message",
-                                    remedy_message(&dropped.sentence(false), &remedy)?,
-                                ),
-                                ("details", object(details)?),
-                            ]))?);
+                        for parameter in &projection.dropped {
+                            notices.push(parameter_notice("code", unit, parameter, false)?);
                         }
                         if let Some(data) = binding.data() {
                             for note in &projection.input_notes {
                                 notices.push(input_notice(note, data.view(), "code")?);
                             }
                         }
-                        for (code, message, remedy) in &projection.notes {
+                        for note in &projection.notes {
+                            let code = note.0;
                             // A kept selector can read a different type under the same wildcard.
-                            let wildcard_json = *code == "wildcard-response-json"
-                                && binding
-                                    .data()
+                            let wildcard_json = code == "wildcard-response-json"
+                                && held
                                     .as_ref()
                                     .and_then(|data| data.get("responseMedia"))
                                     .is_none_or(|m| {
@@ -1546,78 +1530,52 @@ impl<'a> Pull<'a> {
                                     });
                             if wildcard_json
                                 || matches!(
-                                    *code,
+                                    code,
                                     "paths-key-components"
                                         | "content-key-ignored"
                                         | "response-media-excluded"
                                         | "form-item-not-sendable"
                                         | "form-dynamic-member-excluded"
+                                        | "security-alternative-unavailable"
+                                        | "response-key-ignored"
+                                        | "text-body-type"
                                 )
                             {
-                                notices.push(object(BTreeMap::from([
-                                    ("code", text(&crate::qualified(code))?),
-                                    ("message", text(message)?),
-                                ]))?);
-                            } else if matches!(
-                                *code,
-                                "security-alternative-unavailable"
-                                    | "response-key-ignored"
-                                    | "text-body-type"
-                            ) {
-                                let remedy = remedy.clone().unwrap_or_else(|| {
-                                    projection_notice_remedy(
-                                        unit,
-                                        code,
-                                        self.options.caller_base_url,
-                                    )
-                                });
-                                notices.push(object(BTreeMap::from([
-                                    ("code", text(&crate::qualified(code))?),
-                                    ("message", remedy_message(message, &remedy)?),
-                                    ("details", remedy_details(&remedy)?),
-                                ]))?);
+                                notices.push(projection_notice(
+                                    "code",
+                                    unit,
+                                    note,
+                                    self.options.caller_base_url,
+                                )?);
                             }
                         }
                         cookie_context = projection.cookie_context;
-                        let response_note = projection
-                            .notes
-                            .iter()
-                            .find(|(code, _, _)| *code == "response-media-chosen");
-                        if (!projection.part_choices.is_empty() || response_note.is_some())
-                            && let Some(proposal) = &proposal
-                        {
+                        if let Some(proposal) = &proposal {
                             let proposed = proposal.get("data");
-                            let original = binding.data();
-                            if let Some((code, message, remedy)) = response_note
-                                && let Some(selected) = proposed
-                                    .and_then(|d| d.get("responseMedia"))
-                                    .and_then(|m| m.as_str())
-                                && projection
-                                    .data
-                                    .get("responseMedia")
-                                    .and_then(|m| m.as_str())
-                                    == Some(selected)
-                                && original
-                                    .as_ref()
-                                    .and_then(|d| d.get("responseMedia"))
-                                    .and_then(|m| m.as_str())
-                                    != Some(selected)
+                            let original = held.as_ref().map(JsonValue::view);
+                            let selected = proposed.and_then(|d| d.get("responseMedia")?.as_str());
+                            if selected.is_some()
+                                && selected
+                                    == projection
+                                        .data
+                                        .get("responseMedia")
+                                        .and_then(|m| m.as_str())
+                                && selected
+                                    != original.and_then(|d| d.get("responseMedia")?.as_str())
+                                && let Some(note) = projection
+                                    .notes
+                                    .iter()
+                                    .find(|n| n.0 == "response-media-chosen")
                             {
-                                let remedy = remedy.clone().unwrap_or_else(|| {
-                                    projection_notice_remedy(
-                                        unit,
-                                        code,
-                                        self.options.caller_base_url,
-                                    )
-                                });
-                                notices.push(object(BTreeMap::from([
-                                    ("code", text(&crate::qualified(code))?),
-                                    ("message", remedy_message(message, &remedy)?),
-                                    ("details", remedy_details(&remedy)?),
-                                ]))?);
+                                notices.push(projection_notice(
+                                    "code",
+                                    unit,
+                                    note,
+                                    self.options.caller_base_url,
+                                )?);
                             }
                             let proposed = proposed.and_then(|d| d.get("partMedia"));
-                            let original = original.as_ref().and_then(|data| data.get("partMedia"));
+                            let original = original.and_then(|data| data.get("partMedia"));
                             for choice in &projection.part_choices {
                                 check(self.control)?;
                                 let for_member = |parts: Option<JsonRef<'_>>| {
@@ -1627,10 +1585,13 @@ impl<'a> Pull<'a> {
                                         == Some(choice.media.as_str())
                                 };
                                 if for_member(proposed) && !for_member(original) {
-                                    notices.push(object(BTreeMap::from([
-                                        ("code", text(&crate::qualified("part-media-chosen"))?),
-                                        ("message", text(&choice.message())?),
-                                    ]))?);
+                                    notices.push(notice(
+                                        "code",
+                                        "part-media-chosen",
+                                        &choice.message(),
+                                        None,
+                                        BTreeMap::new(),
+                                    )?);
                                 }
                             }
                         }
@@ -3248,21 +3209,6 @@ Remedy::binding_data("/responseMedia"),
             );
         }
         let mut data = projection.data.clone();
-        let losses = projection.losses.clone();
-        let dropped = projection.dropped.clone();
-        let unsent_constants = projection.unsent_constants.clone();
-        let octets = projection.octets.clone();
-        let urlencoded = projection.urlencoded;
-        let legacy_binary = projection.legacy_binary.clone();
-        let mut schema_needs = projection.input_needs.clone();
-        schema_needs.extend(&projection.output_needs);
-        let body_reason = projection.body_reason.clone();
-        let notes = projection.notes.clone();
-        let request_media_note = projection.request_media_note.clone();
-        let input_notes = projection.input_notes.clone();
-        let part_choices = projection.part_choices.clone();
-        let cookie_context = projection.cookie_context;
-        let other_success_headers = projection.other_success_headers;
         let mut reached = self.reach(index, true, true);
         reached.retain(|key| !self.names.contains_key(key));
         let (realized, reused) = match self.interface.operation_identified_by(key) {
@@ -3358,12 +3304,12 @@ Remedy::binding_data("/responseMedia"),
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !notes.is_empty()
-            || request_media_note.is_some()
-            || !input_notes.is_empty()
-            || !part_choices.is_empty()
-            || !losses.is_empty()
-            || !legacy_binary.is_empty()
+        if !projection.notes.is_empty()
+            || projection.request_media_note.is_some()
+            || !projection.input_notes.is_empty()
+            || !projection.part_choices.is_empty()
+            || !projection.losses.is_empty()
+            || !projection.legacy_binary.is_empty()
             || unit.key_note.is_some()
         {
             let mut entries = Vec::new();
@@ -3378,62 +3324,44 @@ Remedy::binding_data("/responseMedia"),
                     ))
                 };
                 let remedy = Remedy::description(format!("{}/operationId", unit.source_ref));
-                entries.push(object(BTreeMap::from([
-                    (
-                        "reasonCode",
-                        text(&crate::qualified("operation-id-not-used"))?,
-                    ),
-                    ("message", remedy_message(&note, &remedy)?),
-                    ("details", remedy_details(&remedy)?),
-                ]))?);
+                entries.push(notice(
+                    "reasonCode",
+                    "operation-id-not-used",
+                    &note,
+                    Some(&remedy),
+                    BTreeMap::new(),
+                )?);
             }
-            for note in &input_notes {
+            for note in &projection.input_notes {
                 entries.push(input_notice(note, data.view(), "reasonCode")?);
             }
-            if let Some((message, remedy)) = request_media_note {
-                entries.push(object(BTreeMap::from([
-                    (
-                        "reasonCode",
-                        text(&crate::qualified("request-media-chosen"))?,
-                    ),
-                    ("message", remedy_message(&message, &remedy)?),
-                    ("details", remedy_details(&remedy)?),
-                ]))?);
+            if let Some((message, remedy)) = &projection.request_media_note {
+                entries.push(notice(
+                    "reasonCode",
+                    "request-media-chosen",
+                    message,
+                    Some(remedy),
+                    BTreeMap::new(),
+                )?);
             }
-            for (code, message, remedy) in notes {
-                if matches!(
-                    code,
-                    projection::DEFAULT_ONLY
-                        | projection::DEFAULT_RESPONSE
-                        | "wildcard-response-json"
-                        | "paths-key-components"
-                        | "content-key-ignored"
-                        | "response-media-excluded"
-                        | "form-item-not-sendable"
-                        | "form-dynamic-member-excluded"
-                ) {
-                    entries.push(object(BTreeMap::from([
-                        ("reasonCode", text(&crate::qualified(code))?),
-                        ("message", text(&message)?),
-                    ]))?);
-                    continue;
-                }
-                let remedy = remedy.unwrap_or_else(|| {
-                    projection_notice_remedy(unit, code, self.options.caller_base_url)
-                });
-                entries.push(object(BTreeMap::from([
-                    ("reasonCode", text(&crate::qualified(code))?),
-                    ("message", remedy_message(&message, &remedy)?),
-                    ("details", remedy_details(&remedy)?),
-                ]))?);
+            for note in &projection.notes {
+                entries.push(projection_notice(
+                    "reasonCode",
+                    unit,
+                    note,
+                    self.options.caller_base_url,
+                )?);
             }
-            for choice in &part_choices {
-                entries.push(object(BTreeMap::from([
-                    ("reasonCode", text(&crate::qualified("part-media-chosen"))?),
-                    ("message", text(&choice.message())?),
-                ]))?);
+            for choice in &projection.part_choices {
+                entries.push(notice(
+                    "reasonCode",
+                    "part-media-chosen",
+                    &choice.message(),
+                    None,
+                    BTreeMap::new(),
+                )?);
             }
-            for name in &legacy_binary {
+            for name in &projection.legacy_binary {
                 let message = format!(
                     "The string schema for form member {} defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079).",
                     crate::stop::quoted(name),
@@ -3447,18 +3375,18 @@ Remedy::binding_data("/responseMedia"),
                     ("details", object(BTreeMap::from([("name", text(name)?)]))?),
                 ]))?);
             }
-            for code in &losses {
+            for code in &projection.losses {
                 // Each parameter left out, or kept as a member in place of a constant, is
                 // disclosed by itself, naming the parameter and its location.
                 let parameters = match *code {
-                    projection::PARAMETER_LOSS => Some((&dropped, false)),
-                    projection::CONSTANT_LOSS => Some((&unsent_constants, true)),
+                    projection::PARAMETER_LOSS => Some((&projection.dropped, false)),
+                    projection::CONSTANT_LOSS => Some((&projection.unsent_constants, true)),
                     _ => None,
                 };
                 if *code == projection::OCTETS_LOSS {
-                    for (name, projection) in &octets {
+                    for (name, part) in &projection.octets {
                         use crate::form::Projected::*;
-                        let null = match projection {
+                        let null = match part {
                             Base64 { nullable: true }
                             | Base64Items {
                                 nullable: true,
@@ -3478,7 +3406,7 @@ Remedy::binding_data("/responseMedia"),
                             ("reasonCode", text(&crate::qualified(code))?),
                             ("message", text(&format!(
                                 "The form member {} takes canonical Base64. {}{null} Its other schema constraints are left out.",
-                                crate::stop::quoted(name), if urlencoded {
+                                crate::stop::quoted(name), if projection.urlencoded {
                                     "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
                                 } else {
                                     "The multipart part sends the decoded octets (OA31-073)."
@@ -3491,23 +3419,7 @@ Remedy::binding_data("/responseMedia"),
                 }
                 if let Some((parameters, constant)) = parameters {
                     for parameter in parameters {
-                        let mut details = BTreeMap::from([
-                            ("in", text(parameter.location)?),
-                            ("name", text(&parameter.name)?),
-                        ]);
-                        if let Some(rule) = parameter.rule {
-                            details.insert("rule", text(rule)?);
-                        }
-                        let remedy = parameter_remedy(unit, parameter);
-                        details.insert("remedy", Json::serde(&remedy.details()));
-                        entries.push(object(BTreeMap::from([
-                            ("reasonCode", text(&crate::qualified(code))?),
-                            (
-                                "message",
-                                remedy_message(&parameter.sentence(constant), &remedy)?,
-                            ),
-                            ("details", object(details)?),
-                        ]))?);
+                        entries.push(parameter_notice("reasonCode", unit, parameter, constant)?);
                     }
                     continue;
                 }
@@ -3522,7 +3434,7 @@ Remedy::binding_data("/responseMedia"),
                     )?;
                     entries.push(body_loss_notice(
                         unit,
-                        body_reason.as_deref(),
+                        projection.body_reason.as_deref(),
                         &needs,
                         "reasonCode",
                     )?);
@@ -3540,17 +3452,21 @@ Remedy::binding_data("/responseMedia"),
                     continue;
                 }
                 let needs = match *code {
-                    projection::SCHEMA_LOSS => Some(schema_needs.clone()),
+                    projection::SCHEMA_LOSS => {
+                        let mut needs = projection.input_needs.clone();
+                        needs.extend(&projection.output_needs);
+                        Some(needs)
+                    }
                     _ => None,
                 };
                 let mut message = projection::loss_message(code).to_owned();
                 if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
                     message = cause.into();
                 } else if *code == projection::HEADERS_LOSS
-                    && let Some(context) = cookie_context
+                    && let Some(context) = projection.cookie_context
                 {
                     message = format!("{} {context}", projection::COOKIE_NOT_PROJECTED);
-                    if other_success_headers {
+                    if projection.other_success_headers {
                         message.push_str(" The operation's output also leaves out the other declared success response headers.");
                     }
                 }
@@ -3589,7 +3505,9 @@ Remedy::binding_data("/responseMedia"),
                     })
                     .unwrap_or_else(|| match code {
                         projection::HEADERS_LOSS => {
-                            if let Some(context) = cookie_context.filter(|_| !other_success_headers)
+                            if let Some(context) = projection
+                                .cookie_context
+                                .filter(|_| !projection.other_success_headers)
                             {
                                 cookie_remedy(context)
                             } else {
@@ -3617,12 +3535,13 @@ Remedy::binding_data("/responseMedia"),
                     }
                     self.missing_files.extend(needs.resources.iter().cloned());
                 }
-                details.insert("remedy", Json::serde(&remedy.details()));
-                entries.push(object(BTreeMap::from([
-                    ("reasonCode", text(&crate::qualified(code))?),
-                    ("message", remedy_message(&message, &remedy)?),
-                    ("details", object(details)?),
-                ]))?);
+                entries.push(notice(
+                    "reasonCode",
+                    code,
+                    &message,
+                    Some(&remedy),
+                    details,
+                )?);
             }
             entry.insert("lossy", array(entries)?);
         }
@@ -5036,12 +4955,13 @@ fn body_loss_notice(
     {
         details.insert("declaration", text(pointer)?);
     }
-    details.insert("remedy", Json::serde(&remedy.details()));
-    object(BTreeMap::from([
-        (code_field, text(&crate::qualified(projection::BODY_LOSS))?),
-        ("message", remedy_message(&message, &remedy)?),
-        ("details", object(details)?),
-    ]))
+    notice(
+        code_field,
+        projection::BODY_LOSS,
+        &message,
+        Some(&remedy),
+        details,
+    )
 }
 
 fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {
@@ -5885,7 +5805,12 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Resu
         "details": {"inventory": {"requiredResources": resources}, "remedy": remedy.details()}
     })))
 }
-fn parameter_remedy(unit: &analysis::Unit, parameter: &projection::Dropped) -> Remedy {
+fn parameter_notice(
+    field: &'static str,
+    unit: &analysis::Unit,
+    parameter: &projection::Dropped,
+    constant: bool,
+) -> Result<Json, Error> {
     let pointer = unit
         .operation
         .describe()
@@ -5917,7 +5842,25 @@ fn parameter_remedy(unit: &analysis::Unit, parameter: &projection::Dropped) -> R
                 })
         })
         .unwrap_or_else(|| format!("{}/parameters", unit.source_ref));
-    Remedy::description(pointer)
+    let mut details = BTreeMap::from([
+        ("in", text(parameter.location)?),
+        ("name", text(&parameter.name)?),
+    ]);
+    if let Some(rule) = parameter.rule {
+        details.insert("rule", text(rule)?);
+    }
+    let code = if constant {
+        projection::CONSTANT_LOSS
+    } else {
+        projection::PARAMETER_LOSS
+    };
+    notice(
+        field,
+        code,
+        &parameter.sentence(constant),
+        Some(&Remedy::description(pointer)),
+        details,
+    )
 }
 
 fn cookie_remedy(context: &str) -> Remedy {
@@ -5953,18 +5896,59 @@ fn scheme_pointer(unit: &analysis::Unit) -> String {
         .unwrap_or_else(|| "/components/securitySchemes".into())
 }
 
-fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: bool) -> Remedy {
-    match code {
-        "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
-        "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
-        "relative-server-url" => Remedy::description("/servers"),
-        "paths-key-components" | "path-template-shared" => Remedy::description("/paths"),
-        "content-key-ignored" => Remedy::description(unit.source_ref.clone()),
-        "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
-        "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
-        "parameter-bound-as-constant" => Remedy::binding_data("/input"),
-        _ => unreachable!("projection notes have a designated remedy"),
+/// New entries and existing entries use different SDK fields for the same notice code.
+fn notice(
+    field: &'static str,
+    code: &str,
+    message: &str,
+    remedy: Option<&Remedy>,
+    mut details: BTreeMap<&'static str, Json>,
+) -> Result<Json, Error> {
+    let message = if let Some(remedy) = remedy {
+        details.insert("remedy", Json::serde(&remedy.details()));
+        remedy_message(message, remedy)?
+    } else {
+        text(message)?
+    };
+    let mut row = BTreeMap::from([
+        (field, text(&crate::qualified(code))?),
+        ("message", message),
+    ]);
+    if !details.is_empty() {
+        row.insert("details", object(details)?);
     }
+    object(row)
+}
+
+fn projection_notice(
+    field: &'static str,
+    unit: &analysis::Unit,
+    (code, message, remedy): &(&str, String, Option<Remedy>),
+    caller_base_url: bool,
+) -> Result<Json, Error> {
+    let remedy = match *code {
+        projection::DEFAULT_ONLY
+        | projection::DEFAULT_RESPONSE
+        | "wildcard-response-json"
+        | "paths-key-components"
+        | "content-key-ignored"
+        | "response-media-excluded"
+        | "form-item-not-sendable"
+        | "form-dynamic-member-excluded" => None,
+        code => Some(remedy.clone().unwrap_or_else(|| match code {
+            "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
+            "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
+            "relative-server-url" => Remedy::description("/servers"),
+            "path-template-shared" => Remedy::description("/paths"),
+            "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
+            "text-body-type" => {
+                Remedy::description(format!("{}/requestBody/content", unit.source_ref))
+            }
+            "parameter-bound-as-constant" => Remedy::binding_data("/input"),
+            _ => unreachable!("projection notes have a designated remedy"),
+        })),
+    };
+    notice(field, code, message, remedy.as_ref(), BTreeMap::new())
 }
 
 fn input_notice(
@@ -5972,49 +5956,35 @@ fn input_notice(
     data: JsonRef<'_>,
     field: &'static str,
 ) -> Result<Json, Error> {
-    if note.code == "deep-object-reading" {
-        let mut entry = BTreeMap::from([
-            (field, text(&crate::qualified(note.code))?),
-            ("message", text(&note.message)?),
-        ]);
-        if let Some(pointer) = input_pointer(note, data) {
-            entry.insert(
-                "details",
-                object(BTreeMap::from([("inputPointer", text(&pointer)?)]))?,
-            );
-        }
-        return object(entry);
-    }
     let pointer = input_pointer(note, data);
     let remedy = match note.code {
-        "form-part-media-required" => Remedy::binding_data(format!(
-            "/partMedia/{}",
-            crate::request::pointer_token(&note.name)
-        ))
-        .stated(),
-        "parameter-supplied-or-ignored" | "deep-object-reading" | "parameter-credential" => {
-            Remedy::binding_data("/input")
+        "deep-object-reading" => None,
+        "form-part-media-required" => Some(
+            Remedy::binding_data(format!(
+                "/partMedia/{}",
+                crate::request::pointer_token(&note.name)
+            ))
+            .stated(),
+        ),
+        "parameter-supplied-or-ignored" | "parameter-credential" => {
+            Some(Remedy::binding_data("/input"))
         }
-        "form-member-not-sendable" => {
-            Remedy::implementation("the declared form member's serialization")
-        }
+        "form-member-not-sendable" => Some(Remedy::implementation(
+            "the declared form member's serialization",
+        )),
         "style-member-not-sendable" | "cookie-collection-not-sendable" => {
-            pointer.as_ref().map_or_else(
+            Some(pointer.as_ref().map_or_else(
                 || Remedy::binding_data("/input"),
                 |at| Remedy::input(at.clone()),
-            )
+            ))
         }
         _ => unreachable!("input notes have a designated remedy"),
     };
-    let mut details = BTreeMap::from([("remedy", Json::serde(&remedy.details()))]);
+    let mut details = BTreeMap::new();
     if let Some(pointer) = pointer {
         details.insert("inputPointer", text(&pointer)?);
     }
-    object(BTreeMap::from([
-        (field, text(&crate::qualified(note.code))?),
-        ("message", remedy_message(&note.message, &remedy)?),
-        ("details", object(details)?),
-    ]))
+    notice(field, note.code, &note.message, remedy.as_ref(), details)
 }
 
 fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<String> {

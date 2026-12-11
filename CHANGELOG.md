@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull shares notice rendering between newly offered and saved bindings. It
+  reads projection notes directly when reporting an offer.
+
 - OpenAPI 3.2 binding validation accepts an exact `additionalMethod` token.
   Each binding requires `path` and exactly one of `method` and
   `additionalMethod` (OA32-013).
