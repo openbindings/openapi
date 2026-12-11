@@ -31,7 +31,7 @@ An error says why there is no result and holds no part of the expression or its 
 | `Syntax` | The text is not a JSONata expression |
 | `Failed` | The evaluation failed, or its result is not a JSON value |
 | `Limit` | The call reached a limit below |
-| `Declined` | The evaluator declines to read or give a number or text it cannot carry exactly, and says why |
+| `Declined` | The evaluator declines an expression it cannot evaluate as the kinds require, such as one that reads a number it cannot carry exactly, and says why |
 
 ## Limits
 

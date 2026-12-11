@@ -300,7 +300,7 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 ## Kind contract
 
 The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at OpenBindings specification commit `47c72ce5`.
+conformance corpora at OpenBindings specification commit `e98c596a`.
 The coverage files below record the implementation's edition-specific results.
 
 Where the kinds allow something this implementation does not handle yet, it refuses before

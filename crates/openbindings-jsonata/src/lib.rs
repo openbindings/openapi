@@ -26,8 +26,9 @@ pub enum Error {
     Failed,
     /// The call reached a limit this crate keeps.
     Limit(Limit),
-    /// The evaluator declines to read or give a value it cannot carry exactly. The text is
-    /// a fixed clause that says why, such as "this host gives it no clock".
+    /// The evaluator declines an expression it cannot evaluate as the kinds require, such
+    /// as one that reads a number it cannot carry exactly. The text is a fixed clause that
+    /// says why, such as "this host gives it no clock".
     Declined(&'static str),
 }
 

@@ -11,7 +11,7 @@
   jsonata-js 2.2.2 does, with the kinds' departures. An expression that reads a number
   binary64 cannot hold exactly is declined, never rounded.
 - The conformance corpora are taken from specification commit
-  `47c72ce5c507149cdcdf9bfcd5c3717edb10682b`.
+  `e98c596ad9c115ae968d06815ee46f3702a02ce9`.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output
