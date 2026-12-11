@@ -931,7 +931,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             json!({"path": "/search", "method": "get", "input": "$.secret"}),
             None,
             Some("{}"),
-            r#"The binding's input is a JSONata expression, which this implementation does not evaluate."#,
+            r#"The binding's input is a JSONata expression, which this implementation does not evaluate (OA31-043)."#,
             "$.secret",
         ),
         (
@@ -947,7 +947,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             json!({"path": "/search", "method": "get", "output": "$.secret"}),
             None,
             Some("{}"),
-            "The binding's output is a JSONata expression, which this implementation does not evaluate.",
+            "The binding's output is a JSONata expression, which this implementation does not evaluate (OA31-045).",
             "$.secret",
         ),
         (
@@ -1025,7 +1025,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert_eq!(
         message,
-        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization"; the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
+        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization" (OA31-098); the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
     );
     assert!(!message.contains("secret-token"));
 }

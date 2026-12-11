@@ -2504,7 +2504,11 @@ impl Defect {
                 name
             ),
             Self::Shared(location, name) => {
-                message!("two of its credentials go in the {} {:?}", location, name)
+                message!(
+                    "two of its credentials go in the {} {:?} (OA31-098)",
+                    location,
+                    name
+                )
             }
         }
     }

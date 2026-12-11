@@ -235,7 +235,7 @@
 
 - Count JSON values in response content without counting object names. A refused response names the maximum number of values (AL-119).
 
-- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. (OA31-079, OA31-080).
+- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item (OA31-079, OA31-080).
 
 - In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (OA31-020, OA31-023).
 

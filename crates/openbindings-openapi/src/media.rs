@@ -709,7 +709,7 @@ impl RequestMedia {
                 crate::Remedy::binding_data("/media").stated(),
             ),
             None if required => (cause, crate::Remedy::description(self.body_pointer.clone())),
-            None => (cause, omit().stated()),
+            None => (cause.fixed(" Leave the body out."), omit().stated()),
         })
     }
     /// The position of the key at `index` among the keys the client describes, whose

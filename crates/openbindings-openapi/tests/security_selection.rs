@@ -1128,7 +1128,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         for (path, said) in [
             (
                 "two",
-                r#""Login" and "Token": two of its credentials go in the header "authorization"."#,
+                r#""Login" and "Token": two of its credentials go in the header "authorization" (OA31-098)."#,
             ),
             (
                 "cookie",

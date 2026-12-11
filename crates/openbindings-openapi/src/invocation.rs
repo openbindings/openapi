@@ -788,20 +788,22 @@ pub(crate) fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted)
             "are JSONata expressions",
         ),
     };
+    let expressions = || Remedy::implementation("JSONata expressions");
+    let (rule, remedy) = match (input, output) {
+        (true, true) => (" (OA31-043, OA31-045)", expressions()),
+        (true, false) => (" (OA31-043)", Remedy::binding_data("/input")),
+        (false, true) => (" (OA31-045)", Remedy::binding_data("/output")),
+        (false, false) => ("", expressions()),
+    };
     refused_because(
         unacted.reason(),
         message!(
-            "The binding's {} {}, which this implementation does not evaluate.",
+            "The binding's {} {}, which this implementation does not evaluate{}.",
             members,
-            Message::from(verb)
+            Message::from(verb),
+            Message::from(rule)
         ),
-        if input && !output {
-            Remedy::binding_data("/input")
-        } else if output && !input {
-            Remedy::binding_data("/output")
-        } else {
-            Remedy::implementation("JSONata expressions")
-        },
+        remedy,
     )
 }
 
