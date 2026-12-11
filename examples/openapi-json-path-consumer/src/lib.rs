@@ -9,7 +9,7 @@ use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
 use openbindings_invocation::{
     BindingInvoker, BindingRequest, CanActOnKind, CancellationToken, Context,
     DefaultOperationInvoker, Invocation, InvocationError, InvocationOutput, OperationRequest,
-    OutputEvent, WriteError,
+    OutputEvent, ValidationFailure, WriteError,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
@@ -162,6 +162,12 @@ pub async fn call<P: BindingInvoker + CanActOnKind>(
         .await
         .map(|value| value.map(|v| v.text().to_owned()))
 }
+/// The end of a call whose output did not pass its schema. This program takes only
+/// validated values; another could use the one it was given.
+fn unvalidated(failure: &ValidationFailure) -> InvocationError {
+    InvocationError::new(failure.code(), None).expect("a code without data")
+}
+
 /// One finite call: send one value, which fits the default input queue, close input and
 /// drain. At most one value succeeds. A value the call does not accept, such as one over
 /// its `max_value_bytes`, ends the call unsent and refuses: it never runs without it.
@@ -189,6 +195,7 @@ pub async fn finite<F: Future<Output = Result<(), InvocationError>>>(
                     return Err(InvocationError::execution_failed());
                 }
             }
+            Some(OutputEvent::Unvalidated { failure, .. }) => return Err(unvalidated(&failure)),
             Some(OutputEvent::Complete) => return Ok(result),
             Some(OutputEvent::Error(error)) => return Err(error),
             _ => return Err(InvocationError::transport_closed()),
@@ -237,6 +244,11 @@ pub async fn drive<F: Future<Output = Result<(), InvocationError>>>(
         loop {
             match event(&mut output).await {
                 Some(OutputEvent::Output(value)) => values.push(value),
+                // Cancel, so a waiting send ends too.
+                Some(OutputEvent::Unvalidated { failure, .. }) => {
+                    output.control().cancel();
+                    return (values, Err(unvalidated(&failure)));
+                }
                 Some(OutputEvent::Complete) => return (values, Ok(())),
                 Some(OutputEvent::Error(error)) => return (values, Err(error)),
                 _ => return (values, Err(InvocationError::transport_closed())),

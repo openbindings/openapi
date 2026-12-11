@@ -552,16 +552,26 @@ async fn defective_author_references_refuse_an_input_and_mark_an_output() {
             )
             .unwrap();
         let control = call.control();
-        let (values, outcome) = sdk::run(call, &["{}"]).await;
+        let (mut sender, mut output) = call.split();
+        sender.send(json("{}")).await.unwrap();
+        sender.close();
+        let failure = match terminal(&mut output).await {
+            Some(OutputEvent::Unvalidated { value, failure }) => {
+                assert_eq!(value.text(), "null");
+                assert!(matches!(
+                    terminal(&mut output).await,
+                    Some(OutputEvent::Complete)
+                ));
+                failure
+            }
+            Some(OutputEvent::Error(error)) => {
+                assert_eq!(error.code(), "ERR_SCHEMA_UNRESOLVED");
+                control.validation_failure().unwrap()
+            }
+            _ => panic!("neither a marked output nor a refused input"),
+        };
         assert_eq!(calls.get(), usize::from(direction == "output"));
-        if direction == "output" {
-            assert_eq!(values, ["ERR_SCHEMA_UNRESOLVED null"]);
-            outcome.unwrap();
-            continue;
-        }
-        assert!(values.is_empty());
-        assert_eq!(outcome.unwrap_err().code(), "ERR_SCHEMA_UNRESOLVED");
-        let failure = control.validation_failure().unwrap();
+        assert_eq!(failure.code(), "ERR_SCHEMA_UNRESOLVED");
         assert_eq!(failure.direction().as_str(), direction);
         // The evaluator prepares lazily and reports the reference it could not resolve
         // at the slot that holds it, with no value verdict.

@@ -16,7 +16,7 @@ use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
 use openbindings_invocation::{
     BindingChoice, BindingInvokerExt, BindingRequest, CancellationToken, Context,
     DefaultOperationInvoker, Invocation, InvocationError, OperationRequest, OutputEvent,
-    PreparedOperation, WriteError,
+    PreparedOperation, ValidationFailure, WriteError,
 };
 use openbindings_json_schema_evaluator::{DefaultEvaluator, DefaultValidator};
 use openbindings_openapi::{DirectLoopback, OpenApi, Options, Transport};
@@ -177,6 +177,12 @@ fn context(text: &str) -> Result<Context, JsValue> {
     Context::try_from(value).map_err(|_| harness("context admission"))
 }
 
+/// The end of a call whose output did not pass its schema. This program takes only
+/// validated values; another could use the one it was given.
+fn unvalidated(failure: &ValidationFailure) -> InvocationError {
+    InvocationError::new(failure.code(), None).expect("a code without data")
+}
+
 /// One finite call: send the one input value, if any, close input and drain every value
 /// and the terminal. A value the call does not accept ends it unsent.
 async fn finite<F: Future<Output = Result<(), InvocationError>>>(
@@ -200,6 +206,9 @@ async fn finite<F: Future<Output = Result<(), InvocationError>>>(
         match output.next().await {
             Some(OutputEvent::InputClosed) => continue,
             Some(OutputEvent::Output(value)) => values.push(value),
+            Some(OutputEvent::Unvalidated { failure, .. }) => {
+                return (values, Err(unvalidated(&failure)));
+            }
             Some(OutputEvent::Complete) => return (values, Ok(())),
             Some(OutputEvent::Error(error)) => return (values, Err(error)),
             _ => return (values, Err(InvocationError::transport_closed())),

@@ -268,3 +268,47 @@ async fn a_value_the_call_does_not_accept_ends_the_call_unsent() {
     assert!(finite(call, fits).await.is_ok());
     assert_eq!(entered.get(), 1);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Each test owns its Tokio runtime."
+)]
+async fn an_output_that_fails_its_schema_ends_the_call_with_the_checks_code() {
+    let _guard = OWNER_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The description promises a string, and the service answers with an object.
+    let (request, response) = DESCRIPTION.split_once(r#""responses""#).unwrap();
+    let response = response.replace(r#""schema":true"#, r#""schema":{"type":"string"}"#);
+    let description = format!(r#"{request}"responses"{response}"#);
+    let saved = author(openbindings_openapi::KIND_31, &description).await;
+    let provider = OpenApi::default().with_transport(
+        |request: PreparedRequest, cancel: Cancellation| async move {
+            request
+                .invoke(
+                    cancel,
+                    &HostCapabilities::programmable(),
+                    |_, _| async move { reply(OUTPUT) },
+                )
+                .await
+        },
+    );
+    let facade = invoker(&saved, provider);
+    let name = facade.interface.operations().remove(0).key().to_owned();
+    let error = call(&facade, facade.operation(&name), INPUT)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ERR_OPERATION_VALIDATION_FAILED");
+    let job = facade
+        .operations
+        .invoke(facade.operation(&name), CancellationToken::new())
+        .unwrap();
+    let input = openbindings::JsonValue::parse(INPUT).unwrap();
+    let (values, terminal) = drive(job, vec![input]).await;
+    assert!(values.is_empty());
+    assert_eq!(
+        terminal.unwrap_err().code(),
+        "ERR_OPERATION_VALIDATION_FAILED"
+    );
+}
