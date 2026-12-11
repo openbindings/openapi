@@ -4,7 +4,7 @@ mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi};
 use openbindings_source_pull::{CancellationToken, PullRequest, SourcePullerExt};
 use serde_json_compat::{Value, json};
 
@@ -151,7 +151,7 @@ async fn a_path_rename_keeps_the_callers_input() {
             }})
         );
         let said = row["message"].as_str().unwrap();
-        assert!(said.starts_with("The source renamed this operation's path parameters. GET /pots/{pot} is now GET /pots/{id}. The path member map keeps the input member \"pot\"."), "{said}");
+        assert!(said.starts_with("The source renamed this operation's path parameters: GET /pots/{pot} is now GET /pots/{id}. The path member map keeps the input member \"pot\"."), "{said}");
         apply(&mut doc, row);
         assert_eq!(doc["operations"], operations);
         let (again, _, _) = pull(&doc, None).await;
@@ -618,7 +618,7 @@ fn assert_unstable_repair(result: &Value) {
     );
     assert_eq!(
         row["message"],
-        "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots. Correct binding data at /input/path."
+        "The next pull would take the repaired member map for its own and change its input members. Correct binding data at /input/path."
     );
     assert!(row.get("proposal").is_none());
     assert_eq!(result["additions"], json!({}));
@@ -1123,4 +1123,67 @@ async fn an_annotation_only_rename_keeps_its_candidate_even_if_the_target_is_omi
             .is_none(),
         "{result}"
     );
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_request_media_of_an_additional_method() {
+    let schema = json!({"type":"object","properties":{"id":{"type":"string"}}});
+    let mut op = json!({"operationId":"copyItem","requestBody":{"required":true,"content":{
+        "application/json":{"schema":schema},"application/vnd.example+json":{"schema":schema}
+    }},"responses":{"204":{"description":"Empty"}}});
+    let paths = |op: &Value| json!({"/items":{"additionalOperations":{"COPY":op}}});
+    let (_, pulled, _) = pull(&document(KIND_32, "3.2.0", paths(&op)), None).await;
+    op["parameters"] =
+        json!([{"name":"to","in":"query","required":true,"schema":{"type":"string"}}]);
+    for member in ["payload", "item"] {
+        let mut doc = pulled.clone();
+        let data = &mut doc["bindings"]["copyItem.api"]["data"];
+        data["media"] = json!("application/vnd.example+json");
+        // With another member name the author's own map is repaired, not written anew.
+        data["input"]["body"] = json!(member);
+        let (current, _, _) = pull(&doc, None).await;
+        if member == "payload" {
+            assert_eq!(existing(&current, "copyItem.api")["status"], "current");
+        }
+        replace_paths(&mut doc, paths(&op));
+        let (result, _, _) = pull(&doc, None).await;
+        let row = existing(&result, "copyItem.api");
+        assert_eq!(
+            row["proposal"]["data"],
+            json!({"path":"/items","additionalMethod":"COPY","media":"application/vnd.example+json",
+                "input":{"query":{"to":"to"},"body":member}}),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refreshed_side_brings_the_schema_of_a_property_named_as_a_keyword() {
+    for (kind, version) in KINDS {
+        let op = |properties: Value| {
+            json!({"/items":{"get":{"operationId":"list","responses":{"200":{"description":"Found",
+                "content":{"application/json":{"schema":{"type":"object","properties":properties}}}}}}}})
+        };
+        let mut doc = document(kind, version, op(json!({"id":{"type":"string"}})));
+        doc["sources"]["api"]["data"]["document"]["components"] =
+            json!({"schemas":{"Choice":{"type":"object","properties":{"name":{"type":"string"}}}}});
+        let (_, mut doc, _) = pull(&doc, None).await;
+        for name in ["default", "enum", "const", "example", "examples"] {
+            let reference = json!({"$ref":"#/components/schemas/Choice"});
+            replace_paths(
+                &mut doc,
+                op(json!({"id":{"type":"string"},(name):reference})),
+            );
+            let (result, prospective, _) = pull(&doc, None).await;
+            let row = existing(&result, "list.api");
+            assert_eq!(
+                row["proposal"]["output"]["properties"][name]["$ref"], "#/schemas/Choice",
+                "{row}"
+            );
+            assert!(
+                prospective["schemas"]["Choice"].is_object(),
+                "{name}: {prospective}"
+            );
+        }
+    }
 }

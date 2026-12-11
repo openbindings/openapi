@@ -22,6 +22,59 @@ pub(crate) struct Message {
     spans: Vec<MessageSpan>,
 }
 
+/// A message written as one sentence, such as `message!("The server {:?} is unusable.", url)`.
+/// Each `{}` takes the next value, or the next message with its own words and values, and
+/// each `{:?}` the next text quoted as a JSON string.
+macro_rules! message {
+    ($template:expr, $($part:expr),+ $(,)?) => {{
+        const TEMPLATE: &str = $template;
+        const { assert!($crate::message::holes(TEMPLATE) == [$(stringify!($part)),+].len()) };
+        $crate::message::Message::filled(TEMPLATE, &[$(&$part),+])
+    }};
+}
+
+/// How many values a template takes. No other use of `{` compiles.
+pub(crate) const fn holes(template: &str) -> usize {
+    let (mut rest, mut count) = (template.as_bytes(), 0);
+    while let [first, after @ ..] = rest {
+        rest = after;
+        if *first == b'{' {
+            assert!(matches!(after, [b'}', ..] | [b':', b'?', b'}', ..]));
+            count += 1;
+        }
+    }
+    count
+}
+
+/// What a message's template takes.
+pub(crate) trait Part {
+    fn add(&self, to: &mut Message, quoted: bool);
+}
+macro_rules! values {
+    ($($value:ty),+) => {
+        $(impl Part for $value {
+            fn add(&self, to: &mut Message, quoted: bool) {
+                if quoted {
+                    to.push_value(&crate::stop::quoted(&self.to_string()));
+                } else {
+                    to.push_value(&self);
+                }
+            }
+        })+
+    };
+}
+values!(str, String, usize, u16, crate::Diagnostic);
+impl Part for Message {
+    fn add(&self, to: &mut Message, _: bool) {
+        to.push(self);
+    }
+}
+impl<T: Part + ?Sized> Part for &T {
+    fn add(&self, to: &mut Message, quoted: bool) {
+        (**self).add(to, quoted);
+    }
+}
+
 impl From<&'static str> for Message {
     fn from(text: &'static str) -> Self {
         Self {
@@ -32,12 +85,31 @@ impl From<&'static str> for Message {
 }
 
 impl Message {
+    pub fn filled(template: &'static str, parts: &[&dyn Part]) -> Self {
+        let mut message = Self::default();
+        let mut rest = template;
+        for part in parts {
+            let (words, hole) = rest.split_once('{').unwrap_or((rest, "}"));
+            let (quoted, after) = hole.split_once('}').unwrap_or_default();
+            message.push_str(words);
+            part.add(&mut message, quoted == ":?");
+            rest = after;
+        }
+        message.push_str(rest);
+        message
+    }
+
     pub fn fixed(mut self, text: &'static str) -> Self {
         self.push_str(text);
         self
     }
 
     pub fn value(mut self, value: impl fmt::Display) -> Self {
+        self.push_value(&value);
+        self
+    }
+
+    fn push_value(&mut self, value: &dyn fmt::Display) {
         use fmt::Write;
         let start = self.text.len();
         write!(self.text, "{value}").expect("writing to a String");
@@ -45,7 +117,6 @@ impl Message {
             start,
             end: self.text.len(),
         });
-        self
     }
 
     pub fn part(mut self, part: &Self) -> Self {
@@ -66,6 +137,9 @@ impl Message {
     }
 
     pub fn push_str(&mut self, fixed: &'static str) {
+        if fixed.is_empty() {
+            return;
+        }
         self.text.push_str(fixed);
         self.spans.push(MessageSpan::Fixed(fixed));
     }
@@ -82,11 +156,15 @@ impl Message {
         message
     }
 
-    pub fn list(values: impl IntoIterator<Item = String>, separator: &'static str) -> Self {
-        Self::join(
-            values.into_iter().map(|value| Self::default().value(value)),
-            separator,
-        )
+    /// `names` quoted, the first five and how many more.
+    pub fn list(names: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut names = names.into_iter();
+        let shown = names.by_ref().take(5);
+        let shown = Self::join(shown.map(|name| message!("{:?}", name.as_ref())), ", ");
+        match names.count() {
+            0 => shown,
+            more => message!("{} and {} more", shown, more),
+        }
     }
 
     pub fn mask_values(&mut self, sensitive: impl Fn(&str) -> bool) {

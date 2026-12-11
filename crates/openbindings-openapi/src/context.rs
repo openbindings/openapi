@@ -13,11 +13,8 @@ use crate::{
     stop::{Stop, refused_because},
 };
 
-/// Why a key of context `credentials` is refused. It never repeats the key, which the caller
-/// supplied.
-const ORIGIN_INVALID: &str = "Use the ASCII serialization of the origin as the credentials key, with lowercase scheme and host, IDNA A-labels, brackets around IPv6, no default port and no path, such as https://api.example.com.";
 /// What a refusal of context `server.baseUrl` says. It never repeats the URL.
-pub(crate) const BASE_URL_INVALID: &str = "Context server.baseUrl is not an absolute http or https URL with no userinfo, query or fragment whose path the URL parser reads unchanged, so it cannot replace the servers (OA31-088).";
+pub(crate) const BASE_URL_INVALID: &str = "Context server.baseUrl is no absolute http or https URL without userinfo, query or fragment that parsing leaves unchanged (OA31-088).";
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{collections::BTreeSet, net::Ipv6Addr};
 
@@ -53,11 +50,11 @@ impl<'c> Supplied<'c> {
         if context.bytes().len() > context_bytes {
             return Err(refused_because(
                 "context-limit",
-                Message::from("Reading context would take ")
-                    .value(context.bytes().len())
-                    .fixed(" bytes, exceeding context_bytes (maximum ")
-                    .value(context_bytes)
-                    .fixed(")."),
+                message!(
+                    "The context takes {} bytes, more than context_bytes, {}.",
+                    context.bytes().len(),
+                    context_bytes
+                ),
                 Remedy::implementation_limit("context_bytes"),
             ));
         }
@@ -73,7 +70,7 @@ impl<'c> Supplied<'c> {
             let invalid = |cause| {
                 refused_because(
                     "context-credentials-invalid",
-                    Message::from(cause).fixed(" (OA31-126, OA31-127)."),
+                    message!("{} (OA31-126, OA31-127).", Message::from(cause)),
                     Remedy::context("/credentials"),
                 )
             };
@@ -90,10 +87,10 @@ impl<'c> Supplied<'c> {
                 if !is_canonical_origin(origin) {
                     return Err(refused_because(
                         "credentials-origin-invalid",
-                        Message::from("Context credentials entry ")
-                            .value(index + 1)
-                            .fixed(" uses a noncanonical origin (OA31-129). ")
-                            .fixed(ORIGIN_INVALID),
+                        message!(
+                            "The key of context credentials entry {} is not a canonical origin (OA31-129). Write it like https://api.example.com.",
+                            index + 1
+                        ),
                         Remedy::context("/credentials").stated(),
                     ));
                 }
@@ -123,22 +120,25 @@ impl<'c> Supplied<'c> {
 }
 
 fn check_security(names: JsonRef<'_>) -> Result<BTreeSet<&str>, Stop> {
-    let items = names.elements().ok_or_else(|| refused_because(
-        "context-security-invalid",
-        "Context security must be an array (OA31-126). Give the scheme names of one security alternative, or [] for the anonymous alternative.".into(),
-        Remedy::context("/security").stated(),
-    ))?;
+    let items = names.elements().ok_or_else(|| {
+        refused_because(
+            "context-security-invalid",
+            "Context security must be an array of scheme names (OA31-126).".into(),
+            Remedy::context("/security"),
+        )
+    })?;
     let mut set = BTreeSet::new();
     for (index, item) in items.enumerate() {
         let invalid = |reason| {
             refused_because(
-            "context-security-invalid",
-            Message::from("Context security entry ")
-                .value(index + 1)
-                .fixed(reason)
-                .fixed(" (OA31-126, OA31-127). Give the distinct scheme names of one alternative, or [] for the anonymous alternative."),
-            Remedy::context(format!("/security/{index}")).stated(),
-        )
+                "context-security-invalid",
+                message!(
+                    "Context security entry {}{} (OA31-126, OA31-127).",
+                    index + 1,
+                    Message::from(reason)
+                ),
+                Remedy::context(format!("/security/{index}")),
+            )
         };
         let name = item.as_str().ok_or_else(|| {
             invalid(if item.kind() == JsonKind::String {
@@ -159,7 +159,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
     let invalid = |pointer, cause| {
         refused_because(
             "context-server-invalid",
-            Message::from(cause).fixed(" (OA31-126, OA31-127)."),
+            message!("{} (OA31-126, OA31-127).", Message::from(cause)),
             Remedy::context(pointer),
         )
     };
@@ -182,7 +182,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
             _ => {
                 return Err(invalid(
                     "/server",
-                    "Context server has an undefined member. The defined members are url, variables and baseUrl",
+                    "Context server has a member other than url, variables and baseUrl",
                 ));
             }
         };
@@ -194,7 +194,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                 member.value.as_str().ok_or_else(|| {
                     invalid(
                         pointer,
-                        "Context server.url must be a string of Unicode scalar values",
+                        "Context server.url must be a string without unpaired surrogates",
                     )
                 })?;
             }
@@ -202,7 +202,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                 let written = member.value.as_str().ok_or_else(|| {
                     invalid(
                         pointer,
-                        "Context server.baseUrl must be a string of Unicode scalar values",
+                        "Context server.baseUrl must be a string without unpaired surrogates",
                     )
                 })?;
                 let serialized = crate::server::normalized(written).ok_or_else(|| {
@@ -236,7 +236,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                     if variable.value.as_str().is_none() {
                         return Err(invalid(
                             pointer,
-                            "A context server.variables value must be a string of Unicode scalar values",
+                            "A context server.variables value must be a string without unpaired surrogates",
                         ));
                     }
                 }
@@ -246,7 +246,8 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
     if base_url.is_some() && names.len() > 1 {
         return Err(refused_because(
             "context-server-invalid",
-            "Context server combines baseUrl with a declared server selection (OA31-126, OA31-127). Choose one selection in context server.".into(),
+            "Context server combines baseUrl with url or variables (OA31-126, OA31-127). Keep one."
+                .into(),
             Remedy::context("/server").stated(),
         ));
     }

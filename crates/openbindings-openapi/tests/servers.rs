@@ -887,6 +887,24 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
                     "{version} {servers} {context:?}"
                 );
             }
+            // The step as printed supplies one, as above.
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path": "/ping", "method": "get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
+            else {
+                panic!("{version} {servers}");
+            };
+            assert_eq!(
+                why.message(),
+                Some(
+                    "No effective server is http or https (OA31-093). Set context at /server/baseUrl."
+                )
+            );
+            assert_eq!(why.remedy().target(), "/server/baseUrl");
             // A host refusing a caller's base URL leaves the target excluded.
             let result = sdk::pulled(&strict, &src.kind, &src.data).await;
             let entry = sdk::result_json(&result)["report"]["omitted"]
@@ -1644,10 +1662,12 @@ async fn an_unsendable_server_variable_default_can_be_replaced_at_the_call() {
             );
             let message = why.message().unwrap();
             assert!(
-                message.contains("OA31-091, OA31-093")
-                    && message.contains("server.variables.agent_url"),
+                message.contains("OA31-091, OA31-093") && message.contains("{agent_url}"),
                 "{message}"
             );
+            // The step as printed: set the variable the URL holds where the remedy says.
+            assert_eq!(why.remedy().kind(), "context");
+            assert_eq!(why.remedy().target(), "/server/variables");
             let context = served(json!({"variables":{"agent_url":"api.example.test"}}));
             assert_eq!(
                 targets(&src, "/ping", "get", Some(&context)).await.unwrap(),
@@ -1686,7 +1706,7 @@ async fn pull_omits_a_template_without_a_sendable_substitution() {
                 assert_eq!(entry["details"]["remedy"]["target"], "/servers/0/url");
                 "its URL with its defaults has an invalid port (OA31-091, OA31-093)"
             } else {
-                "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
+                "its URL with its defaults makes no http or https URL without userinfo, query or fragment that parsing leaves unchanged (OA31-091, OA31-093)"
             };
             assert!(
                 entry["message"].as_str().unwrap().contains(cause),
@@ -1839,6 +1859,97 @@ async fn each_failed_server_retains_its_cause_at_election() {
 }
 
 #[tokio::test]
+async fn an_excluded_server_is_corrected_where_it_is_declared() {
+    let mut options = openbindings_openapi::Options::default();
+    options.caller_base_url = false;
+    let strict = OpenApi::new(options).unwrap();
+    let excluded = json!([{"url":"ftp://files.example.test"}]);
+    let usable = json!([{"url":"https://ok.example.test"}]);
+    for (kind, version) in KINDS {
+        for level in ["", "/paths/~1ping", "/paths/~1ping/get"] {
+            let mut api = ping(version, Some(usable.clone()));
+            api.pointer_mut(level).unwrap()["servers"] = excluded.clone();
+            let src = source(kind, &api, None);
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path":"/ping","method":"get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = strict.call_result(&request, None).await else {
+                panic!("{version} {level}: expected a server refusal");
+            };
+            let at = format!("{level}/servers");
+            assert_eq!(
+                (why.code(), why.remedy().kind(), why.remedy().target()),
+                ("server-scheme-excluded", "description", at.as_str())
+            );
+            let pull = sdk::pulled(&strict, kind, &src.data).await;
+            let omitted = &sdk::result_json(&pull)["report"]["omitted"][0];
+            assert_eq!(
+                omitted["details"]["remedy"],
+                json!({"kind":"description","target":at})
+            );
+            *api.pointer_mut(&at).unwrap() = usable.clone();
+            assert!(
+                targets(&source(kind, &api, None), "/ping", "get", None)
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_server_list_is_unusable_at_whichever_level_declares_it() {
+    let usable = json!([{"url":"https://ok.example.test"}]);
+    for (kind, version) in KINDS {
+        for malformed in [json!([{"description":"no URL"}]), json!({"url":"/v1"})] {
+            let levels = ["", "/paths/~1ping", "/paths/~1ping/get"];
+            for (at, level) in levels.into_iter().enumerate() {
+                let mut api = ping(version, None);
+                for outer in &levels[..at] {
+                    api.pointer_mut(outer).unwrap()["servers"] = usable.clone();
+                }
+                api.pointer_mut(level).unwrap()["servers"] = malformed.clone();
+                for inner in &levels[at + 1..] {
+                    api.pointer_mut(inner).unwrap()["servers"] = json!([]);
+                }
+                let src = source(kind, &api, None);
+                let request = sdk::request(
+                    kind,
+                    &src.data,
+                    &json!({"path":"/ping","method":"get"}),
+                    None,
+                );
+                let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
+                else {
+                    panic!("{version} {level}: expected a server refusal");
+                };
+                assert_eq!(
+                    (why.code(), why.class()),
+                    (
+                        "operation-description-unavailable",
+                        Some(openbindings_openapi::RefusalClass::Unusable)
+                    ),
+                    "{version} {level}: {why}"
+                );
+                // A usable list nearer the operation takes its place.
+                if let Some(nearer) = levels.get(at + 1) {
+                    api.pointer_mut(nearer).unwrap()["servers"] = usable.clone();
+                    assert_eq!(
+                        targets(&source(kind, &api, None), "/ping", "get", None)
+                            .await
+                            .unwrap(),
+                        "https://ok.example.test/ping"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_fixed_invalid_server_is_excluded_but_an_authored_binding_accepts_a_base() {
     for (kind, version) in KINDS {
         let src = source(
@@ -1948,7 +2059,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.code(), "server-url-unusable");
             let message = refusal.message().unwrap();
             assert!(
-                message.contains("server.baseUrl") && message.contains(cause),
+                message.contains(" /server/baseUrl.") && message.contains(cause),
                 "{message}"
             );
             let pull = sdk::pull_document(&provider, request.interface, sdk::SOURCE)
@@ -1961,7 +2072,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
                 existing["message"]
                     .as_str()
                     .unwrap()
-                    .contains("server.baseUrl"),
+                    .contains(" /server/baseUrl."),
                 "{existing}"
             );
 
@@ -1980,7 +2091,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.remedy().kind(), "context");
             assert_eq!(refusal.remedy().target(), "/server/baseUrl");
             assert!(
-                message.contains(cause) && message.contains("server.baseUrl"),
+                message.contains(cause) && message.contains(" /server/baseUrl."),
                 "{message}"
             );
 

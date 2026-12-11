@@ -14,13 +14,14 @@
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
 use crate::Message;
+use crate::analysis::{charge, kept};
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
-use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
+use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -42,7 +43,6 @@ pub(crate) struct Server {
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
     /// A used variable needs another value for the default expansion to be sent.
-    unsendable_default: bool,
     /// Why it cannot, as a refusal says it, when it cannot.
     unusable: &'static str,
     refusal_class: crate::RefusalClass,
@@ -81,21 +81,17 @@ impl Server {
     }
 
     fn failure_message(&self) -> Message {
-        let mut message = Message::from("The server ")
-            .value(self.quoted_url())
-            .fixed(" cannot be used: ")
-            .fixed(if self.excluded {
+        let mut message = message!(
+            "The server {} cannot be used: {}.",
+            self.quoted_url(),
+            Message::from(if self.excluded {
                 SCHEME_EXCLUDED
             } else {
                 self.unusable
             })
-            .fixed(".");
+        );
         if let Some(name) = &self.missing_variable {
-            message.push(
-                &Message::from(" The undeclared variable is ")
-                    .value(quoted(name))
-                    .fixed("."),
-            );
+            message.push(&message!(" The undeclared variable is {:?}.", name));
         }
         message
     }
@@ -135,27 +131,21 @@ impl Server {
     }
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
-        let variables = |declared: &BTreeMap<String, Variable>, n: usize| {
-            declared.iter().fold(n, |n, (name, v)| {
-                v.allowed.iter().flatten().fold(
-                    n.saturating_add(name.len() + v.default.len() + 64),
-                    |n, (a, _)| n.saturating_add(a.len() + 40),
-                )
-            })
+        let variables = |declared: &BTreeMap<String, Variable>| {
+            let values = declared
+                .values()
+                .map(|v| v.default.len() + kept(v.allowed.iter().flat_map(BTreeMap::keys), 40));
+            kept(declared.keys(), 64) + values.sum::<usize>()
         };
-        let duplicates = self.duplicates.iter().fold(0usize, |n, declared| {
-            variables(declared, n.saturating_add(64))
-        });
-        let own = self.url.len()
-            + self.description.as_ref().map_or(0, String::len)
-            + self.defect_pointer.as_ref().map_or(0, String::len)
-            + self.missing_variable.as_ref().map_or(0, String::len)
-            + self
-                .target
-                .as_ref()
-                .map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
-            + 64;
-        variables(&self.variables, duplicates.saturating_add(own))
+        let duplicates = self.duplicates.iter().map(|d| 64 + variables(d));
+        let target = self.target.as_ref();
+        64 + self.url.len()
+            + kept(&self.description, 0)
+            + kept(&self.defect_pointer, 0)
+            + kept(&self.missing_variable, 0)
+            + target.map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
+            + variables(&self.variables)
+            + duplicates.sum::<usize>()
     }
     /// The server as a challenge offers it, with the variables a caller may give it: each
     /// its URL substitutes, by name, with the values every declaration of the URL allows and
@@ -226,40 +216,18 @@ impl Server {
         {
             return Err(stop);
         }
-        target.ok_or_else(|| self.unsendable(choice, target_bytes))
+        target.ok_or_else(|| self.unsendable(target_bytes))
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
-    fn unsendable(&self, choice: &Choice<'_>, target_bytes: usize) -> Stop {
-        let mut message = Message::from("The server ")
-            .value(self.quoted_url())
-            .fixed(concat!(
-                " with the variables chosen does not resolve to an http or ",
-                "https URL with no userinfo, query or fragment, within ",
-                "limits.target_bytes, ",
-            ))
-            .value(target_bytes)
-            .fixed(", so no request can be sent to it (OA31-091, OA31-093)");
-        let mut defaults = self
-            .variables
-            .iter()
-            .filter(|(name, v)| {
-                self.unsendable_default && v.used && choice.supplied(name).is_none()
-            })
-            .peekable();
-        if defaults.peek().is_some() {
-            message.push_str(". To replace the default values, set ");
-            message.push(&Message::join(
-                defaults.map(|(name, _)| Message::from("server.variables.").value(name)),
-                ", ",
-            ));
-            message.push_str(".");
-        } else {
-            message.push_str(". Change the values in context server.variables or choose another server with server.url.");
-        }
+    fn unsendable(&self, target_bytes: usize) -> Stop {
         refused_because(
             "server-url-unsendable",
-            message,
-            crate::Remedy::context("/server/variables").stated(),
+            message!(
+                "The server {} with its variable values makes no http or https URL without userinfo, query or fragment, within limits.target_bytes, {} (OA31-091, OA31-093).",
+                self.quoted_url(),
+                target_bytes
+            ),
+            crate::Remedy::context("/server/variables"),
         )
     }
     fn value<'a>(&'a self, choice: &Choice<'a>, name: &str) -> Option<&'a str> {
@@ -308,7 +276,6 @@ impl Server {
         let mut offset = 0;
         let mut variables = BTreeSet::new();
         let mut spaces = BTreeSet::new();
-        let mut empty_piece = false;
         for piece in pieces(&self.url)? {
             match piece {
                 Piece::Literal(text) => offset += text.len(),
@@ -323,7 +290,6 @@ impl Server {
                         range.start < end || (offset == end && range.start == end)
                     }) {
                         variables.insert(name);
-                        empty_piece |= offset == end;
                     }
                     if end > path_start && expanded[offset.max(path_start)..end].contains(' ') {
                         spaces.insert(name);
@@ -335,11 +301,9 @@ impl Server {
         let change = if variables.is_empty() && !spaces.is_empty() && parsed.path().contains("%20")
         {
             variables = spaces;
-            ", the URL parser percent-encodes a space supplied by "
-        } else if empty_piece {
-            ", the URL parser removes a dot segment formed by "
+            "encode a space"
         } else {
-            ", the URL parser removes a dot segment supplied by "
+            "remove a dot segment"
         };
         if variables.is_empty() {
             return None;
@@ -348,28 +312,12 @@ impl Server {
             .iter()
             .map(|name| format!("/server/variables/{}", crate::request::pointer_token(name)))
             .collect();
-        let message = Message::from("For server ")
-            .value(self.quoted_url())
-            .fixed(change)
-            .part(&Message::join(
-                variables.into_iter().map(|name| {
-                    Message::from(if choice.supplied(name).is_some() {
-                        "the chosen value for "
-                    } else {
-                        "the default for "
-                    })
-                    .value(crate::stop::quoted(name))
-                }),
-                ", ",
-            ))
-            .fixed(", changing the request path (OA31-091, OA31-093). Set context at ")
-            .part(&Message::join(
-                pointers
-                    .iter()
-                    .map(|pointer| Message::default().value(pointer)),
-                " and ",
-            ))
-            .fixed(".");
+        let message = message!(
+            "In the path of the server {}, the URL parser would {} given by {} (OA31-091, OA31-093).",
+            self.quoted_url(),
+            Message::from(change),
+            Message::list(variables)
+        );
         let target = match pointers.as_slice() {
             [pointer] => pointer.clone(),
             _ => "/server/variables".to_owned(),
@@ -377,7 +325,7 @@ impl Server {
         Some(refused_because(
             "server-url-unsendable",
             message,
-            crate::Remedy::context(target).stated(),
+            crate::Remedy::context(target),
         ))
     }
     /// Try a plain value in each template position. For an enum, try its
@@ -481,7 +429,7 @@ impl Server {
         if self.duplicates.is_empty() {
             return Ok(Vec::new());
         }
-        let pieces = pieces(&self.url).ok_or_else(|| self.unsendable(choice, target_bytes))?;
+        let pieces = pieces(&self.url).ok_or_else(|| self.unsendable(target_bytes))?;
         let mut remaining = target_bytes;
         let mut expand = |declared: &BTreeMap<String, Variable>| {
             let value = |name: &str| {
@@ -497,11 +445,11 @@ impl Server {
                 Err(Unjoined::Unusable) => Ok(None),
                 Err(Unjoined::TooLong) => Err(refused_because(
                     "target-limit",
-                    Message::from("The expansions of the server ")
-                        .value(self.quoted_url())
-                        .fixed(" declared more than once pass the client's limits.target_bytes, ")
-                        .value(target_bytes)
-                        .fixed("."),
+                    message!(
+                        "The expansions of the server {}, declared more than once, pass limits.target_bytes, {}.",
+                        self.quoted_url(),
+                        target_bytes
+                    ),
                     crate::Remedy::implementation_limit("limits.target_bytes"),
                 )),
             }
@@ -574,39 +522,13 @@ impl Server {
                 .collect(),
         )
     }
-    /// Whether a choice's `variables` could apply to this server: every declaration of its
-    /// URL declares each of them with a value its `enum` allows (OA31-089), so a value one
-    /// declaration excludes is refused whichever declaration comes first.
-    fn admits(&self, variables: Option<JsonRef<'_>>) -> bool {
-        variables
-            .into_iter()
-            .flat_map(|v| v.members().into_iter().flatten())
-            .all(|member| {
-                let (Some(name), Some(value)) = (member.name.as_str(), member.value.as_str())
-                else {
-                    return false;
-                };
-                std::iter::once(&self.variables)
-                    .chain(&self.duplicates)
-                    .all(|declared| {
-                        declared.get(name).is_some_and(|declared| {
-                            declared
-                                .allowed
-                                .as_ref()
-                                .is_none_or(|allowed| allowed.contains_key(value))
-                        })
-                    })
-            })
-    }
-}
-
-impl Server {
-    /// Why a choice's `variables` cannot apply to this server ([`Server::admits`]), as a
-    /// refusal says it (OA31-089): for the first variable context gives, in its order, that
-    /// a declaration of the URL lacks, the variables the URL declares; for one whose value is
-    /// not a string, its name; and for one whose value an `enum` excludes, its name and the
-    /// values that `enum` allows. A name the URL does not declare comes from context alone
-    /// and is never repeated, nor is any value context gives.
+    /// Why a choice's `variables` cannot apply to this server, as a refusal says it, `None`
+    /// when every declaration of its URL declares each of them with a value its `enum` allows
+    /// (OA31-089): for the first variable context gives, in its order, that a declaration
+    /// lacks, the variables the URL declares; for one whose value is not a string, its name;
+    /// and for one whose value an `enum` excludes, its name and the values that `enum`
+    /// allows. A name the URL does not declare comes from context alone and is never
+    /// repeated, nor is any value context gives.
     fn unadmitted(&self, variables: Option<JsonRef<'_>>) -> Option<Message> {
         let url = self.quoted_url();
         let declarations = || std::iter::once(&self.variables).chain(&self.duplicates);
@@ -616,42 +538,33 @@ impl Server {
         {
             let name = member.name.as_str().unwrap_or_default();
             if declarations().any(|declared| !declared.contains_key(name)) {
-                let declared: Vec<String> = self.variables.keys().map(|n| quoted(n)).collect();
-                return Some(if declared.is_empty() {
-                    Message::from("Context gives a server variable the server ")
-                        .value(url)
-                        .fixed(" does not declare; it declares none (OA31-089).")
-                } else {
-                    Message::from("Context gives a server variable the server ")
-                        .value(url)
-                        .fixed(" does not declare; it declares ")
-                        .part(&Message::list(declared, ", "))
-                        .fixed(" (OA31-089).")
-                });
+                return Some(message!(
+                    "Context gives a server variable the server {} does not declare (OA31-089). It declares {}.",
+                    url,
+                    if self.variables.is_empty() {
+                        "none".into()
+                    } else {
+                        Message::list(self.variables.keys())
+                    }
+                ));
             }
             let Some(value) = member.value.as_str() else {
-                return Some(
-                    Message::from("Context gives the server variable ")
-                        .value(quoted(name))
-                        .fixed(" of ")
-                        .value(url)
-                        .fixed(" a value that is not a string (OA31-089)."),
-                );
+                return Some(message!(
+                    "Context gives the variable {:?} of the server {} a value that is not a string (OA31-089).",
+                    name,
+                    url
+                ));
             };
             for declared in declarations() {
                 if let Some(allowed) = declared.get(name).and_then(|v| v.allowed.as_ref())
                     && !allowed.contains_key(value)
                 {
-                    let allowed: Vec<String> = allowed.keys().map(|a| quoted(a)).collect();
-                    return Some(
-                        Message::from("Context gives the server variable ")
-                            .value(quoted(name))
-                            .fixed(" of ")
-                            .value(url)
-                            .fixed(" a value outside its enum, which allows ")
-                            .part(&Message::list(allowed, ", "))
-                            .fixed(" (OA31-089)."),
-                    );
+                    return Some(message!(
+                        "Context gives the variable {:?} of the server {} a value outside its enum (OA31-089). It allows {}.",
+                        name,
+                        url,
+                        Message::list(allowed.keys())
+                    ));
                 }
             }
         }
@@ -680,9 +593,6 @@ pub(crate) struct Lists {
     /// Server declarations examined, the unit server analysis is linear in.
     #[cfg(test)]
     pub examined: usize,
-    /// Server descriptions the client built.
-    #[cfg(test)]
-    pub described: usize,
 }
 impl Lists {
     /// No list analyzed yet, under the client's request-target budget, for a source read
@@ -697,8 +607,6 @@ impl Lists {
             document_servers: None,
             #[cfg(test)]
             examined: 0,
-            #[cfg(test)]
-            described: 0,
         }
     }
     /// The effective servers in election order, one entry per distinct URL. Two
@@ -707,9 +615,9 @@ impl Lists {
     /// the whole source's analysis, for its budget or for cancellation. `path_item` is
     /// the operation's resolved Path Item chain, when the analysis established it.
     ///
-    /// The effective list is found first, and the client describes its servers only when
-    /// that list has not been analyzed yet, so each distinct list is described once however
-    /// many operations inherit it.
+    /// The effective list is found first, and its servers are read only when that list has
+    /// not been analyzed yet, so each distinct list is read once however many operations
+    /// inherit it.
     pub fn effective(
         &mut self,
         document: &Document,
@@ -717,7 +625,6 @@ impl Lists {
         path_item: Option<&[Value]>,
         budget: &mut usize,
         control: &dyn WorkControl,
-        cancellation: &Cancellation,
     ) -> Result<Analyzed, Error> {
         // A declared list is identified by its value; the implied `/` by the entry
         // document. That value's document is also the one a relative URL resolves against.
@@ -736,45 +643,6 @@ impl Lists {
                 variables: None,
                 description: None,
             }]),
-            // The list the client elects for this operation, which it describes.
-            Some(_)
-                if operation
-                    .inspect()
-                    .servers
-                    .is_some_and(|elected| identity(&elected) == key) =>
-            {
-                match operation.servers_with_cancellation(cancellation) {
-                    Ok(described) => {
-                        #[cfg(test)]
-                        {
-                            self.described += described.len();
-                        }
-                        Ok(described
-                            .into_iter()
-                            .map(|d| Declaration {
-                                description: d.authored.first().and_then(description),
-                                url_pointer: d.authored.first().map_or_else(
-                                    || "/servers".to_owned(),
-                                    |v| format!("{}/url", v.location().pointer),
-                                ),
-                                url: d.url,
-                                variables: d.variables,
-                            })
-                            .collect())
-                    }
-                    Err(diagnostic) => {
-                        match crate::analysis::stopped(&diagnostic, "description-limit") {
-                            Some(error) => return Err(error),
-                            None => Err(crate::analysis::ProfileFailure {
-                                class: crate::analysis::declaration_class(&diagnostic),
-                                .."operation-description-unavailable".into()
-                            }),
-                        }
-                    }
-                }
-            }
-            // A list a later level supplies because an earlier one is empty. The client
-            // elects the first list present, so its Server Objects are read here.
             Some(list) => declared(&list).map_err(|code| crate::analysis::ProfileFailure {
                 class: Some(crate::RefusalClass::Unusable),
                 ..code.into()
@@ -782,7 +650,7 @@ impl Lists {
         };
         let analyzed = match declarations {
             Ok(declarations) => {
-                self.analyze(document, &declaring, declarations, budget, control)?
+                self.analyze(document, &declaring, &declarations, budget, control)?
             }
             Err(failure) => Err(failure),
         };
@@ -818,42 +686,37 @@ impl Lists {
         &mut self,
         document: &Document,
         declaring: &Value,
-        described: Vec<Declaration>,
+        declarations: &[Declaration],
         budget: &mut usize,
         control: &dyn WorkControl,
     ) -> Result<Analyzed, Error> {
-        // The first declaration of each URL, and the later declarations of that URL whose
-        // variables are not the same JSON value. Later ones are dropped from the list.
-        let mut consistent: Vec<Option<Vec<usize>>> = vec![None; described.len()];
+        // The first declaration of each URL, with the later ones whose variables are not the
+        // same JSON value. The others are dropped from the list. The first one's variables
+        // are parsed once, when a later declaration writes them differently.
         let mut first = BTreeMap::new();
-        // A first declaration's variables as exact JSON, parsed once when a later
-        // declaration of its URL is written differently.
-        let mut parsed = BTreeMap::new();
-        for (index, description) in described.iter().enumerate() {
+        let mut distinct: Vec<(&Declaration, Vec<&Declaration>, _)> = Vec::new();
+        for declaration in declarations {
             check(control)?;
             #[cfg(test)]
             {
                 self.examined += 1;
             }
-            match first.entry(description.url.as_str()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(index);
-                    consistent[index] = Some(Vec::new());
-                }
-                Entry::Occupied(entry) => {
-                    let earlier = *entry.get();
-                    let same = same_variables(
-                        described[earlier].variables.as_ref(),
-                        description.variables.as_ref(),
-                        parsed.entry(earlier).or_default(),
-                    );
-                    if !same && let Some(differing) = &mut consistent[earlier] {
-                        differing.push(index);
-                    }
-                }
+            let at = *first
+                .entry(declaration.url.as_str())
+                .or_insert(distinct.len());
+            if at == distinct.len() {
+                distinct.push((declaration, Vec::new(), None));
+                continue;
+            }
+            let (earlier, differing, parsed) = &mut distinct[at];
+            if !same_variables(
+                earlier.variables.as_ref(),
+                declaration.variables.as_ref(),
+                parsed,
+            ) {
+                differing.push(declaration);
             }
         }
-        drop((first, parsed));
         // A list declared outside the entry document came from a resource obtained by
         // reference, whose servers are live input.
         let live = declaring.source_context().id != document.root().source_context().id;
@@ -864,29 +727,10 @@ impl Lists {
                 .clone()
         };
         let mut servers = Vec::new();
-        // Each differing later declaration's variables, read before the list is consumed.
-        let mut duplicates = BTreeMap::new();
-        for (index, differing) in consistent.iter().enumerate() {
-            for later in differing.iter().flatten() {
-                check(control)?;
-                duplicates.entry(index).or_insert_with(Vec::new).push(
-                    declared_variables(
-                        described[*later].variables.as_ref(),
-                        self.openapi30,
-                        control,
-                    )?
-                    .map(|variables| (described[*later].url_pointer.clone(), variables)),
-                );
-            }
-        }
-        for ((index, declaration), consistent) in described.into_iter().enumerate().zip(consistent)
-        {
-            if consistent.is_none() {
-                continue;
-            }
+        for (declaration, differing, _) in distinct {
             check(control)?;
             let mut server = declare(
-                declaration.url,
+                declaration.url.clone(),
                 declaration.variables.as_ref(),
                 &mut lookup,
                 self.target_bytes,
@@ -914,19 +758,22 @@ impl Lists {
                     server.defect_rule = Some("OA32-025");
                 }
             }
-            server.description = declaration.description;
+            server.description = declaration.description.clone();
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
-                server.defect_pointer = Some(declaration.url_pointer);
+                server.defect_pointer = Some(declaration.url_pointer.clone());
             }
             // A later declaration whose variables cannot be read leaves the URL unusable; one
             // that elects as the first does is the same server, so the common case compares
             // nothing on a call.
-            match duplicates
-                .remove(&index)
-                .map(|d| d.into_iter().collect::<Result<Vec<_>, _>>())
-            {
-                None => {}
-                Some(Ok(differing)) => {
+            let mut later = Vec::new();
+            for declaration in differing {
+                check(control)?;
+                let variables = declaration.variables.as_ref();
+                let variables = declared_variables(variables, self.openapi30, control)?;
+                later.push(variables.map(|read| (&declaration.url_pointer, read)));
+            }
+            match later.into_iter().collect::<Result<Vec<_>, _>>() {
+                Ok(differing) => {
                     if let Some((pointer, name)) = differing.iter().find_map(|(pointer, later)| {
                         server
                             .variables
@@ -939,7 +786,7 @@ impl Lists {
                         server.refusal_class = crate::RefusalClass::CannotBeSent;
                         server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
                         server.defect_rule = Some("OA31-089");
-                        server.defect_pointer = Some(pointer.clone());
+                        server.defect_pointer = Some((*pointer).clone());
                         server.missing_variable = Some(name.clone());
                     }
                     server.duplicates = differing
@@ -949,7 +796,7 @@ impl Lists {
                         })
                         .collect();
                 }
-                Some(Err((rule, cause, pointer))) => {
+                Err((rule, cause, pointer)) => {
                     server.usable = false;
                     server.needs_base = false;
                     server.refusal_class = crate::RefusalClass::Unusable;
@@ -984,7 +831,11 @@ impl Lists {
             {
                 Ok(Arc::from(servers))
             } else if excluded {
-                Err("server-scheme-excluded".into())
+                let at = declaring.location().pointer.clone();
+                Err(crate::analysis::ProfileFailure {
+                    remedy: Some(Box::new(crate::Remedy::description(at))),
+                    .."server-scheme-excluded".into()
+                })
             } else {
                 let rule = servers
                     .iter()
@@ -1012,15 +863,14 @@ impl Lists {
                     message: Some(Arc::new(message)),
                     rule,
                     remedy: servers.iter().find_map(Server::defect_remedy).map(Box::new),
+                    complete: false,
                 })
             },
         )
     }
 }
 pub(crate) const URL_UNUSABLE: &str = "server-url-unusable";
-pub(crate) const BASE_REPAIR: &str = " Supply a base URL of your own in context server.baseUrl.";
-const SCHEME_EXCLUDED: &str =
-    "its scheme is neither http nor https, which the kind excludes (OA31-093)";
+const SCHEME_EXCLUDED: &str = "its scheme is neither http nor https (OA31-093)";
 /// Whether a later declaration of a URL elects exactly as the first does: it declares the
 /// same variables, each allowing the same values, and gives each variable the URL uses the
 /// same default. `first` carries which variables the URL uses.
@@ -1044,13 +894,7 @@ struct Declaration {
     variables: Option<Value>,
     description: Option<String>,
 }
-/// A Server Object's `description`, when it is a string.
-fn description(server: &Value) -> Option<String> {
-    server
-        .get("description")
-        .and_then(|d| d.as_str().map(str::to_owned))
-}
-/// The Server Objects of a list, as the client describes them: each needs a string `url`.
+/// The Server Objects of a list: each needs a string `url`.
 fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
     let unavailable = "operation-description-unavailable";
     list.elements()
@@ -1063,7 +907,9 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
                     .ok_or(unavailable)?,
                 url_pointer: format!("{}/url", server.location().pointer),
                 variables: server.get("variables"),
-                description: description(&server),
+                description: server
+                    .get("description")
+                    .and_then(|said| said.as_str().map(str::to_owned)),
             })
         })
         .collect()
@@ -1094,16 +940,6 @@ fn identity(value: &Value) -> (usize, usize) {
     let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
     (value.source_context().id, offset)
 }
-fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
-    *budget = budget.checked_sub(bytes).ok_or_else(|| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })?;
-    Ok(())
-}
 fn retrieval(document: &Document, value: &Value) -> Option<String> {
     let id = value.source_context().id;
     document
@@ -1126,7 +962,6 @@ fn declare(
         base: None,
         target: None,
         usable: false,
-        unsendable_default: false,
         unusable: "",
         refusal_class: crate::RefusalClass::Unusable,
         defect_rule: None,
@@ -1193,7 +1028,6 @@ fn declare(
             && server.has_sendable_substitution(base.as_deref(), target_bytes, control)?
         {
             server.usable = true;
-            server.unsendable_default = true;
             server.base = base;
             return Ok(server);
         }
@@ -1227,7 +1061,7 @@ fn declare(
         } else {
             (
                 crate::RefusalClass::CannotBeSent,
-                "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)",
+                "its URL with its defaults makes no http or https URL without userinfo, query or fragment that parsing leaves unchanged (OA31-091, OA31-093)",
                 (!server.needs_base && (!templated || has_unsendable_literal(&server.url)))
                     .then_some("OA31-091"),
             )
@@ -1677,8 +1511,8 @@ pub(crate) fn choose<'s, 'c>(
     if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
         return Err(refused_because(
             "server-scheme-excluded",
-            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093); only a base URL of the caller's own in context server.baseUrl, where this host accepts one, can stand for them.".into(),
-            crate::Remedy::description("/servers"),
+            crate::reason::of("server-scheme-excluded").said().into(),
+            crate::Remedy::context("/server/baseUrl"),
         ));
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
@@ -1694,33 +1528,26 @@ pub(crate) fn choose<'s, 'c>(
             // those variables are asked for again, so an answer keeps them.
             let offered: Vec<&Server> = servers
                 .iter()
-                .filter(|s| s.usable && s.admits(variables))
+                .filter(|s| s.usable && s.unadmitted(variables).is_none())
                 .collect();
             if offered.is_empty() {
-                if servers.iter().any(|s| s.needs_base && s.admits(variables)) {
+                if servers
+                    .iter()
+                    .any(|s| s.needs_base && s.unadmitted(variables).is_none())
+                {
                     return Ok(Chosen::BaseUrl);
                 }
-                // Each usable server's reason once by URL, or every server's when none is
-                // usable.
+                // A usable server's reason, or any server's when none is usable.
                 let usable = servers.iter().any(|s| s.usable);
-                let mut reasons = Vec::new();
-                for server in servers.iter().filter(|s| s.usable || !usable) {
-                    if let Some(reason) = server.unadmitted(variables)
-                        && !reasons.contains(&reason)
-                    {
-                        reasons.push(reason);
-                    }
-                }
+                let mut reasons = servers
+                    .iter()
+                    .filter(|s| s.usable || !usable)
+                    .filter_map(|s| s.unadmitted(variables));
                 return Err(refused_because(
                     "server-variables-unadmitted",
-                    if reasons.len() == 1 {
-                        reasons.remove(0)
-                    } else {
-                        Message::from(
-                            "No effective server admits the server variables context gives. ",
-                        )
-                        .part(&Message::join(reasons, " "))
-                    },
+                    reasons
+                        .next()
+                        .unwrap_or_else(|| "No effective server can be used (OA31-088).".into()),
                     crate::Remedy::context("/server/variables"),
                 ));
             }
@@ -1742,14 +1569,10 @@ pub(crate) fn choose<'s, 'c>(
             return Ok(Chosen::Ask(offered, kept));
         }
     };
-    if !server.admits(variables) {
+    if let Some(reason) = server.unadmitted(variables) {
         return Err(refused_because(
             "server-variables-unadmitted",
-            server.unadmitted(variables).unwrap_or_else(|| {
-                Message::from("Context gives the server ")
-                    .value(server.quoted_url())
-                    .fixed(" variables it does not admit (OA31-089).")
-            }),
+            reason,
             crate::Remedy::context("/server/variables"),
         ));
     }
@@ -1757,19 +1580,16 @@ pub(crate) fn choose<'s, 'c>(
         return Ok(Chosen::BaseUrl);
     }
     if !server.usable {
-        let mut message = server.failure_message();
         let remedy = if caller_base_url {
-            message.push_str(BASE_REPAIR);
-            crate::Remedy::context("/server/baseUrl").stated()
+            crate::Remedy::context("/server/baseUrl")
         } else if let Some(remedy) = server.defect_remedy() {
             remedy
         } else {
-            message.push_str(" Name another effective server with context server.url.");
-            crate::Remedy::context("/server/url").stated()
+            crate::Remedy::context("/server/url")
         };
         return Err(crate::stop::classified(
             "server-unusable",
-            message,
+            server.failure_message(),
             server.refusal_class,
             remedy,
         ));
@@ -1931,10 +1751,8 @@ mod tests {
             "paths": paths
         });
         let prepared = prepare(&document, &Asked::default()).unwrap();
-        // Every declaration is examined once, however many operations inherit its list, and
-        // the client describes each list once too.
+        // Every declaration is examined once, however many operations inherit its list.
         assert_eq!(prepared.servers_examined, 40 + 5 + 5 + 3);
-        assert_eq!(prepared.servers_described, 40 + 5 + 5 + 3);
         let shared = servers(&prepared, "/r0", "get");
         assert_eq!(shared.len(), 30);
         for n in 0..300 {

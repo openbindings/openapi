@@ -368,7 +368,7 @@ async fn a_whole_external_output_with_the_same_reference_is_unjudged_and_blocks_
     assert_eq!(
         entry["message"],
         format!(
-            "The whole output refers to \"{FACETS_REFERENCE}\". Pull can see changes to the reference or the response around it. It cannot see changes inside the external file. Supply the resource at http://127.0.0.1:19732/schemas/common.json."
+            "The whole output refers to \"{FACETS_REFERENCE}\", and pull cannot see changes inside that file. Supply the resource at http://127.0.0.1:19732/schemas/common.json."
         )
     );
     assert!(entry.get("proposal").is_none());
@@ -634,7 +634,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "The operation's input adds \"/additionalProperties\", adds \"/properties/payload\". This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged."
+        r#"The operation's input adds "/additionalProperties", adds "/properties/payload". Pull leaves the operation's input member payload unjudged, because it leaves out some source constraints."#
     );
     // Nothing is added for a target an existing binding accounts for.
     assert!(sdk::added(&pulled.result).is_empty());
@@ -659,7 +659,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged."
+        "Pull found no difference outside the unjudged members. Pull leaves the operation's input member payload unjudged, because it leaves out some source constraints."
     );
     // Decision panel row 64. Pull cannot blank an individual member beneath an applicator.
     let composed = edit(

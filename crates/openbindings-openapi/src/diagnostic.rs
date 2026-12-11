@@ -53,7 +53,7 @@ impl OpenApiDiagnostic {
         if !first_request {
             let mut why = Self::failure(
                 Message::from(
-                    "The transport did not send the redirect request. The earlier request was already sent. See the transport refusal for details.",
+                    "The transport did not send the redirect request. The earlier request was already sent.",
                 ),
                 Remedy::implementation("the transport refusal").stated(),
             );
@@ -63,19 +63,19 @@ impl OpenApiDiagnostic {
             why.response = previous_redirect;
             return why;
         }
-        let sentence = match outcome.error() {
-            Some(cause) => {
-                let cause = client_message(cause);
-                Message::from("The transport did not send the request. The client reports ")
-                    .part(&cause)
-                    .fixed(".")
-            }
-            None => "The transport did not send the request.".into(),
+        let (sentence, remedy) = match outcome.error() {
+            Some(cause) => (
+                message!(
+                    "The transport did not send the request. The client reports {}.",
+                    client_message(cause)
+                ),
+                transport_remedy(cause, false),
+            ),
+            None => (
+                "The transport did not send the request.".into(),
+                Remedy::implementation("dispatch diagnostics"),
+            ),
         };
-        let remedy = outcome.error().map_or_else(
-            || Remedy::implementation("dispatch diagnostics"),
-            |cause| transport_remedy(cause, false),
-        );
         let mut refusal = Refusal::new("transport-refused", sentence, remedy);
         if outcome.error().is_some_and(|cause| {
             matches!(
@@ -84,10 +84,9 @@ impl OpenApiDiagnostic {
                     | crate::diagnostics::Code::InvalidDestination
             )
         }) {
-            refusal.set_class(crate::RefusalClass::CannotBeSent);
+            refusal.class = Some(crate::RefusalClass::CannotBeSent);
         }
         let mut why = Self::from(refusal);
-        why.limit = outcome.error().and_then(client_limit);
         why.cause = outcome.error().cloned().map(Box::new);
         why
     }
@@ -115,60 +114,55 @@ impl OpenApiDiagnostic {
             && outcome.status().is_none()
             && outcome.dispatch() == crate::transport::DispatchEvidence::Dispatched
             && cause.code() == crate::diagnostics::Code::TransportFailure;
-        let sentence = match outcome.host_error_detail() {
-            Some("connection closed before a response was received") if retry => {
-                "The connection closed before a response was received.".into()
-            }
-            Some("DNS resolution failed") => {
-                "DNS resolution failed before the transport sent the request.".into()
-            }
-            Some("connection refused") => {
-                "The connection was refused before the transport sent the request.".into()
-            }
-            Some("TLS establishment failed") => {
-                "The transport could not establish a TLS session before sending the request.".into()
-            }
-            Some("connection or TLS establishment failed") => {
-                "The transport could not establish the connection or TLS session.".into()
-            }
-            Some("request deadline exceeded") => {
-                "The transport reached its request deadline.".into()
-            }
-            Some("response body deadline exceeded") => {
-                "The transport reached its response body deadline.".into()
-            }
-            Some("the connection closed before the whole body arrived") => {
-                "The connection closed before the whole body arrived.".into()
-            }
-            Some("response body delivery failed") => {
-                "The transport could not deliver the response body.".into()
-            }
-            _ => {
-                let detail = client_message(&cause);
-                Message::from("The HTTP exchange failed. The client reports ")
-                    .part(&detail)
-                    .fixed(".")
-            }
-        };
-        let remedy = match outcome.host_error_detail() {
-            Some("DNS resolution failed") => Remedy::service("the destination's DNS records"),
-            Some("connection refused") => Remedy::service("the destination's listener"),
-            Some("TLS establishment failed") => {
-                Remedy::service("the destination's TLS configuration")
-            }
-            Some("connection or TLS establishment failed") => {
-                Remedy::service("the destination's connection and TLS configuration")
-            }
-            Some("request deadline exceeded") => Remedy::service("the destination's response time"),
-            Some("response body deadline exceeded") => {
-                Remedy::service("the response body delivery time")
-            }
-            Some(
-                "the connection closed before the whole body arrived"
-                | "response body delivery failed",
-            ) => Remedy::service("the response body delivery"),
-            _ if retry => Remedy::retry("the request"),
-            _ => transport_remedy(&cause, true),
+        let service = |sentence: &'static str, what| (sentence.into(), Remedy::service(what));
+        let (sentence, remedy) = match outcome.host_error_detail() {
+            Some("connection closed before a response was received") if retry => (
+                "The connection closed before a response was received.".into(),
+                Remedy::retry("the request"),
+            ),
+            Some("DNS resolution failed") => service(
+                "DNS resolution failed before the transport sent the request.",
+                "the destination's DNS records",
+            ),
+            Some("connection refused") => service(
+                "The connection was refused before the transport sent the request.",
+                "the destination's listener",
+            ),
+            Some("TLS establishment failed") => service(
+                "The transport could not establish a TLS session before sending the request.",
+                "the destination's TLS configuration",
+            ),
+            Some("connection or TLS establishment failed") => service(
+                "The transport could not establish the connection or TLS session.",
+                "the destination's connection and TLS configuration",
+            ),
+            Some("request deadline exceeded") => service(
+                "The transport reached its request deadline.",
+                "the destination's response time",
+            ),
+            Some("response body deadline exceeded") => service(
+                "The transport reached its response body deadline.",
+                "the response body delivery time",
+            ),
+            Some("the connection closed before the whole body arrived") => service(
+                "The connection closed before the whole body arrived.",
+                "the response body delivery",
+            ),
+            Some("response body delivery failed") => service(
+                "The transport could not deliver the response body.",
+                "the response body delivery",
+            ),
+            _ => (
+                message!(
+                    "The HTTP exchange failed. The client reports {}.",
+                    client_message(&cause)
+                ),
+                if retry {
+                    Remedy::retry("the request")
+                } else {
+                    transport_remedy(&cause, true)
+                },
+            ),
         };
         let mut why = Self::failure(sentence, remedy);
         why.limit = client_limit(&cause);
@@ -281,41 +275,34 @@ fn transport_remedy(cause: &Diagnostic, dispatched: bool) -> Remedy {
     if let Some(setting) = client_limit(cause) {
         return Remedy::implementation_limit(setting);
     }
-    match cause.reason() {
-        Some(DiagnosticReason::Host(HostRefusal::Configuration)) => {
-            return Remedy::implementation("TLS trust configuration").stated();
-        }
-        Some(DiagnosticReason::Host(HostRefusal::Redirects)) => {
-            return Remedy::implementation("explicit redirect handling");
-        }
-        Some(DiagnosticReason::Host(HostRefusal::AmbientAuth)) => {
-            return Remedy::implementation("requests without ambient authentication");
-        }
-        Some(DiagnosticReason::Host(
-            HostRefusal::ExactTargets | HostRefusal::EncodedDotSegment,
-        )) => return Remedy::implementation("exact request targets"),
-        Some(DiagnosticReason::Host(HostRefusal::ForbiddenHeader)) => {
-            return Remedy::implementation("the request header fields");
-        }
-        Some(DiagnosticReason::Host(HostRefusal::Replay)) => {
-            return Remedy::implementation("the request replay policy");
-        }
-        Some(DiagnosticReason::Host(HostRefusal::Method)) => {
-            return Remedy::implementation("the request method");
-        }
-        Some(DiagnosticReason::Host(HostRefusal::RequestBody)) => {
-            return Remedy::implementation("a body for the request method");
-        }
-        Some(DiagnosticReason::Redirect(
-            RedirectRefusal::Location | RedirectRefusal::Downgrade,
-        )) => return Remedy::service("the Location response field"),
-        Some(DiagnosticReason::Host(HostRefusal::Unavailable)) => {
-            return Remedy::implementation("the transport execution APIs");
-        }
-        Some(DiagnosticReason::Redirect(RedirectRefusal::HeaderDelivery)) => {
-            return Remedy::implementation("complete redirect response headers");
-        }
-        _ => {}
+    let unsupported = match cause.reason() {
+        Some(DiagnosticReason::Host(refusal)) => match refusal {
+            HostRefusal::Configuration => {
+                return Remedy::implementation("TLS trust configuration").stated();
+            }
+            HostRefusal::Redirects => Some("explicit redirect handling"),
+            HostRefusal::AmbientAuth => Some("requests without ambient authentication"),
+            HostRefusal::ExactTargets | HostRefusal::EncodedDotSegment => {
+                Some("exact request targets")
+            }
+            HostRefusal::ForbiddenHeader => Some("the request header fields"),
+            HostRefusal::Replay => Some("the request replay policy"),
+            HostRefusal::Method => Some("the request method"),
+            HostRefusal::RequestBody => Some("a body for the request method"),
+            HostRefusal::Unavailable => Some("the transport execution APIs"),
+            _ => None,
+        },
+        Some(DiagnosticReason::Redirect(refusal)) => match refusal {
+            RedirectRefusal::Location | RedirectRefusal::Downgrade => {
+                return Remedy::service("the Location response field");
+            }
+            RedirectRefusal::HeaderDelivery => Some("complete redirect response headers"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(what) = unsupported {
+        return Remedy::implementation(what);
     }
     match cause.code() {
         Code::EmptyBody if !dispatched => {
@@ -362,21 +349,22 @@ fn client_message(cause: &Diagnostic) -> Message {
     }) = cause.reason()
     {
         return match kind {
-            LimitKind::BodyBytes => Message::from("a body of at least ")
-                .value(actual)
-                .fixed(" bytes exceeds the limit of ")
-                .value(maximum)
-                .fixed(" bytes"),
-            LimitKind::Redirects => Message::from("at least ")
-                .value(actual)
-                .fixed(" redirects exceed the limit of ")
-                .value(maximum),
-            _ => Message::from("at least ")
-                .value(actual)
-                .fixed(" exceeds the ")
-                .fixed(client_limit(cause).unwrap_or("configured resource"))
-                .fixed(" limit of ")
-                .value(maximum),
+            LimitKind::BodyBytes => message!(
+                "a body of at least {} bytes exceeds the limit of {} bytes",
+                actual,
+                maximum
+            ),
+            LimitKind::Redirects => message!(
+                "at least {} redirects exceed the limit of {}",
+                actual,
+                maximum
+            ),
+            _ => message!(
+                "at least {} exceeds the {} limit of {}",
+                actual,
+                Message::from(client_limit(cause).unwrap_or("configured resource")),
+                maximum
+            ),
         };
     }
     if matches!(

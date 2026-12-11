@@ -13,13 +13,15 @@ use crate::{
     analysis::Profile,
     security::{Family, credential_pointer},
 };
+use base64::Engine as _;
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
+    inspect::MediaType,
     transport::{HeaderDelivery, PreparedRequest, Provenance},
 };
 use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
-use std::{borrow::Cow, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
@@ -88,20 +90,20 @@ pub(crate) fn status_guidance(
             Remedy::context(credential_pointer(&url.origin().ascii_serialization(), scheme)).stated(),
         );
     }
-    let mut target = format!("the response with status {status}");
-    let detail = if head {
-        "A response to HEAD carries no content.".into()
-    } else if !carries_content(status, head) {
-        Message::from("A response with status ")
-            .value(status)
-            .fixed(" carries no content.")
-    } else if outcome.raw().is_some_and(|bytes| !bytes.is_empty()) {
-        target.push_str(" and its content");
-        "The service's response content may explain the status.".into()
+    let content =
+        carries_content(status, head) && outcome.raw().is_some_and(|bytes| !bytes.is_empty());
+    let (detail, target) = if content {
+        (
+            "The service's response content may explain the status.",
+            format!("the response with status {status} and its content"),
+        )
     } else {
-        "The service sent no response content.".into()
+        (
+            "The service sent no response content.",
+            format!("the response with status {status}"),
+        )
     };
-    Unread::Status(detail, Remedy::service(target).stated())
+    Unread::Status(detail.into(), Remedy::service(target).stated())
 }
 
 /// Whether an error value belongs to a Bearer challenge in the supplied
@@ -348,20 +350,20 @@ impl Unread {
         let (error, mut sentence, mut remedy) = match self {
             Self::MalformedJson(reason, _) => (
                 crate::invocation::unreadable(),
-                Message::from("The response with status ")
-                    .value(status)
-                    .fixed(" cannot become a value because ")
-                    .part(&reason)
-                    .fixed("."),
+                message!(
+                    "The response with status {} cannot become a value because {}.",
+                    status,
+                    reason
+                ),
                 Remedy::service("the JSON response body"),
             ),
             Self::Unreadable(reason, remedy) | Self::Content(_, reason, remedy) => (
                 crate::invocation::unreadable(),
-                Message::from("The response with status ")
-                    .value(status)
-                    .fixed(" cannot become a value because ")
-                    .part(&reason)
-                    .fixed("."),
+                message!(
+                    "The response with status {} cannot become a value because {}.",
+                    status,
+                    reason
+                ),
                 remedy,
             ),
             Self::ChallengeLimit => {
@@ -375,11 +377,11 @@ impl Unread {
             }
             Self::ValueLimit(maximum) => {
                 let mut why = crate::OpenApiDiagnostic::failure(
-                    Message::from("The response with status ")
-                        .value(status)
-                        .fixed(" exceeds the limit of ")
-                        .value(maximum)
-                        .fixed(" JSON values (limits.nodes)."),
+                    message!(
+                        "The response with status {} holds more than {} JSON values, limits.nodes.",
+                        status,
+                        maximum
+                    ),
                     Remedy::implementation_limit("limits.nodes"),
                 );
                 why.limit = Some("limits.nodes");
@@ -393,14 +395,13 @@ impl Unread {
                     _ => " JSON tokens",
                 };
                 let mut why = crate::OpenApiDiagnostic::failure(
-                    Message::from("Decoding the response with status ")
-                        .value(status)
-                        .fixed(" exceeds ")
-                        .fixed(limit)
-                        .fixed(" (maximum ")
-                        .value(maximum)
-                        .fixed(bound)
-                        .fixed(")."),
+                    message!(
+                        "Decoding the response with status {} exceeds {} (maximum {}{}).",
+                        status,
+                        Message::from(limit),
+                        maximum,
+                        Message::from(bound)
+                    ),
                     if fixed {
                         Remedy::service(match limit {
                             "JsonLimits.max_depth" => "the nesting of the response body",
@@ -415,27 +416,27 @@ impl Unread {
             }
             Self::ProxyStatus => (
                 crate::invocation::unmapped(),
-                Message::from("The final status is ")
-                    .value(status)
-                    .fixed(". It comes from a proxy and cannot be mapped (OA31-117)."),
+                message!("The final status {} comes from a proxy (OA31-117).", status),
                 Remedy::implementation("proxy authentication"),
             ),
             Self::Status(detail, remedy) => {
                 let (detail, remedy) = redirect.take().unwrap_or((&detail, remedy));
                 (
                     crate::invocation::unmapped(),
-                    Message::from("The final status ")
-                        .value(status)
-                        .fixed(" is not a 2xx (OA31-117). ")
-                        .part(detail),
+                    message!(
+                        "The final status {} is not a 2xx (OA31-117). {}",
+                        status,
+                        detail
+                    ),
                     remedy,
                 )
             }
             Self::Framing => (
                 InvocationError::execution_failed(),
-                Message::from("The transport delivered content for a response with status ")
-                    .value(status)
-                    .fixed(" whose HTTP framing allows none."),
+                message!(
+                    "The transport delivered content for status {}, whose HTTP framing allows none.",
+                    status
+                ),
                 Remedy::service("the response framing"),
             ),
             Self::Ended(error) => return (error, None),
@@ -472,7 +473,7 @@ pub(crate) fn content(
     selected: Option<&crate::media::Media>,
     limits: &Limits,
     invalid_content_coding: bool,
-    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
+    mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
@@ -559,7 +560,7 @@ impl Output {
             }
             (Some(None), Some(value)) => {
                 let spread = value.view().members().ok_or_else(|| {
-                    unreadable("the binding's output spreads the members of the content's value, which is not an object (OA31-045)", Remedy::binding_data("/output/body"))
+                    unreadable("the binding's output spreads its members, and it is not an object (OA31-045)", Remedy::binding_data("/output/body"))
                 })?;
                 for member in spread {
                     let name = member.name.as_str().ok_or_else(|| {
@@ -685,7 +686,7 @@ fn value(
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
+    mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
@@ -698,87 +699,50 @@ fn value(
         });
     if fields.next().is_some() {
         return Err(unreadable(
-            "the response has more than one Content-Type field, so its media type is unknown (OA31-121)",
+            "it has more than one Content-Type field (OA31-121)",
             Remedy::service("the Content-Type response field"),
         ));
     }
-    // Compare the actual parameter octets. A lossy UTF-8 conversion could make two
-    // different values equal. Extra received parameters need no storage.
-    let mut needed = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
-    for (name, value) in selected.into_iter().flat_map(|m| m.parameters()) {
-        needed.entry(name).or_default().insert(value);
-    }
-    let media = MediaType::parse(received, |name, raw| {
-        if needed.is_empty() {
-            return;
-        }
-        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-        if let Some(values) = needed.get_mut(name.as_str())
-            && let Ok(value) = std::str::from_utf8(raw)
-        {
-            if name == "charset" {
-                values.remove(value.to_ascii_lowercase().as_str());
-            } else {
-                values.remove(value);
-            }
-            if values.is_empty() {
-                needed.remove(name.as_str());
-            }
-        }
-    })
-    .ok_or_else(|| {
+    let (media, carried) = received_media(received).ok_or_else(|| {
         unreadable(
             "its Content-Type is not one media type (OA31-121)",
             Remedy::service("the Content-Type response field"),
         )
     })?;
+    // Extra received parameters are no mismatch.
     if let Some(selected) = selected
-        && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
+        && (selected.essence() != media.essence()
+            || !(selected.parameters()).all(|(name, value)| carried(name, value)))
     {
-        let mut why = Message::from("its media type ")
-            .value(crate::stop::quoted(
-                &received
-                    .iter()
-                    .map(|&octet| char::from(octet))
-                    .collect::<String>(),
-            ))
-            .fixed(" does not match the binding's responseMedia ")
-            .value(crate::stop::quoted(&selected.canonical()))
-            .fixed(" (OA31-117)");
-        let mut reason = ResponseReason::ResponseMediaMismatch;
-        let mut action = Remedy::binding_data("/responseMedia").stated();
+        let mut why = message!(
+            "its media type {:?} does not match the binding's responseMedia {:?} (OA31-117)",
+            octets(received),
+            selected.canonical()
+        );
         if !media.is_json()
-            && let Some(reason) = media.unreadable_charset()
+            && let Some(reason) = unreadable_charset(&media)
         {
-            action = Remedy::service("the response charset");
             why.push_str(". The text cannot be decoded: ");
             why.push_str(reason);
             why.push_str(" (OA31-121)");
-        } else if selected.same_type(media.kind, media.subtype) {
-            let shorter = selected.canonical_with(|name| !needed.contains_key(name));
-            why.push(
-                &Message::from(
-                    ". Only the media parameters differ. To accept this response, set responseMedia to ",
-                )
-                .value(crate::stop::quoted(&shorter)),
-            );
-        } else {
-            why.push_str(". ");
-            let (cause, sentence, correction) = mismatch(received);
-            reason = cause;
-            action = correction;
-            why.push(&sentence);
+            let action = Remedy::service("the response charset");
+            let reason = ResponseReason::ResponseMediaMismatch;
+            return Err(Unread::Content(reason, why, action));
         }
+        why.push_str(". ");
+        let (reason, sentence, action) = mismatch(selected, received);
+        why.push(&sentence);
         return Err(Unread::Content(reason, why, action));
     }
     if media.is_json() {
         json(content, limits)
-    } else if media.is_text() {
-        let text = text(&media, content).ok_or_else(|| {
+    } else if media.top_level() == "text" || media.parameter("charset").is_some() {
+        let text = text(&media, content).map_err(|reason| {
             unreadable(
-                Message::from("the text cannot be decoded: ")
-                    .fixed(undecoded(&media, content))
-                    .fixed(" (OA31-121)"),
+                message!(
+                    "the text cannot be decoded: {} (OA31-121)",
+                    Message::from(reason)
+                ),
                 Remedy::service("the response charset"),
             )
         })?;
@@ -789,150 +753,56 @@ fn value(
 }
 
 /// A concrete selector for the received representation, using the most specific
-/// matching key for this status. Extra parameters sent by the service need not be
-/// copied into the binding. Compare parameter values as octets, as a call does.
-pub(crate) fn declared_representation(
+/// matching key for this status or the binding's own. Extra parameters sent by the service
+/// need not be copied into the binding. Compare parameter values as octets, as a call does.
+pub(crate) fn accepting(
+    selected: &crate::media::Media,
     received: &[u8],
     declarations: &crate::media::ResponseMedia,
     status: u16,
 ) -> Option<crate::media::Media> {
-    let mut parameters = std::collections::BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
-    let media = MediaType::parse(received, |name, value| {
-        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-        let value = if name == "charset" {
-            value.to_ascii_lowercase()
-        } else {
-            value.to_vec()
-        };
-        parameters.entry(name).or_default().insert(value);
-    })?;
-    let bare = format!(
-        "{}/{}",
-        std::str::from_utf8(media.kind).ok()?,
-        std::str::from_utf8(media.subtype).ok()?
-    )
-    .to_ascii_lowercase();
-    declarations.representation(status, crate::media::Media::parse(&bare)?, |name, value| {
-        parameters
-            .get(name)
-            .is_some_and(|values| values.contains(value.as_bytes()))
-    })
+    let (media, carried) = received_media(received)?;
+    declarations.representation(status, selected, media, carried)
 }
 
-/// Why text content does not decode under its media type ([`text`]).
-fn undecoded(media: &MediaType<'_>, content: &[u8]) -> &'static str {
-    if let Some(reason) = media.unreadable_charset() {
-        reason
-    } else if media
-        .charset
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case(b"us-ascii"))
-        && !content.is_ascii()
-    {
-        "it holds an octet above 0x7F, which charset=us-ascii does not"
-    } else {
-        "it is not well-formed UTF-8"
-    }
+/// Octets as text, one character for each, so that no two values become equal.
+fn octets(value: &[u8]) -> String {
+    value.iter().map(|&octet| char::from(octet)).collect()
 }
-
-/// One media type, as `Content-Type` carries it (RFC 9110 section 8.3.1).
-struct MediaType<'a> {
-    kind: &'a [u8],
-    subtype: &'a [u8],
-    /// The last `charset` parameter's value, unquoted, and how many there are.
-    charset: Option<Cow<'a, [u8]>>,
-    charsets: usize,
+/// A received `Content-Type` and whether it carries a parameter, compared octet by octet.
+/// `None` when the field value is not one media type.
+fn received_media(value: &[u8]) -> Option<(MediaType, impl Fn(&str, &str) -> bool)> {
+    let media = MediaType::parse(&octets(value))?;
+    let carried: BTreeSet<_> = media
+        .parameters()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    Some((media, move |name: &str, value: &str| {
+        carried.contains(&(name.to_owned(), octets(value.as_bytes())))
+    }))
 }
-impl<'a> MediaType<'a> {
-    /// `type "/" subtype *( OWS ";" OWS [ parameter ] )`, or `None` when the field value
-    /// does not parse as one media type. A list of media types does not parse.
-    fn parse(value: &'a [u8], mut visit: impl FnMut(&[u8], &[u8])) -> Option<Self> {
-        let mut at = 0;
-        let kind = token(value, &mut at)?;
-        if value.get(at) != Some(&b'/') {
-            return None;
-        }
-        at += 1;
-        let subtype = token(value, &mut at)?;
-        let (mut charset, mut charsets) = (None, 0);
-        loop {
-            ows(value, &mut at);
-            match value.get(at) {
-                None => break,
-                Some(b';') => at += 1,
-                Some(_) => return None,
-            }
-            ows(value, &mut at);
-            if matches!(value.get(at), None | Some(b';')) {
-                continue;
-            }
-            let name = token(value, &mut at)?;
-            if value.get(at) != Some(&b'=') {
-                return None;
-            }
-            at += 1;
-            let parameter = if value.get(at) == Some(&b'"') {
-                quoted(value, &mut at)?
-            } else {
-                Cow::Borrowed(token(value, &mut at)?)
-            };
-            visit(name, &parameter);
-            if name.eq_ignore_ascii_case(b"charset") {
-                charsets += 1;
-                charset = Some(parameter);
-            }
-        }
-        Some(Self {
-            kind,
-            subtype,
-            charset,
-            charsets,
-        })
+/// Why text of this type is not read: a decision to decode more charsets starts here.
+fn unreadable_charset(media: &MediaType) -> Option<&'static str> {
+    if media.parameters().filter(|(n, _)| *n == "charset").count() > 1 {
+        return Some("its media type repeats charset");
     }
-    /// `application/json`, `text/json`, or any type with the `+json` structured syntax
-    /// suffix (OA31-121). `text/json` is JSON though its top-level type is `text`.
-    fn is_json(&self) -> bool {
-        ((self.kind.eq_ignore_ascii_case(b"application")
-            || self.kind.eq_ignore_ascii_case(b"text"))
-            && self.subtype.eq_ignore_ascii_case(b"json"))
-            || (self.subtype.len() >= 5
-                && self.subtype[self.subtype.len() - 5..].eq_ignore_ascii_case(b"+json"))
-    }
-    fn unreadable_charset(&self) -> Option<&'static str> {
-        match self.charset.as_deref() {
-            _ if self.charsets > 1 => Some("its media type repeats charset"),
-            Some(s)
-                if !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"us-ascii") =>
-            {
-                Some("its charset is neither utf-8 nor us-ascii")
-            }
-            _ => None,
-        }
-    }
-    /// `text/*`, or any other type with a `charset` parameter.
-    fn is_text(&self) -> bool {
-        self.kind.eq_ignore_ascii_case(b"text") || self.charsets > 0
-    }
+    media
+        .parameter("charset")
+        .is_some_and(|charset| !matches!(charset, "utf-8" | "us-ascii"))
+        .then_some("its charset is neither utf-8 nor us-ascii")
 }
-
-/// The string text content holds in its charset, or `None` when it is not valid there.
-/// Text without a `charset`, or with `utf-8`, is read as UTF-8, and a leading byte order
-/// mark is not part of the string. `us-ascii` text must hold octets below 0x80 only.
-/// Every other charset, and a repeated `charset` parameter, is not read: this is the one
-/// place a decision to decode more charsets changes.
-fn text<'a>(media: &MediaType<'_>, content: &'a [u8]) -> Option<&'a str> {
-    let utf8 =
-        || std::str::from_utf8(content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content)).ok();
-    match media.charset.as_deref() {
-        _ if media.charsets > 1 => None,
-        None => utf8(),
-        Some(charset) if charset.eq_ignore_ascii_case(b"utf-8") => utf8(),
-        Some(charset) if charset.eq_ignore_ascii_case(b"us-ascii") => content
-            .is_ascii()
-            .then(|| std::str::from_utf8(content).ok())
-            .flatten(),
-        Some(_) => None,
+/// The string text content holds in its charset, or why it does not decode. Text without a
+/// `charset`, or with `utf-8`, is read as UTF-8, and a leading byte order mark is not part
+/// of the string. `us-ascii` text must hold octets below 0x80 only.
+fn text<'a>(media: &MediaType, content: &'a [u8]) -> Result<&'a str, &'static str> {
+    if let Some(reason) = unreadable_charset(media) {
+        return Err(reason);
     }
+    if media.parameter("charset") == Some("us-ascii") && !content.is_ascii() {
+        return Err("it holds an octet above 0x7F, which charset=us-ascii does not");
+    }
+    std::str::from_utf8(content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content))
+        .map_err(|_| "it is not well-formed UTF-8")
 }
 
 /// The JSON value of content in JSON media, parsed once from the delivered bytes with
@@ -964,11 +834,11 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
             _ => InvocationError::execution_failed().into(),
         },
         _ => Unread::MalformedJson(
-            Message::from("the JSON content is not well-formed JSON: it fails at line ")
-                .value(e.line())
-                .fixed(", byte column ")
-                .value(e.byte_column())
-                .fixed(" (OA31-121)"),
+            message!(
+                "its JSON is not well-formed at line {}, byte column {} (OA31-121)",
+                e.line(),
+                e.byte_column()
+            ),
             Some(JsonParsePosition {
                 line: e.line(),
                 byte_column: e.byte_column(),
@@ -977,7 +847,7 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     })?;
     if unpaired_surrogate_escape(content) {
         return Err(Unread::MalformedJson(
-            "the JSON content holds a JSON escape denoting an unpaired surrogate, which cannot be read (OA31-121)".into(),
+            "its JSON holds an unpaired surrogate escape (OA31-121)".into(),
             None,
         ));
     }
@@ -1119,51 +989,18 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
 /// within the SDK's default JSON byte limit.
 fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
     let limits = JsonLimits::default();
-    let length = content
-        .len()
-        .div_ceil(3)
-        .checked_mul(4)
+    let length = base64::encoded_len(content.len(), true)
         .and_then(|n| n.checked_add(2))
+        .filter(|n| *n <= limits.max_bytes)
         .ok_or(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))?;
-    if length > limits.max_bytes {
-        return Err(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes));
-    }
-    let mut out = Vec::with_capacity(length);
-    out.push(b'"');
-    base64_into(content, &mut out);
-    out.push(b'"');
-    JsonValue::parse_owned_with_limits(out, limits)
+    let mut out = String::with_capacity(length);
+    out.push('"');
+    base64::engine::general_purpose::STANDARD.encode_string(content, &mut out);
+    out.push('"');
+    JsonValue::parse_owned_with_limits(out.into_bytes(), limits)
         .map_err(|_| Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))
 }
-fn base64_into(content: &[u8], out: &mut Vec<u8>) {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for chunk in content.chunks(3) {
-        let octet = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let group = (octet(0) << 16) | (octet(1) << 8) | octet(2);
-        let sextet = |shift: u32| ALPHABET[((group >> shift) & 0x3F) as usize];
-        out.push(sextet(18));
-        out.push(sextet(12));
-        out.push(if chunk.len() > 1 { sextet(6) } else { b'=' });
-        out.push(if chunk.len() > 2 { sextet(0) } else { b'=' });
-    }
-}
 
-/// RFC 9110 `tchar`.
-fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-fn token<'a>(value: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let start = *at;
-    while value.get(*at).copied().is_some_and(tchar) {
-        *at += 1;
-    }
-    (*at > start).then(|| &value[start..*at])
-}
-fn ows(value: &[u8], at: &mut usize) {
-    while matches!(value.get(*at), Some(b' ' | b'\t')) {
-        *at += 1;
-    }
-}
 fn ows_trim(value: &[u8]) -> &[u8] {
     let start = value.iter().position(|b| !matches!(b, b' ' | b'\t'));
     let end = value.iter().rposition(|b| !matches!(b, b' ' | b'\t'));
@@ -1172,41 +1009,6 @@ fn ows_trim(value: &[u8]) -> &[u8] {
         _ => &[],
     }
 }
-/// An RFC 9110 `quoted-string` starting at `at`, with its quoted pairs unescaped.
-fn quoted<'a>(value: &'a [u8], at: &mut usize) -> Option<Cow<'a, [u8]>> {
-    let start = *at + 1;
-    let mut unescaped: Option<Vec<u8>> = None;
-    let mut i = start;
-    loop {
-        let b = *value.get(i)?;
-        match b {
-            b'"' => break,
-            b'\\' => {
-                let escaped = *value.get(i + 1)?;
-                if !(escaped == b'\t' || escaped == b' ' || (escaped >= 0x21 && escaped != 0x7F)) {
-                    return None;
-                }
-                unescaped
-                    .get_or_insert_with(|| value[start..i].to_vec())
-                    .push(escaped);
-                i += 2;
-            }
-            b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF => {
-                if let Some(unescaped) = &mut unescaped {
-                    unescaped.push(b);
-                }
-                i += 1;
-            }
-            _ => return None,
-        }
-    }
-    *at = i + 1;
-    Some(match unescaped {
-        Some(unescaped) => Cow::Owned(unescaped),
-        None => Cow::Borrowed(&value[start..i]),
-    })
-}
-
 #[cfg(test)]
 thread_local! {
     /// Lookups a spread makes among the header members' names.
@@ -1351,17 +1153,13 @@ mod tests {
             ("fooba", "Zm9vYmE="),
             ("foobar", "Zm9vYmFy"),
         ] {
-            let mut out = Vec::new();
-            base64_into(input.as_bytes(), &mut out);
-            assert_eq!(out, encoded.as_bytes(), "{input}");
             assert_eq!(
                 base64(input.as_bytes()).ok().unwrap().text(),
                 format!("\"{encoded}\"")
             );
         }
-        let mut out = Vec::new();
-        base64_into(&[0x00, 0xFF, 0xFE, 0x3E, 0x3F], &mut out);
-        assert_eq!(out, b"AP/+Pj8=");
+        let octets = base64(&[0x00, 0xFF, 0xFE, 0x3E, 0x3F]).ok().unwrap();
+        assert_eq!(octets.text(), r#""AP/+Pj8=""#);
     }
 
     #[test]
@@ -1373,7 +1171,10 @@ mod tests {
                 b"{}",
                 Some(&selected),
                 &Limits::default(),
-                |_| unreachable!("only media parameters differ"),
+                |_, _| {
+                    let reason = super::ResponseReason::ResponseMediaMismatch;
+                    (reason, Message::default(), Remedy::binding_data(""))
+                },
             )
             .is_ok()
         };
@@ -1381,58 +1182,6 @@ mod tests {
             b"application/json; label=\"\xef\xbf\xbd\"; extra=\"\xff\""
         ));
         assert!(!accepts(b"application/json; label=\"\xff\""));
-    }
-
-    #[test]
-    fn media_types_parse_as_one_type_with_parameters() {
-        for (value, parsed) in [
-            ("application/json", Some(("application", "json", None, 0))),
-            (
-                "Text/Plain;Charset=UTF-8",
-                Some(("Text", "Plain", Some("UTF-8"), 1)),
-            ),
-            (
-                "text/plain ; charset=\"utf-8\"",
-                Some(("text", "plain", Some("utf-8"), 1)),
-            ),
-            (
-                "text/plain; charset=\"u\\tf-8\"",
-                Some(("text", "plain", Some("utf-8"), 1)),
-            ),
-            ("text/plain;", Some(("text", "plain", None, 0))),
-            ("text/plain; ;a=b", Some(("text", "plain", None, 0))),
-            (
-                "text/plain; charset=a; charset=b",
-                Some(("text", "plain", Some("b"), 2)),
-            ),
-            ("text/plain, application/json", None),
-            ("text/plain; charset", None),
-            ("text/plain; charset=\"open", None),
-            ("text /plain", None),
-            ("text/", None),
-            ("/plain", None),
-            ("text", None),
-            ("", None),
-            ("text/plain; a=b c", None),
-        ] {
-            let media = MediaType::parse(value.as_bytes(), |_, _| {});
-            assert_eq!(
-                media.map(|m| (
-                    String::from_utf8(m.kind.to_vec()).unwrap(),
-                    String::from_utf8(m.subtype.to_vec()).unwrap(),
-                    m.charset
-                        .map(|c| String::from_utf8(c.into_owned()).unwrap()),
-                    m.charsets
-                )),
-                parsed.map(|(k, s, c, n): (&str, &str, Option<&str>, usize)| (
-                    k.to_owned(),
-                    s.to_owned(),
-                    c.map(str::to_owned),
-                    n
-                )),
-                "{value}"
-            );
-        }
     }
 
     // This implementation refuses HEAD operations before any request, so a response to
@@ -1503,7 +1252,7 @@ mod tests {
                         None,
                         &Limits::default(),
                         false,
-                        |_| unreachable!("no responseMedia"),
+                        |_, _| unreachable!("no responseMedia"),
                     )
                     .map_err(|u| u.completion(status, None).0)
                 });

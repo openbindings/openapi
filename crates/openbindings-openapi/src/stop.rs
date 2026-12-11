@@ -47,7 +47,7 @@ impl RefusalClass {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     code: &'static str,
-    class: Option<RefusalClass>,
+    pub(crate) class: Option<RefusalClass>,
     message: Option<Message>,
     remedy: Box<Remedy>,
     pub(crate) limit: Option<&'static str>,
@@ -119,136 +119,17 @@ pub(crate) fn refused_because(reason: &'static str, message: Message, remedy: Re
 
 impl Refusal {
     pub(crate) fn new(reason: &'static str, message: Message, remedy: Remedy) -> Self {
-        let class = default_class(reason);
-        let limit = remedy.limit_setting().or(match reason {
-            "source-limit" => Some("source_bytes"),
-            "context-limit" => Some("context_bytes"),
-            "challenge-limit" | "result-limit" => Some("result_bytes"),
-            "parameter-limit" => Some("limits.reference_steps"),
-            "target-limit" => Some("limits.target_bytes"),
-            _ => None,
-        });
+        let known = crate::reason::of(reason);
         Self {
             code: reason,
-            class,
+            class: known.class,
             message: Some(remedy.render(message)),
+            limit: remedy.limit_setting().or(known.limit),
             remedy: Box::new(remedy),
-            limit,
         }
-    }
-    pub(crate) fn set_class(&mut self, class: RefusalClass) {
-        self.class = Some(class);
-    }
-    pub(crate) fn with_class(mut self, class: Option<RefusalClass>) -> Stop {
-        self.class = class;
-        Stop::Refused(self)
     }
 }
 
-/// The class for a reason whose cause is known without the request.
-pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
-    use RefusalClass::*;
-    match reason {
-        "binding-data-invalid"
-        | "missing-source-data"
-        | "expected-object"
-        | "document-invalid"
-        | "duplicate-member"
-        | "invalid-member-name"
-        | "undefined-member"
-        | "source-data-invalid"
-        | "document-required"
-        | "location-invalid"
-        | "yaml-merge-key"
-        | "document-admission" => Some(NotValid),
-        "location-document-unusable"
-        | crate::analysis::DECLARATION_UNUSABLE
-        | crate::analysis::PARAMETER_REPEATED
-        | crate::analysis::TEMPLATE_UNMATCHED
-        | "ambiguous-path-item-merge"
-        | "additional-operation-unusable"
-        | "additional-method-reserved"
-        | "path-key-unusable"
-        | "path-dot-segment-unusable"
-        | "operation-responses-absent"
-        | "response-declaration-unusable"
-        | "security-declaration-unusable"
-        | crate::needs::PATH_ITEM_RESOURCE_MISSING
-        | "response-media-key-unusable"
-        | "security-alternative-unusable"
-        | "security-scheme-excluded"
-        | "target-absent"
-        | "member-map-unusable"
-        | "media-unmatched"
-        | "part-media-unmatched"
-        | "response-media-unmatched"
-        | "security-unusable"
-        | crate::pull::BODY_DIALECT
-        | crate::server::URL_UNUSABLE => Some(Unusable),
-        crate::analysis::QUERY_BODY_EXCLUDED
-        | "additional-method-excluded"
-        | "querystring-media-excluded"
-        | "unqualified-description"
-        | "parameter-style-unusable"
-        | "server-scheme-excluded"
-        | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
-        "transport-refused"
-        | "result-limit"
-        | "input-limit"
-        | "target-limit"
-        | "context-limit"
-        | "parameter-limit"
-        | "challenge-limit"
-        | "caller-base-url-refused"
-        | "adaptation-unimplemented"
-        | "request-media-unimplemented"
-        | "server-needs-base-url"
-        | "unsupported-kind"
-        | "document-retrieval-unimplemented"
-        | "location-unsupported"
-        | "source-limit"
-        | "document-limit"
-        | "poisoned-cache"
-        | "unqualified-method"
-        | "parameter-representation-unimplemented"
-        | "security-unimplemented"
-        | "description-limit" => Some(NotSupported),
-        "array-format-unusable" | "request-media-unchosen" | "request-media-empty" => {
-            Some(Unusable)
-        }
-        "second-input"
-        | "cookie-parameter-unusable"
-        | "parameter-name-unusable"
-        | "parameter-unsendable"
-        | crate::analysis::TRACE_UNSENDABLE
-        | "array-format-required"
-        | "input-member-unplaced"
-        | "input-not-native"
-        | "input-duplicate-name"
-        | "parameter-required-absent"
-        | "body-required-absent"
-        | "body-undeclared"
-        | "parameter-undeclared"
-        | "header-parameter-repeated"
-        | "path-segment-empty"
-        | "path-dot-segment"
-        | "path-concrete-collision"
-        | "target-unserialized"
-        | "context-security-invalid"
-        | "context-credentials-invalid"
-        | "credentials-origin-invalid"
-        | "context-server-invalid"
-        | "base-url-invalid"
-        | "server-variables-unadmitted"
-        | "server-url-unsendable"
-        | "credential-collision"
-        | "credential-form-invalid"
-        | "credential-absent"
-        | "credential-unsendable" => Some(CannotBeSent),
-        // These and client diagnoses can summarize several different causes.
-        _ => None,
-    }
-}
 /// Record a class for a reason shared by refusals with different causes.
 pub(crate) fn classified(
     reason: &'static str,
@@ -256,18 +137,11 @@ pub(crate) fn classified(
     class: impl Into<Option<RefusalClass>>,
     remedy: Remedy,
 ) -> Stop {
-    Refusal::new(reason, message, remedy).with_class(class.into())
-}
-impl Stop {
-    pub(crate) fn with_limit(mut self, limit: Option<&'static str>) -> Self {
-        if let Self::Refused(ref mut refusal) = self
-            && limit.is_some()
-        {
-            refusal.limit = limit;
-            refusal.class = Some(RefusalClass::NotSupported);
-        }
-        self
-    }
+    let class = class.into();
+    Stop::Refused(Refusal {
+        class,
+        ..Refusal::new(reason, message, remedy)
+    })
 }
 /// Text the document chooses, quoted as a JSON string, so any character in it is visible.
 pub(crate) fn quoted(text: &str) -> String {

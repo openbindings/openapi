@@ -313,28 +313,7 @@ impl Pull<'_> {
                 names.insert(source, target);
             }
         }
-        self.report = self.options.result_bytes;
-        self.sides.set(self.options.result_bytes);
-        self.proof_budget.set(self.options.result_bytes);
-        self.existing.clear();
-        self.added.clear();
-        self.omitted.clear();
-        self.operations.clear();
-        self.omitted_operations.clear();
-        self.names.clear();
-        self.bindings.clear();
-        self.missing_files.clear();
-        self.expected.clear();
-        self.edits_slots = false;
-        self.reached.clear();
-        self.needed.clear();
-        self.direct = renames::Correspondences::default();
-        self.correspondences.get_mut().clone_from(&self.direct);
-        self.active_renames.get_mut().clear();
-        self.judged.get_mut().clear();
-        self.mapped.get_mut().clear();
-        self.classified.get_mut().clear();
-        self.named_proofs.get_mut().clear();
+        self.round = Round::new(self.options.result_bytes);
         self.place_schemas(&names)?;
         Ok(self)
     }
@@ -345,15 +324,15 @@ impl Pull<'_> {
         }
         let tokens = names
             .iter()
-            .map(|(k, v)| Ok((k.clone(), text(&format!("#/schemas/{v}"))?.0)))
-            .collect::<Result<_, Error>>()?;
+            .map(|(k, v)| (k.clone(), crate::stop::quoted(&format!("#/schemas/{v}"))))
+            .collect();
         let rewrite = |schema: &mut String, refs: &mut BTreeSet<String>| -> Result<(), Error> {
             if refs.iter().any(|key| names.contains_key(key)) {
                 let value =
                     JsonValue::parse_with_limits(schema.as_bytes(), crate::admitted_json_limits())
                         .expect("projected schema");
                 if let Some(changed) =
-                    renames::named(value.view(), &tokens, &self.sides, self.control)?
+                    renames::named(value.view(), &tokens, &self.round.sides, self.control)?
                 {
                     *schema = changed.text().to_owned();
                 }

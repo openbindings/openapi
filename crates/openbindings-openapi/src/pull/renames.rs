@@ -1,6 +1,7 @@
 //! Pair local schema references at corresponding positions of an offer and a held schema.
 //! Unambiguous pairs also supply the document names used by new operations and schemas.
-use crate::{Error, ErrorKind, check};
+use super::through::{charge, parsed};
+use crate::{Error, check};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::ComparisonContext;
 use std::{
@@ -74,18 +75,6 @@ pub(super) fn without_openapi_annotations(
     let mut out = String::new();
     write_schema(schema, &mut out, control)?;
     parsed(out)
-}
-
-fn parsed(out: String) -> Result<JsonValue, Error> {
-    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits()).map_err(
-        |_| {
-            Error::new(
-                ErrorKind::Limit,
-                "pull-result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        },
-    )
 }
 
 fn write_members(
@@ -256,10 +245,10 @@ impl Correspondences {
             })
             .collect()
     }
-    pub fn names(&self) -> Result<BTreeMap<String, String>, Error> {
+    pub fn names(&self) -> BTreeMap<String, String> {
         self.pairs()
             .filter(|(from, to)| from != to && !self.ambiguous(from, to))
-            .map(|(from, to)| Ok((from, super::text(&format!("#/schemas/{to}"))?.0)))
+            .map(|(from, to)| (from, crate::stop::quoted(&format!("#/schemas/{to}"))))
             .collect()
     }
     pub fn message(&self, source: &str, target: &str) -> String {
@@ -271,14 +260,14 @@ impl Correspondences {
         };
         if let Some(keys) = self.targets.get(source).filter(|keys| keys.len() > 1) {
             format!(
-                "The source schema {} corresponds to several schema names in the document ({}). Use the intended name for every reference to this source schema.",
+                "The source schema {} corresponds to several schemas in the document ({}). Use one name for it.",
                 crate::stop::quoted(source),
                 list(keys)
             )
         } else {
             let keys = &self.sources[target];
             format!(
-                "The document's schema {} corresponds to several source schemas ({}). Give the source schemas distinct names in the interface.",
+                "The document's schema {} corresponds to several source schemas ({}). Give each its own name.",
                 crate::stop::quoted(target),
                 list(keys)
             )
@@ -330,7 +319,7 @@ impl Alignment<'_> {
             shown
         };
         Some(format!(
-            "Pull cannot establish correspondence between the projected references {} and the document's references {} in the combinator branches. Give the corresponding branches matching schema references.",
+            "Pull cannot match the source's references {} with the document's references {} inside a combinator. Use the same references in both.",
             references(&self.uncertain_sources),
             references(&self.uncertain_targets),
         ))
@@ -351,7 +340,7 @@ impl Alignment<'_> {
             .iter()
             .fold(0usize, |len, (_, token)| len.saturating_add(token.len()));
         let bytes = (offered.len() - replaced).saturating_add(inserted);
-        super::through::charge(budget, bytes)?;
+        charge(budget, bytes)?;
         let mut text = String::with_capacity(bytes);
         let mut cursor = 0;
         for (range, replacement) in self.replacements {
@@ -360,15 +349,7 @@ impl Alignment<'_> {
             cursor = range.end;
         }
         text.push_str(&offered[cursor..]);
-        let value =
-            JsonValue::parse_with_limits(text, crate::admitted_json_limits()).map_err(|_| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "pull-result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })?;
-        Ok(Some(value))
+        parsed(text).map(Some)
     }
 }
 
@@ -724,7 +705,8 @@ pub(super) fn key(spelling: &str) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(pointer.strip_prefix("/schemas/")?.to_owned()))
 }
 
-fn references<'a>(
+/// The schema names `schemas` refer to that `accepts` takes.
+pub(super) fn references<'a>(
     schemas: impl Iterator<Item = JsonRef<'a>>,
     accepts: &impl Fn(&str) -> bool,
     control: &dyn WorkControl,
@@ -783,7 +765,8 @@ pub(super) fn walk_refs<'a>(
                 pending.extend(members.map(|m| m.value));
             }
         }
-        pending.extend(CHILDREN.into_iter().filter_map(|child| schema.get(child)));
+        let children = CHILDREN.into_iter().chain(["contentSchema"]);
+        pending.extend(children.filter_map(|child| schema.get(child)));
         for keyword in COMBINATORS.into_iter().chain(["prefixItems"]) {
             pending.extend(
                 schema
@@ -856,10 +839,7 @@ mod tests {
         for pair in &alignment.pairs {
             matches.insert(pair);
         }
-        assert_eq!(
-            matches.names().unwrap()["Source"],
-            r##""#/schemas/Stored""##
-        );
+        assert_eq!(matches.names()["Source"], r##""#/schemas/Stored""##);
         let message = alignment.uncertainty().unwrap();
         assert!(message.contains("#/schemas/Other"));
         assert!(message.contains("#/schemas/Extra"));

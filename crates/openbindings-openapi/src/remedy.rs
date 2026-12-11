@@ -144,3 +144,9 @@ impl Remedy {
         serde_json_compat::json!({ "kind": self.kind(), "target": self.target() })
     }
 }
+
+impl From<&Remedy> for crate::projection::J {
+    fn from(remedy: &Remedy) -> Self {
+        Self::Raw(remedy.details().to_string())
+    }
+}

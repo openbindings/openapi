@@ -4,7 +4,6 @@
 //! invocation only once a transport is bound, exactly as [`CanActOnKind`] answers.
 //!
 //! [`CanActOnKind`]: openbindings_invocation::CanActOnKind
-use crate::Message;
 use crate::{Error, ErrorKind, Kind, OpenApi, check, sealed::Slot};
 use openbindings_kind_description::{
     CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection, CheckResult,
@@ -235,13 +234,7 @@ fn binding_data(kind: Kind) -> Value {
 }
 
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
-    let limit = |_| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    };
+    let limit = |_| Error::over_results("result-limit");
     let mut builder = KindDescription::builder(kind.label(), kind.description(caller_base_url))
         .supports(supports::<T>())
         .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
@@ -279,13 +272,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                         .description(format!("OpenAPI {} descriptions.", kind.versions().0))
                         .supports(supports::<T>())
                         .build()
-                        .map_err(|_| {
-                            Error::new(
-                                ErrorKind::Limit,
-                                "result-limit",
-                                crate::Remedy::implementation_limit("result_bytes"),
-                            )
-                        })
+                        .map_err(|_| Error::over_results("result-limit"))
                 })
                 .collect()
         };
@@ -344,11 +331,7 @@ impl<T> SourceChecker for OpenApi<T> {
     }
 }
 fn limit<E>(_: E) -> CheckFailure<Error> {
-    CheckFailure::Operational(Error::new(
-        ErrorKind::Limit,
-        "result-limit",
-        crate::Remedy::implementation_limit("result_bytes"),
-    ))
+    CheckFailure::Operational(Error::over_results("result-limit"))
 }
 /// A source the kinds or this implementation cannot stand behind is rejected with its
 /// code; an exhausted budget or unreadable resources are operational failures.
@@ -356,69 +339,15 @@ fn failure(error: Error) -> Result<CheckResult, CheckFailure<Error>> {
     match error.kind() {
         ErrorKind::Cancelled => Err(CheckFailure::Cancelled),
         ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-            let details = error.remedy().and_then(|remedy| {
-                crate::json(&serde_json_compat::json!({
-                    "remedy": remedy.details(),
-                    "class": error.refusal_class.map(|class| class.as_str()),
-                }))
-                .ok()
-            });
-            CheckRejection::new(error.qualified(), source_message(&error), details)
+            let refusal = error.refusal().expect("a denied source");
+            let details = crate::json(&serde_json_compat::json!({
+                "remedy": refusal.remedy().details(),
+                "class": refusal.class().map(|class| class.as_str()),
+            }));
+            CheckRejection::new(error.qualified(), refusal.sentence(), details.ok())
                 .map(CheckResult::Rejected)
                 .map_err(|_| CheckFailure::Operational(error))
         }
         ErrorKind::Unreadable | ErrorKind::Limit => Err(CheckFailure::Operational(error)),
     }
-}
-/// What a rejection of a source, and a call's refusal of a binding whose source cannot be
-/// prepared, says: what is wrong with the source data, the rule, and what to change; or,
-/// for a source within the kind, what this implementation does not support.
-pub(crate) fn source_message(error: &Error) -> Message {
-    let cause = error.message.clone().unwrap_or_else(|| source_cause(error));
-    match error.remedy() {
-        Some(remedy) => remedy.render(cause),
-        None => cause,
-    }
-}
-
-fn source_cause(error: &Error) -> Message {
-    let said = match error.code() {
-        "unsupported-kind" => {
-            "This provider does not read sources of this kind; it reads local.openapi-3.0.r3, local.openapi-3.1.r3 and local.openapi-3.2.r3."
-        }
-        "expected-object" => {
-            "The source data is not an object holding document, location or both (OA31-010)."
-        }
-        "document-invalid" => {
-            "The source data's document is neither an object nor a string of the entry document's text, so it is not valid under the kind (OA31-010)."
-        }
-        "document-required" => {
-            "The source data holds neither document nor location, so it is not valid under the kind (OA31-010); embed the entry document as document."
-        }
-        "location-invalid" => {
-            "The source data's location is not an absolute URI with no fragment and no userinfo, so it is not valid under the kind (OA31-010)."
-        }
-        "location-unsupported" => {
-            "The source data's location is an absolute URI the client cannot use as the entry document's identity, which the kind admits and this implementation does not support; give an http or https location, or none."
-        }
-        "missing-source-data" => {
-            "The source has no data; the kind requires an object holding document (OA31-010)."
-        }
-        "result-limit" => "The result exceeds result_bytes.",
-        "pull-result-limit" => "The proposed pull additions and changes exceed result_bytes.",
-        "pull-report-limit" => "The pull report exceeds result_bytes.",
-        "target-limit" => "The request target exceeds limits.target_bytes.",
-        "missing-source" => "The pull request names a source absent from the interface.",
-        "poisoned-cache" => {
-            "Source preparation stopped while accessing the saved analysis. Create a new provider and retry."
-        }
-        _ => match error.kind() {
-            ErrorKind::Unsupported => {
-                "The source is within the kind, but this implementation does not support it."
-            }
-            ErrorKind::Limit => "A budget stopped description analysis.",
-            _ => "The source data is not valid under this kind.",
-        },
-    };
-    said.into()
 }

@@ -162,7 +162,7 @@ async fn an_operation_whose_only_alternative_has_an_unsendable_api_key_is_unusab
                 .clone();
             assert_eq!(entry["rule"], "OA31-098", "{version} {name}");
             let expected = format!(
-                "Every security alternative is unusable under OA31-098, so no call can elect one. \"Key\": the API key \"Key\" goes in the header \"{name}\", which an API key cannot use (OA31-104, OA31-108, OA31-114)."
+                "No security alternative can be used: the API key \"Key\" goes in the header \"{name}\", which an API key cannot use (OA31-104, OA31-108, OA31-114)."
             );
             assert!(
                 entry["message"].as_str().unwrap().starts_with(&expected),

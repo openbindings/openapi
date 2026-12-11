@@ -368,9 +368,7 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
         let one = challenge(&error);
         assert_eq!(
             one["message"],
-            format!(
-                "Supply the credentials of one of the operation's security alternatives for {ORIGIN}."
-            )
+            format!("Supply the credentials of one security alternative for {ORIGIN}.")
         );
         let offered = alternatives(&one);
         assert_eq!(offered.len(), 1);
@@ -1006,7 +1004,7 @@ async fn a_mutual_tls_scheme_disables_its_alternative_only() {
     assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
     let message = challenge(&error)["message"].as_str().unwrap().to_owned();
     assert!(
-        message.contains("HTTPS and a client certificate (OA31-098)"),
+        message.contains("a client certificate this implementation does not hold (OA31-098)"),
         "{message}"
     );
     let unknown = send(&src, "/mtls-or-key", Some(&json!({"security":["unknown"]})))
@@ -1016,7 +1014,7 @@ async fn a_mutual_tls_scheme_disables_its_alternative_only() {
         challenge(&unknown)["message"]
             .as_str()
             .unwrap()
-            .contains("names none")
+            .contains("names no usable security alternative")
     );
     // Nothing satisfied, the anonymous alternative is used.
     let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();
@@ -1114,8 +1112,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
         let report = sdk::result_json(&result)["report"].clone();
         let omitted = report["omitted"].as_array().unwrap();
-        let base =
-            "Every security alternative is unusable under OA31-098, so no call can elect one.";
+        let base = "No security alternative can be used:";
         let query = send(&src, "/query", Some(&context(&["QueryKey"])))
             .await
             .unwrap();
@@ -1131,11 +1128,11 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         for (path, said) in [
             (
                 "two",
-                r#""Login" and "Token": two of its credentials go in the header "authorization"."#,
+                r#""Login" and "Token": two of its credentials go in the header "authorization" (OA31-098)."#,
             ),
             (
                 "cookie",
-                r#""CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
+                r#"the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
             ),
         ] {
             let entry = omitted
@@ -1227,7 +1224,7 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
         assert_eq!(entry["rule"], "OA31-098", "{version}");
         assert_eq!(
             entry["message"],
-            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Define the named scheme to keep this requirement. Correct the description at /paths/~1missing/get/security/0/Missing."#,
+            r#"No security alternative can be used: "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Correct the description at /paths/~1missing/get/security/0/Missing."#,
             "{version}"
         );
         assert_eq!(

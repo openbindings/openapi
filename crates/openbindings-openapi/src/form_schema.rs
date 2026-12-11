@@ -1,9 +1,7 @@
 //! The three schema positions a form reads: its object, each named property, and its
 //! items. Resolve references in the client's immutable resource graph, before extracting
 //! wire facts. The original schemas remain available for pull and for the client's writer.
-use crate::{
-    Error, ErrorKind, Message, RefusalClass, analysis, check, form::referenced, projection::J,
-};
+use crate::{Error, Message, RefusalClass, analysis, check, form::referenced, projection::J};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Limits,
     exact::{Value, ValueKind},
@@ -56,18 +54,22 @@ impl SchemaIssue {
             crate::pull::FORM_MISPLACED_DIALECT,
             RefusalClass::Unusable,
             misplaced_dialect_message(declaration),
-            crate::Remedy::description(declaration.location().pointer).stated(),
+            crate::Remedy::description(declaration.location().pointer),
         )
     }
 
     fn dialect(value: &Value, dialect: &str) -> Issue {
         let at = value.get("$schema").unwrap_or_else(|| value.clone());
-        Self::issue(crate::pull::BODY_DIALECT, RefusalClass::Unusable,
-            Message::from("The form schema at ")
-                .value(crate::stop::quoted(&at.location().pointer))
-                .fixed(" uses dialect ")
-                .value(crate::stop::quoted(dialect))
-                .fixed(". Use an OpenAPI 3.1 dialect or JSON Schema 2020-12 for the property schema (OA31-079)."), crate::Remedy::description(at.location().pointer).stated())
+        Self::issue(
+            crate::pull::BODY_DIALECT,
+            RefusalClass::Unusable,
+            message!(
+                "The form schema at {:?} uses the dialect {:?}, which the kind does not read (OA31-079).",
+                at.location().pointer,
+                dialect
+            ),
+            crate::Remedy::description(at.location().pointer),
+        )
     }
 
     fn empty_types(value: &Value) -> Issue {
@@ -76,47 +78,46 @@ impl SchemaIssue {
         } else {
             "The composed form schema at "
         };
-        Self::issue(crate::pull::FORM_SCHEMA, RefusalClass::Unusable,
-            Message::from(subject).value(crate::stop::quoted(&value.location().pointer))
-                .fixed(" admits no JSON type. Correct the property or item schema so it admits a type (OA31-079)."), crate::Remedy::description(value.location().pointer).stated())
+        Self::issue(
+            crate::pull::FORM_SCHEMA,
+            RefusalClass::Unusable,
+            message!(
+                "{}{:?} admits no JSON type (OA31-079).",
+                Message::from(subject),
+                value.location().pointer
+            ),
+            crate::Remedy::description(value.location().pointer),
+        )
     }
 
     fn invalid_type(value: &Value, openapi30: bool) -> Issue {
-        let mut message = Message::from("The form schema type at ")
-            .value(crate::stop::quoted(&value.location().pointer));
-        if let Some(name) = value.as_str() {
-            message.push(
-                &Message::from(" is ")
-                    .value(crate::stop::quoted(name))
-                    .fixed(", which is not a defined type name"),
-            );
+        let message = message!(
+            "The form schema type at {:?} {}",
+            value.location().pointer,
+            match value.as_str() {
+                Some(name) => message!("is {:?}, which is no type name", name),
+                None => "names no type".into(),
+            }
+        );
+        let (reason, rule) = if openapi30 {
+            (crate::pull::FORM_DECLARATION, " (OA30-017, OA31-023).")
         } else {
-            message.push_str(" must name a defined type");
-        }
-        let (reason, remedy) = if openapi30 {
-            (
-                crate::pull::FORM_DECLARATION,
-                ". Set type to an OpenAPI 3.0 type name (OA30-017, OA31-023).",
-            )
-        } else {
-            (
-                crate::pull::FORM_SCHEMA,
-                ". Set type to a JSON Schema type name (OA31-079).",
-            )
+            (crate::pull::FORM_SCHEMA, " (OA31-079).")
         };
         Self::issue(
             reason,
             RefusalClass::Unusable,
-            message.fixed(remedy),
-            crate::Remedy::description(value.location().pointer).stated(),
+            message.fixed(rule),
+            crate::Remedy::description(value.location().pointer),
         )
     }
 }
 
 pub(crate) fn misplaced_dialect_message(declaration: &Value) -> Message {
-    Message::from("The $schema declaration at ")
-        .value(crate::stop::quoted(&declaration.location().pointer))
-        .fixed(" is outside a schema resource root. Move it to the Media Type schema or give its schema a resource $id (OA31-019).")
+    message!(
+        "The $schema declaration at {:?} is outside a schema resource root (OA31-019).",
+        declaration.location().pointer
+    )
 }
 
 impl From<Diagnostic> for Issue {
@@ -230,13 +231,9 @@ impl Reader<'_> {
         match read {
             Ok(schema) => Ok(schema),
             Err(Issue::Detailed(issue)) => {
-                *budget = budget.checked_sub(issue.message.len()).ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Limit,
-                        "result-limit",
-                        crate::Remedy::implementation_limit("result_bytes"),
-                    )
-                })?;
+                *budget = budget
+                    .checked_sub(issue.message.len())
+                    .ok_or_else(|| Error::over_results("result-limit"))?;
                 Ok(Schema::Detailed(issue))
             }
             Err(Issue::Unreadable(class)) => Ok(Schema::Unreadable(class)),
@@ -413,7 +410,7 @@ impl Reader<'_> {
                     }
                     let mut needs = crate::needs::Needs::default();
                     needs.schema_edge(&diagnostic, &edge, crate::Kind::OpenApi31);
-                    let Some(mut message) = needs.sentence() else {
+                    let Some(message) = needs.sentence() else {
                         return diagnostic.into();
                     };
                     let class = analysis::declaration_class(&diagnostic);
@@ -422,21 +419,12 @@ impl Reader<'_> {
                     {
                         "schema-identity-ambiguous"
                     } else if class == Some(RefusalClass::Unusable) && needs.resources.is_empty() {
-                        message.push_str(" Correct the reference target (OA31-023).");
                         crate::pull::FORM_DECLARATION
                     } else {
                         crate::projection::FORM_UNIMPLEMENTED
                     };
                     let remedy = needs.resources.first().map_or_else(
-                        || {
-                            let remedy =
-                                crate::Remedy::description(edge.authored().location().pointer);
-                            if reason == crate::pull::FORM_DECLARATION {
-                                remedy.stated()
-                            } else {
-                                remedy
-                            }
-                        },
+                        || crate::Remedy::description(edge.authored().location().pointer),
                         |uri| crate::Remedy::resource(uri.clone()),
                     );
                     SchemaIssue::issue(reason, class, message, remedy)
@@ -520,13 +508,10 @@ struct View<'a, 'd> {
 }
 impl View<'_, '_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Issue> {
-        *self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        *self.budget = self
+            .budget
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::over_results("result-limit"))?;
         Ok(())
     }
 

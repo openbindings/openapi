@@ -278,7 +278,7 @@ async fn a_first_request_401_asks_for_the_destinations_credentials_again() {
             assert_eq!(
                 challenge["message"],
                 format!(
-                    "The request was not authorized; supply the credentials of one of the operation's security alternatives for {ORIGIN}."
+                    "The request was not authorized. Supply the credentials of one security alternative for {ORIGIN}."
                 )
             );
             let offered = sdk::alternatives(&challenge);
@@ -839,7 +839,7 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
                 r#"{"secret": "#,
                 vec![("content-type", "application/json".to_owned())],
             ),
-            "the JSON content is not well-formed JSON",
+            "its JSON is not well-formed",
         ),
         (
             "Latin-1 text",
@@ -928,7 +928,7 @@ async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
         let why = why.unwrap();
         assert_eq!(sdk::openapi(&why).limit(), Some(limit));
         let description = if limit == "limits.nodes" {
-            "the limit of 1024 JSON values"
+            "1024 JSON values, limits.nodes"
         } else {
             limit
         };

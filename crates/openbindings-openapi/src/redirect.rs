@@ -53,9 +53,15 @@ pub(crate) fn step(
     {
         return Err(End::Failed(None));
     }
-    if let Some(stop) = unfollowable(sent, outcome) {
-        return Err(stop);
-    }
+    let target = target(sent, outcome)?;
+    let credential_stop = |cause| {
+        target.as_ref().map_or(End::Final, |url| End::Stopped {
+            origin: Some(url.origin().ascii_serialization()),
+            cause,
+            remedy: Remedy::service("the redirect across origins"),
+            reason: "Following the redirect would carry a credential after leaving the destination origin (OA31-115).".into(),
+        })
+    };
     let next = match sent.follow_redirect(outcome) {
         Ok(Some(next)) => next,
         // No response, a status that is not a redirect to follow (300, 304 and 305
@@ -64,17 +70,7 @@ pub(crate) fn step(
         // The client enforces the credential's origin grant. Its refusal leaves the
         // 3xx available as the final response (decision panel item 46).
         Err(refusal) if refusal.code() == Code::CredentialOrigin => {
-            let origin = outcome
-                .headers()
-                .into_iter()
-                .flatten()
-                .find(|h| h.name().eq_ignore_ascii_case("location"))
-                .and_then(|h| std::str::from_utf8(h.value()).ok())
-                .and_then(|reference| next_target(reference, sent.target()))
-                .map(|url| url.origin().ascii_serialization());
-            return Err(origin.map_or(End::Final, |origin| {
-                credential_stop(origin, Some(Box::new(refusal)))
-            }));
+            return Err(credential_stop(Some(Box::new(refusal))));
         }
         Err(refusal) => {
             return Err(match refusal.reason() {
@@ -98,39 +94,37 @@ pub(crate) fn step(
     // left the destination origin. The client identifies the applied credentials that
     // Location repeats, including a query credential on a return to its allowed origin.
     if *left_origin && !next.credential_schemes().is_empty() {
-        let target = url::Url::parse(next.target()).ok();
-        return Err(target.map_or(End::Final, |u| {
-            credential_stop(u.origin().ascii_serialization(), None)
-        }));
+        return Err(credential_stop(None));
     }
     Ok(next)
 }
 
-/// Whether `outcome` is a redirect the kinds do not follow, its 3xx the final response: one
-/// `Location` field that is not a URI reference or resolves to a URL that cannot be sent,
-/// or a redirect from `https` to `http`. The client handles status eligibility, incomplete
-/// header evidence, and absent or repeated `Location` fields.
-fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> Option<End> {
+/// The URL the redirect in `outcome` leads to. `Err` is a redirect the kinds do not
+/// follow, its 3xx the final response: one `Location` field that is not a URI reference or
+/// resolves to a URL that cannot be sent, or a redirect from `https` to `http`. `None`
+/// leaves the answer to the client, which handles status eligibility, incomplete header
+/// evidence, and absent or repeated `Location` fields.
+fn target(sent: &PreparedRequest, outcome: &Outcome) -> Result<Option<url::Url>, End> {
     let (Some(status), Some(headers)) = (outcome.status(), outcome.headers()) else {
-        return None;
+        return Ok(None);
     };
     if !matches!(status, 301 | 302 | 303 | 307 | 308)
         || outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
-        return None;
+        return Ok(None);
     }
     let mut locations = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("location"));
     let (Some(location), None) = (locations.next(), locations.next()) else {
-        return None;
+        return Ok(None);
     };
     let reference = std::str::from_utf8(location.value()).ok();
     if let Some(next) = reference.and_then(|r| next_target(r, sent.target()))
         && !(sent.target().starts_with("https:") && next.scheme() == "http")
     {
-        return None;
+        return Ok(Some(next));
     }
     // The URL parser is used only to describe the stop. Only a tuple origin can be shown.
     let target = reference.and_then(|r| url::Url::parse(sent.target()).ok()?.join(r).ok());
@@ -140,9 +134,9 @@ fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> Option<End> {
     });
     let reason = match target.as_ref() {
         _ if reference.is_some_and(|s| s.contains('\\')) => "Location contains a backslash".into(),
-        Some(u) if !matches!(u.scheme(), "http" | "https") => Message::from("Location uses the ")
-            .value(u.scheme())
-            .fixed(" scheme"),
+        Some(u) if !matches!(u.scheme(), "http" | "https") => {
+            message!("Location uses the {} scheme", u.scheme())
+        }
         Some(u) if !u.username().is_empty() || u.password().is_some() => {
             "Location contains userinfo".into()
         }
@@ -151,18 +145,15 @@ fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> Option<End> {
         }
         _ => "Location does not resolve to a sendable URI".into(),
     };
-    Some(End::Stopped {
+    Err(End::Stopped {
         origin,
-        reason: Message::from("The redirect was not followed because ")
-            .part(&reason)
-            .fixed(" (OA31-113)."),
+        reason: message!(
+            "The redirect was not followed because {} (OA31-113).",
+            reason
+        ),
         remedy: Remedy::service("the Location response field"),
         cause: None,
     })
-}
-
-fn credential_stop(origin: String, cause: Option<Box<dynamic_openapi_client::Diagnostic>>) -> End {
-    End::Stopped { origin: Some(origin), cause, remedy: Remedy::service("the redirect across origins"), reason: "Following the redirect would carry a credential after leaving the destination origin (OA31-115).".into() }
 }
 
 /// The URL a `Location` reference leads to: resolved against the target URL of the request

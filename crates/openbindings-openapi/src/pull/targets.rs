@@ -268,7 +268,7 @@ pub(super) fn move_message(
             was, now
         ),
         Identity::Template => format!(
-            "The source renamed this operation's path parameters. {} {from} is now {} {to}.",
+            "The source renamed this operation's path parameters: {} {from} is now {} {to}.",
             was, now
         ),
     };

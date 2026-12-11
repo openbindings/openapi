@@ -23,7 +23,7 @@
 //!   2020-12. No `$id`, anchor or network reference is ever written: what cannot be carried
 //!   is left out and disclosed.
 use crate::{
-    Error, ErrorKind, Kind,
+    Error, Kind,
     analysis::{self, Profile, Unit},
     check,
     media::{Media, Row},
@@ -53,13 +53,53 @@ struct StyleShape {
     nested: Vec<String>,
 }
 
+/// The values a schema is asked whether it rules out.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TypeDomain {
-    Values,
-    Empty,
-    Octet,
-    ArrayItems,
+enum Values {
+    Null,
+    Boolean,
+    Number,
+    Integer,
+    String,
+    Array,
+    Object,
+    EmptyObject,
+    /// The null of a member sent as octets, which a simple `not` can rule out too.
+    OctetNull,
+    /// An array with such a null. A schema admitting no array rules it out.
+    OctetNullItem,
 }
+impl Values {
+    /// The name `type` gives them and the kind of JSON value they are.
+    fn typed(self) -> (&'static str, ValueKind) {
+        match self {
+            Self::Null | Self::OctetNull => ("null", ValueKind::Null),
+            Self::Boolean => ("boolean", ValueKind::Boolean),
+            Self::Number => ("number", ValueKind::Number),
+            Self::Integer => ("integer", ValueKind::Number),
+            Self::String => ("string", ValueKind::String),
+            Self::Array | Self::OctetNullItem => ("array", ValueKind::Array),
+            Self::Object | Self::EmptyObject => ("object", ValueKind::Object),
+        }
+    }
+}
+/// The values a style can write as one text.
+const SCALARS: [Values; 4] = [
+    Values::String,
+    Values::Boolean,
+    Values::Number,
+    Values::Integer,
+];
+/// The values whose JSON can hold no quotation mark, which a cookie cannot carry. Strings
+/// and objects with a member always hold one.
+const UNQUOTED: [Values; 6] = [
+    Values::Null,
+    Values::Boolean,
+    Values::Number,
+    Values::Integer,
+    Values::Array,
+    Values::EmptyObject,
+];
 
 /// A simple negated assertion rules out null only when null satisfies the whole
 /// subschema. An unexamined assertion could make the negation admit null.
@@ -100,6 +140,11 @@ pub(crate) enum J {
     Arr(Vec<J>),
     Obj(Vec<(String, J)>),
 }
+impl<K: Into<String>> From<BTreeMap<K, J>> for J {
+    fn from(members: BTreeMap<K, J>) -> Self {
+        Self::Obj(members.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+}
 impl J {
     fn obj(members: Vec<(&str, J)>) -> Self {
         Self::Obj(
@@ -109,7 +154,7 @@ impl J {
                 .collect(),
         )
     }
-    fn str(text: &str) -> Self {
+    pub fn str(text: &str) -> Self {
         Self::Str(text.to_owned())
     }
     /// The empty schema, which every value satisfies.
@@ -236,16 +281,16 @@ pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
 /// Why a target whose required form body nothing can be sent under is not offered.
 pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The response view's cookie rule in the success header disclosure.
-pub(crate) const COOKIE_API_KEY: &str =
-    "A cookie API key declared in this description takes the cookie as context.";
+pub(crate) const COOKIE_API_KEY: &str = "A declared cookie API key takes the cookie as context.";
 pub(crate) const COOKIE_NOT_PROJECTED: &str =
-    "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
+    "The operation's output never carries the cookie that Set-Cookie sets (OA31-123).";
+pub(crate) const HEADERS_NOT_PROJECTED: &str = "The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123).";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
         SCHEMA_LOSS => "Part of the source schema could not be projected.",
         DEFAULT_RESPONSE => {
-            "The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+            "The output includes the default response, which can describe an undeclared 2xx status."
         }
         DEFAULT_ONLY => {
             "The output comes only from the default response, which can describe an undeclared 2xx status."
@@ -254,23 +299,19 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "The success response reaches the caller as a string, or its media range admits content read in more than one way. Pull cannot project a more specific output for it."
+            "The success response is a string, or its media can be read in more than one way, so the output stays open."
         }
-        CALLBACKS_LOSS => {
-            "The operation declares callbacks, requests the API makes, which no operation here represents."
-        }
+        CALLBACKS_LOSS => "The operation declares callbacks, which no operation here represents.",
         BODY_LOSS => {
-            "The optional request body cannot be sent by this implementation under its declared media, so the operation's input and binding leave it out."
+            "This implementation cannot send the optional request body, so the operation's input leaves it out."
         }
         SERVER_LOSS => {
-            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093): only a base URL of the caller's own in context (server.baseUrl) reaches this target, and a call without one is refused."
+            "No effective server is http or https (OA31-093), so a call needs server.baseUrl in context."
         }
         CONSTANT_LOSS => {
-            "A required parameter's schema admits one value, which a call could not send, so the operation's input keeps the parameter as a member rather than a constant of the binding."
+            "A call would refuse the only value a required parameter admits, so the operation's input keeps the parameter."
         }
-        _ => {
-            "An optional parameter cannot be sent under the kind, so the operation's input leaves it out."
-        }
+        _ => "An optional parameter cannot be sent, so the operation's input leaves it out.",
     }
 }
 
@@ -292,12 +333,12 @@ impl Dropped {
         let quoted = crate::stop::quoted(&self.name);
         if constant {
             format!(
-                "The required {} parameter {quoted} admits one value, which the binding does not carry as a constant because a call giving it is refused. {} The operation's input keeps it as a member.",
+                "A call would refuse the only value of the required {} parameter {quoted}, so the operation's input keeps it. {}",
                 self.location, self.why
             )
         } else {
             format!(
-                "The optional {} parameter {quoted} cannot be sent: {}. The operation's input leaves it out.",
+                "The operation's input leaves out the optional {} parameter {quoted}: {}.",
                 self.location, self.why
             )
         }
@@ -306,6 +347,16 @@ impl Dropped {
 
 /// The native request's parameter locations, in its order.
 pub(crate) const LOCATIONS: [&str; 5] = ["path", "query", "header", "cookie", "querystring"];
+/// A parameter's `in`, as the description and the native request write it.
+pub(crate) fn place(location: ParameterLocation) -> &'static str {
+    match location {
+        ParameterLocation::Path => "path",
+        ParameterLocation::Query => "query",
+        ParameterLocation::Header => "header",
+        ParameterLocation::Cookie => "cookie",
+        ParameterLocation::QueryString => "querystring",
+    }
+}
 
 /// A schema relocated under the OBI's `schemas`.
 pub(crate) struct Relocated {
@@ -387,7 +438,7 @@ pub(crate) struct Projection {
     /// The required parameters whose one admitted value a call could not send.
     pub unsent_constants: Vec<Dropped>,
     /// Form members projected as canonical Base64.
-    pub octets: Vec<(String, crate::form::Projected)>,
+    pub octets: Vec<String>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
@@ -719,13 +770,10 @@ impl<'a> Projector<'a> {
 
     /// Charge output bytes or reference-analysis work to the projection's budget.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
-        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "pull-result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        self.budget = self
+            .budget
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::over_results("pull-result-limit"))?;
         Ok(())
     }
 
@@ -1109,11 +1157,7 @@ impl<'a> Projector<'a> {
             key
         } else {
             if self.key_prefix.len().saturating_add(key.len()) > self.budget {
-                return Err(Error::new(
-                    ErrorKind::Limit,
-                    "pull-result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                ));
+                return Err(Error::over_results("pull-result-limit"));
             }
             format!("{}{key}", self.key_prefix)
         };
@@ -1352,13 +1396,7 @@ impl<'a> Projector<'a> {
                             self.charge(list.raw().len())?;
                             let parse = |v: &Value| {
                                 JsonValue::parse_with_limits(v.raw(), crate::admitted_json_limits())
-                                    .map_err(|_| {
-                                        Error::new(
-                                            ErrorKind::Limit,
-                                            "pull-result-limit",
-                                            crate::Remedy::implementation_limit("result_bytes"),
-                                        )
-                                    })
+                                    .map_err(|_| Error::over_results("pull-result-limit"))
                             };
                             let sample = parse(&member)?;
                             for item in items {
@@ -1730,12 +1768,7 @@ impl<'a> Projector<'a> {
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, member, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
-            Err(crate::stop::Stop::Refused(refusal)) => {
-                let cause = refusal.cause();
-                // The input value here comes from a schema. There is no caller input to edit.
-                Some(cause.strip_suffix(" Send it without that character; this style cannot carry it in a value.")
-                    .unwrap_or(cause).to_owned())
-            }
+            Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.cause().to_owned()),
             _ => None,
         }
     }
@@ -1814,22 +1847,19 @@ impl<'a> Projector<'a> {
             } else {
                 crate::needs::display_uri(path)
             };
-            let sample = shown.split('#').next().unwrap_or(&shown);
-            let mut example = sample.to_owned();
-            for name in analysis::template_names(sample) {
-                example = example.replace(&format!("{{{name}}}"), "example");
-            }
-            let example = url::Url::parse(&format!("https://example.invalid{example}"))
-                .map(|url| url.to_string())
-                .unwrap_or(example);
             if let Some(keys) = &unit.conflicting_paths {
-                notes.push(("path-template-shared", format!(
-                    "The Paths keys {keys} share a template. This binding selects {}. Example URL: {example}.",
-                    crate::stop::quoted(&shown)), None));
+                notes.push((
+                    "path-template-shared",
+                    format!(
+                        "The Paths keys {keys} share a template, and this binding selects {}.",
+                        crate::stop::quoted(&shown)
+                    ),
+                    None,
+                ));
             }
             if path.contains(['?', '#']) || encoded {
                 notes.push(("paths-key-components", format!(
-                    "The exact Paths key {} selects the operation. Literal text is encoded, its query comes first and its fragment is omitted. Example URL: {example}.",
+                    "The Paths key {} is sent with its text encoded, its query first and its fragment left out.",
                     crate::stop::quoted(&shown)), None));
             }
         }
@@ -1892,7 +1922,7 @@ impl<'a> Projector<'a> {
         }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(
-                "The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.",
+                "The server URL {} is relative (OA31-090). It starts with a host name, so it may be missing a scheme.",
                 server.quoted_url()
             );
             self.charge(message.len())?;
@@ -1911,7 +1941,7 @@ impl<'a> Projector<'a> {
             let parts = binding.and_then(|b| b.part_media);
             if profile.body_required
                 && let Some((message, remedy)) =
-                    requested.excluded_choice(binding.and_then(|b| b.media), true)
+                    requested.excluded_choice(binding.and_then(|b| b.media))
             {
                 return Ok(Err(Omission {
                     code: "request-representation-excluded",
@@ -2003,7 +2033,7 @@ impl<'a> Projector<'a> {
                 && let Some(note) = requested.election_note(written.as_deref(), index)
             {
                 self.charge(note.0.len() + note.1.target().len())?;
-                request_media_note = Some(note);
+                request_media_note = Some((note.0.into(), note.1));
             }
             urlencoded = row == Row::Form;
             if let Some(form) = &mut projected {
@@ -2023,7 +2053,11 @@ impl<'a> Projector<'a> {
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
                         if non_object_forms {
-                            Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
+                            Some(
+                                crate::reason::of(crate::pull::FORM_NON_OBJECT)
+                                    .said()
+                                    .to_owned(),
+                            )
                         } else {
                             requested
                                 .form_unprojected(written.as_deref(), parts)
@@ -2056,25 +2090,23 @@ impl<'a> Projector<'a> {
                                 .filter_map(|root| root.get("properties")?.get(name))
                             {
                                 if *nullable {
-                                    *nullable =
-                                        !self.excludes_octet_null(&property, TypeDomain::Octet)?;
+                                    *nullable = !self.excludes(&property, Values::OctetNull)?;
                                 }
                                 if let Some(items) = nullable_items.as_deref_mut()
                                     && *items
                                 {
-                                    *items = !self
-                                        .excludes_octet_null(&property, TypeDomain::ArrayItems)?;
+                                    *items = !self.excludes(&property, Values::OctetNullItem)?;
                                 }
                             }
                         }
-                        body_octets.push((name.clone(), *member));
+                        body_octets.push(name.clone());
                     }
                     if !body_octets.is_empty() {
                         losses.insert(OCTETS_LOSS);
                     }
                     for (field, coding) in &form.transfer {
                         let message = format!(
-                            "The multipart member {} sends its encoded text with Content-Transfer-Encoding: {coding}. To send raw octets, declare format: binary without a non-identity coding and use a binary media type where the edition requires it (OA31-084, OA30-019).",
+                            "The multipart member {} is sent as encoded text with Content-Transfer-Encoding: {coding} (OA31-084, OA30-019).",
                             crate::stop::quoted(field)
                         );
                         notes.push((
@@ -2087,7 +2119,7 @@ impl<'a> Projector<'a> {
                         ));
                     }
                     if form.dynamic_members {
-                        notes.push(("form-dynamic-member-excluded", "A form member whose representation comes from a matching patternProperties or additionalProperties schema cannot be sent (OA32-020). Supply members with an exact representation or omit that member.".into(), None));
+                        notes.push(("form-dynamic-member-excluded", "A form member that only a patternProperties or additionalProperties schema describes cannot be sent (OA32-020).".into(), None));
                     }
                     for (name, issue, remedy) in form.unusable_members {
                         notes.push((
@@ -2136,8 +2168,8 @@ impl<'a> Projector<'a> {
                 // more than that is left out, and disclosed.
                 (Row::Text, schema, _) => {
                     if let Some(schema) = schema {
-                        if self.excludes_type(&schema.value, "string", ValueKind::String)? {
-                            let message = "This media type sends the body as a string (OA31-073). The declared schema excludes strings.";
+                        if self.excludes(&schema.value, Values::String)? {
+                            let message = "The body is sent as a string, which the declared schema excludes (OA31-073).";
                             self.charge(message.len())?;
                             notes.push(("text-body-type", message.into(), None));
                         } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
@@ -2214,7 +2246,7 @@ impl<'a> Projector<'a> {
                     format!("a constant ({} bytes of JSON)", constant.len())
                 };
                 let message = format!(
-                    "The binding supplies the required {} parameter {} as {display}. The operation's input leaves it out.",
+                    "The binding supplies the required {} parameter {} as {display}.",
                     LOCATIONS[location],
                     crate::stop::quoted(&name)
                 );
@@ -2305,9 +2337,8 @@ impl<'a> Projector<'a> {
                 many => Some(format!("Statuses {} declare no content", many.join(", "))),
             };
             if let Some(reason) = reason {
-                let message = format!(
-                    "{reason}, so the output comes only from the default response, which can describe an undeclared 2xx status."
-                );
+                let message =
+                    format!("{reason}, so the output comes only from the default response.");
                 self.charge(message.len())?;
                 losses.remove(DEFAULT_ONLY);
                 notes.push((DEFAULT_ONLY, message, None));
@@ -2322,13 +2353,7 @@ impl<'a> Projector<'a> {
         self.charge(data.len())?;
         let data =
             JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
-                .map_err(|_| {
-                    Error::new(
-                        ErrorKind::Limit,
-                        "pull-result-limit",
-                        crate::Remedy::implementation_limit("result_bytes"),
-                    )
-                })?;
+                .map_err(|_| Error::over_results("pull-result-limit"))?;
         let SuccessView {
             content,
             required_headers: headers,
@@ -2339,7 +2364,7 @@ impl<'a> Projector<'a> {
             Some(if self.has_cookie_api_key()? {
                 COOKIE_API_KEY
             } else {
-                "The description declares no cookie API key, so a call has no way to send the cookie back."
+                "No declared cookie API key can send the cookie back."
             })
         } else {
             None
@@ -2379,8 +2404,7 @@ impl<'a> Projector<'a> {
             }
             needs
         };
-        let mut input_needs = needs(&input_emit);
-        input_needs.request_bundling();
+        let input_needs = needs(&input_emit);
         let output_needs = needs(&output_emit);
         let input = input.text();
         let output = output.map(|o| o.text());
@@ -2498,9 +2522,8 @@ impl<'a> Projector<'a> {
         };
         // A required form member can still supply an undefined value (OA31-061).
         if let Some(reason) = &shape.reason {
-            let message = format!(
-                "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
-            );
+            let message =
+                format!("No non-empty value of {label} can be sent, because {reason} (OA31-059).");
             self.charge(message.len())?;
             notes.push(InputNote {
                 code: "style-member-not-sendable",
@@ -2514,7 +2537,7 @@ impl<'a> Projector<'a> {
         let mut properties = Vec::new();
         for name in &shape.nested {
             let message = format!(
-                "The member {} of {label} admits only arrays, objects or null. Its style cannot write it (OA31-059).",
+                "The member {} of {label} admits only arrays, objects or null, which its style cannot write (OA31-059).",
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
@@ -2532,47 +2555,32 @@ impl<'a> Projector<'a> {
     /// Facts that establish why a style cannot serialize a non-empty value.
     fn style_shape(&self, schema: &Value, deep: bool) -> Result<StyleShape, Error> {
         let mut shape = StyleShape::default();
-        if deep && self.excludes_type(schema, "object", ValueKind::Object)? {
+        if deep && self.excludes(schema, Values::Object)? {
             shape.reason = Some(NO_DEEP_OBJECT.into());
             return Ok(shape);
         }
         let mut value = schema.clone();
         for _ in 0..self.limits.schema_fact_depth {
-            let reference = value.get("$ref").is_some();
-            if !reference
-                && value.get("type").is_some_and(|t| {
-                    matches!(
-                        t.as_str(),
-                        Some("boolean" | "integer" | "number" | "string" | "null")
-                    )
-                })
-            {
-                break;
-            }
-            let items = value.get("items");
-            let properties = value.get("properties");
-            let extra = value.get("additionalProperties");
-            if !deep && !reference && items.is_none() && properties.is_none() && extra.is_none() {
-                break;
-            }
             let Some(handle) = self.handle(&value).filter(SchemaHandle::keywords_supported) else {
                 break;
             };
-            if reference {
+            if value.get("$ref").is_some() {
                 let Some(target) = self.target(&handle)? else {
                     break;
                 };
                 value = target.authored();
                 continue;
             }
-            if let Some(items) = items
+            let properties = value.get("properties");
+            let extra = value.get("additionalProperties");
+            if let Some(items) = value.get("items")
                 && value.get("prefixItems").is_none()
                 && (value
                     .get("type")
                     .is_some_and(|t| t.as_str() == Some("array"))
                     || self.kind != Kind::OpenApi30
                         && crate::form::property_type(Some(&value)).as_deref() == Some("array"))
-                && self.excludes_style_scalar(&items)?
+                && self.excludes_all(&items, &SCALARS)?
             {
                 shape.reason = Some("every array item is an array, object or null".into());
                 break;
@@ -2580,7 +2588,7 @@ impl<'a> Projector<'a> {
             // A required member can rule out the whole parameter only if every
             // defined value must be an object. Otherwise narrow just its object branch.
             if (properties.is_none() && extra.is_none())
-                || (!deep && self.excludes_type(&value, "object", ValueKind::Object)?)
+                || (!deep && self.excludes(&value, Values::Object)?)
             {
                 break;
             }
@@ -2597,7 +2605,7 @@ impl<'a> Projector<'a> {
                 .iter()
                 .flat_map(|p| p.members().into_iter().flatten())
             {
-                if self.excludes_style_scalar(&member)? {
+                if self.excludes_all(&member, &SCALARS)? {
                     if object_only && required.contains(name) && shape.reason.is_none() {
                         shape.reason = Some(format!(
                             "the required member {} admits only arrays, objects or null",
@@ -2614,7 +2622,7 @@ impl<'a> Projector<'a> {
                 && !sendable
                 && value.get("patternProperties").is_none()
                 && let Some(extra) = extra
-                && (extra.as_bool() == Some(false) || self.excludes_style_scalar(&extra)?)
+                && (extra.as_bool() == Some(false) || self.excludes_all(&extra, &SCALARS)?)
             {
                 shape.reason = Some("no member admits a scalar that a style can write".into());
             }
@@ -2623,87 +2631,33 @@ impl<'a> Projector<'a> {
         Ok(shape)
     }
 
-    fn excludes_style_scalar(&self, value: &Value) -> Result<bool, Error> {
-        for (name, kind) in [
-            ("string", ValueKind::String),
-            ("boolean", ValueKind::Boolean),
-            ("number", ValueKind::Number),
-            ("integer", ValueKind::Number),
-        ] {
-            if !self.excludes_type(value, name, kind)? {
+    fn excludes_all(&self, schema: &Value, values: &[Values]) -> Result<bool, Error> {
+        for values in values {
+            if !self.excludes(schema, *values)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn excludes_type(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
+    /// Whether `schema` admits none of `values`, as far as its keywords show.
+    fn excludes(&self, schema: &Value, values: Values) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(
-            schema,
-            name,
-            kind,
-            TypeDomain::Values,
-            &mut BTreeSet::new(),
-            &mut work,
-        )
+        self.excludes_within(schema, values, &mut BTreeSet::new(), &mut work)
     }
 
-    fn excludes_octet_null(&self, schema: &Value, domain: TypeDomain) -> Result<bool, Error> {
-        let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(
-            schema,
-            "null",
-            ValueKind::Null,
-            domain,
-            &mut BTreeSet::new(),
-            &mut work,
-        )
-    }
-
-    fn excludes_empty(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
-        let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(
-            schema,
-            name,
-            kind,
-            TypeDomain::Empty,
-            &mut BTreeSet::new(),
-            &mut work,
-        )
-    }
-
-    // JSON strings and nonempty objects always contain quotation marks. An empty
-    // object and some arrays (for example [1]) are valid cookie-octets.
-    fn json_cookie_unsendable(&self, schema: &Value) -> Result<bool, Error> {
-        for (name, kind) in [
-            ("null", ValueKind::Null),
-            ("boolean", ValueKind::Boolean),
-            ("number", ValueKind::Number),
-            ("integer", ValueKind::Number),
-            ("array", ValueKind::Array),
-        ] {
-            if !self.excludes_type(schema, name, kind)? {
-                return Ok(false);
-            }
-        }
-        self.excludes_empty(schema, "object", ValueKind::Object)
-    }
-
-    fn schema_excludes_type(
+    fn excludes_within(
         &self,
         schema: &Value,
-        name: &str,
-        kind: ValueKind,
-        domain: TypeDomain,
-        active: &mut BTreeSet<(usize, usize, TypeDomain)>,
+        values: Values,
+        active: &mut BTreeSet<(usize, usize, Values)>,
         work: &mut usize,
     ) -> Result<bool, Error> {
         check(self.control)?;
         let Some(handle) = self.handle(schema).filter(SchemaHandle::keywords_supported) else {
             return Ok(false);
         };
-        let id = (schema.source_context().id, schema.location().start, domain);
+        let id = (schema.source_context().id, schema.location().start, values);
         if !active.insert(id) {
             return Ok(false);
         }
@@ -2728,50 +2682,31 @@ impl<'a> Projector<'a> {
         }
         *work -= 1;
         let reference = schema.get("$ref").is_some();
-        // A branch admitting no array cannot contribute a nullable array item.
-        let (value_name, value_kind) = if domain == TypeDomain::ArrayItems {
-            ("array", ValueKind::Array)
-        } else {
-            (name, kind)
-        };
+        let (name, kind) = values.typed();
         let matches = |v: &Value| {
-            v.kind() == value_kind
-                && (domain != TypeDomain::Empty
-                    || match value_kind {
-                        ValueKind::Array => v.elements().is_some_and(|e| e.len() == 0),
-                        ValueKind::Object => v.members().is_some_and(|m| m.len() == 0),
-                        _ => true,
-                    })
+            v.kind() == kind
+                && (values != Values::EmptyObject || v.members().is_some_and(|m| m.len() == 0))
         };
         let mut excludes = false;
         if !(self.kind == Kind::OpenApi30 && reference) {
             excludes = schema.as_bool() == Some(false)
                 || schema.get("type").is_some_and(|ty| {
                     !(self.kind == Kind::OpenApi30
-                        && value_name == "null"
+                        && name == "null"
                         && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
-                        && ty.as_str() != Some(value_name)
+                        && ty.as_str() != Some(name)
                         && !ty
                             .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(value_name)))
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
                 })
-                || domain == TypeDomain::Empty
-                    && match value_kind {
-                        ValueKind::Array => schema
-                            .get("minItems")
-                            .and_then(|n| n.number()?.to_i64().ok())
-                            .is_some_and(|n| n > 0),
-                        ValueKind::Object => {
-                            schema
-                                .get("minProperties")
-                                .and_then(|n| n.number()?.to_i64().ok())
-                                .is_some_and(|n| n > 0)
-                                || schema
-                                    .get("required")
-                                    .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
-                        }
-                        _ => false,
-                    }
+                || values == Values::EmptyObject
+                    && (schema
+                        .get("minProperties")
+                        .and_then(|n| n.number()?.to_i64().ok())
+                        .is_some_and(|n| n > 0)
+                        || schema
+                            .get("required")
+                            .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0)))
                 || schema.get("enum").is_some_and(|v| {
                     v.elements()
                         .is_some_and(|mut items| items.all(|i| !matches(&i)))
@@ -2779,16 +2714,15 @@ impl<'a> Projector<'a> {
                 || self.kind != Kind::OpenApi30
                     && schema.get("const").is_some_and(|v| !matches(&v))
                 || self.kind != Kind::OpenApi30
-                    && domain == TypeDomain::Octet
+                    && values == Values::OctetNull
                     && schema
                         .get("not")
                         .is_some_and(|negated| accepts_null(&negated));
             if !excludes
-                && domain == TypeDomain::ArrayItems
+                && values == Values::OctetNullItem
                 && let Some(items) = schema.get("items")
             {
-                excludes =
-                    self.schema_excludes_type(&items, name, kind, TypeDomain::Octet, active, work)?;
+                excludes = self.excludes_within(&items, Values::OctetNull, active, work)?;
             }
             for key in ["allOf", "anyOf", "oneOf"] {
                 if excludes {
@@ -2804,8 +2738,7 @@ impl<'a> Projector<'a> {
                 let conjunction = key == "allOf";
                 excludes = !conjunction;
                 for child in items {
-                    excludes =
-                        self.schema_excludes_type(&child, name, kind, domain, active, work)?;
+                    excludes = self.excludes_within(&child, values, active, work)?;
                     if excludes == conjunction {
                         break;
                     }
@@ -2816,8 +2749,7 @@ impl<'a> Projector<'a> {
             && (reference || self.kind != Kind::OpenApi30 && schema.get("$dynamicRef").is_some())
             && let Some(target) = self.target(&handle)?
         {
-            excludes =
-                self.schema_excludes_type(&target.authored(), name, kind, domain, active, work)?;
+            excludes = self.excludes_within(&target.authored(), values, active, work)?;
         }
         active.remove(&id);
         Ok(excludes)
@@ -2857,14 +2789,9 @@ impl<'a> Projector<'a> {
         }
         let mut parameters = Vec::new();
         for param in &d.parameters {
-            let index = match param.location() {
-                ParameterLocation::QueryString => 4,
-                ParameterLocation::Path => 0,
-                ParameterLocation::Query => 1,
-                ParameterLocation::Header => 2,
-                ParameterLocation::Cookie => 3,
-            };
-            let location = LOCATIONS[index];
+            let location = place(param.location());
+            let index = LOCATIONS.iter().position(|at| *at == location);
+            let index = index.expect("a parameter location");
             let compared = if location == "header" {
                 param.name().to_ascii_lowercase()
             } else {
@@ -2900,7 +2827,7 @@ impl<'a> Projector<'a> {
                 && let Some(schema) = declaration
                     .get("content")
                     .and_then(|c| c.members()?.next()?.1.get("schema"))
-                && self.json_cookie_unsendable(&schema)?
+                && self.excludes_all(&schema, &UNQUOTED)?
             {
                 let why = analysis::QUOTED_JSON_COOKIE;
                 if param.required() {
@@ -2923,7 +2850,7 @@ impl<'a> Projector<'a> {
             }
             if !param.api_keys.is_empty() {
                 let message = format!(
-                    "The {location} parameter {} is optional in the operation input. A held credential supplies it when the caller omits it (OA31-098).",
+                    "The {location} parameter {} is optional in the operation's input, because a credential can supply it (OA31-098).",
                     crate::stop::quoted(param.name())
                 );
                 notes.push(InputNote {
@@ -2941,7 +2868,7 @@ impl<'a> Projector<'a> {
             if deep && location == "query" && param.array_formats.scalar {
                 let explode = declaration.get("explode").and_then(|v| v.as_bool());
                 let mut message = format!(
-                    "The query parameter {} uses deepObject. A primitive is sent under the parameter name (OA31-059).",
+                    "The query parameter {} uses deepObject, and a primitive is sent under its name (OA31-059).",
                     crate::stop::quoted(param.name())
                 );
                 if explode != Some(true) {
@@ -2961,11 +2888,11 @@ impl<'a> Projector<'a> {
             } else if location == "cookie"
                 && let Some(schema) = &description
             {
-                if !self.excludes_type(&schema.value, "array", ValueKind::Array)?
-                    || !self.excludes_type(&schema.value, "object", ValueKind::Object)?
+                if !self.excludes(&schema.value, Values::Array)?
+                    || !self.excludes(&schema.value, Values::Object)?
                 {
                     let message = format!(
-                        "The cookie parameter {} must expand to one pair with its declared name. A one-item array of scalars can be sent (OA31-072, OA31-133).",
+                        "The cookie parameter {} can be sent only when it makes one pair under its name (OA31-072, OA31-133).",
                         crate::stop::quoted(param.name())
                     );
                     self.charge(message.len())?;
@@ -3051,11 +2978,8 @@ impl<'a> Projector<'a> {
                                     if matches!(
                                         representation,
                                         analysis::Representation::Text { .. }
-                                    ) && self.excludes_type(
-                                        &schema,
-                                        "string",
-                                        ValueKind::String,
-                                    )? {
+                                    ) && self.excludes(&schema, Values::String)?
+                                    {
                                         own.lossy = true;
                                         own.needs.text_parameter(&schema.location().pointer);
                                         J::any()
@@ -3358,13 +3282,7 @@ impl<'a> Projector<'a> {
                 if matches!(media, OutputMedia::Common(_)) {
                     let value =
                         JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
-                            .map_err(|_| {
-                                Error::new(
-                                    ErrorKind::Limit,
-                                    "pull-result-limit",
-                                    crate::Remedy::implementation_limit("result_bytes"),
-                                )
-                            })?;
+                            .map_err(|_| Error::over_results("pull-result-limit"))?;
                     if let Some(first) = &common {
                         if first.semantic_eq(&value) != Some(true) {
                             return Ok(None);
@@ -3450,27 +3368,22 @@ impl<'a> Projector<'a> {
             if !(reference && self.kind == Kind::OpenApi30)
                 && let Some(ty) = value.get("type")
             {
-                let json_type = |name: &str| {
-                    matches!(name, "object" | "array" | "number" | "integer" | "boolean")
+                let listed = ty.elements().filter(|_| self.kind != Kind::OpenApi30);
+                let listed: Option<Vec<_>> = listed.map(Iterator::collect);
+                let names = listed.unwrap_or_else(|| vec![ty]);
+                let mut typed = names
+                    .iter()
+                    .map(Value::as_str)
+                    .filter(|name| *name != Some("null"))
+                    .peekable();
+                let json = |name: Option<&str>| {
+                    matches!(
+                        name,
+                        Some("object" | "array" | "number" | "integer" | "boolean")
+                    )
                 };
-                if ty.as_str().is_some_and(json_type) {
+                if typed.peek().is_some() && typed.all(json) {
                     return Ok(true);
-                }
-                if self.kind != Kind::OpenApi30
-                    && let Some(mut types) = ty.elements()
-                {
-                    let mut typed = false;
-                    if types.all(|item| match item.as_str() {
-                        Some("null") => true,
-                        Some(name) if json_type(name) => {
-                            typed = true;
-                            true
-                        }
-                        _ => false,
-                    }) && typed
-                    {
-                        return Ok(true);
-                    }
                 }
             }
             if !reference || !seen.insert(self.identity(&handle)) {
@@ -3482,23 +3395,6 @@ impl<'a> Projector<'a> {
             handle = target;
         }
         Ok(false)
-    }
-
-    /// Whether every success representation gives the same projected output and reading.
-    /// Invocation only needs this comparison after a declared type mismatches the selector.
-    pub fn shared_response(&mut self, unit: &Unit, received: &Media) -> bool {
-        let Ok(d) = unit.operation.describe_with_cancellation(self.cancellation) else {
-            return false;
-        };
-        matches!(
-            self.output(
-                &d,
-                OutputMedia::Common(received),
-                &mut Emit::default(),
-                &mut BTreeSet::new()
-            ),
-            Ok(Some(_))
-        )
     }
 
     /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
@@ -3544,7 +3440,7 @@ impl<'a> Projector<'a> {
                 {
                     excluded_success |= response.status != "default";
                     let message = format!(
-                        "The sequential response media {} is left out of Accept because this kind cannot read its items (OA32-021).",
+                        "Accept leaves out the sequential response media {}, whose items the kind cannot read (OA32-021).",
                         crate::stop::quoted(key)
                     );
                     self.charge(message.len())?;
@@ -3568,7 +3464,7 @@ impl<'a> Projector<'a> {
         if typed_wildcard && keys.len() == 1 {
             let range = keys.first_key_value().unwrap().0;
             let message = format!(
-                "The only success media is {}. Pull reads the output as application/json and names application/json in Accept.",
+                "Pull reads the only success media, {}, as application/json and names that in Accept.",
                 crate::stop::quoted(range)
             );
             self.charge(message.len())?;
@@ -3610,16 +3506,12 @@ impl<'a> Projector<'a> {
                 return Ok((ResponseChoice::SharedOutput, Some(schema)));
             }
             let key = chosen.canonical();
-            let others = keys
-                .keys()
-                .filter(|k| **k != key)
-                .map(|k| crate::stop::quoted(k))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let note = format!(
-                "Pull chose {} for successful response content. The other declared media are {others}.",
-                crate::stop::quoted(&key)
-            );
+            let note: String = message!(
+                "Pull chose {:?} for successful response content. The other declared media are {}.",
+                &key,
+                crate::Message::list(keys.keys().filter(|k| **k != key))
+            )
+            .into();
             self.charge(note.len())?;
             notes.push(("response-media-chosen", note, None));
         }
@@ -4292,7 +4184,7 @@ mod tests {
         let error = cancelled
             .as_base64(&mut root, &source, &members)
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
         let written = J::string(true).text().len();
         let mut short = Projector::new(&prepared, &NEVER, &cancellation, written - 1, &limits);
         let error = short

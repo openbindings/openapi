@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[macro_use]
+mod message;
 mod analysis;
 mod binding;
 mod challenge;
@@ -19,13 +21,13 @@ mod form_schema;
 mod formats;
 mod invocation;
 mod media;
-mod message;
 mod naming;
 use message::Message;
 pub use message::MessageSpan;
 mod needs;
 mod projection;
 mod pull;
+mod reason;
 mod redirect;
 mod remedy;
 mod request;
@@ -264,7 +266,6 @@ pub struct Error {
     kind: ErrorKind,
     code: &'static str,
     message: Option<Message>,
-    limit: Option<&'static str>,
     remedy: Option<Box<Remedy>>,
 }
 impl Error {
@@ -278,7 +279,7 @@ impl Error {
     }
     /// The setting that stopped admission, when the budget is known.
     pub fn limit(&self) -> Option<&str> {
-        self.limit
+        self.remedy()?.limit_setting()
     }
     /// The next action, when admission was denied.
     pub fn remedy(&self) -> Option<&Remedy> {
@@ -288,11 +289,15 @@ impl Error {
         Self {
             kind,
             code,
-            refusal_class: stop::default_class(code),
+            refusal_class: reason::of(code).class,
             message: None,
-            limit: remedy.limit_setting(),
             remedy: Some(Box::new(remedy)),
         }
+    }
+    /// What was built passed `Options::result_bytes`.
+    pub(crate) fn over_results(code: &'static str) -> Self {
+        let remedy = Remedy::implementation_limit("result_bytes");
+        Self::new(ErrorKind::Limit, code, remedy)
     }
     pub(crate) fn cancelled() -> Self {
         Self {
@@ -300,7 +305,6 @@ impl Error {
             code: "cancelled",
             refusal_class: None,
             message: None,
-            limit: None,
             remedy: None,
         }
     }
@@ -320,37 +324,52 @@ impl Error {
             code,
             Remedy::implementation_limit(setting),
         )
-        .with_message(
-            Message::from("The ")
-                .fixed(work)
-                .fixed(" requires at least ")
-                .value(actual)
-                .fixed(match setting {
-                    "limits.descriptor_work" => " units of descriptor work",
-                    "limits.schema_fact_work" => " units of schema fact work",
-                    "limits.schema_fact_depth" | "limits.depth" => " levels of nesting",
-                    "limits.nodes" | "graph_limits.nodes" => " nodes",
-                    "graph_limits.resources" => " resources",
-                    "graph_limits.identities" => " resource identities",
-                    "graph_limits.reference_edges" => " reference edges",
-                    "graph_limits.layout_roots" => " layout roots",
-                    "limits.reference_steps" => " reference steps",
-                    "limits.document_bytes"
-                    | "graph_limits.original_bytes"
-                    | "graph_limits.retained_bytes"
-                    | "graph_limits.metadata_bytes"
-                        if work == "description analysis" =>
-                    {
-                        " bytes"
-                    }
-                    _ => "",
-                })
-                .fixed(", exceeding ")
-                .fixed(setting)
-                .fixed(" (maximum ")
-                .value(maximum)
-                .fixed(")."),
-        )
+        .with_message(message!(
+            "The {} requires at least {}{}, exceeding {} (maximum {}).",
+            Message::from(work),
+            actual,
+            Message::from(match setting {
+                "limits.descriptor_work" => " units of descriptor work",
+                "limits.schema_fact_work" => " units of schema fact work",
+                "limits.schema_fact_depth" | "limits.depth" => " levels of nesting",
+                "limits.nodes" | "graph_limits.nodes" => " nodes",
+                "graph_limits.resources" => " resources",
+                "graph_limits.identities" => " resource identities",
+                "graph_limits.reference_edges" => " reference edges",
+                "graph_limits.layout_roots" => " layout roots",
+                "limits.reference_steps" => " reference steps",
+                "limits.document_bytes"
+                | "graph_limits.original_bytes"
+                | "graph_limits.retained_bytes"
+                | "graph_limits.metadata_bytes"
+                    if work == "description analysis" =>
+                {
+                    " bytes"
+                }
+                _ => "",
+            }),
+            Message::from(setting),
+            maximum
+        ))
+    }
+    /// What a call refuses, and a source check rejects, when its source is denied: what is
+    /// wrong with the source data, the rule and what to change; or, for a source within the
+    /// kind, what this implementation does not support. A cancellation refuses nothing.
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
+        let remedy = self.remedy()?.clone();
+        let cause = self.message.clone().unwrap_or_else(|| {
+            let otherwise = match self.kind {
+                ErrorKind::Unsupported => {
+                    "The source is within the kind, but this implementation does not support it."
+                }
+                ErrorKind::Limit => "A budget stopped description analysis.",
+                _ => "The source data is not valid under this kind.",
+            };
+            reason::of(self.code).said.unwrap_or(otherwise).into()
+        });
+        let mut refusal = Refusal::new(self.code, cause, remedy);
+        refusal.class = self.refusal_class;
+        Some(refusal)
     }
     /// The namespaced code reports and rejections carry.
     pub(crate) fn qualified(&self) -> String {
@@ -361,7 +380,11 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "OpenAPI adapter admission: {}", self.code)?;
         if self.kind != ErrorKind::Cancelled {
-            write!(f, ": {}", description::source_message(self))?;
+            write!(
+                f,
+                ": {}",
+                self.refusal().expect("a denied source").sentence()
+            )?;
         }
         Ok(())
     }
@@ -645,13 +668,7 @@ fn check(control: &dyn WorkControl) -> Result<(), Error> {
     }
 }
 fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
-    JsonValue::parse(value.to_string()).map_err(|_| {
-        Error::new(
-            ErrorKind::Limit,
-            "result-limit",
-            crate::Remedy::implementation_limit("result_bytes"),
-        )
-    })
+    JsonValue::parse(value.to_string()).map_err(|_| Error::over_results("result-limit"))
 }
 
 /// Limits for reparsing JSON whose bounds were already checked.

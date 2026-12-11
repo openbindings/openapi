@@ -2,11 +2,9 @@ use crate::Message;
 use crate::{Error, ErrorKind, Kind, Options, Remedy, check, json};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
-    diagnostics::{Code, DiagnosticReason, LimitKind},
+    diagnostics::{Code, DiagnosticReason},
     exact::{Value, ValueKind},
-    graph::{
-        DocumentBuilder, ReferenceKind, ResourceHandle, ResourceId, ResourceInput, ResourceLayout,
-    },
+    graph::{DocumentBuilder, ReferenceKind, ResourceInput, ResourceLayout},
     inspect::Method,
 };
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
@@ -39,9 +37,6 @@ pub(crate) struct Prepared {
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
-    /// Server descriptions the client built while preparing.
-    #[cfg(test)]
-    pub servers_described: usize,
     /// Targets examined by lookups.
     #[cfg(test)]
     pub targets_examined: std::sync::atomic::AtomicUsize,
@@ -145,11 +140,21 @@ impl Metadata {
         }
     }
     fn retained_bytes(&self) -> usize {
-        self.tags.iter().flatten().fold(
-            self.description.as_ref().map_or(0, String::len),
-            |n, tag| n.saturating_add(tag.len()).saturating_add(32),
-        )
+        kept(&self.description, 0) + kept(self.tags.iter().flatten(), 32)
     }
+}
+/// What kept texts count against `Options::result_bytes`, with `each` more bytes apiece.
+pub(crate) fn kept<'a>(texts: impl IntoIterator<Item = &'a String>, each: usize) -> usize {
+    texts.into_iter().fold(0, |n, text| {
+        n.saturating_add(text.len()).saturating_add(each)
+    })
+}
+/// Take what is kept from what remains of `Options::result_bytes`.
+pub(crate) fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or_else(|| Error::over_results("result-limit"))?;
+    Ok(())
 }
 /// How a `content` parameter's media type represents its value (OA31-063): as compact JSON
 /// text, or as text, a string's characters or a number's or boolean's text.
@@ -282,251 +287,204 @@ pub(crate) fn template_names(path: &str) -> Vec<&str> {
     names
 }
 
-/// What makes one effective parameter's declaration unusable, a target with it unusable: a
-/// reference that does not resolve in the supplied documents, a missing or malformed field
-/// (OA31-023), or a path parameter in no template expression of the path (OA31-031).
-pub(crate) struct DeclarationDefect {
-    pub code: &'static str,
-    /// What a report says, naming the declaration by its JSON Pointer and the field.
-    pub sentence: Message,
-}
-
-/// The first effective parameter declaration of a target that a kind rule makes unusable, in
-/// the order analysis reads them (the Path Item's list, then the Operation's), when the
-/// client cannot describe the target: a reference into a supplied document with no target
-/// or of another kind, a reference cycle, a declaration that is not an object, a `name` or
-/// `in` that is not a string, an `in` naming no location, a path parameter whose `required`
-/// is not `true`, or content declared beside schema, with no key, multiple keys, or a media range
-/// (OA31-023), or a path parameter no template expression of the path names
-/// (OA31-031). A reference into a document that was not supplied is no defect of the
-/// declaration but a resource this implementation was not given, and a Path Item parameter
-/// the Operation overrides is not effective. `None` when no such defect is found.
-pub(crate) fn declaration_defect(
+/// What a kind rule makes unusable in a target's parameter lists, when the client cannot
+/// describe the target, in the order analysis reads them (the Path Item's list, then the
+/// Operation's). First a parameter one list holds twice, by `in` and `name`, a header's name
+/// compared ignoring ASCII case (OA31-029, OA31-030). Then the first effective declaration
+/// that is unusable: a reference into a supplied document with no target or of another kind,
+/// a reference cycle, a declaration that is not an object, a `name` or `in` that is not a
+/// string, an `in` naming no location, a path parameter whose `required` is not `true`, or
+/// content declared beside schema, with no key, multiple keys, or a media range (OA31-023),
+/// or a path parameter no template expression of the path names (OA31-031). A reference into
+/// a document that was not supplied is no defect of the declaration but a resource this
+/// implementation was not given, and a Path Item parameter the Operation overrides is not
+/// effective. `None` when no such defect is found.
+fn parameter_defect(
     document: &Document,
     operation: &Operation,
     control: &dyn WorkControl,
-) -> Result<Option<DeclarationDefect>, Error> {
-    use crate::stop::quoted;
-    let lists = operation.inspect();
-    let templates = template_names(operation.path());
+) -> Result<Option<ProfileFailure>, Error> {
     let field =
         |value: &Value, name: &str| value.get(name).and_then(|v| v.as_str().map(str::to_owned));
-    // The identities the Operation's list declares, which replace the Path Item's.
-    let mut overridden = BTreeSet::new();
-    for entry in lists
-        .parameters
-        .iter()
-        .flat_map(|l| l.elements().into_iter().flatten())
-    {
-        check(control)?;
-        if let Ok(parameter) = resolved(document, &entry, ReferenceKind::Parameter)
-            && let (Some(location), Some(name)) =
-                (field(&parameter, "in"), field(&parameter, "name"))
+    let lists = operation.inspect();
+    let mut entries = Vec::new();
+    // The identities each list declares, with the name as the first declaration spells it.
+    // The Operation's replace the Path Item's.
+    let mut seen = [BTreeMap::new(), BTreeMap::new()];
+    for (list, values) in [lists.path_parameters, lists.parameters].iter().enumerate() {
+        for entry in values
+            .iter()
+            .flat_map(|l| l.elements().into_iter().flatten())
         {
-            let name = if location == "header" {
-                name.to_ascii_lowercase()
-            } else {
-                name
-            };
-            overridden.insert((location, name));
+            check(control)?;
+            let parameter = resolved(document, &entry, ReferenceKind::Parameter);
+            let mut identity = None;
+            if let Ok(parameter) = &parameter
+                && let (Some(location), Some(name)) =
+                    (field(parameter, "in"), field(parameter, "name"))
+            {
+                let compared = if location == "header" {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.clone()
+                };
+                if let Some(first) = seen[list].insert((location.clone(), compared.clone()), name) {
+                    let said = message!(
+                        "{} parameters list declares the {} parameter {:?} twice (OA31-029).",
+                        Message::from(if list == 1 {
+                            "The Operation Object's"
+                        } else {
+                            "The Path Item's"
+                        }),
+                        location,
+                        first
+                    );
+                    return Ok(Some(ProfileFailure::with(PARAMETER_REPEATED, said)));
+                }
+                identity = Some((location, compared));
+            }
+            entries.push((list, entry, parameter, identity));
         }
     }
-    let defect = |code, sentence| Ok(Some(DeclarationDefect { code, sentence }));
+    let templates = template_names(operation.path());
+    let defect = |code, sentence| Ok(Some(ProfileFailure::said(code, sentence)));
+    let unusable = |sentence| defect(DECLARATION_UNUSABLE, sentence);
     let (mut query, mut whole_queries) = (false, 0);
-    for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
-        for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
-            check(control)?;
-            let at = quoted(&entry.location().pointer);
-            let parameter = match resolved(document, &entry, ReferenceKind::Parameter) {
-                Ok(parameter) => parameter,
-                Err(diagnostic) => match diagnostic.code() {
-                    Code::MissingReference
-                    | Code::InvalidReference
-                    | Code::InvalidPointer
-                    | Code::WrongReferenceKind
-                    | Code::ReferenceCycle => {
-                        let reference = entry
-                            .get("$ref")
-                            .and_then(|v| {
-                                v.as_str().map(|s| {
-                                    Message::from(" ").value(quoted(&crate::needs::display_uri(s)))
-                                })
-                            })
-                            .unwrap_or_default();
-                        return defect(
-                            DECLARATION_UNUSABLE,
-                            Message::from("The parameter at ")
-                                .value(at)
-                                .fixed(" holds a reference")
-                                .part(&reference)
-                                .fixed(concat!(
-                                    " that does not resolve to a Parameter Object in the ",
-                                    "supplied documents, so the declaration is unusable and the ",
-                                    "target with it (OA31-023).",
-                                )),
-                        );
-                    }
-                    _ => continue,
-                },
-            };
-            let via = || {
-                entry
-                    .get("$ref")
-                    .and_then(|v| {
-                        v.as_str().map(|s| {
-                            Message::from(" referenced by ")
-                                .value(quoted(&crate::needs::display_uri(s)))
-                        })
+    for (list, entry, parameter, identity) in entries {
+        check(control)?;
+        let reference = |before: &'static str| {
+            entry
+                .get("$ref")
+                .and_then(|v| {
+                    v.as_str().map(|s| {
+                        message!(
+                            "{}{:?}",
+                            Message::from(before),
+                            crate::needs::display_uri(s)
+                        )
                     })
-                    .unwrap_or_default()
-            };
-            let at = || {
-                Message::default()
-                    .value(quoted(&parameter.location().pointer))
-                    .part(&via())
-            };
-            if parameter.kind() != ValueKind::Object {
-                return defect(
-                    DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ")
-                        .part(&at())
-                        .fixed(concat!(
-                            " is not an object, so the declaration is unusable and the ",
-                            "target with it (OA31-023).",
-                        )),
-                );
-            }
-            let (Some(location), Some(name)) = (field(&parameter, "in"), field(&parameter, "name"))
-            else {
-                return defect(
-                    DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ")
-                        .part(&at())
-                        .fixed(concat!(
-                            " lacks a string name or in, so the declaration is unusable ",
-                            "and the target with it (OA31-023).",
-                        )),
-                );
-            };
-            let whole_query = location == "querystring"
-                && document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32);
-            if whole_query
-                && let Some(content) = parameter.get("content")
-                && let Some(mut entries) = content.members()
-                && let (Some((key, _)), None) = (entries.next(), entries.next())
-                && crate::media::Media::parse(key)
-                    .is_some_and(|m| m.concrete() && !m.is("application", "x-www-form-urlencoded"))
-            {
-                return defect("querystring-media-excluded", Message::from("The whole-query parameter ").value(quoted(&name))
-                    .fixed(" declares ").value(quoted(key)).fixed(". A whole query takes an application/x-www-form-urlencoded form (OA32-014)."));
-            }
-            if !whole_query && !matches!(location.as_str(), "path" | "query" | "header" | "cookie")
-            {
-                return defect(
-                    DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ")
-                        .part(&at())
-                        .fixed(" has in ")
-                        .value(quoted(&location))
-                        .fixed(concat!(
-                            ", which names no parameter location, so the declaration is ",
-                            "unusable and the target with it (OA31-023).",
-                        )),
-                );
-            }
-            let compared = if location == "header" {
-                name.to_ascii_lowercase()
-            } else {
-                name.clone()
-            };
-            if !of_operation && overridden.contains(&(location.clone(), compared)) {
-                continue;
-            }
-            if location == "cookie"
-                && document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32)
-                && parameter.get("explode").and_then(|v| v.as_bool()) == Some(false)
-            {
-                return defect(DECLARATION_UNUSABLE,Message::from("The cookie parameter ")
-                    .value(quoted(&name)).fixed(" declares explode: false, which is forbidden in OpenAPI 3.2 (OA32-015)."));
-            }
-            query |= location == "query";
-            whole_queries += usize::from(whole_query);
-            if whole_queries > 1 || whole_queries > 0 && query {
-                return defect(DECLARATION_UNUSABLE, "A whole-query parameter cannot share the query with another query or querystring parameter (OA32-014).".into());
-            }
-            if parameter.get("schema").is_none() && parameter.get("content").is_none() {
-                let required = parameter.get("required");
-                if location != "path"
-                    && required.as_ref().is_none_or(|v| v.as_bool() == Some(false))
-                {
-                    // The target does not depend on this optional declaration (OA31-023).
-                    continue;
+                })
+                .unwrap_or_default()
+        };
+        let parameter = match parameter {
+            Ok(parameter) => parameter,
+            Err(diagnostic) => match diagnostic.code() {
+                Code::MissingReference
+                | Code::InvalidReference
+                | Code::InvalidPointer
+                | Code::WrongReferenceKind
+                | Code::ReferenceCycle => {
+                    return unusable(message!(
+                        "The parameter at {:?} holds a reference{} that does not resolve to a Parameter Object (OA31-023).",
+                        entry.location().pointer,
+                        reference(" ")
+                    ));
                 }
-                return defect(
-                    DECLARATION_UNUSABLE,
-                    Message::from("The ")
-                        .value(location)
-                        .fixed(" parameter ")
-                        .value(quoted(&name))
-                        .part(&via())
-                        .fixed(concat!(
-                            " declares neither schema nor content, so the target is ",
-                            "unusable (OA31-023).",
-                        )),
-                );
-            }
-            if let Some(content) = parameter.get("content")
-                && let Some(cause) = content_parameter_defect(&parameter, &content)
-            {
-                return defect(
-                    DECLARATION_UNUSABLE,
-                    Message::from("The ")
-                        .value(location)
-                        .fixed(" parameter ")
-                        .value(quoted(&name))
-                        .fixed(" at ")
-                        .part(&at())
-                        .fixed(" ")
-                        .part(&cause)
-                        .fixed(", so the target is unusable (OA31-023)."),
-                );
-            }
-            if location != "path" {
+                _ => continue,
+            },
+        };
+        let via = || reference(" referenced by ");
+        let at = || message!("{:?}{}", parameter.location().pointer, via());
+        if parameter.kind() != ValueKind::Object {
+            return unusable(message!(
+                "The parameter at {} is not an object (OA31-023).",
+                at()
+            ));
+        }
+        let (Some(identity), Some(name)) = (identity, field(&parameter, "name")) else {
+            return unusable(message!(
+                "The parameter at {} lacks a string name or in (OA31-023).",
+                at()
+            ));
+        };
+        let location = identity.0.as_str();
+        let edition32 =
+            document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32);
+        let whole_query = location == "querystring" && edition32;
+        if whole_query
+            && let Some(content) = parameter.get("content")
+            && let Some(mut entries) = content.members()
+            && let (Some((key, _)), None) = (entries.next(), entries.next())
+            && crate::media::Media::parse(key)
+                .is_some_and(|m| m.concrete() && !m.is("application", "x-www-form-urlencoded"))
+        {
+            return Ok(Some(ProfileFailure::with(
+                "querystring-media-excluded",
+                message!(
+                    "The querystring parameter {:?} declares {:?}, where the kind sends only application/x-www-form-urlencoded (OA32-014).",
+                    name,
+                    key
+                ),
+            )));
+        }
+        if !whole_query && !matches!(location, "path" | "query" | "header" | "cookie") {
+            return unusable(message!(
+                "The parameter at {} has in {:?}, which names no parameter location (OA31-023).",
+                at(),
+                location
+            ));
+        }
+        if list == 0 && seen[1].contains_key(&identity) {
+            continue;
+        }
+        if location == "cookie"
+            && edition32
+            && parameter.get("explode").and_then(|v| v.as_bool()) == Some(false)
+        {
+            return unusable(message!(
+                "The cookie parameter {:?} declares explode: false, which OpenAPI 3.2 forbids (OA32-015).",
+                name
+            ));
+        }
+        query |= location == "query";
+        whole_queries += usize::from(whole_query);
+        if whole_queries > 1 || whole_queries > 0 && query {
+            return unusable("A whole-query parameter cannot share the query with another query or querystring parameter (OA32-014).".into());
+        }
+        let required = parameter.get("required");
+        if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+            if location != "path" && required.as_ref().is_none_or(|v| v.as_bool() == Some(false)) {
+                // The target does not depend on this optional declaration (OA31-023).
                 continue;
             }
-            let required = parameter.get("required");
-            if required.as_ref().and_then(Value::as_bool) != Some(true) {
-                let cause = match required.filter(|v| v.as_bool().is_none()) {
-                    Some(value) => Message::from(" declares required as ")
-                        .part(&non_boolean(&value))
-                        .fixed(", not true, and OAS requires required: true of "),
-                    None => " does not declare required: true, which OAS requires of ".into(),
-                };
-                return defect(
-                    DECLARATION_UNUSABLE,
-                    Message::from("The path parameter ")
-                        .value(quoted(&name))
-                        .fixed(" at ")
-                        .part(&at())
-                        .part(&cause)
-                        .fixed(concat!(
-                            "every path parameter, so the declaration is malformed and ",
-                            "the target unusable (OA31-023).",
-                        )),
-                );
-            }
-            if !templates.contains(&name.as_str()) {
-                return defect(
-                    TEMPLATE_UNMATCHED,
-                    Message::from("The path parameter ")
-                        .value(quoted(&name))
-                        .fixed(" at ")
-                        .part(&at())
-                        .fixed(" appears in no template expression of the path ")
-                        .value(quoted(operation.path()))
-                        .fixed(", so the target is unusable (OA31-031)."),
-                );
-            }
+            return unusable(message!(
+                "The {} parameter {:?}{} declares neither schema nor content (OA31-023).",
+                location,
+                name,
+                via()
+            ));
+        }
+        if let Some(content) = parameter.get("content")
+            && let Some(cause) = content_parameter_defect(&parameter, &content)
+        {
+            return unusable(message!(
+                "The {} parameter {:?} at {} {} (OA31-023).",
+                location,
+                name,
+                at(),
+                cause
+            ));
+        }
+        if location != "path" {
+            continue;
+        }
+        let path_parameter = message!("The path parameter {:?} at {}", name, at());
+        if required.as_ref().and_then(Value::as_bool) != Some(true) {
+            let cause = match required.filter(|v| v.as_bool().is_none()) {
+                Some(value) => message!("declares required as {}, not true", non_boolean(&value)),
+                None => "does not declare required: true".into(),
+            };
+            return unusable(message!("{} {} (OA31-023).", path_parameter, cause));
+        }
+        if !templates.contains(&name.as_str()) {
+            return defect(
+                TEMPLATE_UNMATCHED,
+                message!(
+                    "{} appears in no template expression of the path {:?} (OA31-031).",
+                    path_parameter,
+                    operation.path()
+                ),
+            );
         }
     }
     Ok(None)
@@ -535,7 +493,7 @@ pub(crate) fn declaration_defect(
 /// Describe a malformed boolean field, keeping the document's value maskable.
 pub(crate) fn non_boolean(value: &Value) -> Message {
     if let Some(text) = value.as_str() {
-        Message::from("the string ").value(crate::stop::quoted(text))
+        message!("the string {:?}", text)
     } else {
         Message::default().value(value.raw())
     }
@@ -543,42 +501,35 @@ pub(crate) fn non_boolean(value: &Value) -> Message {
 
 /// A parameter's content must name exactly one media type and takes the place of schema.
 fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Message> {
-    use crate::stop::quoted;
-    let keys = content.members().map(|members| members.map(|(key, _)| key));
     if parameter.get("schema").is_some() {
-        let mut message = Message::from("declares both schema and content");
-        if let Some(keys) = keys.filter(|keys| keys.len() > 0) {
-            message = message
-                .fixed(" with keys ")
-                .part(&Message::list(keys.map(quoted), ", "));
-        }
-        return Some(message);
+        return Some("declares both schema and content".into());
     }
+    let keys = content.members().map(|members| members.map(|(key, _)| key));
     let Some(mut keys) = keys.filter(|keys| keys.len() > 0) else {
         return Some("declares no media type in content".into());
     };
     if keys.len() > 1 {
-        return Some(
-            Message::from("must declare exactly one media type in content, but its keys are ")
-                .part(&Message::list(keys.map(quoted), ", ")),
-        );
+        return Some(message!(
+            "declares more than one media type in content: {}",
+            Message::list(keys)
+        ));
     }
     let key = keys.next()?;
     let media = crate::media::Media::parse(key)?;
     media.range().then(|| {
-        Message::from("declares the media range ")
-            .value(quoted(key))
-            .fixed(" where content requires a media type")
+        message!(
+            "declares the media range {:?} where content requires a media type",
+            key
+        )
     })
 }
 
 /// The first template expression of a described target's path that names no path
 /// parameter (OA31-031), with what a report says of it.
-pub(crate) fn unmatched_template(
+fn unmatched_template(
     path: &str,
     parameters: &[dynamic_openapi_client::inspect::Parameter],
 ) -> Option<Message> {
-    use crate::stop::quoted;
     template_names(path.split('#').next().unwrap_or_default())
         .into_iter()
         .find(|name| {
@@ -592,20 +543,13 @@ pub(crate) fn unmatched_template(
             })
         })
         .map(|name| {
-            Message::from("The template expression ")
-                .value(quoted(&format!("{{{name}}}")))
-                .fixed(" of the path ")
-                .value(quoted(path))
-                .fixed(concat!(
-                    " corresponds to no path parameter the target declares, so ",
-                    "the target is unusable (OA31-031).",
-                ))
+            message!("The template expression {:?} of the path {:?} corresponds to no declared path parameter (OA31-031).", format!("{{{name}}}"), path)
         })
 }
 
 /// Identify a malformed dependency at the client's diagnostic location, including
 /// a Response Object reached through a reference.
-pub(crate) fn response_defect(
+fn response_defect(
     document: &Document,
     operation: &Operation,
     diagnostic: &Diagnostic,
@@ -661,76 +605,6 @@ pub(crate) fn response_defect(
         }
     }
     None
-}
-
-/// A parameter one list of a target holds twice (OA31-029).
-pub(crate) struct Repeated {
-    /// Whether the Operation Object's list holds it, else the Path Item's.
-    pub operation: bool,
-    /// Its `in` and its `name`, as the first of the two declares them.
-    pub location: String,
-    pub name: String,
-}
-impl Repeated {
-    /// What a report says of it: the list, and the parameter by `name` and `in`, quoted as
-    /// JSON strings since the document chooses them.
-    pub fn sentence(&self) -> Message {
-        let quoted = |text: &str| serde_json_compat::to_string(text).unwrap_or_default();
-        Message::from("The ")
-            .fixed(if self.operation {
-                "Operation Object's"
-            } else {
-                "Path Item's"
-            })
-            .fixed(" parameters list holds the parameter with name ")
-            .value(quoted(&self.name))
-            .fixed(" and in ")
-            .value(quoted(&self.location))
-            .fixed(" twice.")
-    }
-}
-
-/// The first parameter the Path Item's or the Operation's `parameters` hold twice, in that
-/// order, identified by `in` and `name`, a header's name compared ignoring ASCII case
-/// (OA31-029, OA31-030). An entry whose reference does not resolve, or that lacks a string
-/// `in` or `name`, identifies nothing and is passed over.
-pub(crate) fn repeated(
-    document: &Document,
-    operation: &Operation,
-    control: &dyn WorkControl,
-) -> Result<Option<Repeated>, Error> {
-    let lists = operation.inspect();
-    for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
-        // Each identity seen, with the name as its first declaration spells it.
-        let mut seen = BTreeMap::new();
-        for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
-            check(control)?;
-            let Ok(parameter) = resolved(document, &entry, ReferenceKind::Parameter) else {
-                continue;
-            };
-            let field = |name| {
-                parameter
-                    .get(name)
-                    .and_then(|v| v.as_str().map(str::to_owned))
-            };
-            let (Some(location), Some(name)) = (field("in"), field("name")) else {
-                continue;
-            };
-            let compared = if location == "header" {
-                name.to_ascii_lowercase()
-            } else {
-                name.clone()
-            };
-            if let Some(first) = seen.insert((location.clone(), compared), name) {
-                return Ok(Some(Repeated {
-                    operation: of_operation,
-                    location,
-                    name: first,
-                }));
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// The declaration `value` stands for at a protocol position of `kind`: the value itself,
@@ -836,43 +710,23 @@ impl Profile {
     }
     /// What the operation retains of its own; its shared servers are charged with their list.
     fn retained_bytes(&self) -> usize {
-        let media = self
-            .body
-            .as_ref()
-            .map_or(0, crate::media::RequestMedia::retained_bytes)
-            .saturating_add(self.responses.retained_bytes());
-        let security = self.security.iter().fold(media, |n, a| {
-            let annotations = a
-                .oauth2
-                .values()
-                .map(crate::security::OAuth2::retained_bytes)
-                .chain(
-                    a.descriptions
-                        .iter()
-                        .map(|(name, text)| name.len() + text.len() + 64),
-                )
-                .sum::<usize>();
-            a.schemes
-                .keys()
-                .fold(n.saturating_add(72 + annotations), |n, k| {
-                    n.saturating_add(k.len()).saturating_add(64)
-                })
+        let body = self.body.as_ref();
+        let security = self.security.iter().map(|a| {
+            let oauth2 = a.oauth2.values();
+            let oauth2 = oauth2.map(crate::security::OAuth2::retained_bytes);
+            72 + kept(a.schemes.keys(), 64)
+                + kept(a.descriptions.keys(), 64)
+                + kept(a.descriptions.values(), 0)
+                + oauth2.sum::<usize>()
         });
-        let retained = self.header_names.iter().fold(security, |n, (key, name)| {
-            n.saturating_add(key.len() + name.len() + 64)
-        });
-        let retained = self
-            .parameter_repairs
-            .iter()
-            .fold(retained, |n, ((_, name), pointer)| {
-                n.saturating_add(name.len() + pointer.len() + 64)
-            });
-        self.parameters
-            .values()
-            .flat_map(|p| p.keys())
-            .fold(retained, |n, name| {
-                n.saturating_add(name.len()).saturating_add(128)
-            })
+        body.map_or(0, crate::media::RequestMedia::retained_bytes)
+            + self.responses.retained_bytes()
+            + security.sum::<usize>()
+            + kept(self.header_names.keys(), 64)
+            + kept(self.header_names.values(), 0)
+            + kept(self.parameter_repairs.keys().map(|(_, name)| name), 64)
+            + kept(self.parameter_repairs.values(), 0)
+            + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
     }
 }
 impl Prepared {
@@ -905,7 +759,7 @@ impl Prepared {
     /// Diagnose a 3.2 additional method against the resolved Path Item.
     pub(crate) fn additional_method(&self, path: &str, token: &str) -> crate::stop::Stop {
         use crate::{
-            Message, Remedy,
+            Remedy,
             stop::{quoted, refused_because},
         };
         let pointer = format!("/paths/{}", crate::request::pointer_token(path));
@@ -917,9 +771,10 @@ impl Prepared {
         let Ok(item) = resolved else {
             return refused_because(
                 "target-absent",
-                Message::from("No resolved Path Item at ")
-                    .value(quoted(path))
-                    .fixed(" declares the requested additional method."),
+                message!(
+                    "No resolved Path Item at {:?} declares the requested additional method.",
+                    path
+                ),
                 Remedy::description(pointer),
             );
         };
@@ -937,11 +792,11 @@ impl Prepared {
                 .collect::<Vec<_>>();
             return refused_because(
                 "ambiguous-path-item-merge",
-                Message::from("Referenced Path Items both declare the additional method ")
-                    .value(quoted(method))
-                    .fixed(" at ")
-                    .value(locations.join(" and "))
-                    .fixed(" (OA32-013)."),
+                message!(
+                    "Referenced Path Items both declare the additional method {:?} at {} (OA32-013).",
+                    method,
+                    locations.join(" and ")
+                ),
                 Remedy::description(
                     conflict
                         .diagnostic
@@ -955,7 +810,7 @@ impl Prepared {
         if token == "CONNECT" {
             return refused_because(
                 "additional-method-excluded",
-                "The CONNECT method establishes a tunnel, which OA32-013 excludes.".into(),
+                "The kind excludes the CONNECT method (OA32-013).".into(),
                 binding,
             );
         }
@@ -964,19 +819,19 @@ impl Prepared {
         {
             return refused_because(
                 "additional-method-reserved",
-                Message::from("The method ")
-                    .value(quoted(token))
-                    .fixed(" belongs to the fixed Path Item field ")
-                    .value(quoted(&token.to_ascii_lowercase()))
-                    .fixed(" and cannot be selected from additionalOperations (OA32-013)."),
+                message!(
+                    "The method {:?} belongs to the Path Item field {:?}, not to additionalOperations (OA32-013).",
+                    token,
+                    token.to_ascii_lowercase()
+                ),
                 binding,
             );
         }
-        let mut message = Message::from("The Path Item at ")
-            .value(quoted(path))
-            .fixed(" declares no additional method named ")
-            .value(quoted(token))
-            .fixed(".");
+        let mut message = message!(
+            "The Path Item at {:?} declares no additional method named {:?}.",
+            path,
+            token
+        );
         for layer in item.chain {
             if let Some(entries) = layer.get("additionalOperations")
                 && let Some(methods) = entries.members()
@@ -985,17 +840,15 @@ impl Prepared {
                     if name == token {
                         return refused_because(
                             "additional-operation-unusable",
-                            Message::from("The additional method ")
-                                .value(quoted(token))
-                                .fixed(" must declare an Operation Object (OA32-013)."),
+                            message!(
+                                "The additional method {:?} must declare an Operation Object (OA32-013).",
+                                token
+                            ),
                             Remedy::description(declaration.location().pointer),
                         );
                     }
                     if name.eq_ignore_ascii_case(token) {
-                        message = message
-                            .fixed(" It declares ")
-                            .value(quoted(name))
-                            .fixed(". Method names are case-sensitive (OA32-013).");
+                        message.push(&message!(" It declares {:?} (OA32-013).", name));
                     }
                 }
             }
@@ -1020,13 +873,11 @@ impl Prepared {
             && let Some(reference) = local.get("$ref")
         {
             return Some((
-                crate::Message::from("The Path Item reference for ")
-                    .value(crate::stop::quoted(path))
-                    .fixed(" names ")
-                    .value(crate::stop::quoted(&crate::needs::display_uri(
-                        reference.as_str().unwrap_or_default(),
-                    )))
-                    .fixed(", which does not resolve to a supplied Path Item."),
+                message!(
+                    "The Path Item reference for {:?} names {:?}, which does not resolve to a supplied Path Item.",
+                    path,
+                    crate::needs::display_uri(reference.as_str().unwrap_or_default(),)
+                ),
                 crate::Remedy::description(format!("{pointer}/$ref")),
             ));
         }
@@ -1037,20 +888,13 @@ impl Prepared {
             .into_iter()
             .filter(|method| chain.iter().any(|item| item.get(method).is_some()))
             .peekable();
-        let mut message = crate::Message::from("The source declares path ")
-            .value(crate::stop::quoted(path))
-            .fixed(", which has no operation for method ")
-            .value(method)
-            .fixed(".");
+        let mut message = message!(
+            "The path {:?} has no operation for method {}.",
+            path,
+            method
+        );
         if methods.peek().is_some() {
-            message.push_str(" The path declares ");
-            message.push(&crate::Message::join(
-                methods.map(|m| crate::Message::default().value(m)),
-                ", ",
-            ));
-            message.push_str(".");
-        } else {
-            message.push_str(" The path declares no methods.");
+            message.push(&message!(" It declares {}.", Message::list(methods)));
         }
         Some((message, crate::Remedy::binding_data("/method")))
     }
@@ -1084,10 +928,15 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
     let mut names = BTreeSet::new();
     for (index, member) in members.enumerate() {
         let name = member.name.as_str().ok_or_else(|| {
-            Error::new(ErrorKind::InvalidInput, "invalid-member-name", Remedy::source_data("").stated())
-                .with_message(Message::from("Source data member ")
-                    .value(index + 1)
-                    .fixed(" has an unpaired surrogate in its name (OA31-010). Replace it with a Unicode scalar value."))
+            Error::new(
+                ErrorKind::InvalidInput,
+                "invalid-member-name",
+                Remedy::source_data(""),
+            )
+            .with_message(message!(
+                "Source data member {} has an unpaired surrogate in its name (OA31-010).",
+                index + 1
+            ))
         })?;
         if !names.insert(name) {
             let pointer = format!("/{}", crate::request::pointer_token(name));
@@ -1096,18 +945,22 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
                 "duplicate-member",
                 Remedy::source_data(pointer.clone()).stated(),
             )
-            .with_message(
-                Message::from("Source data repeats ")
-                    .value(crate::stop::quoted(&pointer))
-                    .fixed(" (OA31-010). Keep one occurrence."),
-            ));
+            .with_message(message!(
+                "Source data repeats {:?} (OA31-010). Keep one occurrence.",
+                pointer
+            )));
         }
         if !matches!(name, "document" | "location") && !name.starts_with("x-") {
             let pointer = format!("/{}", crate::request::pointer_token(name));
-            return Err(Error::new(ErrorKind::InvalidInput, "undefined-member", Remedy::source_data(pointer.clone()).stated())
-                .with_message(Message::from("Source data member ")
-                    .value(crate::stop::quoted(&pointer))
-                    .fixed(" is undefined (OA31-010). Remove it or use an x- member for extension data.")));
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "undefined-member",
+                Remedy::source_data(pointer.clone()).stated(),
+            )
+            .with_message(message!(
+                "Source data member {:?} is undefined (OA31-010). Remove it.",
+                pointer
+            )));
         }
     }
     Ok(())
@@ -1129,255 +982,83 @@ fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
     }
 }
 
-// Protocol references give an otherwise untyped object their use site's interpretation
-// (OA31-020). A Schema Object has its own dialect and reference rules (OA31-019).
-const PROTOCOL_KINDS: [ReferenceKind; 9] = [
-    ReferenceKind::PathItem,
-    ReferenceKind::Parameter,
-    ReferenceKind::Response,
-    ReferenceKind::RequestBody,
-    ReferenceKind::Header,
-    ReferenceKind::SecurityScheme,
-    ReferenceKind::Example,
-    ReferenceKind::Link,
-    ReferenceKind::Callback,
-];
-
-fn protocol_kind(resource: &ResourceHandle, pointer: &str) -> Option<ReferenceKind> {
-    PROTOCOL_KINDS
-        .into_iter()
-        .find(|&kind| resource.protocol_at(pointer, kind).is_ok())
-}
-
-/// The client already assigns the interpretation at these component roots. A
-/// reference of the wrong kind there must continue to fail.
-fn indexed_component(fragment: &str, kind: Kind) -> bool {
-    let Some((section, name)) = fragment
-        .strip_prefix("#/components/")
-        .and_then(|path| path.split_once('/'))
-    else {
-        return false;
-    };
-    !name.contains(['/', '%'])
-        && (matches!(
-            section,
-            "schemas"
-                | "parameters"
-                | "responses"
-                | "requestBodies"
-                | "headers"
-                | "securitySchemes"
-                | "examples"
-                | "links"
-                | "callbacks"
-        ) || kind != Kind::OpenApi30 && section == "pathItems")
-}
-
-/// Most descriptions refer only to indexed components. In the client's exact JSON text
-/// (also available for YAML), a fragment-only pointer starts with a literal or escaped
-/// number sign in a string. Escaped spellings go through the semantic walk below.
-fn may_need_layout(root: &Value, indexed: bool, kind: Kind) -> bool {
-    let json = root.raw();
-    json.contains(r#""\u0023"#)
-        || json.match_indices('#').any(|(at, _)| {
-            if !json[..at].ends_with('"') {
-                return false;
-            }
-            let fragment = &json[at..];
-            match fragment.as_bytes().get(1) {
-                Some(b'/') => {
-                    let fragment = fragment.split('"').next().unwrap_or_default();
-                    !indexed || fragment.contains('\\') || !indexed_component(fragment, kind)
-                }
-                Some(b'%' | b'\\') => true,
-                _ => false,
-            }
-        })
-}
-
-/// Operation Objects have a client context, but cannot be protocol reference targets.
-fn operation_site(resource: &ResourceHandle, pointer: &str) -> bool {
-    pointer.rsplit_once('/').is_some_and(|(parent, method)| {
-        method.bytes().all(|b| b.is_ascii_lowercase())
-            && Method::parse(method).is_some()
-            && resource
-                .protocol_at(parent, ReferenceKind::PathItem)
-                .is_ok()
-    })
-}
-
-/// Each speculative build reindexes the whole graph. Charge its normalized bytes
-/// across resources and reference steps. A failed build gets one retry per source.
-struct LayoutWork {
-    graph_bytes: usize,
-    remaining: usize,
-    retry: bool,
-    roots_left: usize,
-}
-
+/// Give the objects that local references name outside the usual places the kind those
+/// references give them (OA31-020). Each pass types one resource's and can reach further
+/// references; it reindexes the whole graph, which is charged against `result_bytes`. The
+/// first pass that would give one place two kinds is tried again without what encloses it,
+/// and the next one ends the search.
 fn referenced_objects(
     mut document: Document,
-    kind: Kind,
     options: &Options,
     control: &dyn WorkControl,
     cancellation: &Cancellation,
 ) -> Result<Document, Error> {
-    let ids: Vec<_> = document.resources().map(|resource| resource.id()).collect();
-    let mut work = LayoutWork {
-        graph_bytes: document.resources().fold(0usize, |bytes, resource| {
-            bytes.saturating_add(resource.root().raw().len())
-        }),
-        remaining: options.result_bytes,
-        retry: true,
-        roots_left: options.graph_limits.layout_roots,
+    let bytes = document.resources().fold(0usize, |bytes, resource| {
+        bytes.saturating_add(resource.root().raw().len())
+    });
+    // Without the budget for another pass, what it would type is not worth listing.
+    let list = |document: &Document, remaining: usize| {
+        if remaining < bytes {
+            Vec::new()
+        } else {
+            document.untyped_targets()
+        }
     };
-    for id in ids {
-        document = referenced_in_resource(
-            document,
-            id,
-            kind,
-            options,
-            control,
-            cancellation,
-            &mut work,
-        )?;
-    }
-    Ok(document)
-}
-
-fn referenced_in_resource(
-    mut document: Document,
-    id: ResourceId,
-    kind: Kind,
-    options: &Options,
-    control: &dyn WorkControl,
-    cancellation: &Cancellation,
-    work: &mut LayoutWork,
-) -> Result<Document, Error> {
-    let root = document.resource(id).expect("admitted resource").root();
-    let indexed = root.get("openapi").is_some();
-    check(control)?;
-    if !may_need_layout(&root, indexed, kind) {
-        return Ok(document);
-    }
-    let mut edges = Vec::new();
-    let mut pending = vec![root.clone()];
-    while let Some(node) = pending.pop() {
-        check(control)?;
-        if let Some(reference) = node.get("$ref")
-            && let Some(text) = reference
-                .as_str()
-                .filter(|s| s.starts_with('#') && !(indexed && indexed_component(s, kind)))
-            && let Ok(uri) = fluent_uri::UriRef::parse(text)
-            && let Some(pointer) = uri.fragment().and_then(|f| f.decode().to_string().ok())
-            && pointer.starts_with('/')
-            && root
-                .pointer(&pointer)
-                .is_ok_and(|v| v.kind() == ValueKind::Object)
-        {
-            edges.push((node.location().pointer, pointer.into_owned()));
-        }
-        if let Some(members) = node.members() {
-            pending.extend(
-                members
-                    .map(|(_, v)| v)
-                    .filter(|v| matches!(v.kind(), ValueKind::Array | ValueKind::Object)),
-            );
-        } else if let Some(items) = node.elements() {
-            pending
-                .extend(items.filter(|v| matches!(v.kind(), ValueKind::Array | ValueKind::Object)));
-        }
-    }
-    let mut rejected = BTreeSet::new();
-    for _ in 0..options.limits.reference_steps {
-        check(control)?;
-        if work.roots_left == 0 || work.remaining < work.graph_bytes {
-            break;
-        }
-        let resource = document.resource(id).expect("admitted resource");
-        let mut targets = BTreeMap::new();
-        for (source, target) in &edges {
+    let mut remaining = options.result_bytes;
+    let mut listed = list(&document, remaining);
+    let mut visited = Vec::new();
+    let mut refused = Vec::new();
+    while let Some(id) =
+        (listed.iter().map(|target| target.resource)).find(|resource| !visited.contains(resource))
+    {
+        visited.push(id);
+        for _ in 0..options.limits.reference_steps {
             check(control)?;
-            if rejected.contains(target.as_str())
-                || operation_site(&resource, target)
-                || resource.schema_at(target).is_ok()
-                || protocol_kind(&resource, target).is_some()
-            {
-                continue;
+            let targets = (listed.iter())
+                .filter(|target| target.resource == id && !refused.contains(*target));
+            let targets: Vec<_> = targets.cloned().collect();
+            if targets.is_empty() {
+                break;
             }
-            if let Some(expected) = protocol_kind(&resource, source) {
-                let interpretation = targets.entry(target.as_str()).or_insert(Some(expected));
-                if *interpretation != Some(expected) {
-                    *interpretation = None;
-                }
-            }
-        }
-        targets.retain(|_, kind| kind.is_some());
-        if targets.is_empty() {
-            break;
-        }
-        // At most one adjustment for caller-supplied roots and one conflict retry.
-        for _ in 0..3 {
-            check(control)?;
-            let count = targets.len().min(work.roots_left);
-            let Some(remaining) = work.remaining.checked_sub(work.graph_bytes) else {
+            let Some(left) = remaining.checked_sub(bytes) else {
                 return Ok(document);
             };
-            if count == 0 {
-                return Ok(document);
-            }
-            let mut layout = ResourceLayout::new();
-            for (&pointer, &expected) in targets.iter().take(count) {
-                check(control)?;
-                layout = layout.protocol(pointer, expected.unwrap(), kind.edition());
-            }
+            remaining = left;
+            let layout = targets
+                .iter()
+                .fold(ResourceLayout::new(), |layout, target| {
+                    layout.protocol(&*target.pointer, target.kind, target.edition)
+                });
             let mut builder = DocumentBuilder::from_document(&document);
-            if let Err(issue) = builder.enrich_layout_with_cancellation(id, layout, cancellation) {
-                // Caller-supplied layouts and earlier passes share the client's root cap.
-                if let Some(DiagnosticReason::Limit {
-                    kind: LimitKind::GraphLayouts,
-                    actual,
-                    maximum,
-                }) = issue.reason()
-                {
-                    work.roots_left = count.saturating_sub(actual.saturating_sub(*maximum));
-                    if work.roots_left < count {
-                        continue;
-                    }
-                }
-                return stopped(&issue, "document-limit").map_or(Ok(document), Err);
-            }
-            work.remaining = remaining;
-            match builder.build_with_cancellation(document.entry_resource().id(), cancellation) {
+            let issue = match builder
+                .enrich_layout_with_cancellation(id, layout, cancellation)
+                .and_then(|()| {
+                    builder.build_with_cancellation(document.entry_resource().id(), cancellation)
+                }) {
                 Ok(enriched) => {
                     document = enriched;
-                    work.roots_left -= count;
-                    break;
+                    listed = list(&document, remaining);
+                    continue;
                 }
-                Err(issue) if issue.code() == Code::ConflictingObjectContext && work.retry => {
-                    let Some(at) = issue
-                        .location()
-                        .filter(|_| issue.source_context() == Some(root.source_context()))
-                    else {
-                        return Ok(document);
-                    };
-                    // A layout also types its descendants. Remove proposed roots enclosing
-                    // the reported node, retaining independent roots for the retry.
-                    let mut pointer = at.pointer.as_str();
-                    let mut found = false;
-                    while let Some((parent, _)) = pointer.rsplit_once('/') {
-                        if let Some((target, _)) = targets.remove_entry(pointer) {
-                            rejected.insert(target);
-                            found = true;
-                        }
-                        pointer = parent;
-                    }
-                    if !found || targets.is_empty() {
-                        return Ok(document);
-                    }
-                    work.retry = false;
-                }
-                Err(issue) => return stopped(&issue, "document-limit").map_or(Ok(document), Err),
+                Err(issue) => issue,
+            };
+            if let Some(error) = stopped(&issue, "document-limit") {
+                return Err(error);
+            }
+            // A layout also types its descendants, so leave out what encloses the place.
+            let root = document.resource(id).expect("admitted resource").root();
+            let Some(at) = issue.location().filter(|_| {
+                refused.is_empty()
+                    && issue.code() == Code::ConflictingObjectContext
+                    && issue.source_context() == Some(root.source_context())
+            }) else {
+                break;
+            };
+            let at = format!("{}/", at.pointer);
+            refused = targets;
+            refused.retain(|target| at.starts_with(&format!("{}/", target.pointer)));
+            if refused.is_empty() {
+                break;
             }
         }
     }
@@ -1437,17 +1118,22 @@ pub(crate) fn admit(
             .location_documents
             .get(uri)
             .ok_or_else(|| {
-                Error::new(ErrorKind::Unsupported, "document-retrieval-unimplemented", Remedy::resource(uri).stated())
-                    .with_message(Message::from("Source location ")
-                        .value(crate::stop::quoted(&crate::needs::display_uri(uri)))
-                        .fixed(" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document."))
+                Error::new(
+                    ErrorKind::Unsupported,
+                    "document-retrieval-unimplemented",
+                    Remedy::resource(uri),
+                )
+                .with_message(message!(
+                    "No entry document was supplied for the source location {:?}.",
+                    crate::needs::display_uri(uri)
+                ))
             })?
             .as_ref()
     } else {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "document-required",
-            crate::Remedy::source_data("/document").stated(),
+            crate::Remedy::source_data("/document"),
         ));
     };
     // The kinds follow at most 20 redirects; a lower host setting still applies. Every
@@ -1461,12 +1147,11 @@ pub(crate) fn admit(
             error.refusal_class = Some(crate::RefusalClass::Unusable);
             if let Some(uri) = location {
                 let cause = error.message.take().unwrap_or_default();
-                error.message = Some(
-                    Message::from("The entry document supplied for ")
-                        .value(crate::stop::quoted(&crate::needs::display_uri(uri)))
-                        .fixed(" has a load defect. ")
-                        .part(&cause),
-                );
+                error.message = Some(message!(
+                    "The entry document supplied for {:?} has a load defect. {}",
+                    crate::needs::display_uri(uri),
+                    cause
+                ));
                 let remedy = Remedy::resource(uri);
                 let remedy = if error.remedy().is_some_and(Remedy::is_stated) {
                     remedy.stated()
@@ -1529,7 +1214,7 @@ pub(crate) fn admit(
             .err()
             .and_then(Diagnostic::reason)
             .is_some_and(|r| matches!(r, DiagnosticReason::Version(VersionReason::Malformed)));
-        let mut cause = match edition.err().as_ref().and_then(Diagnostic::reason) {
+        let cause = match edition.err().as_ref().and_then(Diagnostic::reason) {
             Some(DiagnosticReason::Version(VersionReason::Missing)) => {
                 Message::from("The entry document lacks /openapi")
             }
@@ -1540,37 +1225,36 @@ pub(crate) fn admit(
                 Message::from("The entry document has a malformed version at /openapi")
             }
             _ => match document.root().get("openapi") {
-                Some(value) => Message::from("The entry document declares ")
-                    .value(crate::stop::quoted(value.as_str().unwrap_or_default()))
-                    .fixed(" at /openapi"),
+                Some(value) => message!(
+                    "The entry document declares {:?} at /openapi",
+                    value.as_str().unwrap_or_default()
+                ),
                 None => Message::from("The entry document declares a Swagger version at /swagger"),
             },
         };
-        if let Some(declared_kind) = declared_kind {
-            cause = cause
-                .fixed(". Use source kind ")
-                .fixed(declared_kind.label())
-                .fixed(" or supply a description of kind ");
-        } else {
-            cause = cause.fixed(". A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind ");
-        }
-        cause = cause.fixed(kind.label()).fixed(if embedded.is_none() {
-            " for that URI."
-        } else {
-            "."
-        });
-        let mut error = Error::new(
-            ErrorKind::InvalidInput,
-            "unqualified-description",
-            Remedy::description("").stated(),
-        )
-        .with_message(cause);
+        let cause = cause
+            .fixed(", so the source kind ")
+            .fixed(kind.label())
+            .fixed(" cannot read it.");
+        let remedy = Remedy::description("");
+        let (cause, remedy) = match declared_kind {
+            Some(other) => (
+                cause
+                    .fixed(" Use the source kind ")
+                    .fixed(other.label())
+                    .fixed("."),
+                remedy.stated(),
+            ),
+            None => (cause, remedy),
+        };
+        let mut error = Error::new(ErrorKind::InvalidInput, "unqualified-description", remedy)
+            .with_message(cause);
         if malformed && kind == Kind::OpenApi32 {
             error.refusal_class = Some(crate::RefusalClass::NotValid);
         }
         return Err(entry_error(error));
     }
-    let document = referenced_objects(document, kind, options, control, cancellation)?;
+    let document = referenced_objects(document, options, control, cancellation)?;
     Ok(Arc::new(SourceGraph {
         kind,
         source_text: data.text().into(),
@@ -1736,16 +1420,18 @@ pub(crate) fn prepare_operations(
         let cost = source_ref
             .len()
             .saturating_add(binding.bytes().len())
-            .saturating_add(profile.as_ref().map_or(0, Profile::retained_bytes))
+            .saturating_add(match &profile {
+                Ok(profile) => profile.retained_bytes(),
+                // A message operations share is charged with the declaration it describes.
+                Err(failure) => failure
+                    .message
+                    .as_ref()
+                    .filter(|said| Arc::strong_count(said) == 1)
+                    .map_or(0, |said| said.len()),
+            })
             .saturating_add(metadata.retained_bytes())
             .saturating_add(512);
-        remaining = remaining.checked_sub(cost).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        charge(&mut remaining, cost)?;
         if target.is_none() {
             names.push((method, value.get("operationId")));
         }
@@ -1777,16 +1463,7 @@ pub(crate) fn prepare_operations(
         let note = unused
             .zip(id.as_ref().and_then(Value::as_str))
             .map(|(unused, id)| unused.sentence(id, key.as_deref()));
-        remaining = remaining
-            .checked_sub(key.as_ref().map_or(0, String::len))
-            .and_then(|n| n.checked_sub(note.as_ref().map_or(0, String::len)))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })?;
+        charge(&mut remaining, kept(key.iter().chain(&note), 0))?;
         unit.key = key;
         unit.key_note = note;
     }
@@ -1818,18 +1495,9 @@ pub(crate) fn prepare_operations(
             continue;
         }
         check(control)?;
-        let names = Message::list(
-            keys.into_iter()
-                .map(|(key, _)| crate::stop::quoted(&crate::needs::display_uri(key))),
-            ", ",
-        );
-        remaining = remaining.checked_sub(names.len()).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Limit,
-                "result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        let keys = keys.into_iter();
+        let names = Message::list(keys.map(|(key, _)| crate::needs::display_uri(key)));
+        charge(&mut remaining, names.len())?;
         conflicts.insert(template, names.into());
     }
     for unit in &mut units {
@@ -1856,8 +1524,6 @@ pub(crate) fn prepare_operations(
         webhooks,
         #[cfg(test)]
         servers_examined: servers.examined,
-        #[cfg(test)]
-        servers_described: servers.described,
         #[cfg(test)]
         targets_examined: Default::default(),
     })
@@ -1917,8 +1583,11 @@ pub(crate) fn resource_admission(diagnostic: &Diagnostic, index: usize, kind: Er
     stopped(diagnostic, "resource-admission").unwrap_or_else(|| {
         let target = format!("/resources/{index}");
         let (cause, pointer) = admission_cause(diagnostic, "The supplied resource", &target);
-        Error::new(kind, "resource-admission", Remedy::description(pointer))
-            .with_message(cause.fixed("."))
+        Error {
+            refusal_class: declaration_class(diagnostic),
+            ..Error::new(kind, "resource-admission", Remedy::description(pointer))
+                .with_message(cause.fixed("."))
+        }
     })
 }
 
@@ -1958,12 +1627,12 @@ fn admission_cause(
         Code::UnsupportedSchema => "uses schema semantics outside the implemented dialect",
         _ => {
             return (
-                Message::from(subject).fixed(": ").value(diagnostic),
+                message!("{}: {}", Message::from(subject), diagnostic),
                 fallback.to_owned(),
             );
         }
     };
-    let mut cause = Message::from(subject).fixed(" ").fixed(failure);
+    let mut cause = message!("{} {}", Message::from(subject), Message::from(failure));
     if let Some(DiagnosticReason::YamlSyntax { message }) = diagnostic.reason() {
         cause = cause.fixed(": ").value(message);
     }
@@ -2036,12 +1705,12 @@ pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Err
     }
     let (cause, remedy) = if diagnostic.setting() == Some("source_identities") {
         (
-            "The client exhausted its source identifier counter (the maximum platform-sized unsigned integer) while assigning the description an identity.",
+            "The client has no source identifier left to give the description.",
             Remedy::implementation("additional source identities"),
         )
     } else {
         (
-            "A client resource bound stopped description analysis. The client did not identify which resource was exhausted.",
+            "The description analysis passed a client limit that the client does not name.",
             Remedy::implementation("description analysis with named resource bounds"),
         )
     };
@@ -2067,7 +1736,10 @@ struct Stop<'a> {
 pub(crate) struct ProfileFailure {
     pub class: Option<crate::RefusalClass>,
     pub code: &'static str,
+    /// What a report and a refusal say, where the declarations show more than the code does.
     pub message: Option<Arc<Message>>,
+    /// Whether `message` says it all, whatever else the target's declarations need.
+    pub complete: bool,
     pub rule: Option<&'static str>,
     pub remedy: Option<Box<Remedy>>,
 }
@@ -2075,8 +1747,9 @@ impl From<&'static str> for ProfileFailure {
     fn from(code: &'static str) -> Self {
         Self {
             code,
-            class: crate::stop::default_class(code),
+            class: crate::reason::of(code).class,
             message: None,
+            complete: false,
             rule: None,
             remedy: None,
         }
@@ -2086,11 +1759,65 @@ impl From<&'static str> for ProfileFailure {
 impl ProfileFailure {
     fn explained(code: &'static str, cause: Message, remedy: Remedy) -> NoProfile {
         NoProfile::Unsupported(Self {
-            message: Some(Arc::new(cause)),
             remedy: Some(Box::new(remedy)),
-            ..code.into()
+            ..Self::with(code, cause)
         })
     }
+    /// The code with everything there is to say of it.
+    fn said(code: &'static str, cause: Message) -> Self {
+        Self {
+            complete: true,
+            ..Self::with(code, cause)
+        }
+    }
+    /// The code with what the declarations show in place of its own sentence.
+    fn with(code: &'static str, shown: Message) -> Self {
+        Self {
+            message: Some(Arc::new(shown)),
+            ..code.into()
+        }
+    }
+    /// A required parameter the kinds cannot send, under the rule that says so.
+    fn unsent(
+        code: &'static str,
+        why: Unsent,
+        class: crate::RefusalClass,
+        cause: Message,
+        pointer: String,
+    ) -> NoProfile {
+        NoProfile::Unsupported(Self {
+            class: Some(class),
+            rule: Some(why.rule),
+            remedy: Some(Box::new(Remedy::description(pointer))),
+            ..Self::said(code, cause.fixed(why.why).fixed("."))
+        })
+    }
+}
+
+/// A Paths key holding what the URL parser changes: a backslash or a dot segment.
+fn changed_path(path: &str) -> ProfileFailure {
+    let cause = if path.contains('\\') {
+        "a backslash".into()
+    } else {
+        let segment = path
+            .split('/')
+            .find(|s| {
+                matches!(
+                    s.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                    "." | ".."
+                )
+            })
+            .unwrap_or_default();
+        message!("the dot segment {:?}", segment)
+    };
+    ProfileFailure::said(
+        "path-dot-segment-unusable",
+        message!(
+            "The Paths key {:?} contains {}, which the URL parser changes. No binding can call this path (OA31-027).",
+            path,
+            cause
+        ),
+    )
 }
 
 /// Why [`profile`] has no profile for an operation.
@@ -2100,8 +1827,8 @@ enum NoProfile {
     /// The whole source's analysis stops: its budget is spent or it was cancelled.
     Stopped(Error),
 }
-impl From<&'static str> for NoProfile {
-    fn from(reason: &'static str) -> Self {
+impl<T: Into<ProfileFailure>> From<T> for NoProfile {
+    fn from(reason: T) -> Self {
         Self::Unsupported(reason.into())
     }
 }
@@ -2142,9 +1869,13 @@ fn profile(
                 .iter()
                 .any(|name| name.contains(['?', '#']) || !seen.insert(*name))
         {
-            return Err(ProfileFailure::explained("path-dot-segment-unusable",
-                "The Paths key has an empty interior segment, a repeated expression or a query or fragment delimiter in an expression name (OA32-024).".into(),
-                Remedy::description(operation.value().location().pointer)));
+            return Err(ProfileFailure {
+                remedy: Some(Box::new(Remedy::description(
+                    operation.value().location().pointer,
+                ))),
+                ..changed_path(operation.path())
+            }
+            .into());
         }
     }
     if operation.path().contains('\\')
@@ -2155,7 +1886,7 @@ fn profile(
             )
         })
     {
-        return Err("path-dot-segment-unusable".into());
+        return Err(changed_path(operation.path()).into());
     }
     if !matches!(
         operation.method(),
@@ -2181,7 +1912,16 @@ fn profile(
     // OAS 3.0.4 requires an Operation Object's `responses` (OA30-009): without it the
     // operation lacks a required field, so its target is unusable.
     if kind == Kind::OpenApi30 && operation.value().get("responses").is_none() {
-        return Err("operation-responses-absent".into());
+        const ABSENT: &str = "operation-responses-absent";
+        let reference = operation.value().get("$ref");
+        return Err(match reference.as_ref().and_then(Value::as_str) {
+            Some(spelling) => ProfileFailure::said(
+                ABSENT,
+                message!("The Operation Object holds \"$ref\": {:?}, which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009).", crate::needs::display_uri(spelling)),
+            ),
+            None => ABSENT.into(),
+        }
+        .into());
     }
     let d = match operation.describe_with_cancellation(stop.cancellation) {
         Ok(d) => d,
@@ -2206,55 +1946,42 @@ fn profile(
                 let pointer = security.location().pointer;
                 return Err(ProfileFailure::explained(
                     "security-declaration-unusable",
-                    Message::from("The effective security declaration at ")
-                        .value(&pointer)
-                        .fixed(" is ")
-                        .fixed(received)
-                        .fixed(". It must be an array of Security Requirement Objects (OA31-096, OA31-023)."),
+                    message!(
+                        "The effective security declaration at {} is {}, not an array of Security Requirement Objects (OA31-096, OA31-023).",
+                        &pointer,
+                        Message::from(received)
+                    ),
                     Remedy::description(pointer),
                 ));
             }
-            // A list holding one parameter twice is unusable (OA31-029), and so is a
-            // parameter declaration a kind rule makes unusable (OA31-023, OA31-031), which
-            // the client refuses to describe; any other description it refuses is this
+            // Lists and declarations a kind rule makes unusable are refused by the client
+            // (OA31-023, OA31-029, OA31-031); any other description it refuses is this
             // implementation's to report.
-            if repeated(document, operation, stop.control)
-                .map_err(NoProfile::Stopped)?
-                .is_some()
+            if let Some(defect) =
+                parameter_defect(document, operation, stop.control).map_err(NoProfile::Stopped)?
             {
-                return Err(PARAMETER_REPEATED.into());
+                return Err(defect.into());
             }
-            return Err(
-                match declaration_defect(document, operation, stop.control)
-                    .map_err(NoProfile::Stopped)?
-                {
-                    Some(defect) => defect.code.into(),
-                    None if response_defect(document, operation, &diagnostic).is_some() => {
-                        "response-declaration-unusable".into()
-                    }
-                    None => NoProfile::Unsupported(ProfileFailure {
-                        class: declaration_class(&diagnostic),
-                        .."operation-description-unavailable".into()
-                    }),
-                },
-            );
+            return Err(match response_defect(document, operation, &diagnostic) {
+                Some(said) => {
+                    ProfileFailure::said("response-declaration-unusable", said.into()).into()
+                }
+                None => ProfileFailure {
+                    class: declaration_class(&diagnostic),
+                    .."operation-description-unavailable".into()
+                }
+                .into(),
+            });
         }
     };
     // A template expression no path parameter corresponds to makes the target unusable
     // (OA31-031); the client describes such a target, and refuses every request built for it.
-    if unmatched_template(operation.path(), &d.parameters).is_some() {
-        return Err(TEMPLATE_UNMATCHED.into());
+    if let Some(said) = unmatched_template(operation.path(), &d.parameters) {
+        return Err(ProfileFailure::said(TEMPLATE_UNMATCHED, said).into());
     }
     let security = alternatives(&d, document)?;
     let analyzed_servers = servers
-        .effective(
-            document,
-            operation,
-            path_item,
-            budget,
-            stop.control,
-            stop.cancellation,
-        )
+        .effective(document, operation, path_item, budget, stop.control)
         .map_err(NoProfile::Stopped)?;
     let (servers, server_failure) = match analyzed_servers {
         Ok(servers) => (servers, None),
@@ -2275,20 +2002,13 @@ fn profile(
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
     let mut raw_cookies = BTreeSet::new();
-    let mut examples = crate::formats::Examples::default();
     let mut query_formats = crate::formats::Choices::new();
     let mut whole_query_formats = crate::formats::Choices::new();
     let mut unavailable = BTreeMap::new();
     let mut shared_keys = BTreeMap::new();
     let mut fixed_keys = BTreeSet::new();
     for param in d.parameters.iter() {
-        let location = match param.location() {
-            ParameterLocation::QueryString => "querystring",
-            ParameterLocation::Path => "path",
-            ParameterLocation::Query => "query",
-            ParameterLocation::Header => "header",
-            ParameterLocation::Cookie => "cookie",
-        };
+        let location = crate::projection::place(param.location());
         let compared = if location == "header" {
             param.name().to_ascii_lowercase()
         } else {
@@ -2345,10 +2065,21 @@ fn profile(
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
             if let Some(why) = header_rule(&lower, param.required()) {
-                return Err(NoProfile::Unsupported(ProfileFailure {
-                    class: Some(why.class),
-                    .."header-parameter-unusable".into()
-                }));
+                let pointer = raw.location().pointer;
+                return Err(ProfileFailure::unsent(
+                    "header-parameter-unusable",
+                    why,
+                    why.class,
+                    message!(
+                        "The required header parameter {:?} cannot be sent: ",
+                        param.name()
+                    ),
+                    if why == UNSENT_HEADER_TOKEN {
+                        format!("{pointer}/name")
+                    } else {
+                        pointer
+                    },
+                ));
             }
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
@@ -2371,9 +2102,10 @@ fn profile(
                 if kind == Kind::OpenApi32 {
                     return Err(ProfileFailure::explained(
                         DECLARATION_UNUSABLE,
-                        Message::from("The declared cookie name ")
-                            .value(crate::stop::quoted(param.name()))
-                            .fixed(" is not a token (OA32-015)."),
+                        message!(
+                            "The declared cookie name {:?} is not a token (OA32-015).",
+                            param.name()
+                        ),
                         Remedy::description(format!("{}/name", raw.location().pointer)),
                     ));
                 }
@@ -2394,24 +2126,18 @@ fn profile(
             if param.required() {
                 return Err(ProfileFailure::explained(
                     TRACE_UNSENDABLE,
-                    Message::from("TRACE cannot send the required ")
-                        .value(location)
-                        .fixed(" parameter ")
-                        .value(crate::stop::quoted(param.name()))
-                        .fixed(" (OA31-109)."),
+                    message!(
+                        "TRACE cannot send the required {} parameter {:?} (OA31-109).",
+                        location,
+                        param.name()
+                    ),
                     Remedy::description(raw.location().pointer),
                 ));
             }
             unsent((location, name.clone()), UNSENT_TRACE);
         }
         if location == "query"
-            && let Some(choice) = crate::formats::Choice::read(
-                param.array_formats,
-                param.schema_description().as_ref().map(|s| &s.value),
-                document,
-                stop.limits,
-                &mut examples,
-            )
+            && let Some(choice) = crate::formats::Choice::read(param.array_formats)
         {
             query_formats.insert(name.clone(), choice);
         }
@@ -2420,15 +2146,9 @@ fn profile(
                 .get("content")
                 .and_then(|c| c.members()?.next().map(|(_, v)| v));
             if let Some(properties) = media.and_then(|m| m.get("schema")?.get("properties")) {
-                for (field, schema) in properties.members().into_iter().flatten() {
+                for (field, _) in properties.members().into_iter().flatten() {
                     if let Ok(formats) = operation.querystring_array_formats(param.name(), field)
-                        && let Some(choice) = crate::formats::Choice::read(
-                            formats,
-                            Some(&schema),
-                            document,
-                            stop.limits,
-                            &mut examples,
-                        )
+                        && let Some(choice) = crate::formats::Choice::read(formats)
                     {
                         whole_query_formats.insert(field.to_owned(), choice);
                     }
@@ -2450,28 +2170,15 @@ fn profile(
                     Remedy::description(raw.location().pointer),
                 ));
             }
-            match representation(&declared).map_err(|failure| {
-                if let NoProfile::Unsupported(_) = failure {
-                    let keys = declared
-                        .members()
-                        .into_iter()
-                        .flatten()
-                        .map(|(key, _)| crate::stop::quoted(key));
-                    ProfileFailure::explained(
-                        "parameter-representation-unimplemented",
-                        Message::from("The ")
-                            .value(location)
-                            .fixed(" parameter ")
-                            .value(crate::stop::quoted(param.name()))
-                            .fixed(" declares content under ")
-                            .part(&Message::list(keys, ", "))
-                            .fixed(", which this implementation cannot serialize for a parameter."),
-                        Remedy::implementation("the declared parameter media"),
-                    )
-                } else {
-                    failure
-                }
-            })? {
+            let representation = representation(&declared).ok_or_else(|| {
+                let keys = declared.members().into_iter().flatten().map(|(key, _)| key);
+                ProfileFailure::explained(
+                    "parameter-representation-unimplemented",
+                    message!("The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.", location, param.name(), Message::list(keys)),
+                    Remedy::implementation("the declared parameter media"),
+                )
+            })?;
+            match representation {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));
                 }
@@ -2490,10 +2197,17 @@ fn profile(
                     } else {
                         why.class
                     };
-                    return Err(NoProfile::Unsupported(ProfileFailure {
-                        class: Some(class),
-                        .."content-parameter-unusable".into()
-                    }));
+                    return Err(ProfileFailure::unsent(
+                        "content-parameter-unusable",
+                        why,
+                        class,
+                        message!(
+                            "The required {} parameter {:?} cannot be sent because ",
+                            location,
+                            param.name()
+                        ),
+                        raw.location().pointer,
+                    ));
                 }
                 Err(why) => {
                     content.insert((location, name.clone()), None);
@@ -2501,11 +2215,7 @@ fn profile(
                 }
             }
         } else if !styled {
-            let mut message = Message::from("The ")
-                .value(location)
-                .fixed(" parameter ")
-                .value(crate::stop::quoted(param.name()))
-                .fixed(" declares ");
+            let mut message = message!("The {} parameter {:?} declares ", location, param.name());
             message = match style.as_deref() {
                 Some(style) => message
                     .fixed("style ")
@@ -2579,10 +2289,14 @@ fn profile(
     if let Some(code) = unusable(&security) {
         // No alternative is usable at this destination, including when all need a
         // certificate this host lacks (OA31-100, Q121 and Q176).
-        return Err(NoProfile::Unsupported(ProfileFailure {
+        let (said, pointer) = unusable_security(&d, &security);
+        return Err(ProfileFailure {
             class: Some(crate::RefusalClass::Unusable),
-            ..code.into()
-        }));
+            remedy: (code != "security-unimplemented")
+                .then(|| Box::new(Remedy::description(pointer))),
+            ..ProfileFailure::with(code, said)
+        }
+        .into());
     }
     let security: Vec<_> = security
         .into_iter()
@@ -2606,8 +2320,7 @@ fn profile(
         if let Some(body) = request_body.filter(|body| body.required) {
             return Err(ProfileFailure::explained(
                 TRACE_UNSENDABLE,
-                "TRACE declares a required request body. TRACE cannot send content (OA31-109)."
-                    .into(),
+                "TRACE cannot send the required request body (OA31-109).".into(),
                 Remedy::description(body.declaration.target.location().pointer),
             ));
         }
@@ -2616,8 +2329,10 @@ fn profile(
                 .iter()
                 .all(|alternative| !alternative.schemes.is_empty())
         {
-            return Err(ProfileFailure::explained(TRACE_UNSENDABLE,
-                "Every security alternative for TRACE requires credentials. TRACE cannot send credentials (OA31-109).".into(),
+            return Err(ProfileFailure::explained(
+                TRACE_UNSENDABLE,
+                "TRACE cannot send the credentials every security alternative requires (OA31-109)."
+                    .into(),
                 Remedy::description(format!("{}/security", operation.value().location().pointer)),
             ));
         }
@@ -2645,8 +2360,8 @@ fn profile(
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
-    let responses =
-        crate::media::ResponseMedia::read(&d).map_err(|()| "response-media-key-unusable")?;
+    let responses = crate::media::ResponseMedia::read(&d)
+        .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
     Ok(Profile {
         kind,
         trace,
@@ -2672,26 +2387,23 @@ fn profile(
         whole_query_formats,
     })
 }
-/// How a `content` parameter's one media type represents its value, `Ok(Err(rule))` when
-/// the kinds say it cannot be sent, with the rule that says so: a form media type, whose
-/// representation holds its own encoding (OA31-063), or text in a charset other than UTF-8
-/// or US-ASCII (OA31-074). The client represents JSON other than `text/json`,
-/// and `text/plain` without a charset or in UTF-8; another media type, `text/json`
-/// included, is this implementation's to refuse. In a query the client form-serializes the name with the
-/// value, one pair in one spelling, as the kinds do (R3-6).
+/// How a `content` parameter's one media type represents its value, or why the kinds say it
+/// cannot be sent: a form media type, whose representation holds its own encoding
+/// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The client
+/// represents JSON other than `text/json`, and `text/plain` without a charset or in UTF-8;
+/// `None` for another media type, `text/json` included, which is this implementation's to
+/// refuse. In a query the client form-serializes the name with the value, one pair in one
+/// spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
-) -> Result<Result<Representation, Unsent>, NoProfile> {
-    const UNIMPLEMENTED: &str = "parameter-representation-unimplemented";
-    let mut keys = declared.members().ok_or(UNIMPLEMENTED)?;
+) -> Option<Result<Representation, Unsent>> {
+    let mut keys = declared.members()?;
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
-        return Err(UNIMPLEMENTED.into());
+        return None;
     };
-    let media = crate::media::Media::parse(key)
-        .filter(crate::media::Media::concrete)
-        .ok_or(UNIMPLEMENTED)?;
+    let media = crate::media::Media::parse(key).filter(crate::media::Media::concrete)?;
     let charset = media.parameter("charset");
-    Ok(match media.row() {
+    Some(match media.row() {
         crate::media::Row::Json if media.client_json() && charset.is_none_or(|c| c == "utf-8") => {
             Ok(Representation::Json)
         }
@@ -2704,7 +2416,7 @@ fn representation(
                 utf8: charset == Some("utf-8"),
             })
         }
-        _ => return Err(UNIMPLEMENTED.into()),
+        _ => return None,
     })
 }
 /// The rule that makes a header parameter of this name, in lowercase, make its target
@@ -2737,102 +2449,6 @@ fn coding_header(lower: &str) -> bool {
     )
 }
 
-/// The rule that makes a target unusable for a parameter `reason`, and what a report says
-/// of it: the first effective
-/// parameter, in the order analysis reads them, that makes the target unusable for that
-/// reason, named by `in` and name. `None` for another reason, or when the operation cannot
-/// be described again.
-pub(crate) fn unusable_parameter(
-    operation: &Operation,
-    reason: &str,
-    control: &dyn WorkControl,
-) -> Result<Option<(&'static str, Message, String)>, Error> {
-    use crate::stop::quoted;
-    if !matches!(
-        reason,
-        "header-parameter-unusable" | "content-parameter-unusable" | "parameter-style-unusable"
-    ) {
-        return Ok(None);
-    }
-    let Ok(d) = operation.describe() else {
-        return Ok(None);
-    };
-    for param in &d.parameters {
-        check(control)?;
-        let location = match param.location() {
-            ParameterLocation::QueryString => "querystring",
-            ParameterLocation::Path => "path",
-            ParameterLocation::Query => "query",
-            ParameterLocation::Header => "header",
-            ParameterLocation::Cookie => "cookie",
-        };
-        if reason == "parameter-style-unusable" {
-            let raw = &param.resolved().target;
-            if location != "query" || !param.required() || raw.get("content").is_some() {
-                continue;
-            }
-            let explode = raw.get("explode").and_then(|v| v.as_bool()) == Some(true);
-            let style = raw.get("style");
-            match style.as_ref().and_then(Value::as_str) {
-                Some("deepObject") if !explode => {
-                    let said = Message::from("The required query parameter ")
-                        .value(quoted(param.name()))
-                        .fixed(" cannot be sent because ")
-                        .fixed(UNSENT_DEEP_OBJECT.why)
-                        .fixed(".");
-                    return Ok(Some((
-                        UNSENT_DEEP_OBJECT.rule,
-                        said,
-                        raw.location().pointer,
-                    )));
-                }
-                Some("spaceDelimited" | "pipeDelimited") if explode => return Ok(None),
-                _ => continue,
-            }
-        }
-        if reason == "header-parameter-unusable" {
-            if location != "header" {
-                continue;
-            }
-            if let Some(why) = header_rule(&param.name().to_ascii_lowercase(), param.required()) {
-                let said = Message::from(
-                    "No binding can call this target because the required header parameter ",
-                )
-                .value(quoted(param.name()))
-                .fixed(" cannot be sent: ")
-                .fixed(why.why)
-                .fixed(".");
-                return Ok(Some((
-                    why.rule,
-                    said,
-                    if why == UNSENT_HEADER_TOKEN {
-                        format!("{}/name", param.resolved().target.location().pointer)
-                    } else {
-                        param.resolved().target.location().pointer
-                    },
-                )));
-            }
-        } else if param.required()
-            && let Some(declared) = param.resolved().target.get("content")
-            && let Ok(Err(why)) = representation(&declared)
-        {
-            let said = Message::from("The required ")
-                .value(location)
-                .fixed(" parameter ")
-                .value(quoted(param.name()))
-                .fixed(" cannot be sent because ")
-                .fixed(why.why)
-                .fixed(".");
-            return Ok(Some((
-                why.rule,
-                said,
-                param.resolved().target.location().pointer,
-            )));
-        }
-    }
-    Ok(None)
-}
-
 /// What makes a security alternative unusable (OA31-098), as a report names it: the scheme,
 /// or the field a credential goes in, each as the document declares it.
 pub(crate) enum Defect {
@@ -2859,44 +2475,52 @@ pub(crate) enum Defect {
 impl Defect {
     /// What a report says of it.
     pub(crate) fn phrase(&self) -> Message {
-        use crate::stop::quoted;
         match self {
-            Self::Excluded(scheme, value) => Message::default()
-                .value(quoted(scheme))
-                .fixed(" declares the http scheme ")
-                .value(quoted(value))
-                .fixed(", which the kind excludes (OA31-132)"),
-            Self::Certificate(scheme) => Message::default().value(quoted(scheme)).fixed(concat!(
-                " is a mutualTLS scheme, which needs HTTPS and a client ",
-                "certificate (OA31-098), and this implementation holds no ",
-                "client certificate",
-            )),
-            Self::Undefined30(scheme) => Message::default().value(quoted(scheme)).fixed(concat!(
-                " is a mutualTLS scheme, which OpenAPI 3.0 does not define, ",
-                "so it is malformed (OA30-024, OA31-023)",
-            )),
-            Self::Undefined(name) => Message::default()
-                .value(quoted(name))
-                .fixed(" names no security scheme the document declares (OA31-022)"),
-            Self::KeyName(scheme) => Message::from("the API key ")
-                .value(quoted(scheme))
-                .fixed(" is named by no token"),
-            Self::KeyHeaderName(scheme, field) => Message::from("the API key ")
-                .value(quoted(scheme))
-                .fixed(" declares the header name ")
-                .value(quoted(field))
-                .fixed(", which is not a token (OA31-098)"),
-            Self::KeyHeader(scheme, field) => Message::from("the API key ")
-                .value(quoted(scheme))
-                .fixed(" goes in the header ")
-                .value(quoted(field))
-                .fixed(", which an API key cannot use (OA31-104, OA31-108, OA31-114)"),
-            Self::QueryOccupied(scheme, name) => Message::from("the query API key ").value(quoted(scheme)).fixed(" has no place for ").value(quoted(name)).fixed(" beside the query supplied by the Paths key or querystring parameter (OA31-098, OA32-031)"),
-            Self::Shared(location, name) => Message::from("two of its credentials go in the ")
-                .value(location)
-                .fixed(" ")
-                .value(quoted(name)),
-
+            Self::Excluded(scheme, value) => message!(
+                "{:?} declares the http scheme {:?}, which the kind excludes (OA31-132)",
+                scheme,
+                value
+            ),
+            Self::Certificate(scheme) => message!(
+                "{:?} is a mutualTLS scheme, which needs a client certificate this implementation does not hold (OA31-098)",
+                scheme
+            ),
+            Self::Undefined30(scheme) => message!(
+                "{:?} is a mutualTLS scheme, which OpenAPI 3.0 does not define (OA30-024, OA31-023)",
+                scheme
+            ),
+            Self::Undefined(name) => message!(
+                "{:?} names no security scheme the document declares (OA31-022)",
+                name
+            ),
+            Self::KeyName(scheme) => {
+                message!(
+                    "the API key {:?} declares a name that is not a token",
+                    scheme
+                )
+            }
+            Self::KeyHeaderName(scheme, field) => message!(
+                "the API key {:?} declares the header name {:?}, which is not a token (OA31-098)",
+                scheme,
+                field
+            ),
+            Self::KeyHeader(scheme, field) => message!(
+                "the API key {:?} goes in the header {:?}, which an API key cannot use (OA31-104, OA31-108, OA31-114)",
+                scheme,
+                field
+            ),
+            Self::QueryOccupied(scheme, name) => message!(
+                "the query API key {:?} cannot add {:?} to the query the Paths key or a querystring parameter supplies (OA31-098, OA32-031)",
+                scheme,
+                name
+            ),
+            Self::Shared(location, name) => {
+                message!(
+                    "two of its credentials go in the {} {:?} (OA31-098)",
+                    location,
+                    name
+                )
+            }
         }
     }
 }
@@ -2994,11 +2618,9 @@ fn alternatives(
                 }
                 SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
                 SecurityScheme::ApiKey { name, location } => {
-                    let location = match location {
-                        ParameterLocation::Header => "header",
-                        ParameterLocation::Query => "query",
-                        ParameterLocation::Cookie => "cookie",
-                        _ => return Err("security-unimplemented"),
+                    let location = match crate::projection::place(*location) {
+                        "path" | "querystring" => return Err("security-unimplemented"),
+                        location => location,
                     };
                     (Family::Key(location), location, name.as_str())
                 }
@@ -3175,30 +2797,16 @@ fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<
     })
 }
 
-/// What a report says of a target no security alternative of which can be used, for
-/// `reason` ([`unusable`]): each distinct alternative by its scheme names, and what makes it
-/// unusable. `None` when the operation cannot be described again or has no such reason.
-pub(crate) fn unusable_security(
-    document: &Document,
-    operation: &Operation,
-    reason: &str,
-    control: &dyn WorkControl,
-) -> Result<Option<(Message, String)>, Error> {
-    use crate::stop::quoted;
-    check(control)?;
-    let Ok(d) = operation.describe() else {
-        return Ok(None);
-    };
-    let Ok(security) = alternatives(&d, document) else {
-        return Ok(None);
-    };
-    if unusable(&security) != Some(reason) {
-        return Ok(None);
-    }
+/// What a report says of a target no security alternative of which can be used: each
+/// distinct alternative by its scheme names, and what makes it unusable, with the
+/// declaration to repair.
+fn unusable_security(
+    d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+    security: &[(crate::security::Alternative, Vec<Defect>)],
+) -> (Message, String) {
     let mut seen = BTreeSet::new();
     let mut said = Vec::new();
-    let undefined = undefined_scheme_pointer(&d);
-    let mut pointer = undefined.clone().or_else(|| {
+    let mut pointer = undefined_scheme_pointer(d).or_else(|| {
         security
             .iter()
             .zip(&d.security)
@@ -3210,7 +2818,6 @@ pub(crate) fn unusable_security(
             })
     });
     for ((alternative, defects), declared_alternative) in security.iter().zip(&d.security) {
-        check(control)?;
         if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {
             continue;
         }
@@ -3242,26 +2849,24 @@ pub(crate) fn unusable_security(
                 ))
             });
         }
-        let names = Message::list(alternative.schemes.keys().map(|n| quoted(n)), " and ");
-        let phrases: Vec<Message> = defects.iter().map(Defect::phrase).collect();
-        said.push(
-            Message::default()
-                .part(&names)
-                .fixed(": ")
-                .part(&Message::join(phrases, ", and ")),
-        );
+        let names = alternative.schemes.keys().map(|n| message!("{:?}", n));
+        let phrases = Message::join(defects.iter().map(Defect::phrase), ", and ");
+        said.push(if alternative.schemes.len() > 1 {
+            message!("{}: {}", Message::join(names, " and "), phrases)
+        } else {
+            phrases
+        });
     }
-    let mut message = Message::join(said, "; ").fixed(".");
-    if undefined.is_some() {
-        message.push_str(" Define the named scheme to keep this requirement.");
-    }
-    Ok(Some((
-        message,
+    (
+        message!(
+            "No security alternative can be used: {}.",
+            Message::join(said, "; ")
+        ),
         pointer.unwrap_or_else(|| "/components/securitySchemes".into()),
-    )))
+    )
 }
 
-pub(crate) fn undefined_scheme_pointer(
+fn undefined_scheme_pointer(
     description: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
 ) -> Option<String> {
     description.security.iter().find_map(|alternative| {
@@ -3404,12 +3009,25 @@ mod tests {
                     }
                 );
                 assert!(error.to_string().contains(match diagnosis {
-                    Code::Limit => "did not identify which resource was exhausted",
+                    Code::Limit => "a client limit that the client does not name",
                     Code::MissingReference => "whose target is absent",
                     _ => "requires resource bytes that have not been supplied",
                 }));
             }
         }
+        // Two supplied resources at one identity: the cause's own class is passed on.
+        let mut builder = DocumentBuilder::new(Default::default(), Default::default());
+        for bytes in [&b"{\"a\":1}"[..], &b"{\"b\":2}"[..]] {
+            let resource = crate::ResourceInput::at("urn:example:part", bytes).unwrap();
+            let Err(diagnostic) = builder.add(resource) else {
+                continue;
+            };
+            assert_eq!(diagnostic.code(), Code::IdentityCollision);
+            let error = resource_admission(&diagnostic, 1, ErrorKind::Unreadable);
+            assert_eq!(error.refusal_class, Some(Unusable));
+            return;
+        }
+        panic!("two resources at one identity are admitted");
     }
 
     #[test]

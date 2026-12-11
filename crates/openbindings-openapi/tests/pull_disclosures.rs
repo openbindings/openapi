@@ -3,6 +3,8 @@
 //! the declaration and what was lost.
 #[path = "support/sdk.rs"]
 mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
@@ -66,7 +68,7 @@ async fn a_31_form_discloses_binary_spellings_by_declared_edition() {
     assert_eq!(warning["details"]["name"], "file");
     assert_eq!(
         warning["message"],
-        r#"The string schema for form member "file" defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079)."#
+        r#"The form member "file" is sent as text/plain, though its schema describes binary data (OA31-078, OA31-079)."#
     );
     let warned = |row: &Value| {
         row["lossy"]
@@ -144,7 +146,7 @@ async fn a_path_template_and_its_parameters_must_correspond() {
             unnamed["message"]
                 .as_str()
                 .unwrap()
-                .contains(r#"The template expression "{userId}" of the path "/users/{userId}/repos" corresponds to no path parameter"#),
+                .contains(r#"The template expression "{userId}" of the path "/users/{userId}/repos" corresponds to no declared path parameter"#),
             "{unnamed}"
         );
         let stray = omitted(&report, "/paths/~1files/get");
@@ -184,7 +186,13 @@ async fn a_path_parameter_reports_its_string_required_value() {
     );
     let rows = report(KIND_31, &document).await;
     let row = omitted(&rows, "/paths/~1items~1{id}/get");
-    assert!(row["message"].as_str().unwrap().contains(r#"declares required as the string "yes", not true, and OAS requires required: true of every path parameter"#), "{row}");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"declares required as the string "yes", not true"#),
+        "{row}"
+    );
 }
 
 #[tokio::test]
@@ -406,7 +414,7 @@ async fn a_30_mutual_tls_scheme_is_malformed_and_disables_only_its_alternative()
     assert_eq!(only["rule"], "OA31-098");
     let message = only["message"].as_str().unwrap();
     assert!(
-        message.contains(r#""cert" is a mutualTLS scheme, which OpenAPI 3.0 does not define, so it is malformed (OA30-024, OA31-023)"#),
+        message.contains(r#""cert" is a mutualTLS scheme, which OpenAPI 3.0 does not define (OA30-024, OA31-023)"#),
         "{message}"
     );
     assert!(!message.contains("not declared invalid"), "{message}");
@@ -471,7 +479,7 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
         );
         assert_eq!(
             note["message"],
-            r#"The multipart member "f" sends its encoded text with Content-Transfer-Encoding: base64. To send raw octets, declare format: binary without a non-identity coding and use a binary media type where the edition requires it (OA31-084, OA30-019). Correct the description at /paths/~1upload/post/requestBody/content."#
+            r#"The multipart member "f" is sent as encoded text with Content-Transfer-Encoding: base64 (OA31-084, OA30-019). Correct the description at /paths/~1upload/post/requestBody/content."#
         );
     }
 }
@@ -643,19 +651,19 @@ async fn schemas_and_headers_pull_does_not_carry_are_disclosed() {
 async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() {
     let header = json!({"schema":{"type":"string"}});
     let omitted =
-        "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
+        "The operation's output never carries the cookie that Set-Cookie sets (OA31-123).";
     for (kind, version, schemes, context) in [
         (
             KIND_30,
             "3.0.4",
             json!({"SessionCookie":{"type":"apiKey","in":"cookie","name":"session"}}),
-            "A cookie API key declared in this description takes the cookie as context.",
+            "A declared cookie API key takes the cookie as context.",
         ),
         (
             KIND_31,
             "3.1.2",
             json!({"HeaderKey":{"type":"apiKey","in":"header","name":"X-Key"}}),
-            "The description declares no cookie API key, so a call has no way to send the cookie back.",
+            "No declared cookie API key can send the cookie back.",
         ),
     ] {
         let mut document = description(
@@ -676,7 +684,7 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             added(&report_with_trace, "signIn")["lossy"],
             json!([{
                 "reasonCode":"openbindings.openapi.response-headers-not-projected",
-                "message":format!("{omitted} {context} The operation's output also leaves out the other declared success response headers. Correct binding data at /output/header."),
+                "message":format!("The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123). {context} Correct binding data at /output/header."),
                 "details":{"remedy":{"kind":"bindingData","target":"/output/header"}}
             }])
         );
@@ -688,7 +696,7 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             .await
             .ok()
             .unwrap();
-        let has_cookie_key = context.starts_with("A cookie API key");
+        let has_cookie_key = context.starts_with("A declared cookie API key");
         let (action, kind, target) = if has_cookie_key {
             (" Set context at /credentials.", "context", "/credentials")
         } else {
@@ -762,7 +770,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         let entry = added(&first["report"], "upload");
         assert!(entry["lossy"].as_array().unwrap().iter().any(|note| note == &json!({
             "reasonCode":"openbindings.openapi.part-media-chosen",
-            "message":"Pull chose \"image/png\" for the multipart member \"photo\". The other declared types are \"image/*\", \"image/jpeg\". You can change the binding's partMedia choice (OA31-078)."
+            "message":"Pull chose \"image/png\" for the multipart member \"photo\". The binding's partMedia can also choose from \"image/*\", \"image/jpeg\" (OA31-078)."
         })), "{entry}");
 
         let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
@@ -939,15 +947,8 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
         assert_eq!(omitted["details"]["partMediaRequired"], true);
-        let range_message = concat!(
-            "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078). ",
-            "The form member \"photo\" has a contentType with no concrete type. ",
-            "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
-        );
-        assert_eq!(
-            omitted["message"],
-            format!("{range_message} No binding is written for this operation (OA31-078).")
-        );
+        let range_message = "The form member \"photo\" has a contentType with no concrete type, so a binding's partMedia must name one (OA31-078, OA31-132).";
+        assert_eq!(omitted["message"], range_message);
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
         obi["bindings"]["upload.api"]["data"]
@@ -1053,15 +1054,15 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             assert_eq!(row["status"], "unassessed", "{row}");
             assert_eq!(
                 row["message"],
-                concat!(
-                    "The form member \"cover\" has a contentType with no concrete type. ",
-                    "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
-                )
+                "The form member \"cover\" has a contentType with no concrete type, so a binding's partMedia must name one (OA31-078, OA31-132)."
             );
             obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
             let row = refresh(obi).await;
             assert!(
-                row["message"].as_str().unwrap().contains("matches no type"),
+                row["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("matches no declared contentType"),
                 "{row}"
             );
         }
@@ -1162,10 +1163,9 @@ async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
         json!({"in": "header", "name": "Connection", "rule": "OA31-108", "remedy":{"kind":"description","target":"/paths/~1items/get/parameters/0"}})
     );
     assert!(
-        loss["message"]
-            .as_str()
-            .unwrap()
-            .starts_with(r#"The optional header parameter "Connection" cannot be sent:"#),
+        loss["message"].as_str().unwrap().starts_with(
+            r#"The operation's input leaves out the optional header parameter "Connection":"#
+        ),
         "{loss}"
     );
     assert!(wire["report"]["omitted"].as_array().unwrap().is_empty());
@@ -1532,7 +1532,18 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
     );
     assert_eq!(
         note["message"],
-        r#"Pull chose "application/json" for the request body. Set the binding's media to one of these selectable alternatives to use it: "text/csv"."#
+        r#"Pull chose "application/json" for the request body. The binding's media can also choose from "text/csv"."#
+    );
+    // A multipart type the kind excludes is left out of the choice, and named.
+    let doc = description(
+        "3.1.2",
+        json!({"/choice":{"post":{"requestBody":{"content":{"multipart/mixed":{},"application/json":{}}},"responses":empty()}}}),
+        json!({}),
+    );
+    let row = added(&report(KIND_31, &doc).await, "post_choice");
+    assert_eq!(
+        row["lossy"][0]["message"],
+        r#"Pull chose "application/json" for the request body. The kind excludes "multipart/mixed" (OA31-073)."#
     );
 }
 
@@ -1591,7 +1602,7 @@ async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
                 .ok()
                 .unwrap();
             let check = sdk::result_json(&checked.result);
-            let message = expected.map(|base| format!("The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test. The context member server.baseUrl sets another base URL."));
+            let message = expected.map(|base| format!("The only effective server for GET /items is {base}, on this machine, and the description came from https://docs.example.test. Context server.baseUrl sets another."));
             if let Some(base) = expected {
                 let mut options = openbindings_openapi::Options::default();
                 options.caller_base_url = false;
@@ -1600,7 +1611,7 @@ async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
                 assert_eq!(
                     sdk::result_json(&pulled)["report"]["existing"][0]["notices"][0]["message"],
                     format!(
-                        "The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test."
+                        "The only effective server for GET /items is {base}, on this machine, and the description came from https://docs.example.test."
                     )
                 );
             }
@@ -1753,7 +1764,7 @@ async fn only_an_effective_optional_parameter_without_a_representation_can_be_om
         );
         assert_eq!(
             note["message"],
-            r#"The optional query parameter "q" cannot be sent: it declares neither schema nor content (OA31-023). The operation's input leaves it out. Correct the description at /paths/~1a/get/parameters/0."#
+            r#"The operation's input leaves out the optional query parameter "q": it declares neither schema nor content (OA31-023). Correct the description at /paths/~1a/get/parameters/0."#
         );
         for path in ["/paths/~1b/get", "/paths/~1c/get"] {
             assert_eq!(omitted(&rows, path)["status"], "excluded");
@@ -1887,7 +1898,7 @@ async fn unresolved_schema_references_explain_the_schema_location_and_base() {
     assert!(
         legacy
             .to_string()
-            .contains("2020-12 reads schemas under $defs"),
+            .contains("2020-12 keeps schemas under $defs"),
         "{legacy}"
     );
     let relative = added(&rows, "get_relative");
@@ -1921,19 +1932,33 @@ async fn colliding_paths_name_their_counterpart() {
             .find(|n| n["reasonCode"] == "openbindings.openapi.path-template-shared")
             .unwrap();
         let msg = notice["message"].as_str().unwrap();
-        for part in [
-            "/pets/{a}",
-            "/pets/{b}",
-            "https://example.invalid/pets/example",
-        ] {
+        for part in ["/pets/{a}", "/pets/{b}"] {
             assert!(msg.contains(part), "{msg}");
         }
     }
+    // What the notices disclose: one request answers to both paths, and the escaped path is
+    // sent as it is written.
     assert!(
         added(&rows, "encoded")["lossy"]
             .to_string()
-            .contains("https://example.invalid/my%20files")
+            .contains("/my%20files")
     );
+    let src = wire::source(KIND_31, &doc, None);
+    for (path, input, target) in [
+        ("/pets/{a}", r#"{"path":{"a":"1"}}"#, "/pets/1"),
+        ("/pets/{b}", r#"{"path":{"b":"1"}}"#, "/pets/1"),
+        ("/my%20files", "{}", "/my%20files"),
+    ] {
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        wire::call(&provider, &src, path, "get", &[input], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            format!("https://disclosures.example.test{target}")
+        );
+    }
     assert!(
         omitted(&rows, "/paths/~1literal~1%2e~1foo/get")["message"]
             .as_str()
@@ -2015,12 +2040,12 @@ async fn a_reference_in_place_of_a_30_operation_names_its_file() {
     }
     assert_eq!(
         private["message"],
-        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009). Correct the description at /paths/~1private/get/responses."#
+        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009). Correct the description at /paths/~1private/get/responses."#
     );
     let message = row["message"].as_str().unwrap();
     assert!(
         message
-            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009). Correct the description at /paths/~1jobs/get/responses."#,
+            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009). Correct the description at /paths/~1jobs/get/responses."#,
         "{message}"
     );
     assert!(
@@ -2047,13 +2072,13 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
                 r#"media range "application/*+json""#,
             ),
             (json!({"text/plain":{}}), true, "both schema and content"),
-            (json!({}), true, "declares both schema and content,"),
-            (json!(null), true, "declares both schema and content,"),
+            (json!({}), true, "declares both schema and content"),
+            (json!(null), true, "declares both schema and content"),
             (json!({}), false, "declares no media type in content"),
             (
                 json!({"text/plain":{},"application/json":{}}),
                 false,
-                "exactly one media type",
+                "more than one media type",
             ),
         ] {
             let mut param = json!({"in":"query","name":"filter","content":content});
@@ -2087,9 +2112,20 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
                 message.contains(r#"query parameter "filter""#) && message.contains(cause),
                 "{row}"
             );
-            for key in content.as_object().into_iter().flat_map(|map| map.keys()) {
+            // Only a fault in content itself lists its keys.
+            let keys = content.as_object().filter(|_| !schema);
+            for key in keys.into_iter().flat_map(|map| map.keys()) {
                 assert!(message.contains(key), "{row}");
             }
+            let remedy = &row["details"]["remedy"];
+            assert_eq!(remedy["kind"], "description", "{row}");
+            assert!(
+                remedy["target"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("/paths/~1items/get/parameters/0"),
+                "{row}"
+            );
             assert!(pulled.complete());
         }
     }
@@ -2163,7 +2199,7 @@ async fn pull_discloses_the_chosen_format_for_each_query_style() {
             assert_eq!(
                 note["message"],
                 format!(
-                    r#"For the query field "{style}", pull chose brackets for undefined shapes. The example pairs are {style}[sort][]=a&{style}[sort][]=b before encoding. Available forms are brackets, indices, repeat, comma (OA31-059)."#
+                    r#"Pull chose the array format brackets for the query field "{style}" (OA31-059). The binding's arrayFormat can also choose indices, repeat, comma."#
                 )
             );
             assert_eq!(
@@ -2302,7 +2338,7 @@ async fn simple_headers_narrow_nested_values_and_forms_offer_an_array_choice() {
                         && note["message"]
                             .as_str()
                             .unwrap()
-                            .contains("Its style cannot write it")
+                            .contains("which its style cannot write")
                 ),
                 "{entry}"
             );

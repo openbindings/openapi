@@ -164,7 +164,7 @@ The table lists the refusal codes and the facts each message explains.
 | `credential-collision` | The query name a credential shares with an exploded form member (OA31-099) |
 | `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
 | `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
-| `credentials-origin-invalid` | What a canonical origin is (OA31-129), without the key |
+| `credentials-origin-invalid` | Which entry of context `credentials` has a key that is not a canonical origin (OA31-129), without the key |
 | `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
 | `array-format-required` | The missing choice and the binding entry that supplies it (OA31-059) |
 | `array-format-unusable` | The binding field whose array format cannot carry its declared shape |
@@ -175,9 +175,9 @@ The table lists the refusal codes and the facts each message explains.
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
-| `parameter-required-absent` | The required parameter given no value, including why an empty object sends nothing under a style and an example for a styled query (OA31-055, OA31-061) |
+| `parameter-required-absent` | The required parameter given no value, or given an empty object, which sends nothing under a style (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
-| `parameter-unsendable` | The parameter whose value cannot be sent, the rule and the input member an optional schema-style cookie can leave out (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
+| `parameter-unsendable` | The parameter whose value cannot be sent and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
 | `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
@@ -194,14 +194,14 @@ The table lists the refusal codes and the facts each message explains.
 | `server-scheme-excluded` | That every effective server's scheme is neither `http` nor `https` (OA31-093) |
 | `server-unusable` | The server context names and why it cannot be used |
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
-| `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, each one's reason (OA31-089) |
+| `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
 | `target-absent` | The binding's path and method |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-limit` | The client's `limits.target_bytes` |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
 | `trace-unsendable` | That a TRACE request carries no content or credential, with the alternative elected (OA31-109) |
 | `transport-refused` | The transport declined the first request and the client's diagnostic when available |
-| `unsupported-kind` | The binding's source kind and the kinds this provider implements |
+| `unsupported-kind` | The binding's source kind |
 
 A message names only what the document or binding declares, bounds and counts, and JSON
 Pointers into the input value: never a value the caller supplied as input, context or
@@ -493,11 +493,9 @@ What the request carries:
   (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
   `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
-  refuses. The deepObject refusal names `explode: true` as the author's fix. The `n/a`
-  combinations are an exclusion of the kinds (OA31-132), so a pull
-  reports such a target `excluded` under `OA31-059` (`parameter-style-unusable`); the
-  bracketed name, which OA31-067 says cannot be sent, is `excluded` under `OA31-067`
-  (`parameter-name-unusable`).
+  refuses. The deepObject refusal names `explode: true` as the author's fix. A pull reports a
+  target that requires a parameter with a bracketed name, which OA31-067 says cannot be
+  sent, as `excluded` under `OA31-067` (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
   it, a query value's reserved characters and valid percent-encoded triples pass
   unencoded, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay encoded, so
@@ -1816,10 +1814,9 @@ something else the kinds' exclusions table lists (OA31-132), under the rule that
 it: a required request body declaring only `multipart/*` types other than
 `multipart/form-data` under `OA31-073` (`request-media-excluded`), every security
 alternative naming an http scheme other than basic or bearer under `OA31-098`
-(`security-scheme-excluded`), every effective server of another scheme than `http` or
+(`security-scheme-excluded`), and every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
-`OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
+`OA31-093` (`server-scheme-excluded`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
 parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
 a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 (`OA31-091`), `path-dot-segment-unusable` (`OA31-027`),
@@ -1887,8 +1884,8 @@ base uses its relative spelling. Existing bindings carry a `referenced-resource-
 notice with the same inventory on refresh and check. Missing resources are also listed
 in the pull's inventory limitation. For a 3.1 reference into `definitions`, the report
 identifies the unchecked schema. When a sibling `$id` changes a fragment reference's
-base, the report gives that base and the resolved URI. When an offered input lacks an external schema, the
-warning explains how to bundle the description and pull it again to check the input.
+base, the report gives the resolved URI. When an offered input lacks an external schema, the
+warning names the resource to supply.
 For an unmatched relative schema reference under the private base, the report gives
 the authored reference and its pointer. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
@@ -2020,11 +2017,11 @@ The author decides whether to mark an existing operation or binding deprecated
 | Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and the nested keyword pointers and required names that differ |
 | A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A side that would be unassessed for a schema contract that pull cannot project because a file was not supplied | `unassessed`, `referenced-resource-missing`, naming the reference and its pointer and giving a `resource` remedy |
-| A side that differs, with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to three references per side and counting the rest |
+| A side that differs, with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to five references per side and counting the rest |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
-| A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice explaining that every call is refused under OA31-105 |
+| A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
 | A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
 | A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |

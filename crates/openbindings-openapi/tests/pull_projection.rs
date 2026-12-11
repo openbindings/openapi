@@ -1860,7 +1860,10 @@ async fn an_authored_map_gives_each_member_the_schemas_of_its_slots() {
             "openbindings.openapi.input-map-not-assessed"
         );
         assert!(
-            entry["message"].as_str().unwrap().contains("\"*\""),
+            entry["message"]
+                .as_str()
+                .unwrap()
+                .contains("how the body's schema treats the members that other slots name"),
             "{entry}"
         );
     }
@@ -1906,8 +1909,8 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
             .to_string(),
         )
     };
-    let unsent = "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input member uploadData unjudged.";
-    let lossy = "This implementation does not carry every source constraint of the operation's output member result, so it leaves it unjudged.";
+    let unsent = "Pull leaves the operation's input member uploadData unjudged, because it cannot send the optional request body.";
+    let lossy = "Pull leaves the operation's output member result unjudged, because it leaves out some source constraints.";
     // Only the members pull cannot judge differ: unassessed, naming each.
     let (result, pulled) = report(document(&api)).await;
     let upload = entry(&result, "upload.api");
@@ -2034,7 +2037,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     assert_eq!(notices[0]["details"]["header"], "Set-Cookie");
     assert_eq!(
         notices[0]["message"],
-        "The output map names the header \"Set-Cookie\". The response view always omits this field, so it cannot supply the output member \"cookie\" (OA31-123). The description declares no cookie API key, so a call has no way to send the cookie back. Correct binding data at /output/header/Set-Cookie."
+        r#"The response view always omits the header "Set-Cookie", so it cannot supply the output member "cookie" (OA31-123). No declared cookie API key can send the cookie back. Correct binding data at /output/header/Set-Cookie."#
     );
     assert_eq!(
         entry(&result, "spread.api")["notices"][0]["code"],
@@ -2066,14 +2069,17 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
         json!({"type": "object", "properties": {"note": {"$ref": "#/schemas/Note"}},
             "additionalProperties": false})
     );
-    for key in ["shadowed", "uncertain"] {
+    for (key, why) in [
+        (
+            "shadowed",
+            "how the content's schema treats the header members",
+        ),
+        ("uncertain", "not every success response declares any"),
+    ] {
         let entry = entry(&result, &format!("{key}.api"));
         assert_eq!(entry["status"], "unassessed", "{key}");
         assert_eq!(entry["reasonCode"], "openbindings.openapi.output-adapted");
-        assert!(
-            entry["message"].as_str().unwrap().contains("\"*\""),
-            "{entry}"
-        );
+        assert!(entry["message"].as_str().unwrap().contains(why), "{entry}");
     }
     // Taken, each output is current, and so is one a `failure` key leaves the 2xx's.
     let mut edits = vec![Edit::set(
@@ -2489,7 +2495,7 @@ async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
                 assert!(!message.contains("every success media type"));
             } else {
                 assert!(row.get("notices").is_none(), "{row}");
-                assert!(message.contains("A fresh pull writes no responseMedia"));
+                assert!(message.contains("Every success media type gives the same output"));
                 assert!(message.contains(&format!(r#"removing responseMedia "{selector}""#)));
             }
         }
@@ -2539,7 +2545,7 @@ async fn equal_success_outputs_accept_either_media_and_propose_removing_a_select
             assert_eq!(row["status"], "stale", "{result}");
             assert_eq!(row["proposal"], json!({"data": offer.data("image")}));
             let reason = row["message"].as_str().unwrap();
-            assert!(reason.contains("A fresh pull writes no responseMedia"));
+            assert!(reason.contains("Every success media type gives the same output"));
             assert!(reason.contains(&format!(r#"removing responseMedia "{media}""#)));
             let (wire, _) = run(&held, "image", "{}", None, reply(200, Some(media), "abc")).await;
             assert_eq!(wire.header("accept"), Some(media));
@@ -2697,7 +2703,7 @@ async fn check_selected_json(kind: &str, version: &str) {
         row["message"]
             .as_str()
             .unwrap()
-            .contains("to select that media type")
+            .contains("Pull proposes responseMedia \"application/json\" (OA31-105).")
     );
     for failure in [false, true] {
         let doc = if failure {
@@ -2756,7 +2762,7 @@ async fn only_wildcards_elected_as_json_have_the_same_groupable_notice_on_pull_a
             ("get_d", None),
         ] {
             let current = entry(&check, &format!("{key}.api"));
-            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept."#));
+            let expected = range.map(|r| format!(r#"Pull reads the only success media, "{r}", as application/json and names that in Accept."#));
             for (notes, field) in [
                 (offer.loss_entries(key), "reasonCode"),
                 (
@@ -3059,7 +3065,7 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             offer.loss_entries("deleteNote"),
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
-                "message":"Status 204 declares no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                "message":"Status 204 declares no content, so the output comes only from the default response."
             })]
         );
         assert_eq!(
@@ -3072,14 +3078,14 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             offer.loss_entries("listNotes"),
             [json!({
                 "reasonCode":"openbindings.openapi.default-success-response",
-                "message":"The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+                "message":"The output includes the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(
             offer.loss_entries("alsoEmpty"),
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
-                "message":"Statuses 201, 202 declare no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                "message":"Statuses 201, 202 declare no content, so the output comes only from the default response."
             })]
         );
         assert_eq!(offer.operation("reset")["output"], error);
@@ -3087,7 +3093,7 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             offer.loss_entries("reset"),
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
-                "message":"No content is read for statuses 201, 204, 205, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                "message":"No content is read for statuses 201, 204, 205, so the output comes only from the default response."
             })]
         );
         assert_eq!(offer.data("getPdf")["responseMedia"], "application/pdf");
@@ -3210,7 +3216,7 @@ async fn content_parameter_members_keep_json_and_text_schemas() {
         assert!(
             offer.result["report"]["added"]
                 .to_string()
-                .contains("exclude strings")
+                .contains("excludes strings")
         );
     }
 }
@@ -3243,7 +3249,7 @@ async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_l
 }
 
 #[tokio::test]
-async fn a_removed_nullable_keyword_explains_how_the_schema_admits_null() {
+async fn a_removed_nullable_keyword_is_named_as_no_schema_keyword() {
     let mut api = parse(STORAGE);
     api["components"]["schemas"]["Sku"] =
         json!({"type":"object","properties":{"isbn":{"type":"string"}}});
@@ -3264,7 +3270,11 @@ async fn a_removed_nullable_keyword_explains_how_the_schema_admits_null() {
         let (result, _) = report(held).await;
         let message = entry(&result, "Sku")["message"].as_str().unwrap();
         assert!(message.contains("removes"), "{message}");
-        assert_eq!(message.ends_with(r#""nullable" is not a JSON Schema keyword, so it has no effect in this schema; a type that lists "null" admits null."#), keyword, "{message}");
+        assert_eq!(
+            message.ends_with(r#""nullable" is not a JSON Schema keyword and has no effect here."#),
+            keyword,
+            "{message}"
+        );
     }
 }
 
@@ -3290,99 +3300,62 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             "/fallback":get(json!({"200":content("string"),"default":{"description":"fallback","content":{"application/*+json; profile=v2":{"schema":{"type":"object"}}}}}))
         }});
         let pulled = pulled(kind, &api.to_string()).await;
-        let different =
-            format!(r#"Set responseMedia to "{declared}" and check the operation's output."#);
-        let profile = format!(
-            r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
+        let undeclared = "The description does not declare this media type for this status (OA31-105). Correct the description at ";
+        let charset = "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.";
+        let (json, text, latin) = (
+            "application/json",
+            "text/plain; charset=utf-8",
+            "text/plain; charset=iso-8859-1",
         );
-        let undeclared = "The service sent a media type its description does not declare for this status (OA31-105). Declare the type for this status in the description to select it with responseMedia. If you remove responseMedia to accept the reply, check the operation's output schema and the Accept header sent to the service.";
-        for (path, status, selected, received, remedy) in [
-            (
-                "same",
-                200,
-                "application/json",
-                declared,
-                "Remove responseMedia to accept the declared media that share this output.",
-            ),
-            (
-                "separate",
-                201,
-                "application/json",
-                declared,
-                "Remove responseMedia to accept the declared media that share this output.",
-            ),
-            ("same", 200, "application/json", "text/csv", undeclared),
-            (
-                "charset",
-                200,
-                "application/json",
-                "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.",
-            ),
-            (
-                "charset",
-                200,
-                "application/json",
-                "text/plain",
-                r#"Set responseMedia to "text/plain" and check the operation's output."#,
-            ),
+        for (path, status, selected, received, next) in [
+            ("same", 200, json, declared, Ok(declared)),
+            ("separate", 201, json, declared, Ok(declared)),
+            ("same", 200, json, "text/csv", Err(undeclared)),
+            ("charset", 200, json, latin, Err(charset)),
+            ("charset", 200, json, "text/plain", Ok("text/plain")),
             (
                 "profile",
                 200,
-                "application/json",
+                json,
                 "text/html; charset=utf-8; profile=v2",
-                r#"Set responseMedia to "text/html; charset=utf-8" and check the operation's output."#,
+                Ok("text/html; charset=utf-8"),
             ),
-            ("range", 200, "application/json", declared, undeclared),
-            (
-                "range",
-                201,
-                "application/json",
-                declared,
-                different.as_str(),
-            ),
-            ("range", 201, "application/json", "text/plain", undeclared),
+            ("range", 200, json, declared, Err(undeclared)),
+            ("range", 201, json, declared, Ok(declared)),
+            ("range", 201, json, "text/plain", Err(undeclared)),
             (
                 "fallback",
                 201,
-                "application/json",
+                json,
                 "application/vnd.stock+json; charset=utf-8; profile=v2",
-                profile.as_str(),
+                Ok("application/vnd.stock+json; profile=v2"),
             ),
             (
                 "fallback",
                 201,
-                "application/json",
+                json,
                 "application/vnd.stock+json; profile=v1",
-                different.as_str(),
+                Ok(declared),
             ),
-            (
-                "charset",
-                200,
-                "text/plain; charset=utf-8",
-                "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.",
-            ),
-            (
-                "charset",
-                200,
-                "text/plain; charset=utf-8",
-                "text/plain",
-                r#"Only the media parameters differ. To accept this response, set responseMedia to "text/plain"."#,
-            ),
+            ("charset", 200, text, latin, Err(charset)),
+            ("charset", 200, text, "text/plain", Ok("text/plain")),
+            // The binding's own type, at a status that does not declare it.
+            ("separate", 201, "application/json; v=1", json, Ok(json)),
         ] {
             let binding = format!("get_{path}.api");
-            let held = edit(
-                &pulled.document,
-                &[Edit::set(
-                    &["bindings", &binding, "data", "responseMedia"],
-                    value(&json!(selected)),
-                )],
-            );
             let provider = OpenApi::default()
                 .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
-            let (result, diagnostic) =
-                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
+            let call = async |selected: &str| {
+                let held = edit(
+                    &pulled.document,
+                    &[Edit::set(
+                        &["bindings", &binding, "data", "responseMedia"],
+                        value(&json!(selected)),
+                    )],
+                );
+                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await
+            };
+            let (result, diagnostic) = call(selected).await;
             assert_eq!(
                 result.unwrap_err().code(),
                 openbindings_openapi::CODE_RESPONSE
@@ -3390,17 +3363,26 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             let diagnostic = diagnostic.unwrap();
             assert_eq!(
                 sdk::openapi(&diagnostic).response_reason().unwrap().code(),
-                if remedy == undeclared {
+                if next == Err(undeclared) {
                     "response-media-undeclared"
                 } else {
                     "response-media-mismatch"
                 }
             );
             let message = diagnostic.to_string();
-            assert!(
-                message.contains(received) && message.ends_with(remedy),
-                "{message}"
-            );
+            assert!(message.contains(received), "{message}");
+            let ending = match next {
+                Ok(accepted) => {
+                    // The step works as printed.
+                    assert!(call(accepted).await.0.is_ok(), "{path} {received}");
+                    format!(
+                        "(OA31-117). To accept this response, set responseMedia to {accepted:?}."
+                    )
+                }
+                Err(why) if why == undeclared => format!("{why}/paths/~1{path}/get/responses."),
+                Err(why) => why.to_owned(),
+            };
+            assert!(message.ends_with(&ending), "{message}");
         }
     }
 }
@@ -3496,7 +3478,14 @@ async fn pull_keeps_a_broader_response_media_and_the_service_can_send_a_new_prof
             openbindings_openapi::CODE_RESPONSE
         );
         let message = why.unwrap().to_string();
-        assert!(message.contains(&format!(r#"Only the media parameters differ. To accept this response, set responseMedia to "{shorter}""#)), "{message}");
+        assert!(
+            message.contains(received) && message.contains(full),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!("set responseMedia to {shorter:?}.")),
+            "{message}"
+        );
         for choice in [shorter, "application/json"] {
             let held = edit(
                 &doc.document,
@@ -3613,7 +3602,7 @@ async fn a_success_response_losing_its_body_can_be_repaired() {
     );
     let message = row["notices"][0]["message"].as_str().unwrap();
     assert!(
-        message.contains("OA31-105") && message.contains("Every call"),
+        message.contains("OA31-105") && message.contains("for a 2xx response"),
         "{message}"
     );
     obi["bindings"]["book.api"]["data"] = data.clone();
@@ -3960,8 +3949,8 @@ async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
             json!({"anyOf":[{"type":"string"},{"type":"null"}]}),
             json!({"oneOf":[{"type":"string"},{"type":"null"}]}),
         ] {
-            let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"paths":{"/upload":{"post":{"operationId":"upload",
-                "requestBody":{"content":{(media):{"schema":{"type":"object","properties":{"alt":schema}},"encoding":{"alt":{"contentType":"application/octet-stream"}}}}},
+            let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"servers":[{"url":"https://example.test"}],"paths":{"/upload":{"post":{"operationId":"upload",
+                "requestBody":{"content":{(media):{"schema":{"type":"object","properties":{"alt":schema,"note":{"type":"string"}}},"encoding":{"alt":{"contentType":"application/octet-stream"}}}}},
                 "responses":{"204":{"description":"ok"}}}}}});
             let held = pulled(KIND_31, &api.to_string()).await;
             let offer = Offer::new(&held);
@@ -3975,12 +3964,20 @@ async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
                 "{media} {schema}"
             );
             assert!(
-                offer.loss_entries("upload").iter().any(|n| n["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("A null member contributes nothing")),
+                offer
+                    .loss_entries("upload")
+                    .iter()
+                    .any(|n| n["reasonCode"] == "openbindings.openapi.form-member-octets"),
                 "{media} {schema}"
             );
+            // A null member contributes nothing to the form.
+            let input = r#"{"payload":{"alt":null,"note":"kept"}}"#;
+            let (wire, _) = run(&held.document, "upload", input, None, reply(204, None, "")).await;
+            let body = String::from_utf8(wire.body.unwrap()).unwrap();
+            assert!(body.contains("kept"), "{body}");
+            for part in ["alt=", "name=\"alt\""] {
+                assert!(!body.contains(part), "{body}");
+            }
         }
     }
 }
@@ -4600,7 +4597,7 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
             "responses":{"204":{"description":"empty"}}}}}});
     let held = adopted(KIND_32, &api.to_string()).await;
     let key = "query-request-body-excluded";
-    let message = "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.";
+    let message = "QUERY needs a request body in a media type the kind can send (OA32-012).";
     let pointer = "/paths/~1q/query/requestBody";
     let remedy = json!({"kind":"description","target":pointer});
     for body in [
