@@ -1904,27 +1904,40 @@ fn profile(
         return Err("path-key-unusable".into());
     }
     if kind == Kind::OpenApi32 {
-        let names = template_names(operation.path());
-        let mut seen = BTreeSet::new();
-        if key_path.contains("//") {
-            return Err(ProfileFailure::explained(
-                "path-key-unusable",
-                message!(
-                    "The Paths key {:?} contains an empty path segment (OA32-024).",
-                    operation.path()
-                ),
-                Remedy::description(operation.value().location().pointer),
-            ));
-        }
-        if names
-            .iter()
-            .any(|name| name.contains(['?', '#']) || !seen.insert(*name))
-        {
+        let cause = if key_path.contains("//") {
+            Some("an empty path segment".into())
+        } else {
+            let mut seen = BTreeSet::new();
+            template_names(operation.path())
+                .into_iter()
+                .find_map(|name| {
+                    if name.contains(['?', '#']) {
+                        Some(message!(
+                            "an expression with a query or fragment delimiter {:?}",
+                            name
+                        ))
+                    } else if !seen.insert(name) {
+                        Some(message!("the repeated expression {:?}", name))
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(cause) = cause {
             return Err(ProfileFailure {
-                remedy: Some(Box::new(Remedy::description(
-                    operation.value().location().pointer,
-                ))),
-                ..changed_path(operation.path())
+                rule: Some("OA32-024"),
+                remedy: Some(Box::new(Remedy::description(format!(
+                    "/paths/{}",
+                    crate::request::pointer_token(operation.path())
+                )))),
+                ..ProfileFailure::said(
+                    "path-key-unusable",
+                    message!(
+                        "The Paths key {:?} contains {} (OA32-024).",
+                        operation.path(),
+                        cause
+                    ),
+                )
             }
             .into());
         }
@@ -2473,7 +2486,7 @@ fn profile(
 /// How a `content` parameter's one media type represents its value, or why the kinds say it
 /// cannot be sent: a form media type, whose representation holds its own encoding
 /// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The client
-/// represents JSON other than `text/json` in parameters, and `text/plain` without a charset
+/// represents JSON in parameters, and `text/plain` without a charset
 /// or in UTF-8. In a query the client form-serializes the name with the value, one pair in one
 /// spelling, as the kinds do (R3-6).
 fn representation(
@@ -2486,11 +2499,7 @@ fn representation(
     let media = crate::media::Media::parse(key).filter(crate::media::Media::concrete)?;
     let charset = media.parameter("charset");
     Some(match media.row() {
-        crate::media::Row::Json
-            if !media.is("text", "json") && charset.is_none_or(|c| c == "utf-8") =>
-        {
-            Ok(Representation::Json)
-        }
+        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
         crate::media::Row::Form | crate::media::Row::Multipart => Err(UNSENT_FORM_CONTENT),
         crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
             Err(UNSENT_CHARSET)

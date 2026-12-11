@@ -882,7 +882,7 @@ fn elect<'s, 'c>(
     // A host that refuses a caller's base URL has no challenge offer one, and refuses a
     // server only one could stand for.
     let base_url = options.caller_base_url;
-    let needs_base_url = |message: &str, refused: &'static str| {
+    let needs_base_url = |message: &str, refused: Message| {
         if base_url {
             challenge::base_url(
                 message,
@@ -892,7 +892,7 @@ fn elect<'s, 'c>(
         } else {
             refused_because(
                 "server-needs-base-url",
-                refused.into(),
+                refused,
                 Remedy::context("/server/baseUrl").stated(),
             )
         }
@@ -911,11 +911,20 @@ fn elect<'s, 'c>(
                 options.result_bytes,
             ));
         }
-        server::Chosen::BaseUrl => return Err(needs_base_url(BASE, BASE_REFUSED)),
+        server::Chosen::BaseUrl(Some(cause)) => {
+            return Err(needs_base_url(
+                &format!("The effective server cannot be used because {cause}. Supply a base URL."),
+                message!(
+                    "The effective server needs server.baseUrl because {}.",
+                    Message::from(cause)
+                ),
+            ));
+        }
+        server::Chosen::BaseUrl(None) => return Err(needs_base_url(BASE, BASE_REFUSED.into())),
         server::Chosen::AmbiguousUrl => {
             return Err(needs_base_url(
                 "The same server URL declares different variables. Supply a base URL (OA31-089).",
-                "The same server URL declares different variables and needs server.baseUrl (OA31-089).",
+                "The same server URL declares different variables and needs server.baseUrl (OA31-089).".into(),
             ));
         }
     };
@@ -934,7 +943,7 @@ fn elect<'s, 'c>(
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
         let Some(names) = server.authority_variables() else {
-            return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED));
+            return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED.into()));
         };
         // The origin's variables not yet supplied are asked for, and every variable already
         // chosen is required again unchanged.

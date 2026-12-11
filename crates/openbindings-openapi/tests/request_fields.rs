@@ -487,7 +487,7 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
             get(json!([
                 param("p", "path", "application/json", true),
                 param("q", "query", "text/plain", false),
-                param("j", "query", "application/json", false),
+                param("j", "query", "text/json", false),
                 param("u", "query", "text/plain; charset=utf-8", false),
                 param("X-Text", "header", "text/plain", false),
                 param("c", "cookie", "text/plain", false),

@@ -52,6 +52,9 @@
 - Form bodies report one dialect refusal and use the binding's concrete part
   media type for declared ranges. The part and body budgets bound multipart
   headers. The adapter sends `text/json` through its JSON request writer.
+- The adapter also uses JSON for `text/json` content parameters. OpenAPI 3.2
+  reports repeated expressions and empty interior segments at the Paths key.
+  A repeated server variable explains why a replacement base URL is needed.
 
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds

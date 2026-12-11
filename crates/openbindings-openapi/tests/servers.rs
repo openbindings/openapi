@@ -787,6 +787,23 @@ async fn a_base_url_of_the_callers_own_replaces_the_effective_servers() {
 }
 
 #[tokio::test]
+async fn a_repeated_server_variable_explains_why_a_replacement_base_is_needed() {
+    let document = ping(
+        "3.2.1",
+        Some(json!([
+            {"url":"http://{host}/{host}","variables":{"host":{"default":"example.test"}}}
+        ])),
+    );
+    let src = source(openbindings_openapi::KIND_32, &document, None);
+    let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+    let challenge = challenge(&error);
+    assert!(sdk::base_url_offered(&challenge));
+    let message = challenge["message"].as_str().unwrap();
+    assert!(message.contains("repeats a variable"));
+    assert!(message.contains("OA32-025"));
+}
+
+#[tokio::test]
 async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
     for (kind, version) in KINDS {
         for servers in [

@@ -174,13 +174,10 @@ async fn encoded_part(doc: &Value, input: &str, media_branch: bool) {
 }
 /// The kind a document's `openapi` version names.
 fn kind_of(document: &Value) -> &'static str {
-    if document["openapi"]
-        .as_str()
-        .is_some_and(|v| v.starts_with("3.0"))
-    {
-        openbindings_openapi::KIND_30
-    } else {
-        KIND_31
+    match document["openapi"].as_str().and_then(|v| v.get(..3)) {
+        Some("3.0") => openbindings_openapi::KIND_30,
+        Some("3.2") => openbindings_openapi::KIND_32,
+        _ => KIND_31,
     }
 }
 
@@ -464,6 +461,28 @@ async fn paths_key_literals_are_encoded_and_unmatched_expressions_refuse_first()
         None,
     );
     assert_eq!(omitted(&target).await, []);
+}
+
+#[tokio::test]
+async fn openapi_32_paths_key_defects_point_to_the_key() {
+    for (path, cause) in [
+        ("/a/{id}/{id}", "the repeated expression \"id\""),
+        ("/one//two", "an empty path segment"),
+    ] {
+        let mut target = document(
+            Ask::Credential,
+            path,
+            "get",
+            json!({"responses":{"204":{"description":"empty"}}}),
+            None,
+        );
+        target["openapi"] = json!("3.2.1");
+        let pointer = format!("/paths/{}", path.replace('/', "~1"));
+        let entry = omission(&target, &format!("{pointer}/get")).await;
+        assert_eq!(entry["rule"], "OA32-024");
+        assert_eq!(entry["details"]["remedy"]["target"], pointer);
+        assert!(entry["message"].as_str().unwrap().contains(cause));
+    }
 }
 
 #[tokio::test]

@@ -91,6 +91,10 @@ impl Server {
         message
     }
 
+    fn base_url_defect(&self) -> Option<&'static str> {
+        (self.defect_rule == Some("OA32-025")).then_some(self.unusable)
+    }
+
     fn defect_remedy(&self) -> Option<crate::Remedy> {
         self.defect_pointer.as_ref().map(|pointer| {
             let target = if let (Some(name), Some(server)) =
@@ -641,20 +645,26 @@ impl Lists {
                 && server.url.contains(['{', '}'])
             {
                 let mut used = BTreeSet::new();
-                if pieces(&server.url).is_none_or(|parts| {
-                    parts.iter().any(|part| match part {
-                        Piece::Variable(name) => {
-                            name.is_empty()
-                                || name.contains(['{', '}', '/', '?', '#'])
-                                || !used.insert((*name).to_owned())
+                const MALFORMED: &str = "its URL template is malformed (OA32-025)";
+                let defect = match pieces(&server.url) {
+                    None => Some(MALFORMED),
+                    Some(parts) => parts.into_iter().find_map(|part| match part {
+                        Piece::Variable(name)
+                            if name.is_empty() || name.contains(['{', '}', '/', '?', '#']) =>
+                        {
+                            Some(MALFORMED)
                         }
-                        Piece::Literal(_) => false,
-                    })
-                }) {
+                        Piece::Variable(name) if !used.insert(name) => {
+                            Some("its URL template repeats a variable (OA32-025)")
+                        }
+                        _ => None,
+                    }),
+                };
+                if let Some(defect) = defect {
                     server.usable = false;
                     server.needs_base = true;
                     server.target = None;
-                    server.unusable = "its URL has a malformed or repeated variable (OA32-025)";
+                    server.unusable = defect;
                     server.defect_rule = Some("OA32-025");
                 }
             }
@@ -1326,7 +1336,7 @@ pub(crate) enum Chosen<'s, 'c> {
     /// URL of its own.
     Ask(Vec<&'s Server>, Vec<(&'c str, &'c str)>),
     /// The server elected, or the only kind offered, needs a base URL of the caller's own.
-    BaseUrl,
+    BaseUrl(Option<&'static str>),
     AmbiguousUrl,
 }
 /// The base URL to disclose when the only effective server elects a loopback host
@@ -1380,11 +1390,11 @@ pub(crate) fn choose<'s, 'c>(
                 if servers.iter().any(|s| s.ambiguous) {
                     return Ok(Chosen::AmbiguousUrl);
                 }
-                if servers
+                if let Some(server) = servers
                     .iter()
-                    .any(|s| s.needs_base && s.unadmitted(variables).is_none())
+                    .find(|s| s.needs_base && s.unadmitted(variables).is_none())
                 {
-                    return Ok(Chosen::BaseUrl);
+                    return Ok(Chosen::BaseUrl(server.base_url_defect()));
                 }
                 // A usable server's reason, or any server's when none is usable.
                 let usable = servers.iter().any(|s| s.usable);
@@ -1429,7 +1439,7 @@ pub(crate) fn choose<'s, 'c>(
         ));
     }
     if server.needs_base {
-        return Ok(Chosen::BaseUrl);
+        return Ok(Chosen::BaseUrl(server.base_url_defect()));
     }
     if !server.usable {
         let remedy = if caller_base_url {
