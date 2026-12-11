@@ -117,6 +117,9 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
                 OutputEvent::Output(value) => values.push(value.text().to_owned()),
                 OutputEvent::Complete => return (values, Ok(())),
                 OutputEvent::Error(error) => return (values, Err(error)),
+                OutputEvent::Unvalidated { value, failure } => {
+                    values.push(format!("{} {}", failure.code(), value.text()));
+                }
                 _ => {}
             }
         }

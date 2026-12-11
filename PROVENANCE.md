@@ -13,7 +13,7 @@ dependency attribution files are new extraction plumbing. The consumer test bina
 serializes its own tests with a local lock because they count process-global owners.
 `NOTICE` describes this resolved graph. No SDK implementation is copied into this
 product repository. The current immutable Git pins are SDK
-`24b57568af7ff708ad1cbf072cd17c66aa339143` and client
+`1c0016ab9eb7d52d6a9a58e43ba6362942e0449b` and client
 `916842428ce18928e623054da64b7a8ed922c54d`, both from GitHub.
 
 **Current state, 2026-11-21.** The SDK at `614f32c` is rebuilt on OpenBindings 0.2 and
@@ -23,7 +23,9 @@ longer exist. The adapter implements the current roles for the same two kinds, w
 meaning is unchanged: source and binding `data` replace what the records call
 `content`, a pull proposes what synthesis wrote, the inspection consumer is now the
 authoring consumer, and context challenges take the pinned context interface's
-`{message, schema}` shape. The package README states the current roles and contract;
+`{message, schema}` shape. From the SDK at `1c0016ab`, the operation invoker delivers an
+output that does not pass its schema, marked unvalidated, where the records say it is
+withheld. The package README states the current roles and contract;
 the records below describe the adapter as each earlier change left it.
 
 Earlier migrations adopted validation vocabulary, companion-owned cancellation,

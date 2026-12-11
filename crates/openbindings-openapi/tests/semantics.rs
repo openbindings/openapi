@@ -527,11 +527,11 @@ async fn incomplete_headers_and_pre_cancel_are_not_success() {
 
 // An author contract whose reference the supplied resources cannot resolve establishes
 // no verdict, naming the schema that holds the reference. Plain invocation checks on the
-// first value, so an input refusal precedes the provider call and an output refusal
-// follows it; either way the value is withheld as unresolved. (A same-document reference
-// that identifies no schema makes no conformant document under OpenBindings OBI-12.)
+// first value, so an input is refused before the provider call. An output is delivered,
+// marked. (A same-document reference that identifies no schema makes no conformant
+// document under OpenBindings OBI-12.)
 #[tokio::test]
-async fn defective_author_references_withhold_values_and_preserve_unresolved_errors() {
+async fn defective_author_references_refuse_an_input_and_mark_an_output() {
     use openbindings::{NoVerdictReason, ValueOutcome};
     use openbindings_invocation::ValidationEvidence;
     for direction in ["input", "output"] {
@@ -553,6 +553,12 @@ async fn defective_author_references_withhold_values_and_preserve_unresolved_err
             .unwrap();
         let control = call.control();
         let (values, outcome) = sdk::run(call, &["{}"]).await;
+        assert_eq!(calls.get(), usize::from(direction == "output"));
+        if direction == "output" {
+            assert_eq!(values, ["ERR_SCHEMA_UNRESOLVED null"]);
+            outcome.unwrap();
+            continue;
+        }
         assert!(values.is_empty());
         assert_eq!(outcome.unwrap_err().code(), "ERR_SCHEMA_UNRESOLVED");
         let failure = control.validation_failure().unwrap();
@@ -571,7 +577,6 @@ async fn defective_author_references_withhold_values_and_preserve_unresolved_err
                 .map(|o| o.pointer.as_str().unwrap()),
             Some(format!("/operations/create/{direction}/$ref").as_str())
         );
-        assert_eq!(calls.get(), usize::from(direction == "output"));
     }
 }
 
@@ -599,8 +604,13 @@ async fn generic_selection_and_author_contracts_remain_in_the_operation_layer() 
         let interface = edited(&["operations", "health", side], json("false"));
         let request = OperationRequest::operation(interface, "health");
         let (values, outcome) = sdk::operate(&facade, request, &["{}"]).await;
-        assert!(outcome.is_err());
-        assert!(values.is_empty());
+        if side == "output" {
+            assert!(outcome.is_ok());
+            assert_eq!(values, ["ERR_OPERATION_VALIDATION_FAILED null"]);
+        } else {
+            assert!(outcome.is_err());
+            assert!(values.is_empty());
+        }
         assert_eq!(calls.get(), expected_calls);
     }
 }
