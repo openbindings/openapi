@@ -15,11 +15,12 @@ use crate::{
 };
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
+    inspect::MediaType,
     transport::{HeaderDelivery, PreparedRequest, Provenance},
 };
 use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
-use std::{borrow::Cow, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
@@ -702,60 +703,38 @@ fn value(
             Remedy::service("the Content-Type response field"),
         ));
     }
-    // Compare the actual parameter octets. A lossy UTF-8 conversion could make two
-    // different values equal. Extra received parameters need no storage.
-    let mut needed = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
-    for (name, value) in selected.into_iter().flat_map(|m| m.parameters()) {
-        needed.entry(name).or_default().insert(value);
-    }
-    let media = MediaType::parse(received, |name, raw| {
-        if needed.is_empty() {
-            return;
-        }
-        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-        if let Some(values) = needed.get_mut(name.as_str())
-            && let Ok(value) = std::str::from_utf8(raw)
-        {
-            if name == "charset" {
-                values.remove(value.to_ascii_lowercase().as_str());
-            } else {
-                values.remove(value);
-            }
-            if values.is_empty() {
-                needed.remove(name.as_str());
-            }
-        }
-    })
-    .ok_or_else(|| {
+    let (media, carried) = received_media(received).ok_or_else(|| {
         unreadable(
             "its Content-Type is not one media type (OA31-121)",
             Remedy::service("the Content-Type response field"),
         )
     })?;
+    // Extra received parameters are no mismatch.
+    let missing: BTreeSet<_> = selected
+        .iter()
+        .flat_map(|selected| selected.parameters())
+        .filter(|(name, value)| !carried(name, value))
+        .map(|(name, _)| name)
+        .collect();
     if let Some(selected) = selected
-        && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
+        && (!missing.is_empty() || selected.essence() != media.essence())
     {
         let mut why = Message::from("its media type ")
-            .value(crate::stop::quoted(
-                &received
-                    .iter()
-                    .map(|&octet| char::from(octet))
-                    .collect::<String>(),
-            ))
+            .value(crate::stop::quoted(&octets(received)))
             .fixed(" does not match the binding's responseMedia ")
             .value(crate::stop::quoted(&selected.canonical()))
             .fixed(" (OA31-117)");
         let mut reason = ResponseReason::ResponseMediaMismatch;
         let mut action = Remedy::binding_data("/responseMedia").stated();
         if !media.is_json()
-            && let Some(reason) = media.unreadable_charset()
+            && let Some(reason) = unreadable_charset(&media)
         {
             action = Remedy::service("the response charset");
             why.push_str(". The text cannot be decoded: ");
             why.push_str(reason);
             why.push_str(" (OA31-121)");
-        } else if selected.same_type(media.kind, media.subtype) {
-            let shorter = selected.canonical_with(|name| !needed.contains_key(name));
+        } else if selected.essence() == media.essence() {
+            let shorter = selected.canonical_with(|name| !missing.contains(name));
             why.push(
                 &Message::from(
                     ". Only the media parameters differ. To accept this response, set responseMedia to ",
@@ -773,11 +752,11 @@ fn value(
     }
     if media.is_json() {
         json(content, limits)
-    } else if media.is_text() {
-        let text = text(&media, content).ok_or_else(|| {
+    } else if media.top_level() == "text" || media.parameter("charset").is_some() {
+        let text = text(&media, content).map_err(|reason| {
             unreadable(
                 Message::from("the text cannot be decoded: ")
-                    .fixed(undecoded(&media, content))
+                    .fixed(reason)
                     .fixed(" (OA31-121)"),
                 Remedy::service("the response charset"),
             )
@@ -796,143 +775,48 @@ pub(crate) fn declared_representation(
     declarations: &crate::media::ResponseMedia,
     status: u16,
 ) -> Option<crate::media::Media> {
-    let mut parameters = std::collections::BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
-    let media = MediaType::parse(received, |name, value| {
-        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-        let value = if name == "charset" {
-            value.to_ascii_lowercase()
-        } else {
-            value.to_vec()
-        };
-        parameters.entry(name).or_default().insert(value);
-    })?;
-    let bare = format!(
-        "{}/{}",
-        std::str::from_utf8(media.kind).ok()?,
-        std::str::from_utf8(media.subtype).ok()?
-    )
-    .to_ascii_lowercase();
-    declarations.representation(status, crate::media::Media::parse(&bare)?, |name, value| {
-        parameters
-            .get(name)
-            .is_some_and(|values| values.contains(value.as_bytes()))
-    })
+    let (media, carried) = received_media(received)?;
+    declarations.representation(status, media, carried)
 }
 
-/// Why text content does not decode under its media type ([`text`]).
-fn undecoded(media: &MediaType<'_>, content: &[u8]) -> &'static str {
-    if let Some(reason) = media.unreadable_charset() {
-        reason
-    } else if media
-        .charset
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case(b"us-ascii"))
-        && !content.is_ascii()
-    {
-        "it holds an octet above 0x7F, which charset=us-ascii does not"
-    } else {
-        "it is not well-formed UTF-8"
-    }
+/// Octets as text, one character for each, so that no two values become equal.
+fn octets(value: &[u8]) -> String {
+    value.iter().map(|&octet| char::from(octet)).collect()
 }
-
-/// One media type, as `Content-Type` carries it (RFC 9110 section 8.3.1).
-struct MediaType<'a> {
-    kind: &'a [u8],
-    subtype: &'a [u8],
-    /// The last `charset` parameter's value, unquoted, and how many there are.
-    charset: Option<Cow<'a, [u8]>>,
-    charsets: usize,
+/// A received `Content-Type` and whether it carries a parameter, compared octet by octet.
+/// `None` when the field value is not one media type.
+fn received_media(value: &[u8]) -> Option<(MediaType, impl Fn(&str, &str) -> bool)> {
+    let media = MediaType::parse(&octets(value))?;
+    let carried: BTreeSet<_> = media
+        .parameters()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    Some((media, move |name: &str, value: &str| {
+        carried.contains(&(name.to_owned(), octets(value.as_bytes())))
+    }))
 }
-impl<'a> MediaType<'a> {
-    /// `type "/" subtype *( OWS ";" OWS [ parameter ] )`, or `None` when the field value
-    /// does not parse as one media type. A list of media types does not parse.
-    fn parse(value: &'a [u8], mut visit: impl FnMut(&[u8], &[u8])) -> Option<Self> {
-        let mut at = 0;
-        let kind = token(value, &mut at)?;
-        if value.get(at) != Some(&b'/') {
-            return None;
-        }
-        at += 1;
-        let subtype = token(value, &mut at)?;
-        let (mut charset, mut charsets) = (None, 0);
-        loop {
-            ows(value, &mut at);
-            match value.get(at) {
-                None => break,
-                Some(b';') => at += 1,
-                Some(_) => return None,
-            }
-            ows(value, &mut at);
-            if matches!(value.get(at), None | Some(b';')) {
-                continue;
-            }
-            let name = token(value, &mut at)?;
-            if value.get(at) != Some(&b'=') {
-                return None;
-            }
-            at += 1;
-            let parameter = if value.get(at) == Some(&b'"') {
-                quoted(value, &mut at)?
-            } else {
-                Cow::Borrowed(token(value, &mut at)?)
-            };
-            visit(name, &parameter);
-            if name.eq_ignore_ascii_case(b"charset") {
-                charsets += 1;
-                charset = Some(parameter);
-            }
-        }
-        Some(Self {
-            kind,
-            subtype,
-            charset,
-            charsets,
-        })
+/// Why text of this type is not read: a decision to decode more charsets starts here.
+fn unreadable_charset(media: &MediaType) -> Option<&'static str> {
+    if media.parameters().filter(|(n, _)| *n == "charset").count() > 1 {
+        return Some("its media type repeats charset");
     }
-    /// `application/json`, `text/json`, or any type with the `+json` structured syntax
-    /// suffix (OA31-121). `text/json` is JSON though its top-level type is `text`.
-    fn is_json(&self) -> bool {
-        ((self.kind.eq_ignore_ascii_case(b"application")
-            || self.kind.eq_ignore_ascii_case(b"text"))
-            && self.subtype.eq_ignore_ascii_case(b"json"))
-            || (self.subtype.len() >= 5
-                && self.subtype[self.subtype.len() - 5..].eq_ignore_ascii_case(b"+json"))
-    }
-    fn unreadable_charset(&self) -> Option<&'static str> {
-        match self.charset.as_deref() {
-            _ if self.charsets > 1 => Some("its media type repeats charset"),
-            Some(s)
-                if !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"us-ascii") =>
-            {
-                Some("its charset is neither utf-8 nor us-ascii")
-            }
-            _ => None,
-        }
-    }
-    /// `text/*`, or any other type with a `charset` parameter.
-    fn is_text(&self) -> bool {
-        self.kind.eq_ignore_ascii_case(b"text") || self.charsets > 0
-    }
+    media
+        .parameter("charset")
+        .is_some_and(|charset| !matches!(charset, "utf-8" | "us-ascii"))
+        .then_some("its charset is neither utf-8 nor us-ascii")
 }
-
-/// The string text content holds in its charset, or `None` when it is not valid there.
-/// Text without a `charset`, or with `utf-8`, is read as UTF-8, and a leading byte order
-/// mark is not part of the string. `us-ascii` text must hold octets below 0x80 only.
-/// Every other charset, and a repeated `charset` parameter, is not read: this is the one
-/// place a decision to decode more charsets changes.
-fn text<'a>(media: &MediaType<'_>, content: &'a [u8]) -> Option<&'a str> {
-    let utf8 =
-        || std::str::from_utf8(content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content)).ok();
-    match media.charset.as_deref() {
-        _ if media.charsets > 1 => None,
-        None => utf8(),
-        Some(charset) if charset.eq_ignore_ascii_case(b"utf-8") => utf8(),
-        Some(charset) if charset.eq_ignore_ascii_case(b"us-ascii") => content
-            .is_ascii()
-            .then(|| std::str::from_utf8(content).ok())
-            .flatten(),
-        Some(_) => None,
+/// The string text content holds in its charset, or why it does not decode. Text without a
+/// `charset`, or with `utf-8`, is read as UTF-8, and a leading byte order mark is not part
+/// of the string. `us-ascii` text must hold octets below 0x80 only.
+fn text<'a>(media: &MediaType, content: &'a [u8]) -> Result<&'a str, &'static str> {
+    if let Some(reason) = unreadable_charset(media) {
+        return Err(reason);
     }
+    if media.parameter("charset") == Some("us-ascii") && !content.is_ascii() {
+        return Err("it holds an octet above 0x7F, which charset=us-ascii does not");
+    }
+    std::str::from_utf8(content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content))
+        .map_err(|_| "it is not well-formed UTF-8")
 }
 
 /// The JSON value of content in JSON media, parsed once from the delivered bytes with
@@ -1148,22 +1032,6 @@ fn base64_into(content: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// RFC 9110 `tchar`.
-fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-fn token<'a>(value: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let start = *at;
-    while value.get(*at).copied().is_some_and(tchar) {
-        *at += 1;
-    }
-    (*at > start).then(|| &value[start..*at])
-}
-fn ows(value: &[u8], at: &mut usize) {
-    while matches!(value.get(*at), Some(b' ' | b'\t')) {
-        *at += 1;
-    }
-}
 fn ows_trim(value: &[u8]) -> &[u8] {
     let start = value.iter().position(|b| !matches!(b, b' ' | b'\t'));
     let end = value.iter().rposition(|b| !matches!(b, b' ' | b'\t'));
@@ -1172,41 +1040,6 @@ fn ows_trim(value: &[u8]) -> &[u8] {
         _ => &[],
     }
 }
-/// An RFC 9110 `quoted-string` starting at `at`, with its quoted pairs unescaped.
-fn quoted<'a>(value: &'a [u8], at: &mut usize) -> Option<Cow<'a, [u8]>> {
-    let start = *at + 1;
-    let mut unescaped: Option<Vec<u8>> = None;
-    let mut i = start;
-    loop {
-        let b = *value.get(i)?;
-        match b {
-            b'"' => break,
-            b'\\' => {
-                let escaped = *value.get(i + 1)?;
-                if !(escaped == b'\t' || escaped == b' ' || (escaped >= 0x21 && escaped != 0x7F)) {
-                    return None;
-                }
-                unescaped
-                    .get_or_insert_with(|| value[start..i].to_vec())
-                    .push(escaped);
-                i += 2;
-            }
-            b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF => {
-                if let Some(unescaped) = &mut unescaped {
-                    unescaped.push(b);
-                }
-                i += 1;
-            }
-            _ => return None,
-        }
-    }
-    *at = i + 1;
-    Some(match unescaped {
-        Some(unescaped) => Cow::Owned(unescaped),
-        None => Cow::Borrowed(&value[start..i]),
-    })
-}
-
 #[cfg(test)]
 thread_local! {
     /// Lookups a spread makes among the header members' names.
@@ -1381,58 +1214,6 @@ mod tests {
             b"application/json; label=\"\xef\xbf\xbd\"; extra=\"\xff\""
         ));
         assert!(!accepts(b"application/json; label=\"\xff\""));
-    }
-
-    #[test]
-    fn media_types_parse_as_one_type_with_parameters() {
-        for (value, parsed) in [
-            ("application/json", Some(("application", "json", None, 0))),
-            (
-                "Text/Plain;Charset=UTF-8",
-                Some(("Text", "Plain", Some("UTF-8"), 1)),
-            ),
-            (
-                "text/plain ; charset=\"utf-8\"",
-                Some(("text", "plain", Some("utf-8"), 1)),
-            ),
-            (
-                "text/plain; charset=\"u\\tf-8\"",
-                Some(("text", "plain", Some("utf-8"), 1)),
-            ),
-            ("text/plain;", Some(("text", "plain", None, 0))),
-            ("text/plain; ;a=b", Some(("text", "plain", None, 0))),
-            (
-                "text/plain; charset=a; charset=b",
-                Some(("text", "plain", Some("b"), 2)),
-            ),
-            ("text/plain, application/json", None),
-            ("text/plain; charset", None),
-            ("text/plain; charset=\"open", None),
-            ("text /plain", None),
-            ("text/", None),
-            ("/plain", None),
-            ("text", None),
-            ("", None),
-            ("text/plain; a=b c", None),
-        ] {
-            let media = MediaType::parse(value.as_bytes(), |_, _| {});
-            assert_eq!(
-                media.map(|m| (
-                    String::from_utf8(m.kind.to_vec()).unwrap(),
-                    String::from_utf8(m.subtype.to_vec()).unwrap(),
-                    m.charset
-                        .map(|c| String::from_utf8(c.into_owned()).unwrap()),
-                    m.charsets
-                )),
-                parsed.map(|(k, s, c, n): (&str, &str, Option<&str>, usize)| (
-                    k.to_owned(),
-                    s.to_owned(),
-                    c.map(str::to_owned),
-                    n
-                )),
-                "{value}"
-            );
-        }
     }
 
     // This implementation refuses HEAD operations before any request, so a response to

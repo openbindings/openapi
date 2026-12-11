@@ -17,122 +17,30 @@
 //! request body unusable.
 use crate::Message;
 use crate::{Error, form_schema::Schema};
-use dynamic_openapi_client::{exact::Value, inspect::RequestBodyDescription};
+use dynamic_openapi_client::{
+    exact::Value,
+    inspect::{MediaType, RequestBodyDescription},
+};
 use openbindings::WorkControl;
 
-/// Whether `b` is a token character (RFC 9110 section 5.6.2).
-fn token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-fn token(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(token_char)
-}
-/// Optional whitespace (RFC 9110 section 5.6.3).
-fn ows(text: &str) -> &str {
-    text.trim_start_matches([' ', '\t'])
-}
-
-/// One media type or range, its names lowercase and its parameter values unquoted.
+/// One media type or range, with what the kinds make of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Media {
-    kind: String,
-    subtype: String,
-    /// Each parameter's lowercase name and its value, a `charset` value lowercase.
-    parameters: Vec<(String, String)>,
-    /// Each parameter name's first position in `parameters`, indexed as the text is read so
-    /// that a lookup never scans the list.
-    index: std::collections::BTreeMap<String, usize>,
-    /// Whether a parameter name occurs more than once.
-    repeated: bool,
+pub(crate) struct Media(MediaType);
+impl std::ops::Deref for Media {
+    type Target = MediaType;
+    fn deref(&self) -> &MediaType {
+        &self.0
+    }
 }
 impl Media {
-    /// Read `type "/" subtype *( OWS ";" OWS parameter )`, where `type/*` and `*/*` are
-    /// ranges. `None` when the text is not one media type or range, or holds CR or LF.
+    /// `None` when the text is not one media type or range.
     pub fn parse(text: &str) -> Option<Self> {
-        if text.contains(['\r', '\n']) {
-            return None;
-        }
-        let text = text.trim_matches([' ', '\t']);
-        let (head, mut rest) = text.split_once(';').map_or((text, ""), |(h, r)| (h, r));
-        let (kind, subtype) = head.trim_end_matches([' ', '\t']).split_once('/')?;
-        if !token(kind) || !token(subtype) || (kind == "*" && subtype != "*") {
-            return None;
-        }
-        let mut parameters = Vec::new();
-        let mut index = std::collections::BTreeMap::new();
-        let mut repeated = false;
-        loop {
-            rest = ows(rest);
-            if rest.is_empty() {
-                break;
-            }
-            if let Some(after) = rest.strip_prefix(';') {
-                rest = after;
-                continue;
-            }
-            let (name, after) = rest.split_once('=')?;
-            if !token(name) {
-                return None;
-            }
-            let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
-                let mut value = String::new();
-                let mut chars = quoted.char_indices();
-                let mut end = None;
-                while let Some((at, c)) = chars.next() {
-                    let c = match c {
-                        '"' => {
-                            end = Some(at + 1);
-                            break;
-                        }
-                        '\\' => chars.next()?.1,
-                        c => c,
-                    };
-                    // A quoted string holds no control character but a tab, written or
-                    // escaped (RFC 9110 section 5.6.4).
-                    if c.is_ascii_control() && c != '\t' {
-                        return None;
-                    }
-                    value.push(c);
-                }
-                (value, &quoted[end?..])
-            } else {
-                let end = after.find([';', ' ', '\t']).unwrap_or(after.len());
-                if !token(&after[..end]) {
-                    return None;
-                }
-                (after[..end].to_owned(), &after[end..])
-            };
-            let after = ows(after);
-            if !after.is_empty() && !after.starts_with(';') {
-                return None;
-            }
-            let name = name.to_ascii_lowercase();
-            let value = if name == "charset" {
-                value.to_ascii_lowercase()
-            } else {
-                value
-            };
-            #[cfg(test)]
-            COMPARED.with(|c| c.set(c.get() + 1));
-            match index.entry(name.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(parameters.len());
-                }
-                std::collections::btree_map::Entry::Occupied(_) => repeated = true,
-            }
-            parameters.push((name, value));
-            rest = after;
-        }
-        Some(Self {
-            kind: kind.to_ascii_lowercase(),
-            subtype: subtype.to_ascii_lowercase(),
-            parameters,
-            index,
-            repeated,
-        })
+        MediaType::parse(text.trim_matches([' ', '\t']))
+            .filter(|media| media.top_level() != "*" || media.subtype() == "*")
+            .map(Self)
     }
     pub fn concrete(&self) -> bool {
-        !self.kind.contains('*') && !self.subtype.contains('*')
+        !self.essence().contains('*')
     }
     /// Whether the client reads this media type or ordinary wildcard range. RFC 9110 admits
     /// a parameter named twice, and a `*` inside a type or subtype token other than a range's
@@ -141,40 +49,37 @@ impl Media {
     /// this implementation's limit, refused before any challenge.
     pub fn client_reads(&self) -> bool {
         let inside = |token: &str| token != "*" && token.contains('*');
-        !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
+        !self.repeats_a_parameter() && !inside(self.top_level()) && !inside(self.subtype())
     }
     /// The pinned client also reads structured-suffix keys in a declaration.
     fn readable_key(&self) -> bool {
-        self.client_reads() || self.suffix_key() && !self.repeated
+        self.client_reads() || self.suffix_key() && !self.repeats_a_parameter()
     }
     fn suffix_key(&self) -> bool {
-        self.kind != "*"
-            && !self.kind.contains('*')
+        !self.top_level().contains('*')
             && self
-                .subtype
+                .subtype()
                 .strip_prefix("*+")
                 .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['*', '+']))
     }
     pub fn range(&self) -> bool {
-        (self.kind == "*" || !self.kind.contains('*')) && self.subtype == "*" || self.suffix_key()
+        (self.top_level() == "*" || !self.top_level().contains('*')) && self.subtype() == "*"
+            || self.suffix_key()
     }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
-        &self.kind
+        self.top_level()
     }
     /// Whether this is the concrete media type `kind/subtype`, compared ignoring case.
     pub fn is(&self, kind: &str, subtype: &str) -> bool {
-        self.kind == kind && self.subtype == subtype
+        self.top_level() == kind && self.subtype() == subtype
     }
     /// Whether this is a JSON media type: `application/json`, `text/json`, or any `+json`
     /// subtype (OA31-033, OA31-073, OA31-121). `text/json` is unregistered, and the kinds read
     /// it as JSON in requests and responses alike, as ASP.NET Core's formatters and the
     /// WHATWG MIME Sniffing Standard do.
     pub fn json(&self) -> bool {
-        self.concrete()
-            && (self.is("application", "json")
-                || self.is("text", "json")
-                || self.subtype.ends_with("+json"))
+        self.concrete() && self.is_json()
     }
     /// Whether content has the same OA31-121 reading under both declared media.
     pub fn same_response_reading(&self, other: &Self) -> bool {
@@ -186,7 +91,7 @@ impl Media {
         {
             return false;
         }
-        let json = |m: &Self| m.json() || m.subtype == "*+json";
+        let json = |m: &Self| m.json() || m.subtype() == "*+json";
         if json(self) || json(other) {
             return json(self) && json(other);
         }
@@ -206,46 +111,25 @@ impl Media {
     pub fn client_json(&self) -> bool {
         self.json() && !self.is("text", "json")
     }
-    pub fn same_type(&self, kind: &[u8], subtype: &[u8]) -> bool {
-        self.kind.as_bytes().eq_ignore_ascii_case(kind)
-            && self.subtype.as_bytes().eq_ignore_ascii_case(subtype)
-    }
-    pub fn parameters(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.parameters
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-    }
     /// The first value of the parameter `name`, which is lowercase.
     pub fn parameter(&self, name: &str) -> Option<&str> {
         #[cfg(test)]
         COMPARED.with(|c| c.set(c.get() + 1));
-        self.index
-            .get(name)
-            .map(|&at| self.parameters[at].1.as_str())
+        self.0.parameter(name)
     }
     /// Whether a parameter names the same thing twice, or names the boundary, which the
     /// kinds choose themselves.
     fn defective(&self) -> bool {
-        self.repeated || self.parameter("boundary").is_some()
+        self.repeats_a_parameter() || self.parameter("boundary").is_some()
     }
     /// An order of keys under which two keys are equal exactly when OA31-035's comparisons
-    /// make them equal: by type, subtype, number of parameters, then the parameters in
-    /// ascending order of name. A key repeating a parameter name is [`Self::defective`]
-    /// and takes no part.
+    /// make them equal.
     fn identity(&self, other: &Self) -> std::cmp::Ordering {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
-        self.kind
-            .cmp(&other.kind)
-            .then_with(|| self.subtype.cmp(&other.subtype))
-            .then_with(|| self.parameters.len().cmp(&other.parameters.len()))
-            .then_with(|| self.sorted().cmp(other.sorted()))
-    }
-    /// Each parameter's name and first value, in ascending order of name.
-    fn sorted(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.index
-            .iter()
-            .map(|(name, &at)| (name.as_str(), self.parameters[at].1.as_str()))
+        self.essence()
+            .cmp(other.essence())
+            .then_with(|| self.parameters().cmp(other.parameters()))
     }
     /// How specifically this declared key matches the concrete `media`: its rank, a range
     /// below a concrete type, then its number of parameters. `None` when it does not match.
@@ -253,21 +137,20 @@ impl Media {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
         let rank = self.type_rank(media)?;
-        self.parameters
-            .iter()
-            .all(|(n, v)| media.parameter(n) == Some(v.as_str()))
-            .then_some((rank, self.parameters.len()))
+        self.parameters()
+            .all(|(n, v)| media.parameter(n) == Some(v))
+            .then(|| (rank, self.parameters().count()))
     }
     fn type_rank(&self, media: &Self) -> Option<u8> {
-        if self.kind == "*" {
+        if self.top_level() == "*" {
             Some(0)
-        } else if self.kind != media.kind {
+        } else if self.top_level() != media.top_level() {
             None
-        } else if self.subtype == media.subtype {
+        } else if self.subtype() == media.subtype() {
             Some(3)
-        } else if self.subtype == "*" {
+        } else if self.subtype() == "*" {
             Some(1)
-        } else if self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
+        } else if self.suffix_key() && media.subtype().ends_with(&self.subtype()[1..]) {
             Some(2)
         } else {
             None
@@ -279,7 +162,7 @@ impl Media {
         choice
             .parameters()
             .all(|(name, value)| self.parameter(name).is_none_or(|v| v == value))
-            .then_some((rank, self.parameters.len()))
+            .then(|| (rank, self.parameters().count()))
     }
     /// A multipart choice must equal a concrete alternative, parameters included. A
     /// range can also match a choice that carries additional parameters (OA31-078).
@@ -290,40 +173,13 @@ impl Media {
             self.rank(choice).is_some()
         }
     }
-    /// The one spelling `Accept` uses: lowercase type, subtype and parameter names, a
-    /// lowercase `charset` value, parameters in ascending order of name, `; ` between, and a
-    /// value quoted only when a token cannot hold it.
+    /// The one spelling `Accept` uses.
     pub fn canonical(&self) -> String {
-        self.canonical_with(|_| true)
+        self.to_string()
     }
     pub fn canonical_with(&self, keep: impl Fn(&str) -> bool) -> String {
-        self.canonical_parameters(self.parameters().filter(|(name, _)| keep(name)))
-    }
-    fn canonical_parameters<'a>(
-        &self,
-        parameters: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> String {
-        let mut out = format!("{}/{}", self.kind, self.subtype);
-        let mut parameters: Vec<_> = parameters.collect();
-        parameters.sort();
-        for (name, value) in parameters {
-            out.push_str("; ");
-            out.push_str(name);
-            out.push('=');
-            if token(value) {
-                out.push_str(value);
-            } else {
-                out.push('"');
-                for c in value.chars() {
-                    if matches!(c, '"' | '\\') {
-                        out.push('\\');
-                    }
-                    out.push(c);
-                }
-                out.push('"');
-            }
-        }
-        out
+        self.with_parameters(self.parameters().filter(|(name, _)| keep(name)))
+            .to_string()
     }
 }
 
@@ -433,32 +289,28 @@ impl ResponseMedia {
     pub fn representation(
         &self,
         status: u16,
-        received: Media,
+        received: MediaType,
         has_parameter: impl Fn(&str, &str) -> bool,
     ) -> Option<Media> {
+        let received = Media(received);
         if !received.concrete() {
             return None;
         }
-        let (_, mut selector) = self
+        let (_, selector) = self
             .covering(std::iter::once(status))
             .into_iter()
             .filter_map(|key| {
                 let media = Media::parse(key)?;
                 let rank = media.type_rank(&received)?;
-                let count = media
-                    .parameters()
-                    .filter(|(name, value)| has_parameter(name, value))
-                    .count();
-                let exact = count == media.parameters.len();
-                Some(((exact, rank, count), media))
+                let missing = media.parameters().filter(|(n, v)| !has_parameter(n, v));
+                let missing = missing.count();
+                let count = media.parameters().count() - missing;
+                Some(((missing == 0, rank, count), media))
             })
             .max_by_key(|(rank, _)| *rank)?;
-        selector.kind = received.kind;
-        selector.subtype = received.subtype;
         // Keep the constraints that both the declaration and the received type satisfy.
-        Media::parse(
-            &selector.canonical_with(|name| has_parameter(name, selector.parameter(name).unwrap())),
-        )
+        let kept = selector.parameters().filter(|(n, v)| has_parameter(n, v));
+        Some(Media(received.with_parameters(kept)))
     }
     fn matching_keys(
         &self,
@@ -651,7 +503,7 @@ impl RequestMedia {
                 }
                 key.excluded = if declared.item_schema.is_some() || key.media.sequential() {
                     Some("sequential content has no single input value mapping (OA32-021)")
-                } else if key.media.kind == "multipart"
+                } else if key.media.kind() == "multipart"
                     && (declared.prefix_encoding.is_some() || declared.item_encoding.is_some())
                 {
                     Some("positional form parts have no named input mapping (OA32-021)")
@@ -804,8 +656,8 @@ impl RequestMedia {
         let mut carriers = self.keys.iter().enumerate().filter(|(_, key)| {
             key.media.readable_key()
                 && !(key.media.concrete()
-                    && key.media.kind == "multipart"
-                    && key.media.subtype != "form-data")
+                    && key.media.kind() == "multipart"
+                    && key.media.subtype() != "form-data")
         });
         let first = self.form(carriers.next()?.0).schema_issue?;
         carriers
@@ -974,7 +826,7 @@ impl RequestMedia {
             .iter()
             .filter(|key| {
                 key.media.readable_key()
-                    && !(key.media.kind == "multipart" && key.media.subtype != "form-data")
+                    && !(key.media.kind() == "multipart" && key.media.subtype() != "form-data")
             })
             .peekable();
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
@@ -1108,7 +960,7 @@ impl RequestMedia {
             if key.media.range()
                 && key.media.readable_key()
                 && !key.media.charset_unsendable()
-                && !(key.media.kind == "multipart" && key.media.suffix_key())
+                && !(key.media.kind() == "multipart" && key.media.suffix_key())
             {
                 ranges.push(shown);
             } else if i == index {
@@ -1205,9 +1057,9 @@ impl RequestMedia {
             None if self.all_media_unreadable() => {
                 Message::from("The request body declares ")
                     .part(&keys)
-                    .fixed(if self.keys.iter().all(|key| key.media.repeated) {
+                    .fixed(if self.keys.iter().all(|key| key.media.repeats_a_parameter()) {
                         ", whose media types repeat a parameter. This implementation cannot send that media."
-                    } else if self.keys.iter().any(|key| key.media.repeated) {
+                    } else if self.keys.iter().any(|key| key.media.repeats_a_parameter()) {
                         ", whose media types repeat a parameter or contain a literal asterisk in their type or subtype. This implementation cannot send that media."
                     } else {
                         ", whose type or subtype contains a literal asterisk. This implementation cannot send that media."
@@ -1276,7 +1128,9 @@ impl RequestMedia {
             return None;
         }
         let parameters = sent.parameters().filter(|(name, _)| *name != "charset");
-        let selector = sent.canonical_parameters(parameters.chain([("charset", "utf-8")]));
+        let selector = sent
+            .with_parameters(parameters.chain([("charset", "utf-8")]))
+            .to_string();
         self.elect_key(Some(&selector))
             .filter(|(_, key)| *key == index)?;
         Some(selector)
@@ -1316,8 +1170,7 @@ impl RequestMedia {
                         Some((only.written.trim_matches([' ', '\t']), i))
                     }
                     (Some((_, only)), None)
-                        if only.media.subtype == "*"
-                            && matches!(only.media.kind.as_str(), "*" | "application") =>
+                        if matches!(only.media.essence(), "*/*" | "application/*") =>
                     {
                         Some((
                             "application/json",
@@ -1516,7 +1369,7 @@ impl RequestMedia {
         }
         let mut tried: Vec<&str> = Vec::with_capacity(2);
         for key in &self.keys {
-            let candidate = match key.media.kind.as_str() {
+            let candidate = match key.media.kind() {
                 _ if key.excluded.is_some() || key.media.concrete() => continue,
                 "*" | "application" => "application/json",
                 "text" => "text/plain",
@@ -1561,13 +1414,13 @@ impl Media {
         self.is("application", "jsonl")
             || self.is("application", "x-ndjson")
             || self.is("application", "json-seq")
-            || self.subtype.ends_with("+json-seq")
+            || self.subtype().ends_with("+json-seq")
             || self.is("text", "event-stream")
             || self.is("multipart", "mixed")
     }
 
     fn excluded_multipart(&self) -> bool {
-        self.kind == "multipart" && !matches!(self.subtype.as_str(), "form-data" | "*")
+        self.kind() == "multipart" && !matches!(self.subtype(), "form-data" | "*")
     }
 
     /// Whether this is text, by the content table's row, in a charset other than UTF-8 or
@@ -1584,9 +1437,9 @@ impl Media {
             Row::Json
         } else if self.is("application", "x-www-form-urlencoded") {
             Row::Form
-        } else if self.kind == "multipart" {
+        } else if self.kind() == "multipart" {
             Row::Multipart
-        } else if self.kind == "text" || self.parameter("charset").is_some() {
+        } else if self.kind() == "text" || self.parameter("charset").is_some() {
             Row::Text
         } else {
             Row::Other
