@@ -52,7 +52,7 @@
   gives a free member name (AL-244).
 
 - Apply the OpenAPI kind rules from specification commit
-  `ed67f9b85d3711e8d772b64d13fc4762bea49aa1`. The first request supplies required
+  `506211507d5b6d3441bcf2c12dc2112415cc923c`. The first request supplies required
   Accept-Encoding and Content-Length. Styled values omit null items and members
   where their serialization allows it.
 - OpenAPI 3.2 sends query keys after whole-query forms, reads properties through
