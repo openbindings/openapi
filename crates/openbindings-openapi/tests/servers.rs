@@ -1839,6 +1839,39 @@ async fn each_failed_server_retains_its_cause_at_election() {
 }
 
 #[tokio::test]
+async fn a_malformed_server_list_is_unusable_at_whichever_level_declares_it() {
+    for (kind, version) in KINDS {
+        for servers in [json!([{"description":"no URL"}]), json!({"url":"/v1"})] {
+            for elected in [true, false] {
+                let mut api = ping(version, Some(servers.clone()));
+                if !elected {
+                    api["paths"]["/ping"]["get"]["servers"] = json!([]);
+                }
+                let src = source(kind, &api, None);
+                let request = sdk::request(
+                    kind,
+                    &src.data,
+                    &json!({"path":"/ping","method":"get"}),
+                    None,
+                );
+                let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
+                else {
+                    panic!("expected a server refusal");
+                };
+                assert_eq!(
+                    (why.code(), why.class()),
+                    (
+                        "operation-description-unavailable",
+                        Some(openbindings_openapi::RefusalClass::Unusable)
+                    ),
+                    "{why}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_fixed_invalid_server_is_excluded_but_an_authored_binding_accepts_a_base() {
     for (kind, version) in KINDS {
         let src = source(

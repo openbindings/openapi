@@ -140,6 +140,11 @@ pub(crate) enum J {
     Arr(Vec<J>),
     Obj(Vec<(String, J)>),
 }
+impl<K: Into<String>> From<BTreeMap<K, J>> for J {
+    fn from(members: BTreeMap<K, J>) -> Self {
+        Self::Obj(members.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+}
 impl J {
     fn obj(members: Vec<(&str, J)>) -> Self {
         Self::Obj(
@@ -149,7 +154,7 @@ impl J {
                 .collect(),
         )
     }
-    fn str(text: &str) -> Self {
+    pub fn str(text: &str) -> Self {
         Self::Str(text.to_owned())
     }
     /// The empty schema, which every value satisfies.
@@ -346,6 +351,16 @@ impl Dropped {
 
 /// The native request's parameter locations, in its order.
 pub(crate) const LOCATIONS: [&str; 5] = ["path", "query", "header", "cookie", "querystring"];
+/// A parameter's `in`, as the description and the native request write it.
+pub(crate) fn place(location: ParameterLocation) -> &'static str {
+    match location {
+        ParameterLocation::Path => "path",
+        ParameterLocation::Query => "query",
+        ParameterLocation::Header => "header",
+        ParameterLocation::Cookie => "cookie",
+        ParameterLocation::QueryString => "querystring",
+    }
+}
 
 /// A schema relocated under the OBI's `schemas`.
 pub(crate) struct Relocated {
@@ -2050,7 +2065,11 @@ impl<'a> Projector<'a> {
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
                         if non_object_forms {
-                            Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
+                            Some(
+                                crate::reason::of(crate::pull::FORM_NON_OBJECT)
+                                    .said()
+                                    .to_owned(),
+                            )
                         } else {
                             requested
                                 .form_unprojected(written.as_deref(), parts)
@@ -2785,14 +2804,9 @@ impl<'a> Projector<'a> {
         }
         let mut parameters = Vec::new();
         for param in &d.parameters {
-            let index = match param.location() {
-                ParameterLocation::QueryString => 4,
-                ParameterLocation::Path => 0,
-                ParameterLocation::Query => 1,
-                ParameterLocation::Header => 2,
-                ParameterLocation::Cookie => 3,
-            };
-            let location = LOCATIONS[index];
+            let location = place(param.location());
+            let index = LOCATIONS.iter().position(|at| *at == location);
+            let index = index.expect("a parameter location");
             let compared = if location == "header" {
                 param.name().to_ascii_lowercase()
             } else {

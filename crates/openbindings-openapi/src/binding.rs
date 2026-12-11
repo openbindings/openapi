@@ -113,9 +113,7 @@ impl BindingData<'_> {
     pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<Message> {
         let selected = self.response_media.as_ref()?;
         (!profile.responses.supports(selected)).then(|| {
-            Message::from("The binding's responseMedia ")
-                .value(crate::stop::quoted(&selected.canonical()))
-                .fixed(" matches no content key for a 2xx response (OA31-105).")
+            message!("The binding's responseMedia {:?} matches no content key for a 2xx response (OA31-105).", selected.canonical())
         })
     }
     /// [`Self::unusable`], with what a refusal says: the slot or `media` at fault, the rule,
@@ -157,25 +155,19 @@ impl BindingData<'_> {
         match &profile.body {
             None => Some((
                 "media-unmatched",
-                Message::from("The binding names the request media ")
-                    .value(quoted)
-                    .fixed(concat!(
-                        ", and the operation declares no request body (OA31-024); ",
-                        "remove media.",
-                    )),
+                message!(
+                    "The binding names the request media {}, and the operation declares no request body (OA31-024); remove media.",
+                    quoted
+                ),
                 Remedy::binding_data("/media").stated(),
             )),
             Some(body) if profile.body_required && !body.matches(media) => Some((
                 "media-unmatched",
-                Message::from("The binding's media ")
-                    .value(quoted)
-                    .fixed(concat!(
-                        " matches no declared request media key, or two equally ",
-                        "specific ones, so the required body cannot be sent ",
-                        "(OA31-033); the keys are ",
-                    ))
-                    .part(&body.keys())
-                    .fixed("."),
+                message!(
+                    "The binding's media {} matches no declared request media key, or two equally specific ones, so the required body cannot be sent (OA31-033); the keys are {}.",
+                    quoted,
+                    body.keys()
+                ),
                 Remedy::binding_data("/media"),
             )),
             Some(_) => None,
@@ -192,13 +184,19 @@ impl BindingData<'_> {
         let body = profile.body.as_ref()?;
         let (sent, _) = body.elect(self.media)?;
         let reason = match crate::media::Media::parse(sent)?.row() {
-            crate::media::Row::Text => Message::from("a text media type sends a string (OA31-073). To send text, name one input member in the body slot and let that member supply a string."),
-            crate::media::Row::Other => Message::default().value(crate::stop::quoted(sent)).fixed(" takes a Base64 string (OA31-073). To send those bytes, name one input member in the body slot and let that member supply a canonical Base64 string."),
+            crate::media::Row::Text => Message::from(
+                "a text media type sends a string (OA31-073). To send text, name one input member in the body slot and let that member supply a string.",
+            ),
+            crate::media::Row::Other => message!(
+                "{:?} takes a Base64 string (OA31-073). To send those bytes, name one input member in the body slot and let that member supply a canonical Base64 string.",
+                sent
+            ),
             _ => return None,
         };
-        let mut message =
-            Message::from("The binding's body slot \"*\" gathers an object (OA31-043), and ")
-                .part(&reason);
+        let mut message = message!(
+            "The binding's body slot \"*\" gathers an object (OA31-043), and {}",
+            reason
+        );
         let remedy = if let Some(media) = body.object_json_media() {
             message = message
                 .fixed(" To send the gathered object, set the binding's media to ")

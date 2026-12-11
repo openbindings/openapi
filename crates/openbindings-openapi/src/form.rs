@@ -2000,7 +2000,7 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
     if why.starts_with("The ") {
         return Some(why);
     }
-    let mut message = Message::from("The ").fixed(kind);
+    let mut message = message!("The {}", Message::from(kind));
     if let Some(name) = member {
         message = message.fixed(" member ").value(quoted(&name));
     } else {
@@ -2290,11 +2290,7 @@ pub(crate) fn malformed_content_type(
                     Some(_) => "contains a malformed media type",
                 };
                 (
-                    Message::from("The Encoding Object of the form member ")
-                        .value(quoted(name))
-                        .fixed(" has a contentType that ")
-                        .fixed(cause)
-                        .fixed(", which makes the request body unusable (OA31-078)."),
+                    message!("The Encoding Object of the form member {:?} has a contentType that {}, which makes the request body unusable (OA31-078).", name, Message::from(cause)),
                     crate::Remedy::description(declared.location().pointer),
                 )
             })
@@ -2321,13 +2317,10 @@ pub(crate) fn check_part_media(
         .map(media::list)
         .unwrap_or_default();
     if !needs_part_media(&types) {
-        return Err(Message::from("The binding's partMedia entry for ")
-            .value(quoted(name))
-            .fixed(concat!(
-                " names no media-branch form member with a contentType ",
-                "list or range under the selected request media ",
-                "(OA31-078).",
-            )));
+        return Err(message!(
+            "The binding's partMedia entry for {:?} names no media-branch form member with a contentType list or range under the selected request media (OA31-078).",
+            name
+        ));
     }
     let chosen = Media::parse(choice).expect("validated partMedia");
     if types
@@ -2337,11 +2330,11 @@ pub(crate) fn check_part_media(
     {
         return Ok(());
     }
-    Err(Message::from("The binding's partMedia choice ")
-        .value(quoted(choice))
-        .fixed(" for ")
-        .value(quoted(name))
-        .fixed(" matches no type in its declared contentType (OA31-078)."))
+    Err(message!(
+        "The binding's partMedia choice {:?} for {:?} matches no type in its declared contentType (OA31-078).",
+        choice,
+        name
+    ))
 }
 
 /// Which form rules a body is written under: its media type, and whether it is read under
@@ -2630,13 +2623,10 @@ pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>, multipart: 
 }
 
 pub(crate) fn multipart_media_choice(name: &str) -> Message {
-    Message::from("The form member ")
-        .value(quoted(name))
-        .fixed(concat!(
-            " has a contentType with no concrete type. A binding whose ",
-            "partMedia names a concrete type matching the range for ",
-            "this member admits it (OA31-078, OA31-132).",
-        ))
+    message!(
+        "The form member {:?} has a contentType with no concrete type. A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132).",
+        name
+    )
 }
 
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,
@@ -2649,7 +2639,6 @@ pub(crate) fn multipart_media_choice(name: &str) -> Message {
 /// member's defect makes the body unusable only when the body schema requires the member.
 /// What is read through a reference is not judged here. `None` when no such defect is found.
 pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
-    use crate::stop::quoted;
     if let Some((sentence, remedy)) = malformed_content_type(form, multipart) {
         return Some(Defect {
             rule: "OA31-078",
@@ -2687,14 +2676,11 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                 {
                     return Some(Defect {
                         rule: "OA31-083",
-                        sentence: Message::from("The Encoding Object of the multipart member ")
-                            .value(quoted(name))
-                            .fixed(" requires the part header ")
-                            .value(quoted(header))
-                            .fixed(concat!(
-                                ", which nothing supplies, so the request body is unusable ",
-                                "(OA31-083).",
-                            )),
+                        sentence: message!(
+                            "The Encoding Object of the multipart member {:?} requires the part header {:?}, which nothing supplies, so the request body is unusable (OA31-083).",
+                            name,
+                            header
+                        ),
                         body_unusable: true,
                         needs_part_media: false,
                         remedy: crate::Remedy::description(declaration.location().pointer),
@@ -2790,10 +2776,11 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValuePr
 fn boolean_field(field: &'static str, value: &Value) -> ValueProblem {
     ValueProblem {
         class: Some(RefusalClass::Unusable),
-        message: Message::from(field)
-            .fixed(" is ")
-            .part(&crate::analysis::non_boolean(value))
-            .fixed(", but must be a boolean (OA31-023)"),
+        message: message!(
+            "{} is {}, but must be a boolean (OA31-023)",
+            Message::from(field),
+            crate::analysis::non_boolean(value)
+        ),
         limit: None,
         remedy: Some(Box::new(crate::Remedy::description(
             value.location().pointer,
@@ -2967,19 +2954,12 @@ fn member_octets(
             .map_err(|stopped| match stopped {
                 Unwritten::Depth => ValueProblem::limited(
                     "limits.depth",
-                    Message::from(
-                        "its JSON text is nested deeper than the client's limits.depth, ",
-                    )
-                    .value(limits.depth),
+                    message!("its JSON text is nested deeper than the client's limits.depth, {}", limits.depth),
                 ),
                 Unwritten::Length => past("limits.body_bytes", limits.body_bytes),
                 Unwritten::Numeral => ValueProblem::limited(
                     "limits.number_conversion_chars",
-                    Message::from(concat!(
-                        "a number's numeral is longer than the client's ",
-                        "limits.number_conversion_chars, ",
-                    ))
-                    .value(limits.number_conversion_chars),
+                    message!("a number's numeral is longer than the client's limits.number_conversion_chars, {}", limits.number_conversion_chars),
                 ),
                 Unwritten::Undecoded => crate::request::SURROGATE.into(),
             }),
@@ -2994,12 +2974,7 @@ fn member_octets(
                 _ => crate::request::scalar_text(value, chars).ok_or_else(|| {
                     ValueProblem::limited(
                         "limits.number_conversion_chars",
-                        Message::from(concat!(
-                            "its number has more than the client's ",
-                            "limits.number_conversion_chars, ",
-                        ))
-                        .value(chars)
-                        .fixed(", characters"),
+                        message!("its number has more than the client's limits.number_conversion_chars, {}, characters", chars),
                     )
                 })?,
             };
@@ -3186,16 +3161,12 @@ fn styled_pairs(
                     Message::from("its data holds a delimiter of deepObject (OA31-067)").into()
                 }
                 Some(DiagnosticReason::AmbiguousStyleDelimiter) => ValueProblem::delimiter(
-                    Message::from("its data holds a delimiter of ").value(style),
+                    message!("its data holds a delimiter of {}", style),
                 ),
                 Some(
                     DiagnosticReason::UnsupportedStyleValue
                     | DiagnosticReason::ArrayFormatRequired { .. },
-                ) => Message::from("its value at ")
-                    .value(if at.is_empty() { "/" } else { at })
-                    .fixed(" has no serialization under ")
-                    .value(style)
-                    .fixed(" for the selected array format (OA31-059)")
+                ) => message!("its value at {} has no serialization under {} for the selected array format (OA31-059)", if at.is_empty() { "/" } else { at }, style)
                     .into(),
                 Some(DiagnosticReason::Limit { .. }) => ValueProblem::json_limit(&error, limits),
                 _ => FormProblem::new(

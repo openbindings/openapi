@@ -85,18 +85,15 @@ impl Totals {
         };
         Err(refused_because(
             "input-limit",
-            Message::from("Building the request from input and context requires ")
-                .value(actual)
-                .fixed(" ")
-                .fixed(unit)
-                .fixed(", exceeding ")
-                .fixed(setting)
-                .fixed(" (maximum ")
-                .value(maximum)
-                .fixed(")."),
+            message!(
+                "Building the request from input and context requires {} {}, exceeding {} (maximum {}).",
+                actual,
+                Message::from(unit),
+                Message::from(setting),
+                maximum
+            ),
             Remedy::implementation_limit(setting),
-        )
-        .with_limit(Some(setting)))
+        ))
     }
 }
 
@@ -188,9 +185,10 @@ fn duplicate_name(root: JsonRef<'_>, limits: &Limits) -> Stop {
     let target = duplicate_pointer(root);
     refused_because(
         "input-duplicate-name",
-        Message::from("The input repeats a member at ")
-            .value(quoted(&target))
-            .fixed(". Send that member once."),
+        message!(
+            "The input repeats a member at {:?}. Send that member once.",
+            target
+        ),
         Remedy::input(target).stated(),
     )
 }
@@ -408,9 +406,10 @@ pub(crate) fn identity<'a>(
             ));
         };
         let Some(location) = NATIVE.iter().find(|n| **n == name).copied() else {
-            return Err(not_native(
-                Message::from("The input member at /").value(pointer_token(name)),
-            ));
+            return Err(not_native(message!(
+                "The input member at /{}",
+                pointer_token(name)
+            )));
         };
         if location == "body" {
             native.body = Some(Body::Value(member.value));
@@ -418,19 +417,17 @@ pub(crate) fn identity<'a>(
             continue;
         }
         let parameters = member.value.members().ok_or_else(|| {
-            not_native(
-                Message::from("The input member at /")
-                    .value(location)
-                    .fixed(", which is not an object,"),
-            )
+            not_native(message!(
+                "The input member at /{}, which is not an object,",
+                location
+            ))
         })?;
         for parameter in parameters {
             let Some(parameter_name) = parameter.name.as_str() else {
-                return Err(not_native(
-                    Message::from("A member of /")
-                        .value(location)
-                        .fixed(" whose name holds an unpaired surrogate"),
-                ));
+                return Err(not_native(message!(
+                    "A member of /{} whose name holds an unpaired surrogate",
+                    location
+                )));
             };
             native.parameters.push((
                 location,
@@ -560,9 +557,10 @@ pub(crate) fn mapped<'a>(
             if !taken.names.contains(name) {
                 return Err(refused_because(
                     "input-member-unplaced",
-                    Message::from("The binding's input map has no place for the supplied member ")
-                        .value(quoted(name))
-                        .fixed(" (OA31-044)."),
+                    message!(
+                        "The binding's input map has no place for the supplied member {:?} (OA31-044).",
+                        name
+                    ),
                     Remedy::input(format!("/{}", pointer_token(name))),
                 ));
             }
@@ -682,13 +680,12 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                         profile.unavailable(NATIVE.iter().copied().find(|n| *n == name)?, parameter)
                     {
                         return Some((
-                            Message::from("Remove the slot for the ")
-                                .value(name)
-                                .fixed(" parameter ")
-                                .value(quoted(parameter))
-                                .fixed(" because ")
-                                .fixed(why)
-                                .fixed("."),
+                            message!(
+                                "Remove the slot for the {} parameter {:?} because {}.",
+                                name,
+                                parameter,
+                                Message::from(why)
+                            ),
                             Remedy::binding_data(format!(
                                 "/input{}",
                                 parameter_pointer(name, parameter)
@@ -698,15 +695,12 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     }
                     if !profile.declares(name, parameter) {
                         return Some((
-                            Message::from("The binding's member map has a slot for the ")
-                                .value(name)
-                                .fixed(" parameter ")
-                                .value(quoted(parameter))
-                                .fixed(", which the operation does not declare in ")
-                                .value(name)
-                                .fixed(
-                                    " (OA31-054). Remove the slot or name a declared parameter.",
-                                ),
+                            message!(
+                                "The binding's member map has a slot for the {} parameter {:?}, which the operation does not declare in {} (OA31-054). Remove the slot or name a declared parameter.",
+                                name,
+                                parameter,
+                                name
+                            ),
                             Remedy::binding_data(format!(
                                 "/input{}",
                                 parameter_pointer(name, parameter)
@@ -737,11 +731,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
         .map(|(location, name)| {
             let declared = profile.declared_name(location, name);
             (
-                Message::from("The ")
-                    .value(location)
-                    .fixed(" parameter ")
-                    .value(quoted(declared))
-                    .fixed(" is required, and the binding's member map has no slot for it (OA31-055). Add a slot."),
+                message!("The {} parameter {:?} is required, and the binding's member map has no slot for it (OA31-055). Add a slot.", location, declared),
                 Remedy::binding_data(format!("/input{}", parameter_pointer(location, declared))).stated(),
             )
         })
@@ -848,13 +838,12 @@ pub(crate) fn parameters(
             Some(Presence::EmptyObject) => "an empty object sends nothing under a style",
             None => "the request gives it no value",
         };
-        let mut message = Message::from("The ")
-            .value(location)
-            .fixed(" parameter ")
-            .value(quoted(profile.declared_name(location, name)))
-            .fixed(" is required, and ")
-            .fixed(cause)
-            .fixed(" (OA31-055, OA31-061).");
+        let mut message = message!(
+            "The {} parameter {:?} is required, and {} (OA31-055, OA31-061).",
+            location,
+            profile.declared_name(location, name),
+            Message::from(cause)
+        );
         let mut remedy = native.required_input(location, name);
         if location == "query"
             && matches!(
@@ -909,8 +898,9 @@ impl serde::Serialize for HeaderParameter<'_> {
 pub(crate) fn body_undeclared(what: &'static str) -> Stop {
     refused_because(
         "body-undeclared",
-        Message::from(what).fixed(
-            ", and the operation declares no request body, so it cannot be sent (OA31-055).",
+        message!(
+            "{}, and the operation declares no request body, so it cannot be sent (OA31-055).",
+            Message::from(what)
         ),
         crate::Remedy::input("/body"),
     )
@@ -953,13 +943,12 @@ pub(crate) fn constants(
             Some(Presence::EmptyObject) => "an empty object, which sends nothing under a style",
             None => "a constant that gives no value: null, [] or {}",
         };
-        let mut message = Message::from("The binding's member map gives the required ")
-            .value(location)
-            .fixed(" parameter ")
-            .value(quoted(profile.declared_name(location, &slot.1)))
-            .fixed(" ")
-            .fixed(cause)
-            .fixed(" (OA31-055, OA31-061).");
+        let mut message = message!(
+            "The binding's member map gives the required {} parameter {:?} {} (OA31-055, OA31-061).",
+            location,
+            profile.declared_name(location, &slot.1),
+            Message::from(cause)
+        );
         let mut remedy =
             Remedy::binding_data(format!("/input{}/const", parameter_pointer(location, name)));
         if *location == "query" && matches!(values.get(&slot), Some(Presence::EmptyObject)) {
@@ -1011,11 +1000,11 @@ fn checked<'n>(
     if native.parameters.len() > limits.reference_steps {
         return Err(refused_because(
             "parameter-limit",
-            Message::from("The request names ")
-                .value(native.parameters.len())
-                .fixed(" parameters, more than the ")
-                .value(limits.reference_steps)
-                .fixed(" this implementation takes in one request (limits.reference_steps)."),
+            message!(
+                "The request names {} parameters, more than the {} this implementation takes in one request (limits.reference_steps).",
+                native.parameters.len(),
+                limits.reference_steps
+            ),
             crate::Remedy::implementation_limit("limits.reference_steps"),
         ));
     }
@@ -1044,40 +1033,35 @@ fn checked<'n>(
         if let Some(why) = profile.unavailable(location, name) {
             return Err(refused_because(
                 "parameter-unsendable",
-                Message::from("The supplied ")
-                    .value(location)
-                    .fixed(" parameter ")
-                    .value(quoted(name))
-                    .fixed(" cannot be sent because ")
-                    .fixed(why)
-                    .fixed("."),
+                message!(
+                    "The supplied {} parameter {:?} cannot be sent because {}.",
+                    location,
+                    name,
+                    Message::from(why)
+                ),
                 origin.remedy(location, name),
             ));
         }
         if !profile.declares(location, name) {
             return Err(refused_because(
                 "parameter-undeclared",
-                Message::from("The request gives the ")
-                    .value(location)
-                    .fixed(" parameter ")
-                    .value(quoted(name))
-                    .fixed(", which the operation does not declare in ")
-                    .value(location)
-                    .part(&declared_names(profile, location))
-                    .fixed(", so it cannot be sent (OA31-053)."),
+                message!(
+                    "The request gives the {} parameter {:?}, which the operation does not declare in {}{}, so it cannot be sent (OA31-053).",
+                    location,
+                    name,
+                    location,
+                    declared_names(profile, location)
+                ),
                 origin.remedy(location, name),
             ));
         }
         if *location == "header" && !headers.insert(name.to_ascii_lowercase()) {
             return Err(refused_because(
                 "header-parameter-repeated",
-                Message::from("The request gives the header parameter ")
-                    .value(quoted(
-                        profile.declared_name(location, &name.to_ascii_lowercase()),
-                    ))
-                    .fixed(
-                        " twice, under names equal ignoring case, so it cannot be sent (OA31-053).",
-                    ),
+                message!(
+                    "The request gives the header parameter {:?} twice, under names equal ignoring case, so it cannot be sent (OA31-053).",
+                    profile.declared_name(location, &name.to_ascii_lowercase())
+                ),
                 origin.remedy(location, name),
             ));
         }
@@ -1109,24 +1093,22 @@ fn checked<'n>(
             if *unsent == crate::analysis::UNSENT_DEEP_OBJECT {
                 return Err(crate::stop::classified(
                     "parameter-unsendable",
-                    Message::from("The ")
-                        .value(location)
-                        .fixed(" parameter ")
-                        .value(quoted(profile.declared_name(location, &compared)))
-                        .fixed(" cannot be sent because ")
-                        .fixed(unsent.why)
-                        .fixed("."),
+                    message!(
+                        "The {} parameter {:?} cannot be sent because {}.",
+                        location,
+                        profile.declared_name(location, &compared),
+                        Message::from(unsent.why)
+                    ),
                     unsent.class,
                     origin.remedy(location, name),
                 ));
             }
-            let reason = Message::from("The ")
-                .value(location)
-                .fixed(" parameter ")
-                .value(quoted(profile.declared_name(location, &compared)))
-                .fixed(" is declared, but a value for it cannot be sent: ")
-                .fixed(unsent.why)
-                .fixed(". Leave it out of the request.");
+            let reason = message!(
+                "The {} parameter {:?} is declared, but a value for it cannot be sent: {}. Leave it out of the request.",
+                location,
+                profile.declared_name(location, &compared),
+                Message::from(unsent.why)
+            );
             return Err(crate::stop::classified(
                 "parameter-unsendable",
                 reason,
@@ -1157,12 +1139,10 @@ fn checked<'n>(
         let value = sole_item.as_ref().unwrap_or(value);
         if form_cookie && matches!(value.kind(), JsonKind::Array | JsonKind::Object) {
             let mut remedy = origin.remedy(location, name);
-            let mut message = Message::from("The cookie parameter ")
-                .value(quoted(name))
-                .fixed(concat!(
-                    " must expand to exactly one pair with its declared name. This value cannot be sent as ",
-                    "one cookie pair (OA31-072).",
-                ));
+            let mut message = message!(
+                "The cookie parameter {:?} must expand to exactly one pair with its declared name. This value cannot be sent as one cookie pair (OA31-072).",
+                name
+            );
             if profile
                 .parameters
                 .get("cookie")
@@ -1172,9 +1152,7 @@ fn checked<'n>(
             {
                 remedy = remedy.stated();
                 message.push(
-                    &Message::from(" Supply a scalar the schema admits, or leave ")
-                        .value(quoted(member))
-                        .fixed(" out if the operation's input allows it."),
+                    &message!(" Supply a scalar the schema admits, or leave {:?} out if the operation's input allows it.", member),
                 );
             }
             return Err(refused_because("parameter-unsendable", message, remedy));
@@ -1183,13 +1161,8 @@ fn checked<'n>(
             .entry((*location, compared))
             .insert_entry(Presence::Defined);
         let declared = profile.declared_name(location, &slot.key().1);
-        let parameter_location = match *location {
-            "path" => ParameterLocation::Path,
-            "query" => ParameterLocation::Query,
-            "querystring" => ParameterLocation::QueryString,
-            "header" => ParameterLocation::Header,
-            _ => ParameterLocation::Cookie,
-        };
+        let parameter_location =
+            ParameterLocation::parse(location).expect("a native parameter location");
         let budget = if matches!(*location, "path" | "query") {
             &mut target
         } else {
@@ -1274,12 +1247,10 @@ fn checked<'n>(
         {
             return Err(refused_because(
                 "path-segment-empty",
-                Message::from("The path parameter ")
-                    .value(quoted(name))
-                    .fixed(concat!(
-                        " expands to an empty segment, which names another ",
-                        "resource, so it cannot be sent (OA31-068).",
-                    )),
+                message!(
+                    "The path parameter {:?} expands to an empty segment, which names another resource, so it cannot be sent (OA31-068).",
+                    name
+                ),
                 origin.remedy(location, name),
             ));
         }
@@ -1314,9 +1285,7 @@ fn declared_names(profile: &Profile, location: &str) -> Message {
         .map(|names| names.keys().collect())
         .unwrap_or_default();
     match declared.len() {
-        0 => Message::from("; it declares no ")
-            .value(location)
-            .fixed(" parameter"),
+        0 => message!("; it declares no {} parameter", location),
         n => {
             let shown: Vec<String> = declared
                 .iter()
@@ -1324,13 +1293,11 @@ fn declared_names(profile: &Profile, location: &str) -> Message {
                 .map(|n| quoted(profile.declared_name(location, n)))
                 .collect();
             let more = if n > SHOWN {
-                Message::from(" and ").value(n - SHOWN).fixed(" more")
+                message!(" and {} more", n - SHOWN)
             } else {
                 Message::default()
             };
-            Message::from("; it declares ")
-                .part(&Message::list(shown, ", "))
-                .part(&more)
+            message!("; it declares {}{}", Message::list(shown, ", "), more)
         }
     }
 }
@@ -1352,17 +1319,15 @@ pub(crate) fn value_problem(
     }
     crate::stop::classified(
         "parameter-value-unsendable",
-        Message::from("The ")
-            .value(location)
-            .fixed(" parameter ")
-            .value(quoted(name))
-            .fixed(" holds a value that cannot be sent: ")
-            .part(&why.message)
-            .fixed("."),
+        message!(
+            "The {} parameter {:?} holds a value that cannot be sent: {}.",
+            location,
+            name,
+            why.message
+        ),
         why.class,
         remedy,
     )
-    .with_limit(why.limit)
 }
 /// Why an item or member value under a style cannot be sent.
 const NESTED: &str = "an array item or object member that is itself an array, an object or null has no serialization under a style (OA31-059)";
@@ -1375,8 +1340,10 @@ const FIELD_VALUE: &str = "a header carries only a field value: visible US-ASCII
 fn numeral(limits: &Limits) -> ValueProblem {
     ValueProblem::limited(
         "limits.number_conversion_chars",
-        Message::from("a number's numeral is longer than limits.number_conversion_chars, ")
-            .value(limits.number_conversion_chars),
+        message!(
+            "a number's numeral is longer than limits.number_conversion_chars, {}",
+            limits.number_conversion_chars
+        ),
     )
 }
 /// Why a value past `limit` cannot be sent.
@@ -1443,20 +1410,18 @@ fn query_problem(
             JsonKind::String => "a string",
             _ => "an undefined value",
         };
-        return Some(ValueProblem::from(
+        return Some(ValueProblem::from(message!(
+            "{}{} is {}, and {}{} (OA31-059)",
             Message::from(if matches!(origin, ParameterInput::Constant) {
                 "the binding's constant at "
             } else {
                 "the value at "
-            })
-            .value(origin.query_pointer(name))
-            .fixed(" is ")
-            .fixed(kind)
-            .fixed(", and ")
-            .fixed(style)
-            .fixed(needs)
-            .fixed(" (OA31-059)"),
-        ));
+            }),
+            origin.query_pointer(name),
+            Message::from(kind),
+            Message::from(style),
+            Message::from(needs)
+        )));
     }
     let triple = |text: &str, hex: &[u8]| {
         text.as_bytes()
@@ -1490,18 +1455,13 @@ fn query_problem(
             (false, JsonKind::Object, _) => "the member at ",
             (false, _, _) => "the item at ",
         };
-        ValueProblem::delimiter(
-            Message::from(lead)
-                .value(format!(
-                    "{}/{}",
-                    origin.query_pointer(name),
-                    pointer_token(token)
-                ))
-                .fixed(" holds ")
-                .fixed(delimiter)
-                .fixed(", which reads as a delimiter of ")
-                .fixed(style),
-        )
+        ValueProblem::delimiter(message!(
+            "{}{} holds {}, which reads as a delimiter of {}",
+            Message::from(lead),
+            format!("{}/{}", origin.query_pointer(name), pointer_token(token)),
+            Message::from(delimiter),
+            Message::from(style)
+        ))
     };
     if let Some(items) = value.elements() {
         items.enumerate().find_map(|(i, item)| {
@@ -1597,17 +1557,7 @@ fn canonical<'v>(
             JsonKind::String => SURROGATE.into(),
             _ => match member {
                 Some(name) => nested(
-                    Message::from("the object member ")
-                        .value(quoted(name))
-                        .fixed(concat!(
-                            " has no serialization under a style because its value is ",
-                            "an array, an object or null (OA31-059). If the operation's ",
-                            "input allows it, leave ",
-                        ))
-                        .value(quoted(name))
-                        .fixed(" out of ")
-                        .value(quoted(parameter))
-                        .fixed(" to send the remaining members"),
+                    message!("the object member {:?} has no serialization under a style because its value is an array, an object or null (OA31-059). If the operation's input allows it, leave {:?} out of {:?} to send the remaining members", name, name, parameter),
                 )
                 .with_remedy(Remedy::input("").stated()),
                 None => nested(NESTED.into()),
@@ -1791,8 +1741,10 @@ fn representation<'v>(
                     match stopped {
                         crate::form::Unwritten::Depth => ValueProblem::limited(
                             "limits.depth",
-                            Message::from("its JSON representation is deeper than limits.depth, ")
-                                .value(limits.depth),
+                            message!(
+                                "its JSON representation is deeper than limits.depth, {}",
+                                limits.depth
+                            ),
                         ),
                         crate::form::Unwritten::Length => crate::content::past(limit.0, limit.1),
                         crate::form::Unwritten::Numeral => numeral(limits),

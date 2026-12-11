@@ -31,12 +31,13 @@ pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
 pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
 
 pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
-    let uri = needs.resources.first().expect("missing Path Item resource");
-    let message = Message::from("The source cannot establish the binding's target at ")
-        .value(crate::stop::quoted(path))
-        .fixed(". ")
-        .part(&needs.sentence().unwrap_or_default());
-    (message, crate::Remedy::resource(uri.clone()))
+    let remedy = needs.resource_remedy().expect("missing Path Item resource");
+    let message = message!(
+        "The source cannot establish the binding's target at {:?}. {}",
+        path,
+        needs.sentence().unwrap_or_default()
+    );
+    (message, remedy)
 }
 
 /// Pull lists each distinct fact once, in display order.
@@ -107,46 +108,42 @@ impl Needs {
             let full = spelling
                 .split_once('#')
                 .map_or(uri.clone(), |(_, fragment)| format!("{uri}#{fragment}"));
-            Message::from("The reference ")
-                .value(crate::stop::quoted(&display_uri(&full)))
-                .fixed(" at ")
-                .value(pointer)
-                .fixed(" needs a resource the source did not supply (OA31-016, OA31-020).")
+            message!(
+                "The reference {:?} at {} needs a resource the source did not supply (OA31-016, OA31-020).",
+                display_uri(&full),
+                pointer
+            )
         } else if let Some(
             dynamic_openapi_client::diagnostics::DiagnosticReason::IdentityCollision { previous },
         ) = diagnostic.reason()
         {
-            Message::from("The schema identifier ")
-                .value(crate::stop::quoted(&display_uri(spelling)))
-                .fixed(" referenced at ")
-                .value(pointer)
-                .fixed(" is declared at both ")
-                .value(crate::stop::quoted(&previous.location().pointer))
-                .fixed(" and ")
-                .value(crate::stop::quoted(
-                    &diagnostic
-                        .location()
-                        .expect("located duplicate identity")
-                        .pointer,
-                ))
-                .fixed(" (OA32-010).")
+            message!(
+                "The schema identifier {:?} referenced at {} is declared at both {:?} and {:?} (OA32-010).",
+                display_uri(spelling),
+                pointer,
+                previous.location().pointer,
+                diagnostic
+                    .location()
+                    .expect("located duplicate identity")
+                    .pointer
+            )
         } else if diagnostic.code() == Code::MissingResourceBase {
             let resource = spelling.split('#').next().unwrap_or_default();
             if !resource.is_empty() {
                 self.resources.insert(without_userinfo(resource));
             }
             let quoted = crate::stop::quoted(&display_uri(spelling));
-            Message::from("The relative reference ")
-                .value(quoted)
-                .fixed(" at ")
-                .value(pointer)
-                .fixed(" has no base (OA31-020).")
+            message!(
+                "The relative reference {} at {} has no base (OA31-020).",
+                quoted,
+                pointer
+            )
         } else {
-            Message::from("The reference ")
-                .value(crate::stop::quoted(&display_uri(spelling)))
-                .fixed(" at ")
-                .value(pointer)
-                .fixed(" could not be resolved.")
+            message!(
+                "The reference {:?} at {} could not be resolved.",
+                display_uri(spelling),
+                pointer
+            )
         };
         self.fact(reason);
     }
@@ -193,15 +190,7 @@ impl Needs {
             })
         {
             self.fact(
-                Message::from("The reference ")
-                    .value(crate::stop::quoted(&display_uri(spelling)))
-                    .fixed(" at ")
-                    .value(pointer)
-                    .fixed(concat!(
-                        " points under definitions. JSON Schema 2020-12 reads ",
-                        "schemas under $defs instead. This schema is unchecked ",
-                        "(OA31-019).",
-                    )),
+                message!("The reference {:?} at {} points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019).", display_uri(spelling), pointer),
             );
         } else if kind != Kind::OpenApi30
             && spelling.starts_with('#')
@@ -210,13 +199,7 @@ impl Needs {
             && let Ok(full) = dynamic_openapi_client::uri::resolve(spelling, base)
         {
             self.fact(
-                Message::from("The enclosing $id sets the reference base to ")
-                    .value(crate::stop::quoted(&display_uri(base)))
-                    .fixed(". The reference at ")
-                    .value(pointer)
-                    .fixed(" resolves to ")
-                    .value(crate::stop::quoted(&display_uri(&full)))
-                    .fixed(", where no schema was found (OA31-019)."),
+                message!("The enclosing $id sets the reference base to {:?}. The reference at {} resolves to {:?}, where no schema was found (OA31-019).", display_uri(base), pointer, display_uri(&full)),
             );
         } else {
             self.note(diagnostic, Some(&reference));
@@ -226,19 +209,16 @@ impl Needs {
     pub fn text_parameter(&mut self, pointer: &str) {
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
-            Message::from("Pull left out the text parameter's schema at ")
-                .value(crate::stop::quoted(pointer))
-                .fixed(" because its declared values exclude strings (OA31-063)."),
+            message!("Pull left out the text parameter's schema at {:?} because its declared values exclude strings (OA31-063).", pointer),
         );
     }
     pub fn omitted(&mut self, pointer: &str) {
         self.omitted_constraint = true;
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
-        self.fact(
-            Message::from("The generated operation does not check the schema constraint at ")
-                .value(crate::stop::quoted(pointer))
-                .fixed("."),
-        );
+        self.fact(message!(
+            "The generated operation does not check the schema constraint at {:?}.",
+            pointer
+        ));
     }
     pub fn extend(&mut self, other: &Self) {
         self.facts.extend(other.facts.iter().cloned());
@@ -256,8 +236,19 @@ impl Needs {
             self.fact("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".into());
         }
     }
-    pub fn bundling_requested(&self) -> bool {
-        self.bundling_requested
+    /// Supply the first resource that is missing.
+    pub fn resource_remedy(&self) -> Option<crate::Remedy> {
+        let remedy = crate::Remedy::resource(self.resources.first()?);
+        Some(if self.bundling_requested {
+            remedy.stated()
+        } else {
+            remedy
+        })
+    }
+    /// Supply what is missing, or correct the first declaration named.
+    pub fn remedy(&self) -> Option<crate::Remedy> {
+        self.resource_remedy()
+            .or_else(|| Some(crate::Remedy::description(self.pointer()?.to_owned())))
     }
     pub fn pointer(&self) -> Option<&str> {
         self.first_pointer.as_deref()

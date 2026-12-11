@@ -245,10 +245,10 @@ impl Correspondences {
             })
             .collect()
     }
-    pub fn names(&self) -> Result<BTreeMap<String, String>, Error> {
+    pub fn names(&self) -> BTreeMap<String, String> {
         self.pairs()
             .filter(|(from, to)| from != to && !self.ambiguous(from, to))
-            .map(|(from, to)| Ok((from, super::text(&format!("#/schemas/{to}"))?.0)))
+            .map(|(from, to)| (from, crate::stop::quoted(&format!("#/schemas/{to}"))))
             .collect()
     }
     pub fn message(&self, source: &str, target: &str) -> String {
@@ -839,10 +839,7 @@ mod tests {
         for pair in &alignment.pairs {
             matches.insert(pair);
         }
-        assert_eq!(
-            matches.names().unwrap()["Source"],
-            r##""#/schemas/Stored""##
-        );
+        assert_eq!(matches.names()["Source"], r##""#/schemas/Stored""##);
         let message = alignment.uncertainty().unwrap();
         assert!(message.contains("#/schemas/Other"));
         assert!(message.contains("#/schemas/Extra"));

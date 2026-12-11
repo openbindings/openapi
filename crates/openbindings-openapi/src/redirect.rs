@@ -134,9 +134,9 @@ fn target(sent: &PreparedRequest, outcome: &Outcome) -> Result<Option<url::Url>,
     });
     let reason = match target.as_ref() {
         _ if reference.is_some_and(|s| s.contains('\\')) => "Location contains a backslash".into(),
-        Some(u) if !matches!(u.scheme(), "http" | "https") => Message::from("Location uses the ")
-            .value(u.scheme())
-            .fixed(" scheme"),
+        Some(u) if !matches!(u.scheme(), "http" | "https") => {
+            message!("Location uses the {} scheme", u.scheme())
+        }
         Some(u) if !u.username().is_empty() || u.password().is_some() => {
             "Location contains userinfo".into()
         }
@@ -147,9 +147,10 @@ fn target(sent: &PreparedRequest, outcome: &Outcome) -> Result<Option<url::Url>,
     };
     Err(End::Stopped {
         origin,
-        reason: Message::from("The redirect was not followed because ")
-            .part(&reason)
-            .fixed(" (OA31-113)."),
+        reason: message!(
+            "The redirect was not followed because {} (OA31-113).",
+            reason
+        ),
         remedy: Remedy::service("the Location response field"),
         cause: None,
     })

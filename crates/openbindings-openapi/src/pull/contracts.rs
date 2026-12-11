@@ -36,10 +36,10 @@ impl Pull<'_> {
             .round
             .existing
             .iter()
-            .filter(|row| row.0.contains(r#""proposal":"#))
+            .filter(|row| row.contains(r#""proposal":"#))
         {
             check(self.control)?;
-            let row = JsonValue::parse_with_limits(&entry.0, crate::admitted_json_limits())
+            let row = JsonValue::parse_with_limits(entry, crate::admitted_json_limits())
                 .map_err(limit)?;
             let (Some(binding), Some(proposal)) =
                 (self.binding_in(row.view()), row.get("proposal"))
@@ -100,9 +100,10 @@ impl Pull<'_> {
         if blocked.is_empty() {
             return Ok(());
         }
-        for row in &mut self.round.existing {
-            let value = JsonValue::parse_with_limits(&row.0, crate::admitted_json_limits())
-                .map_err(limit)?;
+        for at in 0..self.round.existing.len() {
+            let row = self.round.existing[at].as_str();
+            let value =
+                JsonValue::parse_with_limits(row, crate::admitted_json_limits()).map_err(limit)?;
             let Some(binding) = value
                 .get("binding")
                 .and_then(JsonRef::as_str)
@@ -117,23 +118,14 @@ impl Pull<'_> {
             let mut guarded = unassessed(
                 "operation-contract-shared",
                 "Pull could not establish that changing this operation's schema would preserve the contracts that share it. Give the dependent bindings their own operations or schemas.",
-                Remedy::obi_document(format!("/operations/{}", binding.operation_key())).stated(),
-            )?;
-            guarded.insert("binding", text(binding.key())?);
+                &Remedy::obi_document(format!("/operations/{}", binding.operation_key())).stated(),
+            );
+            guarded.insert("binding", J::str(binding.key()));
             if let Some(notices) = value.get("notices") {
-                guarded.insert("notices", Json(notices.text().to_owned()));
+                guarded.insert("notices", J::Raw(notices.text().to_owned()));
             }
-            let replacement = object(guarded)?;
-            self.round.report += row.0.len();
-            if replacement.0.len() > self.round.report {
-                return Err(Error::new(
-                    ErrorKind::Limit,
-                    "pull-report-limit",
-                    Remedy::implementation_limit("result_bytes"),
-                ));
-            }
-            self.round.report -= replacement.0.len();
-            *row = replacement;
+            self.round.report += row.len();
+            self.round.existing[at] = self.charge(guarded)?;
         }
         Ok(())
     }
@@ -164,7 +156,7 @@ impl Pull<'_> {
     ) -> Result<BTreeMap<String, String>, Error> {
         let changes: BTreeMap<_, _> = schemas
             .iter()
-            .filter(|(_, _, row)| row["status"].0 != r#""current""#)
+            .filter(|(_, _, row)| row["status"] != J::str("current"))
             .map(|(from, to, row)| (to.as_str(), (from, row)))
             .collect();
         if changes.is_empty() {
@@ -212,9 +204,9 @@ impl Pull<'_> {
             .round
             .existing
             .iter()
-            .filter(|row| row.0.contains(r#""status":"unassessed""#))
+            .filter(|row| row.contains(r#""status":"unassessed""#))
         {
-            let value = JsonValue::parse_with_limits(&row.0, crate::admitted_json_limits())
+            let value = JsonValue::parse_with_limits(row.as_str(), crate::admitted_json_limits())
                 .map_err(limit)?;
             unassessed.extend(
                 value
@@ -304,7 +296,7 @@ impl Pull<'_> {
     pub(super) fn find_changes_behind_refs(
         &mut self,
         schemas: &[SchemaEntry],
-        additions: &BTreeMap<String, Json>,
+        additions: &BTreeMap<String, J>,
         affected_operations: &BTreeSet<String>,
     ) -> Result<bool, Error> {
         if !schemas
@@ -315,7 +307,7 @@ impl Pull<'_> {
         }
         let schema_sites = schemas
             .iter()
-            .filter(|(_, _, row)| row["status"].0 == r#""current""#)
+            .filter(|(_, _, row)| row["status"] == J::str("current"))
             .filter_map(|(from, to, _)| {
                 let offer = self.offer_at(&format!("/schemas/{from}"))?;
                 Some((format!("/schemas/{to}"), offer))
@@ -357,24 +349,24 @@ impl Pull<'_> {
             .flatten()
         {
             if let Some(name) = entry.name.as_str() {
-                definitions.insert(name.to_owned(), Json(entry.value.text().to_owned()));
+                definitions.insert(name.to_owned(), J::Raw(entry.value.text().to_owned()));
             }
         }
         for (_, key, row) in schemas {
             if let Some(proposal) = row.get("proposal") {
                 let proposed =
-                    JsonValue::parse_with_limits(&proposal.0, crate::admitted_json_limits())
+                    JsonValue::parse_with_limits(proposal.text(), crate::admitted_json_limits())
                         .map_err(limit)?;
                 let schema = proposed.get("schema").expect("schema proposal");
-                definitions.insert(key.clone(), Json(schema.text().to_owned()));
+                definitions.insert(key.clone(), J::Raw(schema.text().to_owned()));
             }
         }
-        let contents = object(BTreeMap::from([
-            ("openbindings", text("0.2.0")?),
-            ("schemas", map(&definitions)?),
+        let contents = J::from(Row::from([
+            ("openbindings", J::str("0.2.0")),
+            ("schemas", definitions.into()),
             (
                 "operations",
-                Json(
+                J::Raw(
                     original
                         .get("operations")
                         .expect("document operations")
@@ -382,10 +374,10 @@ impl Pull<'_> {
                         .to_owned(),
                 ),
             ),
-        ]))?;
+        ]));
         let updated = ComparisonContext::new(
             JsonValue::parse_owned_with_limits(
-                contents.0.into_bytes(),
+                contents.text().into_bytes(),
                 crate::admitted_json_limits(),
             )
             .map_err(limit)?,

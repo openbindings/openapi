@@ -20,7 +20,7 @@ use crate::{
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
 };
-use crate::{Message, Remedy};
+use crate::{Message, Remedy, reason};
 use contracts::operation_slot;
 use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
@@ -37,14 +37,10 @@ use std::{
     future::{Ready, ready},
 };
 
-const PROFILE_UNSUPPORTED: &str =
-    "This implementation cannot faithfully represent the declared operation profile.";
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
 pub(crate) const FORM_NON_OBJECT: &str = "form-body-non-object";
-pub(crate) const NON_OBJECT_MESSAGE: &str =
-    "The form body must be an object, but its declared schema admits no object (OA31-073).";
 /// The reason a target is not offered when its required request body declares a key that is
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
@@ -76,205 +72,6 @@ pub(crate) fn form_reason(rule: &str) -> &'static str {
         "OA31-083" => FORM_HEADER,
         _ => FORM_PART,
     }
-}
-const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
-/// The reasons a kind rule leaves a target out, by reason, reported `excluded` with the rule
-/// (the source-puller interface keeps `implementation-unsupported` for what the kind admits
-/// and this implementation did not represent): the exclusions of the kinds' table
-/// (OA31-132) a target can meet, each under the rule that applies it, and every other
-/// reason a kind rule decides, a "cannot be sent" pin or an unusable declaration. The 3.0
-/// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
-/// the one that applies to the target ([`analysis::ProfileFailure`]); the rule here is
-/// the first of them. With what the report says.
-const EXCLUSIONS: &[(&str, &str, &str)] = &[
-    (
-        "deep-object-shape-unusable",
-        "OA31-059",
-        "A required deepObject parameter admits no object. Only an object can be sent under this style (OA31-059).",
-    ),
-    (
-        "required-style-value-unsendable",
-        "OA31-059",
-        "A required value cannot be sent under its declared style (OA31-059).",
-    ),
-    (
-        "querystring-media-excluded",
-        "OA32-014",
-        "A whole query takes an application/x-www-form-urlencoded form (OA32-014).",
-    ),
-    (
-        analysis::QUERY_BODY_EXCLUDED,
-        "OA32-012",
-        "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.",
-    ),
-    (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
-    (
-        "additional-method-excluded",
-        "OA32-013",
-        "CONNECT establishes a tunnel and is excluded by OA32-013.",
-    ),
-    (
-        "request-representation-excluded",
-        "OA32-021",
-        "The required body has no representation this kind sends.",
-    ),
-    (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
-    (
-        "security-scheme-excluded",
-        "OA31-098",
-        "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
-    ),
-    (
-        "security-alternative-unusable",
-        "OA31-098",
-        SECURITY_UNUSABLE,
-    ),
-    (
-        "security-declaration-unusable",
-        "OA31-023",
-        "The effective security declaration must be an array of Security Requirement Objects (OA31-096, OA31-023).",
-    ),
-    (
-        crate::server::URL_UNUSABLE,
-        "OA31-091",
-        "The effective server URL cannot be used. Correct the server URL in the description.",
-    ),
-    (
-        "server-scheme-excluded",
-        "OA31-093",
-        "Every effective server's scheme is neither http nor https, which the kind excludes, and this host accepts no base URL of the caller's own in their place.",
-    ),
-    (
-        crate::analysis::PARAMETER_REPEATED,
-        "OA31-029",
-        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
-    ),
-    (
-        crate::analysis::TRACE_UNSENDABLE,
-        "OA31-109",
-        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",
-    ),
-    (
-        "path-key-unusable",
-        "OA31-091",
-        "The Paths key has unmatched or nested braces. Correct its template expressions in the description (OA31-031, OA31-091).",
-    ),
-    (
-        "path-dot-segment-unusable",
-        "OA31-027",
-        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
-    ),
-    (
-        "ambiguous-path-item-merge",
-        "OA31-028",
-        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).",
-    ),
-    (
-        "parameter-name-unusable",
-        "OA31-067",
-        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).",
-    ),
-    (
-        "header-parameter-unusable",
-        "OA31-104",
-        "A required header parameter names a field the kind owns or a field a header parameter cannot use, or its name is not a token. The target is unusable (OA31-071, OA31-104, OA31-108).",
-    ),
-    (
-        "cookie-parameter-unusable",
-        "OA31-072",
-        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).",
-    ),
-    (
-        "content-parameter-unusable",
-        "OA31-063",
-        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
-    ),
-    (
-        "response-media-key-unusable",
-        "OA31-105",
-        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).",
-    ),
-    (
-        "operation-responses-absent",
-        "OA30-009",
-        "The operation lacks its required responses field, so its target is unusable (OA30-009).",
-    ),
-    (
-        MEDIA_UNUSABLE,
-        "OA31-035",
-        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
-    ),
-    (
-        FORM_SCHEMA,
-        "OA31-079",
-        "A form property schema makes the required request body unusable (OA31-079).",
-    ),
-    (
-        FORM_ENCODING,
-        "OA31-023",
-        "A defective form encoding makes the required request body unusable (OA31-023).",
-    ),
-    (
-        FORM_DECLARATION,
-        "OA31-023",
-        "A defective form schema declaration makes the required request body unusable (OA31-023).",
-    ),
-    (
-        FORM_MISPLACED_DIALECT,
-        "OA31-019",
-        "A misplaced $schema declaration makes the required form body unusable (OA31-019).",
-    ),
-    (
-        BODY_DIALECT,
-        "OA31-079",
-        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
-    ),
-    (
-        CHARSET_UNSENDABLE,
-        "OA31-074",
-        "Every key of the required request body is text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).",
-    ),
-    (
-        analysis::TEMPLATE_UNMATCHED,
-        "OA31-031",
-        "A template expression of the path corresponds to no path parameter, or a path parameter to no template expression, which makes the target unusable (OA31-031).",
-    ),
-    (
-        "response-declaration-unusable",
-        "OA31-023",
-        "A response media declaration is malformed, so the target is unusable (OA31-023).",
-    ),
-    (
-        analysis::DECLARATION_UNUSABLE,
-        "OA31-023",
-        "An effective parameter's declaration is malformed, lacks a field, or holds a reference that does not resolve, which makes the target unusable (OA31-023).",
-    ),
-    (
-        FORM_CONTENT_TYPE,
-        "OA31-078",
-        "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078).",
-    ),
-    (
-        FORM_HEADER,
-        "OA31-083",
-        "An Encoding Object of the required multipart body requires a part header other than Content-Type, which nothing supplies, so the body is unusable (OA31-083).",
-    ),
-    (
-        FORM_PART,
-        "OA31-084",
-        "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary, so its part cannot be sent (OA31-084).",
-    ),
-];
-/// What a report and a refusal say of a target whose every security alternative a kind
-/// rule makes unusable, before naming each.
-pub(crate) const SECURITY_UNUSABLE: &str =
-    "Every security alternative is unusable under OA31-098, so no call can elect one.";
-/// The rule and message of a reason a kind rule decides ([`EXCLUSIONS`]), if it is one.
-fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
-    EXCLUSIONS
-        .iter()
-        .find(|(excluded, ..)| *excluded == reason)
-        .map(|(_, rule, message)| (*rule, *message))
 }
 const CALLER_BASE_URL: &str = " The context member server.baseUrl sets another base URL.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
@@ -504,7 +301,7 @@ impl<T> OpenApi<T> {
             pull.collect_direct_pairs(&matched, &binding_projections, &renamed_parts)?;
             pull.account_existing(matched.clone(), &binding_projections, &renamed_parts)?;
             pull.round.names = if matches.bound.len() < prepared.units.len() {
-                pull.schema_correspondences()?.names()?
+                pull.schema_correspondences()?.names()
             } else {
                 BTreeMap::new()
             };
@@ -694,7 +491,8 @@ fn projects_authored_body(
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
 type Judged = (Verdict, BTreeSet<String>);
 /// An entry of the report, without the binding or schema it is for.
-type Row = BTreeMap<&'static str, Json>;
+/// One entry or notice of a report, its members in key order.
+type Row = BTreeMap<&'static str, J>;
 /// What could not be judged: the reason, what the report says and the next action.
 type Unjudged = (&'static str, String, Remedy);
 /// An operation's key, whether its output is compared, and the schema it is compared with.
@@ -969,7 +767,7 @@ struct Pull<'a> {
     /// Whether only direct references are paired, before any branch is.
     direct_only: bool,
     protected: BTreeSet<String>,
-    unassessed_readers: BTreeMap<String, BTreeMap<&'static str, Json>>,
+    unassessed_readers: BTreeMap<String, Row>,
     disputed: BTreeSet<renames::Pair>,
     changed_sites: BTreeSet<String>,
     references: OnceCell<openbindings::ReferenceReport>,
@@ -982,14 +780,15 @@ struct Pull<'a> {
 #[derive(Default)]
 struct Round {
     /// Newly added operations and their source unit indices for rename comparisons.
-    operations: BTreeMap<String, (usize, Json)>,
+    operations: BTreeMap<String, (usize, J)>,
     /// Omitted targets with an operation key and a projected contract to compare.
     omitted_operations: BTreeMap<String, usize>,
     names: BTreeMap<String, String>,
-    bindings: BTreeMap<String, Json>,
-    added: Vec<Json>,
-    existing: Vec<Json>,
-    omitted: Vec<Json>,
+    bindings: BTreeMap<String, J>,
+    /// The report's entries, each encoded as it is charged.
+    added: Vec<String>,
+    existing: Vec<String>,
+    omitted: Vec<String>,
     missing_files: BTreeSet<String>,
     /// What remains of the report's own budget, `Options.result_bytes`, beside the
     /// additions' bound. Every report entry is charged as it is written, and a schema an
@@ -1061,7 +860,7 @@ fn offered_document(
         if index > 0 {
             text.push(',');
         }
-        text.push_str(&format!("{}:{}", self::text(key)?.0, schema.schema));
+        text.push_str(&format!("{}:{}", crate::stop::quoted(key), schema.schema));
     }
     text.push_str("}}");
     through::parsed(text)
@@ -1114,10 +913,21 @@ impl<'a> Pull<'a> {
         }
         Ok(())
     }
-    /// Charge one written report entry to the report's budget.
-    fn charge(&mut self, entry: &Json) -> Result<(), Error> {
-        self.room(entry.0.len())?;
-        self.round.report -= entry.0.len();
+    /// Encode one report entry and charge it to the report's budget.
+    fn charge(&mut self, entry: Row) -> Result<String, Error> {
+        let entry = J::from(entry).text();
+        self.room(entry.len())?;
+        self.round.report -= entry.len();
+        Ok(entry)
+    }
+    fn exists(&mut self, entry: Row) -> Result<(), Error> {
+        let entry = self.charge(entry)?;
+        self.round.existing.push(entry);
+        Ok(())
+    }
+    fn omitted(&mut self, entry: Row) -> Result<(), Error> {
+        let entry = self.charge(entry)?;
+        self.round.omitted.push(entry);
         Ok(())
     }
 
@@ -1453,19 +1263,21 @@ impl<'a> Pull<'a> {
                         && let crate::stop::Stop::Refused(why) =
                             self.prepared.additional_method(data.path, data.method)
                     {
-                        unassessed(why.code(), why.cause(), why.remedy().clone())?
+                        unassessed(why.code(), why.cause(), why.remedy())
                     } else {
-                        unmatched(
+                        labelled(
+                            "unmatched",
                             "binding-data-unrecognized",
                             "The binding's data is not a target of this kind.",
-                            Remedy::binding_data(""),
-                        )?
+                            &Remedy::binding_data(""),
+                            Row::new(),
+                        )
                     }
                 }
                 targets::Bound::Absent => self.absent(
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),
-                )?,
+                ),
                 targets::Bound::UnreadPathItem(needs) => {
                     let data = binding.data().expect("matched binding has target data");
                     let path = data
@@ -1476,7 +1288,7 @@ impl<'a> Pull<'a> {
                     self.round
                         .missing_files
                         .extend(needs.resources.iter().cloned());
-                    unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, remedy)?
+                    unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, &remedy)
                 }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
@@ -1509,7 +1321,7 @@ impl<'a> Pull<'a> {
                                     projection.body_reason.as_deref(),
                                     &body_needs,
                                     "code",
-                                )?);
+                                ));
                                 needs.extend(&body_needs);
                             }
                             needs
@@ -1522,24 +1334,19 @@ impl<'a> Pull<'a> {
                         )?,
                     };
                     if let Some(uri) = needs.resources.first() {
-                        let remedy = Remedy::resource(uri.clone());
-                        self.round
-                            .missing_files
-                            .extend(needs.resources.iter().cloned());
-                        notices.push(object(BTreeMap::from([
-                            (
-                                "code",
-                                text(&crate::qualified("referenced-resource-missing"))?,
-                            ),
-                            (
-                                "message",
-                                remedy_message(&needs.sentence().unwrap_or_default(), &remedy)?,
-                            ),
-                            ("details", object(resource_details(&needs))?),
-                        ]))?);
+                        let cause = needs.sentence().unwrap_or_default();
+                        let message = Remedy::resource(uri).render(cause);
+                        notices.push(notice(
+                            "code",
+                            "referenced-resource-missing",
+                            &message,
+                            None,
+                            resource_details(&needs),
+                        ));
+                        self.round.missing_files.extend(needs.resources);
                     }
                     if unit.deprecated() {
-                        notices.push(deprecation_notice(unit, true)?);
+                        notices.push(deprecation_notice(unit, true));
                     }
                     if let Some(Ok(projection)) = &self.projections[index] {
                         let held = binding.data();
@@ -1556,11 +1363,11 @@ impl<'a> Pull<'a> {
                             notices.push(notice);
                         }
                         for parameter in &projection.dropped {
-                            notices.push(parameter_notice("code", unit, parameter, false)?);
+                            notices.push(parameter_notice("code", unit, parameter, false));
                         }
                         if let Some(data) = binding.data() {
                             for note in &projection.input_notes {
-                                notices.push(input_notice(note, data.view(), "code")?);
+                                notices.push(input_notice(note, data.view(), "code"));
                             }
                         }
                         for note in &projection.notes {
@@ -1588,12 +1395,7 @@ impl<'a> Pull<'a> {
                                         | "text-body-type"
                                 )
                             {
-                                notices.push(projection_notice(
-                                    "code",
-                                    unit,
-                                    note,
-                                    self.options.caller_base_url,
-                                )?);
+                                notices.push(self.projection_notice("code", unit, note));
                             }
                         }
                         cookie_context = projection.cookie_context;
@@ -1613,12 +1415,7 @@ impl<'a> Pull<'a> {
                                     .iter()
                                     .find(|n| n.0 == "response-media-chosen")
                             {
-                                notices.push(projection_notice(
-                                    "code",
-                                    unit,
-                                    note,
-                                    self.options.caller_base_url,
-                                )?);
+                                notices.push(self.projection_notice("code", unit, note));
                             }
                             let proposed = proposed.get("partMedia");
                             let original = original.and_then(|data| data.get("partMedia"));
@@ -1636,8 +1433,8 @@ impl<'a> Pull<'a> {
                                         "part-media-chosen",
                                         &choice.message(),
                                         None,
-                                        BTreeMap::new(),
-                                    )?);
+                                        Row::new(),
+                                    ));
                                 }
                             }
                         }
@@ -1658,47 +1455,34 @@ impl<'a> Pull<'a> {
                         "/output/header/{}",
                         crate::request::pointer_token(name)
                     ));
-                    notices.push(object(BTreeMap::from([
-                        ("code", text(&crate::qualified("output-header-unexposed"))?),
-                        ("message", remedy_message(&message, &remedy)?),
-                        (
-                            "details",
-                            object(BTreeMap::from([
-                                ("header", text(name)?),
-                                ("remedy", Json::serde(&remedy.details())),
-                            ]))?,
-                        ),
-                    ]))?);
+                    let details = Row::from([("header", J::str(name))]);
+                    notices.push(notice(
+                        "code",
+                        "output-header-unexposed",
+                        &message,
+                        &remedy,
+                        details,
+                    ));
                 }
             }
             if let Some(context) = cookie_context {
-                let remedy = cookie_remedy(context);
-                notices.push(object(BTreeMap::from([
-                    (
-                        "code",
-                        text(&crate::qualified("response-cookie-not-projected"))?,
-                    ),
-                    (
-                        "message",
-                        remedy_message(
-                            &format!("{} {context}", projection::COOKIE_NOT_PROJECTED),
-                            &remedy,
-                        )?,
-                    ),
-                    ("details", remedy_details(&remedy)?),
-                ]))?);
+                notices.push(notice(
+                    "code",
+                    "response-cookie-not-projected",
+                    &format!("{} {context}", projection::COOKIE_NOT_PROJECTED),
+                    &cookie_remedy(context),
+                    Row::new(),
+                ));
             }
             if let Some(reason) = self.unassessed_readers.get(binding.key()) {
                 entry = reason.clone();
                 self.round.expected.remove(binding.key());
             }
             if !notices.is_empty() {
-                entry.insert("notices", array(notices)?);
+                entry.insert("notices", rows(notices));
             }
-            entry.insert("binding", text(binding.key())?);
-            let entry = object(entry)?;
-            self.charge(&entry)?;
-            self.round.existing.push(entry);
+            entry.insert("binding", J::str(binding.key()));
+            self.exists(entry)?;
         }
         Ok(())
     }
@@ -1708,7 +1492,7 @@ impl<'a> Pull<'a> {
         &self,
         map: JsonRef<'_>,
         profile: &analysis::Profile,
-    ) -> Result<Option<Json>, Error> {
+    ) -> Result<Option<Row>, Error> {
         let mut parameters = Vec::new();
         let mut names = Vec::new();
         let mut bytes = 0usize;
@@ -1735,11 +1519,11 @@ impl<'a> Pull<'a> {
                 check(self.control)?;
                 let name = profile.declared_name(location, name);
                 let label = format!("{location} {}", crate::stop::quoted(name));
-                let parameter = object(BTreeMap::from([
-                    ("in", text(location)?),
-                    ("name", text(name)?),
-                ]))?;
-                bytes = bytes.saturating_add(label.len() + parameter.0.len() + 2);
+                let parameter = J::from(Row::from([
+                    ("in", J::str(location)),
+                    ("name", J::str(name)),
+                ]));
+                bytes = bytes.saturating_add(label.len() + parameter.text().len() + 2);
                 self.room(bytes)?;
                 names.push(label);
                 parameters.push(parameter);
@@ -1753,23 +1537,13 @@ impl<'a> Pull<'a> {
                 names.join(", ")
             ),
         };
-        Ok(Some(object(BTreeMap::from([
-            ("code", text(&crate::qualified("parameters-not-mapped"))?),
-            (
-                "message",
-                remedy_message(&message, &Remedy::binding_data("/input"))?,
-            ),
-            (
-                "details",
-                object(BTreeMap::from([
-                    ("parameters", array(parameters)?),
-                    (
-                        "remedy",
-                        Json::serde(&Remedy::binding_data("/input").details()),
-                    ),
-                ]))?,
-            ),
-        ]))?))
+        Ok(Some(notice(
+            "code",
+            "parameters-not-mapped",
+            &message,
+            &Remedy::binding_data("/input"),
+            Row::from([("parameters", J::Arr(parameters))]),
+        )))
     }
 
     /// Prefer matches in both directions. A new target can fit several old maps,
@@ -1919,11 +1693,7 @@ impl<'a> Pull<'a> {
         .unwrap_or(false))
     }
 
-    fn absent(
-        &self,
-        binding: &openbindings::Binding,
-        candidates: Vec<String>,
-    ) -> Result<BTreeMap<&'static str, Json>, Error> {
+    fn absent(&self, binding: &openbindings::Binding, candidates: Vec<String>) -> Row {
         let data = binding.data();
         let path = data
             .as_ref()
@@ -1958,21 +1728,12 @@ impl<'a> Pull<'a> {
             );
             message.push('.');
         }
-        let mut entry = unmatched("target-absent", &message, remedy.clone())?;
+        let mut details = Row::new();
         if !candidates.is_empty() {
-            let labels = candidates
-                .iter()
-                .map(|c| text(c))
-                .collect::<Result<Vec<_>, _>>()?;
-            entry.insert(
-                "details",
-                object(BTreeMap::from([
-                    ("renameCandidates", array(labels)?),
-                    ("remedy", Json::serde(&remedy.details())),
-                ]))?,
-            );
+            let keys = candidates.iter().map(|c| J::str(c)).collect();
+            details.insert("renameCandidates", J::Arr(keys));
         }
-        Ok(entry)
+        labelled("unmatched", "target-absent", &message, &remedy, details)
     }
 
     /// The old binding can realize this addition through its authored maps.
@@ -2111,7 +1872,7 @@ impl<'a> Pull<'a> {
         index: usize,
         identity: targets::Identity,
         renamed: Option<&JsonValue>,
-        notices: &mut Vec<Json>,
+        notices: &mut Vec<Row>,
     ) -> Result<Result<Written, Row>, Error> {
         let unit = &self.prepared.units[target];
         let held = binding.data().expect("matched binding has target data");
@@ -2123,12 +1884,12 @@ impl<'a> Pull<'a> {
                 else {
                     unreachable!("binding admission yields a refusal");
                 };
-                return unassessed(
+                let remedy = refusal.remedy().clone().stated();
+                return Ok(Err(unassessed(
                     refusal.code(),
                     &refusal.sentence(),
-                    refusal.remedy().clone().stated(),
-                )
-                .map(Err);
+                    &remedy,
+                )));
             }
             Ok(data) => data,
         };
@@ -2137,18 +1898,18 @@ impl<'a> Pull<'a> {
             Err(reason) => {
                 if let Some(needs) = self.prepared.unread_path_item(unit.target().0) {
                     let (message, remedy) = crate::needs::bound_path_item(data.path, &needs);
-                    return unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, remedy)
-                        .map(Err);
+                    let code = crate::needs::PATH_ITEM_RESOURCE_MISSING;
+                    return Ok(Err(unassessed(code, &message, &remedy)));
                 }
-                let (message, remedy) = explained(self.prepared, unit, reason.code, self.control)?;
-                return unassessed(reason.code, &message, remedy).map(Err);
+                let (message, remedy, _) = self.explained(unit, reason.code, None, false)?;
+                return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
         };
         let body_slot = data
             .input
             .and_then(|map| Slot::read(map.get("body")?, true));
         if let Some((message, remedy)) = data.rest_body_mismatch(profile) {
-            return unassessed("member-map-unusable", &message, remedy).map(Err);
+            return Ok(Err(unassessed("member-map-unusable", &message, &remedy)));
         }
         let form_choice = (profile.body_required || data.input.is_none() || body_slot.is_some())
             .then(|| {
@@ -2167,31 +1928,20 @@ impl<'a> Pull<'a> {
             })
             .flatten();
         if let Some(message) = data.unmatched_response(profile) {
-            notices.push(object(BTreeMap::from([
-                ("code", text(&crate::qualified("response-media-unmatched"))?),
-                (
-                    "details",
-                    remedy_details(&Remedy::binding_data("/responseMedia"))?,
-                ),
-                (
-                    "message",
-                    remedy_message(
-                        &format!("{message} Every call through the binding as written is refused."),
-                        &Remedy::binding_data("/responseMedia"),
-                    )?,
-                ),
-            ]))?);
+            notices.push(notice(
+                "code",
+                "response-media-unmatched",
+                &format!("{message} Every call through the binding as written is refused."),
+                &Remedy::binding_data("/responseMedia"),
+                Row::new(),
+            ));
         }
         if let Some((cause, remedy)) = profile
             .body
             .as_ref()
             .and_then(|body| body.excluded_choice(data.media, profile.body_required))
         {
-            notices.push(object(BTreeMap::from([
-                ("code", text(&crate::qualified(MEDIA_EXCLUDED))?),
-                ("details", remedy_details(&remedy)?),
-                ("message", text(&remedy.render(cause))?),
-            ]))?);
+            notices.push(notice("code", MEDIA_EXCLUDED, &cause, &remedy, Row::new()));
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
@@ -2201,7 +1951,7 @@ impl<'a> Pull<'a> {
                     FORM_NON_OBJECT | CHARSET_UNSENDABLE | "request-media-unchosen"
                 ) && let Some((message, remedy)) = form_choice =>
             {
-                return unassessed(FORM_NON_OBJECT, &message, remedy).map(Err);
+                return Ok(Err(unassessed(FORM_NON_OBJECT, &message, &remedy)));
             }
             Some(Err(reason))
                 if matches!(
@@ -2241,21 +1991,21 @@ impl<'a> Pull<'a> {
                 };
                 let (message, remedy) = match described {
                     Some(described) => described,
-                    None => explained(self.prepared, unit, reason.code, self.control)?,
+                    None => {
+                        let (message, remedy, _) =
+                            self.explained(unit, reason.code, None, false)?;
+                        (message, remedy)
+                    }
                 };
-                return unassessed(reason.code, &message, remedy).map(Err);
+                return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
             Some(Err(reason)) => {
                 if let Some(message) = &reason.message {
-                    return unassessed(reason.code, message, reason.remedy.clone()).map(Err);
+                    return Ok(Err(unassessed(reason.code, message, &reason.remedy)));
                 }
-                let (message, needs) =
-                    explain_with_resources(self.prepared, unit, reason.code, self.control, false)?;
-                let remedy = needs.resources.first().map_or_else(
-                    || reason.remedy.clone(),
-                    |uri| Remedy::resource(uri.clone()),
-                );
-                return unassessed(reason.code, &message, remedy).map(Err);
+                let given = Some(&reason.remedy);
+                let (message, remedy, _) = self.explained(unit, reason.code, given, false)?;
+                return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
             None => unreachable!("every available profile has a projection attempt"),
         };
@@ -2270,12 +2020,8 @@ impl<'a> Pull<'a> {
                 .body_reason
                 .as_deref()
                 .unwrap_or("Pull cannot represent the saved request body.");
-            return unassessed(
-                projection::BODY_LOSS,
-                reason,
-                Remedy::implementation("the declared request body"),
-            )
-            .map(Err);
+            let remedy = Remedy::implementation("the declared request body");
+            return Ok(Err(unassessed(projection::BODY_LOSS, reason, &remedy)));
         }
         let mut proposal = Proposal {
             data: renamed.cloned(),
@@ -2342,12 +2088,11 @@ impl<'a> Pull<'a> {
                     matches!(identity, targets::Identity::Template),
                 )?
                 else {
-                    return unassessed(
+                    return Ok(Err(unassessed(
                         "binding-repair-unavailable",
                         "Pull cannot preserve the input at every renamed path slot with a member map.",
-                        Remedy::binding_data("/input/path"),
-                    )
-                    .map(Err);
+                        &Remedy::binding_data("/input/path"),
+                    )));
                 };
                 Some(fixed)
             }
@@ -2423,12 +2168,11 @@ impl<'a> Pull<'a> {
                     .is_some_and(|old| !generated_map(old, projection, profile))
                     || targets::replaces_path_member(map, written))
             {
-                return unassessed(
+                return Ok(Err(unassessed(
                     "binding-repair-unavailable",
                     "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots.",
-                    Remedy::binding_data("/input/path"),
-                )
-                .map(Err);
+                    &Remedy::binding_data("/input/path"),
+                )));
             }
             let fixed = with_authored(
                 raw.view(),
@@ -2555,7 +2299,7 @@ impl<'a> Pull<'a> {
         index: usize,
         identity: targets::Identity,
         renamed: Option<&JsonValue>,
-        notices: &mut Vec<Json>,
+        notices: &mut Vec<Row>,
     ) -> Result<(Row, Option<JsonValue>), Error> {
         let Written {
             input,
@@ -2635,19 +2379,16 @@ impl<'a> Pull<'a> {
                 }
             }
         }
-        let external = external
-            .map(|uri| {
-                let resource = uri.split('#').next().unwrap_or(uri);
-                let remedy = Remedy::resource(crate::needs::without_userinfo(resource));
-                let uri = crate::stop::quoted(&crate::needs::display_uri(uri));
-                judged_parts_current(
-                    &format!(
-                        "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
-                    ),
-                    remedy,
-                )
-            })
-            .transpose()?;
+        let external = external.map(|uri| {
+            let resource = uri.split('#').next().unwrap_or(uri);
+            let uri = crate::stop::quoted(&crate::needs::display_uri(uri));
+            judged_parts_current(
+                &format!(
+                    "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+                ),
+                &Remedy::resource(resource),
+            )
+        });
         self.round.reached.append(&mut proposal.reached);
         self.round.needed.append(&mut proposal.needed);
         if let Some(row) = external {
@@ -2674,12 +2415,12 @@ impl<'a> Pull<'a> {
             let row = match decisive {
                 Some((ONLY_UNJUDGED_MEMBERS, _, remedy)) => judged_parts_current(
                     &proposal.said("Pull found no difference outside the unjudged members."),
-                    remedy.clone(),
-                )?,
+                    remedy,
+                ),
                 Some((reason, message, remedy)) => {
-                    unassessed(reason, &proposal.said(message), remedy.clone())?
+                    unassessed(reason, &proposal.said(message), remedy)
                 }
-                None => BTreeMap::from([("status", text("current")?)]),
+                None => Row::from([("status", J::str("current"))]),
             };
             return Ok((row, None));
         };
@@ -2694,7 +2435,7 @@ impl<'a> Pull<'a> {
             remove_selector,
             self.control,
         ));
-        let mut fields = BTreeMap::new();
+        let mut fields = Row::new();
         let [input, output] = &proposal.sides;
         for (name, value) in [
             ("data", &proposal.data),
@@ -2703,17 +2444,17 @@ impl<'a> Pull<'a> {
         ] {
             if let Some(value) = value {
                 self.room(value.text().len())?;
-                fields.insert(name, Json(value.text().to_owned()));
+                fields.insert(name, J::Raw(value.text().to_owned()));
             }
         }
         if proposal.remove_output {
-            fields.insert("remove", array(vec![text("output")?])?);
+            fields.insert("remove", J::Arr(vec![J::str("output")]));
         }
-        let row = BTreeMap::from([
-            ("status", text("stale")?),
-            ("change", text(change.label())?),
-            ("proposal", object(fields)?),
-            ("message", text(&message)?),
+        let row = Row::from([
+            ("status", J::str("stale")),
+            ("change", J::str(change.label())),
+            ("proposal", J::from(fields)),
+            ("message", J::str(&message)),
         ]);
         Ok((row, proposal.data))
     }
@@ -2834,15 +2575,12 @@ impl<'a> Pull<'a> {
             return Ok(());
         }
         let missing = || {
-            let uri = needs.resources.first()?;
             let cause = needs.sentence()?;
-            let remedy = Remedy::resource(uri.clone());
-            let remedy = if needs.bundling_requested() {
-                remedy.stated()
-            } else {
-                remedy
-            };
-            Some(("referenced-resource-missing", cause.into(), remedy))
+            Some((
+                "referenced-resource-missing",
+                cause.into(),
+                needs.resource_remedy()?,
+            ))
         };
         const LOSSY: &str = "schema-contract-not-projected";
         if compared.verdict != Verdict::Different
@@ -2982,6 +2720,41 @@ impl<'a> Pull<'a> {
         )
     }
 
+    fn projection_notice(
+        &self,
+        field: &'static str,
+        unit: &analysis::Unit,
+        (code, message, remedy): &(&str, String, Option<Remedy>),
+    ) -> Row {
+        let remedy = match *code {
+            projection::DEFAULT_ONLY
+            | projection::DEFAULT_RESPONSE
+            | "wildcard-response-json"
+            | "paths-key-components"
+            | "content-key-ignored"
+            | "response-media-excluded"
+            | "form-item-not-sendable"
+            | "form-dynamic-member-excluded" => None,
+            code => Some(remedy.clone().unwrap_or_else(|| match code {
+                "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
+                "relative-server-url" if self.options.caller_base_url => {
+                    Remedy::context("/server/baseUrl")
+                }
+                "relative-server-url" => Remedy::description("/servers"),
+                "path-template-shared" => Remedy::description("/paths"),
+                "response-key-ignored" => {
+                    Remedy::description(format!("{}/responses", unit.source_ref))
+                }
+                "text-body-type" => {
+                    Remedy::description(format!("{}/requestBody/content", unit.source_ref))
+                }
+                "parameter-bound-as-constant" => Remedy::binding_data("/input"),
+                _ => unreachable!("projection notes have a designated remedy"),
+            })),
+        };
+        notice(field, code, message, &remedy, Row::new())
+    }
+
     /// Offer one target no existing binding of the source binds.
     fn offer(
         &mut self,
@@ -3002,15 +2775,10 @@ impl<'a> Pull<'a> {
                 return self.omit(key, reason.code, &message, unit, reason.remedy.clone());
             }
             (Ok(_), Some(Err(reason))) => {
-                return self.omit_profile(key, unit, reason.code, reason.remedy.clone());
+                return self.omit_profile(key, unit, reason.code, Some(reason.remedy.clone()));
             }
             (Err(failure), _) => {
-                return self.omit_profile(
-                    key,
-                    unit,
-                    failure.code,
-                    profile_remedy(unit, failure.code),
-                );
+                return self.omit_profile(key, unit, failure.code, None);
             }
             (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => unreachable!("every available profile has a projection attempt"),
@@ -3041,7 +2809,7 @@ impl<'a> Pull<'a> {
                     "/bindings/{}",
                     crate::request::pointer_token(&binding_key)
                 )),
-                BTreeMap::from([("binding", text(&format!("bindings/{binding_key}"))?)]),
+                BTreeMap::from([("binding", J::str(&format!("bindings/{binding_key}")))]),
             );
         }
         let mut data = projection.data.clone();
@@ -3126,269 +2894,173 @@ impl<'a> Pull<'a> {
         if !reused {
             self.round.reached.extend(reached);
         }
-        let binding = object(BTreeMap::from([
-            ("operation", text(&realized)?),
-            ("source", text(self.source)?),
-            ("data", Json(data.text().to_owned())),
-        ]))?;
-        self.round.bindings.insert(binding_key.clone(), binding);
-        let mut entry = BTreeMap::from([
-            ("binding", text(&binding_key)?),
-            ("operation", text(&realized)?),
+        let binding = Row::from([
+            ("operation", J::str(&realized)),
+            ("source", J::str(self.source)),
+            ("data", J::Raw(data.text().to_owned())),
+        ]);
+        self.round
+            .bindings
+            .insert(binding_key.clone(), binding.into());
+        let mut entry = Row::from([
+            ("binding", J::str(&binding_key)),
+            ("operation", J::str(&realized)),
         ]);
         if unit.deprecated() {
-            entry.insert("notices", array(vec![deprecation_notice(unit, false)?])?);
+            entry.insert("notices", rows(vec![deprecation_notice(unit, false)]));
         }
         if reused {
-            entry.insert("reused", Json::boolean(true));
+            entry.insert("reused", J::Bool(true));
         }
-        if !projection.notes.is_empty()
-            || projection.request_media_note.is_some()
-            || !projection.input_notes.is_empty()
-            || !projection.part_choices.is_empty()
-            || !projection.losses.is_empty()
-            || !projection.legacy_binary.is_empty()
-            || unit.key_note.is_some()
-        {
-            let mut entries = Vec::new();
-            // An `operationId` the key is not, and why.
-            if let Some(note) = &unit.key_note {
-                let note = if self.key_prefix.is_empty() {
-                    Cow::Borrowed(note.as_str())
-                } else {
-                    Cow::Owned(format!(
-                        "{note} The pull's prefixed operation key is {}.",
-                        crate::stop::quoted(key)
-                    ))
-                };
-                let remedy = Remedy::description(format!("{}/operationId", unit.source_ref));
-                entries.push(notice(
-                    "reasonCode",
-                    "operation-id-not-used",
-                    &note,
-                    Some(&remedy),
-                    BTreeMap::new(),
-                )?);
-            }
-            for note in &projection.input_notes {
-                entries.push(input_notice(note, data.view(), "reasonCode")?);
-            }
-            if let Some((message, remedy)) = &projection.request_media_note {
-                entries.push(notice(
-                    "reasonCode",
-                    "request-media-chosen",
-                    message,
-                    Some(remedy),
-                    BTreeMap::new(),
-                )?);
-            }
-            for note in &projection.notes {
-                entries.push(projection_notice(
-                    "reasonCode",
-                    unit,
-                    note,
-                    self.options.caller_base_url,
-                )?);
-            }
-            for choice in &projection.part_choices {
-                entries.push(notice(
-                    "reasonCode",
-                    "part-media-chosen",
-                    &choice.message(),
-                    None,
-                    BTreeMap::new(),
-                )?);
-            }
-            for name in &projection.legacy_binary {
-                let message = format!(
-                    "The string schema for form member {} defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079).",
-                    crate::stop::quoted(name),
-                );
-                entries.push(object(BTreeMap::from([
-                    (
-                        "reasonCode",
-                        text(&crate::qualified("form-legacy-binary-format"))?,
-                    ),
-                    ("message", text(&message)?),
-                    ("details", object(BTreeMap::from([("name", text(name)?)]))?),
-                ]))?);
-            }
-            for code in &projection.losses {
+        let mut missing = Vec::new();
+        let lossy = self.lossy(unit, projection, key, data.view(), &mut missing)?;
+        if !lossy.is_empty() {
+            entry.insert("lossy", rows(lossy));
+        }
+        self.round.missing_files.extend(missing);
+        let entry = self.charge(entry)?;
+        self.round.added.push(entry);
+        Ok(())
+    }
+    /// What an added binding does not carry of its target, or what pull chose for it, in
+    /// report order, and the resources `missing` from the source.
+    fn lossy(
+        &self,
+        unit: &analysis::Unit,
+        projection: &Projection,
+        key: &str,
+        data: JsonRef<'_>,
+        missing: &mut Vec<String>,
+    ) -> Result<Vec<Row>, Error> {
+        const FIELD: &str = "reasonCode";
+        let mut entries = Vec::new();
+        // An `operationId` the key is not, and why.
+        if let Some(note) = &unit.key_note {
+            let note = if self.key_prefix.is_empty() {
+                Cow::Borrowed(note.as_str())
+            } else {
+                Cow::Owned(format!(
+                    "{note} The pull's prefixed operation key is {}.",
+                    crate::stop::quoted(key)
+                ))
+            };
+            let remedy = Remedy::description(format!("{}/operationId", unit.source_ref));
+            entries.push(notice(
+                FIELD,
+                "operation-id-not-used",
+                &note,
+                &remedy,
+                Row::new(),
+            ));
+        }
+        for note in &projection.input_notes {
+            entries.push(input_notice(note, data, FIELD));
+        }
+        if let Some((message, remedy)) = &projection.request_media_note {
+            entries.push(notice(
+                FIELD,
+                "request-media-chosen",
+                message,
+                remedy,
+                Row::new(),
+            ));
+        }
+        for note in &projection.notes {
+            entries.push(self.projection_notice(FIELD, unit, note));
+        }
+        for choice in &projection.part_choices {
+            let message = choice.message();
+            entries.push(notice(
+                FIELD,
+                "part-media-chosen",
+                &message,
+                None,
+                Row::new(),
+            ));
+        }
+        for name in &projection.legacy_binary {
+            let message = format!(
+                "The string schema for form member {} defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079).",
+                crate::stop::quoted(name),
+            );
+            let details = Row::from([("name", J::str(name))]);
+            entries.push(notice(
+                FIELD,
+                "form-legacy-binary-format",
+                &message,
+                None,
+                details,
+            ));
+        }
+        for code in &projection.losses {
+            match *code {
                 // Each parameter left out, or kept as a member in place of a constant, is
                 // disclosed by itself, naming the parameter and its location.
-                let parameters = match *code {
-                    projection::PARAMETER_LOSS => Some((&projection.dropped, false)),
-                    projection::CONSTANT_LOSS => Some((&projection.unsent_constants, true)),
-                    _ => None,
-                };
-                if *code == projection::OCTETS_LOSS {
-                    for (name, part) in &projection.octets {
-                        use crate::form::Projected::*;
-                        let null = match part {
-                            Base64 { nullable: true }
-                            | Base64Items {
-                                nullable: true,
-                                nullable_items: false,
-                            } => " A null member contributes nothing.",
-                            Base64Items {
-                                nullable: false,
-                                nullable_items: true,
-                            } => " A null item contributes nothing.",
-                            Base64Items {
-                                nullable: true,
-                                nullable_items: true,
-                            } => " A null member or item contributes nothing.",
-                            _ => "",
-                        };
-                        entries.push(object(BTreeMap::from([
-                            ("reasonCode", text(&crate::qualified(code))?),
-                            ("message", text(&format!(
-                                "The form member {} takes canonical Base64. {}{null} Its other schema constraints are left out.",
-                                crate::stop::quoted(name), if projection.urlencoded {
-                                    "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
-                                } else {
-                                    "The multipart part sends the decoded octets (OA31-073)."
-                                }
-                            ))?),
-                            ("details", object(BTreeMap::from([("name", text(name)?)]))?),
-                        ]))?);
+                projection::PARAMETER_LOSS => {
+                    for parameter in &projection.dropped {
+                        entries.push(parameter_notice(FIELD, unit, parameter, false));
                     }
-                    continue;
                 }
-                if let Some((parameters, constant)) = parameters {
-                    for parameter in parameters {
-                        entries.push(parameter_notice("reasonCode", unit, parameter, constant)?);
+                projection::CONSTANT_LOSS => {
+                    for parameter in &projection.unsent_constants {
+                        entries.push(parameter_notice(FIELD, unit, parameter, true));
                     }
-                    continue;
+                }
+                projection::OCTETS_LOSS => {
+                    for (name, part) in &projection.octets {
+                        let message = octets_message(name, *part, projection.urlencoded);
+                        let details = Row::from([("name", J::str(name))]);
+                        entries.push(notice(FIELD, code, &message, None, details));
+                    }
                 }
                 // A schema left out, or an optional body none can be sent under, names
                 // what the references it depends on need.
-                if *code == projection::BODY_LOSS {
+                projection::BODY_LOSS => {
                     let needs = crate::needs::of_body(
                         &self.prepared.document,
                         &unit.operation,
                         self.prepared.kind,
                         self.control,
                     )?;
-                    entries.push(body_loss_notice(
-                        unit,
-                        projection.body_reason.as_deref(),
-                        &needs,
-                        "reasonCode",
-                    )?);
-                    self.round.missing_files.extend(needs.resources);
-                    continue;
+                    let reason = projection.body_reason.as_deref();
+                    entries.push(body_loss_notice(unit, reason, &needs, FIELD));
+                    missing.extend(needs.resources);
                 }
-                if matches!(
-                    *code,
-                    projection::DEFAULT_RESPONSE | projection::DEFAULT_ONLY
-                ) {
-                    entries.push(object(BTreeMap::from([
-                        ("reasonCode", text(&crate::qualified(code))?),
-                        ("message", text(projection::loss_message(code))?),
-                    ]))?);
-                    continue;
+                projection::SCHEMA_LOSS => {
+                    let mut needs = projection.input_needs.clone();
+                    needs.extend(&projection.output_needs);
+                    entries.push(schema_loss_notice(&needs));
+                    missing.extend(needs.resources);
                 }
-                let needs = match *code {
-                    projection::SCHEMA_LOSS => {
-                        let mut needs = projection.input_needs.clone();
-                        needs.extend(&projection.output_needs);
-                        Some(needs)
-                    }
-                    _ => None,
-                };
-                let mut message = projection::loss_message(code).to_owned();
-                if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
-                    message = cause.into();
-                } else if *code == projection::HEADERS_LOSS
-                    && let Some(context) = projection.cookie_context
-                {
-                    message = format!("{} {context}", projection::COOKIE_NOT_PROJECTED);
-                    if projection.other_success_headers {
+                projection::HEADERS_LOSS if let Some(context) = projection.cookie_context => {
+                    let mut message = format!("{} {context}", projection::COOKIE_NOT_PROJECTED);
+                    let remedy = if projection.other_success_headers {
                         message.push_str(" The operation's output also leaves out the other declared success response headers.");
-                    }
+                        Remedy::binding_data("/output/header")
+                    } else {
+                        cookie_remedy(context)
+                    };
+                    entries.push(notice(FIELD, code, &message, &remedy, Row::new()));
                 }
-                let code = if *code == projection::SCHEMA_LOSS
-                    && needs
-                        .as_ref()
-                        .is_some_and(|needs| !needs.resources.is_empty())
-                {
-                    "referenced-resource-missing"
-                } else {
-                    code
-                };
-                let mut details = needs.as_ref().map_or_else(BTreeMap::new, resource_details);
-                if code == projection::SCHEMA_LOSS
-                    && let Some(needs) = needs.as_ref().filter(|needs| needs.omitted_constraint())
-                    && let Some(pointer) = needs.pointer()
-                {
-                    details.insert("declaration", text(pointer)?);
-                    entries.push(object(BTreeMap::from([
-                        ("reasonCode", text(&crate::qualified(code))?),
-                        ("message", text(&message)?),
-                        ("details", object(details)?),
-                    ]))?);
-                    continue;
+                _ => {
+                    let remedy = match *code {
+                        projection::DEFAULT_RESPONSE | projection::DEFAULT_ONLY => None,
+                        projection::HEADERS_LOSS => Some(Remedy::binding_data("/output/header")),
+                        projection::SERVER_LOSS => Some(Remedy::context("/server/baseUrl")),
+                        projection::MEDIA_LOSS => Some(Remedy::implementation(
+                            "projection of the declared response media",
+                        )),
+                        projection::CALLBACKS_LOSS => {
+                            Some(Remedy::implementation("OpenAPI callbacks"))
+                        }
+                        _ => unreachable!("every projection loss is disclosed"),
+                    };
+                    let message = projection::loss_message(code);
+                    entries.push(notice(FIELD, code, message, &remedy, Row::new()));
                 }
-                let remedy = needs
-                    .as_ref()
-                    .and_then(|n| n.resources.first())
-                    .map(|uri| {
-                        let remedy = Remedy::resource(uri.clone());
-                        if needs.as_ref().is_some_and(|n| n.bundling_requested()) {
-                            remedy.stated()
-                        } else {
-                            remedy
-                        }
-                    })
-                    .unwrap_or_else(|| match code {
-                        projection::HEADERS_LOSS => {
-                            if let Some(context) = projection
-                                .cookie_context
-                                .filter(|_| !projection.other_success_headers)
-                            {
-                                cookie_remedy(context)
-                            } else {
-                                Remedy::binding_data("/output/header")
-                            }
-                        }
-                        projection::SERVER_LOSS => Remedy::context("/server/baseUrl"),
-                        projection::MEDIA_LOSS => {
-                            Remedy::implementation("projection of the declared response media")
-                        }
-                        projection::SCHEMA_LOSS => {
-                            needs.as_ref().and_then(|n| n.pointer()).map_or_else(
-                                || Remedy::implementation("projection of the omitted schema"),
-                                |at| Remedy::description(at.to_owned()),
-                            )
-                        }
-                        projection::CALLBACKS_LOSS => Remedy::implementation("OpenAPI callbacks"),
-                        _ => unreachable!("separately reported projection losses"),
-                    });
-                if let Some(needs) = needs {
-                    if needs.omitted_constraint()
-                        && let Some(pointer) = needs.pointer()
-                    {
-                        details.insert("declaration", text(pointer)?);
-                    }
-                    self.round
-                        .missing_files
-                        .extend(needs.resources.iter().cloned());
-                }
-                entries.push(notice(
-                    "reasonCode",
-                    code,
-                    &message,
-                    Some(&remedy),
-                    details,
-                )?);
             }
-            entry.insert("lossy", array(entries)?);
         }
-        let entry = object(entry)?;
-        self.charge(&entry)?;
-        self.round.added.push(entry);
-        Ok(())
+        Ok(entries)
     }
     /// Whether the offered operation's input and output equal those of the existing one it
     /// would realize, with the relocated keys the comparisons rely on.
@@ -3422,27 +3094,35 @@ impl<'a> Pull<'a> {
         };
         let bytes = projection.input.len() + projection.output.as_ref().map_or(0, String::len);
         self.room(bytes)?;
-        let mut offered = BTreeMap::from([("input", Json(projection.input.clone()))]);
+        let mut offered = Row::from([("input", J::Raw(projection.input.clone()))]);
         if let Some(output) = &projection.output {
-            offered.insert("output", Json(output.clone()));
+            offered.insert("output", J::Raw(output.clone()));
         }
-        let remedy = Remedy::obi_document(format!(
-            "/operations/{}",
-            crate::request::pointer_token(existing.key())
-        ));
-        let entry = BTreeMap::from([
-            ("status", text("conflict")?),
-            ("reasonCode", text(&crate::qualified("operation-conflict"))?),
-            ("message", remedy_message(CONFLICT, &remedy)?),
-            ("details", remedy_details(&remedy)?),
-            ("item", text(&format!("operations/{key}"))?),
-            ("existing", text(&format!("operations/{}", existing.key()))?),
-            ("offered", object(offered)?),
-        ]);
-        let entry = object(entry)?;
-        self.charge(&entry)?;
-        self.round.omitted.push(entry);
-        Ok(())
+        self.held(
+            key,
+            "operation-conflict",
+            CONFLICT,
+            ("operations", existing.key()),
+            offered.into(),
+        )
+    }
+    /// A target omitted because the document holds `held`, a kind of entry and its key,
+    /// with another shape than the one `offered`.
+    fn held(
+        &mut self,
+        key: &str,
+        reason: &str,
+        message: &str,
+        (kind, held): (&str, &str),
+        offered: J,
+    ) -> Result<(), Error> {
+        let at = crate::request::pointer_token(held);
+        let remedy = Remedy::obi_document(format!("/{kind}/{at}"));
+        let mut entry = labelled("conflict", reason, message, &remedy, Row::new());
+        entry.insert("item", J::Str(format!("operations/{key}")));
+        entry.insert("existing", J::Str(format!("{kind}/{held}")));
+        entry.insert("offered", offered);
+        self.omitted(entry)
     }
     /// A target omitted because a schema it needs is held under the same key with another
     /// shape.
@@ -3453,57 +3133,40 @@ impl<'a> Pull<'a> {
             .map(|r| r.schema.clone())
             .unwrap_or_else(|| "{}".into());
         self.room(offered.len())?;
-        let remedy = Remedy::obi_document(format!(
-            "/schemas/{}",
-            crate::request::pointer_token(schema)
-        ));
-        let entry = BTreeMap::from([
-            ("status", text("conflict")?),
-            ("reasonCode", text(&crate::qualified("schema-conflict"))?),
-            ("message", remedy_message(SCHEMA_CONFLICT, &remedy)?),
-            ("details", remedy_details(&remedy)?),
-            ("item", text(&format!("operations/{key}"))?),
-            ("existing", text(&format!("schemas/{schema}"))?),
-            ("offered", Json(offered)),
-        ]);
-        let entry = object(entry)?;
-        self.charge(&entry)?;
-        self.round.omitted.push(entry);
-        Ok(())
+        self.held(
+            key,
+            "schema-conflict",
+            SCHEMA_CONFLICT,
+            ("schemas", schema),
+            J::Raw(offered),
+        )
     }
-    /// What a report says of a target this implementation has no profile or projection
-    /// for: the reason's message ([`profile_message`]), followed by what the target's
-    /// declarations show of it: the parameter a list holds twice, what makes each security
-    /// alternative unusable, and what the declarations it depends on need that this
-    /// implementation was not given.
+    fn explained(
+        &self,
+        unit: &analysis::Unit,
+        reason: &str,
+        given: Option<&Remedy>,
+        omitting: bool,
+    ) -> Result<(Message, Remedy, crate::needs::Needs), Error> {
+        explained(self.prepared, unit, reason, given, omitting, self.control)
+    }
+    /// The omission of a target this implementation has no profile or projection for.
     fn omit_profile(
         &mut self,
         key: Option<&str>,
         unit: &analysis::Unit,
         reason: &str,
-        remedy: Remedy,
+        given: Option<Remedy>,
     ) -> Result<(), Error> {
-        let (message, needs) =
-            explain_with_resources(self.prepared, unit, reason, self.control, true)?;
-        self.round
-            .missing_files
-            .extend(needs.resources.iter().cloned());
-        let remedy = needs
-            .resources
-            .first()
-            .map_or(remedy, |uri| Remedy::resource(uri.clone()));
-        self.omit_with_details(
-            key,
-            reason,
-            &message,
-            unit,
-            remedy,
-            resource_details(&needs),
-        )
+        let (message, remedy, needs) = self.explained(unit, reason, given.as_ref(), true)?;
+        let missing = needs.resources.iter().cloned();
+        self.round.missing_files.extend(missing);
+        let details = resource_details(&needs);
+        self.omit_with_details(key, reason, &message, unit, remedy, details)
     }
 
     /// An implementation-unsupported omission of one target, or an exclusion when a kind
-    /// rule leaves it out ([`EXCLUSIONS`]), which names that rule.
+    /// rule leaves it out, which names that rule.
     fn omit(
         &mut self,
         key: Option<&str>,
@@ -3512,7 +3175,7 @@ impl<'a> Pull<'a> {
         unit: &analysis::Unit,
         remedy: Remedy,
     ) -> Result<(), Error> {
-        self.omit_with_details(key, reason, message, unit, remedy, BTreeMap::new())
+        self.omit_with_details(key, reason, message, unit, remedy, Row::new())
     }
     /// An omission with the evidence for its cause alongside the target.
     fn omit_with_details(
@@ -3522,10 +3185,12 @@ impl<'a> Pull<'a> {
         message: &str,
         unit: &analysis::Unit,
         remedy: Remedy,
-        mut details: BTreeMap<&'static str, Json>,
+        mut details: Row,
     ) -> Result<(), Error> {
         // A reason several rules decide names the one that applies to this target.
-        let excluded = exclusion(reason).map(|(rule, _)| self.rule(unit, reason, rule));
+        let excluded = reason::of(reason)
+            .rule
+            .map(|rule| self.rule(unit, reason, rule));
         if matches!(
             reason,
             "operation-description-unavailable"
@@ -3534,7 +3199,7 @@ impl<'a> Pull<'a> {
         ) && let Err(cause) = unit.operation.describe()
             && let Some(at) = cause.location()
         {
-            details.insert("declaration", text(&at.pointer)?);
+            details.insert("declaration", J::str(&at.pointer));
         }
         if reason == FORM_CONTENT_TYPE
             && let Ok(profile) = unit.pull_profile()
@@ -3543,9 +3208,9 @@ impl<'a> Pull<'a> {
                 .form_defect(None, None)
                 .is_some_and(|defect| defect.needs_part_media)
         {
-            details.insert("partMediaRequired", Json::boolean(true));
+            details.insert("partMediaRequired", J::Bool(true));
         }
-        details.insert("target", text(&unit.source_ref)?);
+        details.insert("target", J::str(&unit.source_ref));
         let class = unit
             .pull_profile()
             .err()
@@ -3556,46 +3221,36 @@ impl<'a> Pull<'a> {
                     .then_some(crate::RefusalClass::Unusable)
             });
         if let Some(class) = class {
-            details.insert("class", text(class.as_str())?);
+            details.insert("class", J::str(class.as_str()));
         }
-        details.insert("remedy", Json::serde(&remedy.details()));
-        let mut entry = BTreeMap::from([
-            (
-                "status",
-                text(if excluded.is_some() && reason != MEDIA_UNUSABLE {
-                    "excluded"
-                } else if class == Some(crate::RefusalClass::Unusable)
-                    && reason != "security-unimplemented"
-                    && !details.contains_key("inventory")
-                    && (reason != "request-media-unchosen"
-                        || unit
-                            .pull_profile()
-                            .ok()
-                            .and_then(|profile| profile.body.as_ref())
-                            .is_some_and(|body| body.sole_malformed))
-                {
-                    "invalid"
-                } else {
-                    "implementation-unsupported"
-                })?,
-            ),
-            ("reasonCode", text(&crate::qualified(reason))?),
-            ("message", remedy_message(message, &remedy)?),
-            ("details", object(details)?),
-        ]);
+        let status = if excluded.is_some() && reason != MEDIA_UNUSABLE {
+            "excluded"
+        } else if class == Some(crate::RefusalClass::Unusable)
+            && reason != "security-unimplemented"
+            && !details.contains_key("inventory")
+            && (reason != "request-media-unchosen"
+                || unit
+                    .pull_profile()
+                    .ok()
+                    .and_then(|profile| profile.body.as_ref())
+                    .is_some_and(|body| body.sole_malformed))
+        {
+            "invalid"
+        } else {
+            "implementation-unsupported"
+        };
+        let mut entry = labelled(status, reason, message, &remedy, details);
         if let Some(rule) = excluded {
-            entry.insert("rule", text(rule)?);
+            entry.insert("rule", J::str(rule));
         }
         if let Some(key) = key {
-            entry.insert("item", text(&format!("operations/{key}"))?);
+            entry.insert("item", J::Str(format!("operations/{key}")));
             if let Some(existing) = self.interface.operation_identified_by(key) {
-                entry.insert("existing", text(&format!("operations/{}", existing.key()))?);
+                let existing = format!("operations/{}", existing.key());
+                entry.insert("existing", J::Str(existing));
             }
         }
-        let entry = object(entry)?;
-        self.charge(&entry)?;
-        self.round.omitted.push(entry);
-        Ok(())
+        self.omitted(entry)
     }
     /// The rule that leaves `unit` out for `reason`, whose first rule is `first`: of the
     /// rules a reason may come from, the one that applies to the target.
@@ -3609,24 +3264,21 @@ impl<'a> Pull<'a> {
     }
     /// The operation a pull adds for target `index`: the Operation Object's documentation,
     /// the natural input and the output the success responses yield.
-    fn operation(&self, index: usize) -> Result<Json, Error> {
+    fn operation(&self, index: usize) -> Result<J, Error> {
         let unit = &self.prepared.units[index];
         let Some(Ok(projection)) = &self.projections[index] else {
             return Err(Error::over_results("result-limit"));
         };
         let metadata = &unit.metadata;
-        let mut fields = BTreeMap::new();
+        let mut fields = Row::new();
         if let Some(description) = &metadata.description {
-            fields.insert("description", text(description)?);
+            fields.insert("description", J::str(description));
         }
         if unit.deprecated() {
-            fields.insert("deprecated", Json::boolean(true));
+            fields.insert("deprecated", J::Bool(true));
         }
         if let Some(tags) = &metadata.tags {
-            fields.insert(
-                "tags",
-                array(tags.iter().map(|t| text(t)).collect::<Result<_, _>>()?)?,
-            );
+            fields.insert("tags", J::Arr(tags.iter().map(|t| J::str(t)).collect()));
         }
         for (side, original) in [
             ("input", Some(&projection.input)),
@@ -3641,11 +3293,11 @@ impl<'a> Pull<'a> {
                     renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
                 fields.insert(
                     side,
-                    Json(named.map_or_else(|| original.clone(), |v| v.text().to_owned())),
+                    J::Raw(named.map_or_else(|| original.clone(), |v| v.text().to_owned())),
                 );
             }
         }
-        object(fields)
+        Ok(fields.into())
     }
 
     /// Account for conflicting evidence before writing any schema proposal. Pairs reached
@@ -3733,32 +3385,23 @@ impl<'a> Pull<'a> {
             if self.options.caller_base_url {
                 message.push_str(CALLER_BASE_URL);
             }
-            let operations = array(
+            let operations = J::Arr(
                 units
                     .into_iter()
-                    .map(|u| Json(u.binding.text().to_owned()))
+                    .map(|u| J::Raw(u.binding.text().to_owned()))
                     .collect(),
-            )?;
-            let notice = object(BTreeMap::from([
-                ("code", text(&crate::qualified("loopback-server"))?),
-                ("message", text(&message)?),
-                (
-                    "details",
-                    object(BTreeMap::from([("targets", operations)]))?,
-                ),
-            ]))?;
-            written = written.saturating_add(notice.0.len());
+            );
+            let details = Row::from([("targets", operations)]);
+            let notice = J::from(notice("code", "loopback-server", &message, None, details)).text();
+            written = written.saturating_add(notice.len());
             self.room(written)?;
-            notices.push(notice);
+            notices.push(J::Raw(notice));
         }
-        let entry = object(BTreeMap::from([
-            ("source", text(self.source)?),
-            ("status", text("current")?),
-            ("notices", array(notices)?),
-        ]))?;
-        self.charge(&entry)?;
-        self.round.existing.push(entry);
-        Ok(())
+        self.exists(Row::from([
+            ("source", J::str(self.source)),
+            ("status", J::str("current")),
+            ("notices", J::Arr(notices)),
+        ]))
     }
 
     fn change_outside_uncertain_refs(
@@ -3839,8 +3482,8 @@ impl<'a> Pull<'a> {
                     unassessed(
                         renames::AMBIGUOUS,
                         &message,
-                        Remedy::obi_document("/schemas").stated(),
-                    )?,
+                        &Remedy::obi_document("/schemas").stated(),
+                    ),
                 ));
                 continue;
             }
@@ -3853,7 +3496,7 @@ impl<'a> Pull<'a> {
             work.extend(compared.pairs.iter().cloned());
             if let Some(message) = &compared.uncertain {
                 let remedy = Remedy::obi_document("/schemas").stated();
-                let entry = unassessed(renames::AMBIGUOUS, message, remedy)?;
+                let entry = unassessed(renames::AMBIGUOUS, message, &remedy);
                 schemas.push((from, to, entry));
                 continue;
             }
@@ -3866,14 +3509,14 @@ impl<'a> Pull<'a> {
                     &relocated.needs.sentence().unwrap_or_else(|| {
                         "Pull cannot represent all constraints of the held schema.".into()
                     }),
-                    Remedy::implementation("the declared schema constraints"),
-                )?,
-                Verdict::Same => BTreeMap::from([("status", text("current")?)]),
+                    &Remedy::implementation("the declared schema constraints"),
+                ),
+                Verdict::Same => Row::from([("status", J::str("current"))]),
                 Verdict::Unassessed => unassessed(
                     "comparison-unavailable",
                     COMPARISON,
-                    Remedy::implementation("comparison of the held and offered schemas"),
-                )?,
+                    &Remedy::implementation("comparison of the held and offered schemas"),
+                ),
                 Verdict::Different => {
                     let (schema, refs) = self.proposed(&compared, offered.schema())?;
                     let mut change = Change::Dangerous;
@@ -3890,15 +3533,14 @@ impl<'a> Pull<'a> {
                     );
                     let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.text().len())?;
-                    let schema = Json(schema.text().to_owned());
-                    let proposal = object(BTreeMap::from([("schema", schema)]))?;
+                    let proposal = Row::from([("schema", J::Raw(schema.text().to_owned()))]);
                     work.extend(refs.iter().map(|key| (key.clone(), key.clone())));
                     self.round.needed.extend(refs);
-                    BTreeMap::from([
-                        ("status", text("stale")?),
-                        ("change", text(change.label())?),
-                        ("proposal", proposal),
-                        ("message", text(&message)?),
+                    Row::from([
+                        ("status", J::str("stale")),
+                        ("change", J::str(change.label())),
+                        ("proposal", proposal.into()),
+                        ("message", J::Str(message)),
                     ])
                 }
             };
@@ -3907,7 +3549,7 @@ impl<'a> Pull<'a> {
         Ok(schemas)
     }
 
-    fn added_schemas(&self) -> Result<BTreeMap<String, Json>, Error> {
+    fn added_schemas(&self) -> Result<BTreeMap<String, J>, Error> {
         let mut added_schemas = BTreeMap::new();
         for key in &self.round.needed {
             if !self.has_schema(key)
@@ -3921,7 +3563,7 @@ impl<'a> Pull<'a> {
                     renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
                 added_schemas.insert(
                     key.clone(),
-                    Json(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
+                    J::Raw(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
                 );
             }
         }
@@ -3931,16 +3573,14 @@ impl<'a> Pull<'a> {
     fn finish(
         mut self,
         mut schemas: Vec<SchemaEntry>,
-        added_schemas: BTreeMap<String, Json>,
+        added_schemas: BTreeMap<String, J>,
         limit: usize,
     ) -> Result<PullResult, Error> {
         self.loopback_servers()?;
         schemas.sort_by(|a, b| a.1.cmp(&b.1));
         for (_, key, mut entry) in schemas {
-            entry.insert("schema", text(&key)?);
-            let entry = object(entry)?;
-            self.charge(&entry)?;
-            self.round.existing.push(entry);
+            entry.insert("schema", J::Str(key));
+            self.exists(entry)?;
         }
         let paths = self.prepared.document.root().get("paths");
         for (path, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
@@ -3954,32 +3594,25 @@ impl<'a> Pull<'a> {
             let Some(uri) = needs.resources.first() else {
                 continue;
             };
-            let remedy = Remedy::resource(uri.clone());
-            self.round
-                .missing_files
-                .extend(needs.resources.iter().cloned());
+            let remedy = Remedy::resource(uri);
             let mut details = resource_details(&needs);
-            details.insert("path", text(path)?);
-            details.insert("target", text(&item.location().pointer)?);
+            details.insert("path", J::str(path));
+            details.insert("target", J::Str(item.location().pointer));
             let reference = item.get("$ref").expect("Path Item reference");
-            details.insert("declaration", text(&reference.location().pointer)?);
-            details.insert("remedy", Json::serde(&remedy.details()));
+            details.insert("declaration", J::Str(reference.location().pointer));
             let message = format!(
                 "Pull could not read the Path Item at {}. {}",
                 crate::stop::quoted(path),
                 needs.sentence().unwrap_or_default()
             );
-            let entry = object(BTreeMap::from([
-                ("status", text("implementation-unsupported")?),
-                (
-                    "reasonCode",
-                    text(&crate::qualified(crate::needs::PATH_ITEM_RESOURCE_MISSING))?,
-                ),
-                ("message", remedy_message(&message, &remedy)?),
-                ("details", object(details)?),
-            ]))?;
-            self.charge(&entry)?;
-            self.round.omitted.push(entry);
+            self.round.missing_files.extend(needs.resources);
+            self.omitted(labelled(
+                "implementation-unsupported",
+                crate::needs::PATH_ITEM_RESOURCE_MISSING,
+                &message,
+                &remedy,
+                details,
+            ))?;
         }
         if self.prepared.kind == crate::Kind::OpenApi32 {
             for (path, raw) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
@@ -4039,21 +3672,9 @@ impl<'a> Pull<'a> {
                             "{pointer}/additionalOperations/{}",
                             crate::request::pointer_token(name)
                         );
-                        let entry = object(BTreeMap::from([
-                            ("status", text("invalid")?),
-                            ("reasonCode", text(&crate::qualified(code))?),
-                            ("message", remedy_message(&message, &remedy)?),
-                            (
-                                "details",
-                                object(BTreeMap::from([
-                                    ("target", text(&target)?),
-                                    ("class", text("unusable")?),
-                                    ("remedy", Json::serde(&remedy.details())),
-                                ]))?,
-                            ),
-                        ]))?;
-                        self.charge(&entry)?;
-                        self.round.omitted.push(entry);
+                        let details =
+                            Row::from([("target", J::Str(target)), ("class", J::str("unusable"))]);
+                        self.omitted(labelled("invalid", code, &message, &remedy, details))?;
                     }
                 }
             }
@@ -4061,80 +3682,63 @@ impl<'a> Pull<'a> {
         for name in &self.prepared.webhooks {
             let target = format!("/webhooks/{}", crate::request::pointer_token(name));
             let remedy = Remedy::description("/paths").stated();
-            let entry = object(BTreeMap::from([
-                ("status", text("excluded")?),
-                ("reasonCode", text(&crate::qualified("webhook-excluded"))?),
-                (
-                    "message",
-                    text(&format!(
-                        "The webhook {} describes requests the API makes. Only a Paths operation can be a binding target (OA31-025). Use an operation declared under paths.",
-                        crate::stop::quoted(name)
-                    ))?,
-                ),
-                ("rule", text(WEBHOOK_RULE)?),
-                (
-                    "details",
-                    object(BTreeMap::from([
-                        ("target", text(&target)?),
-                        ("remedy", Json::serde(&remedy.details())),
-                    ]))?,
-                ),
-            ]))?;
-            self.charge(&entry)?;
-            self.round.omitted.push(entry);
-        }
-        let mut additions = BTreeMap::new();
-        if !self.round.operations.is_empty() {
-            additions.insert(
-                "operations",
-                members(
-                    self.round
-                        .operations
-                        .iter()
-                        .map(|(key, (_, value))| (key.as_str(), value)),
-                )?,
+            let message = format!(
+                "The webhook {} describes requests the API makes. Only a Paths operation can be a binding target (OA31-025). Use an operation declared under paths.",
+                crate::stop::quoted(name)
             );
+            let details = Row::from([("target", J::Str(target))]);
+            let mut entry = labelled("excluded", "webhook-excluded", &message, &remedy, details);
+            entry.insert("rule", J::str(WEBHOOK_RULE));
+            self.omitted(entry)?;
         }
-        if !added_schemas.is_empty() {
-            additions.insert("schemas", map(&added_schemas)?);
+        let mut additions = Row::new();
+        let operations: BTreeMap<_, _> = std::mem::take(&mut self.round.operations)
+            .into_iter()
+            .map(|(key, (_, operation))| (key, operation))
+            .collect();
+        for (name, entries) in [
+            ("operations", operations),
+            ("schemas", added_schemas),
+            ("bindings", std::mem::take(&mut self.round.bindings)),
+        ] {
+            if !entries.is_empty() {
+                additions.insert(name, entries.into());
+            }
         }
-        if !self.round.bindings.is_empty() {
-            additions.insert("bindings", map(&self.round.bindings)?);
-        }
-        let additions = object(additions)?;
-        if additions.0.len() > limit {
+        let additions = J::from(additions).text();
+        if additions.len() > limit {
             return Err(Error::over_results("pull-result-limit"));
         }
         let exhaustive = self.prepared.exhaustive && self.round.missing_files.is_empty();
         let limitation = if exhaustive {
             None
         } else {
-            let limitation = limitation(self.prepared, &self.round.missing_files)?;
-            self.charge(&limitation)?;
-            Some(limitation)
+            let limitation = limitation(self.prepared, &self.round.missing_files);
+            Some(self.charge(limitation)?)
         };
-        let mut report = BTreeMap::from([
-            ("exhaustive", Json::boolean(exhaustive)),
-            ("added", array(self.round.added)?),
-            ("existing", array(self.round.existing)?),
-            ("omitted", array(self.round.omitted)?),
+        let written = |entries: Vec<String>| J::Arr(entries.into_iter().map(J::Raw).collect());
+        let mut report = Row::from([
+            ("exhaustive", J::Bool(exhaustive)),
+            ("added", written(self.round.added)),
+            ("existing", written(self.round.existing)),
+            ("omitted", written(self.round.omitted)),
         ]);
         if let Some(limitation) = limitation {
-            report.insert("limitation", limitation);
+            report.insert("limitation", J::Raw(limitation));
         }
         // Entries were charged as they were written, so building stops early; the whole
         // encoded report, with its keys, arrays and separators, is held to the budget too.
-        let report = object(report)?;
-        if report.0.len() > limit {
+        let report = J::from(report).text();
+        if report.len() > limit {
             return Err(Error::over_results("pull-report-limit"));
         }
-        let result = object(BTreeMap::from([
-            ("additions", additions),
-            ("report", report),
-        ]))?;
+        let result = J::from(Row::from([
+            ("additions", J::Raw(additions)),
+            ("report", J::Raw(report)),
+        ]));
         // The only parse of the result; every part above was encoded once.
         JsonValue::parse_owned_with_limits(
-            result.0.into_bytes(),
+            result.text().into_bytes(),
             self.options.document_json_limits.unwrap_or_default(),
         )
         .ok()
@@ -4144,48 +3748,38 @@ impl<'a> Pull<'a> {
 }
 
 /// What a report, and a call's refusal, says of a target this implementation has no profile
-/// or projection for: the reason's message ([`profile_message`]), followed by what the
+/// or projection for: the reason's own sentence ([`reason::Reason::said`]), followed by what the
 /// target's declarations show of it: the parameter a list holds twice, the declaration a
 /// kind rule makes unusable, what makes each security alternative unusable, the request
 /// media or form at fault, the client's own diagnostic for a target it cannot describe, and
-/// what the declarations it depends on need that this implementation was not given.
+/// what the declarations it depends on need that this implementation was not given. The
+/// remedy supplies the first missing resource, or is `given`, or the reason's own.
 pub(crate) fn explained(
     prepared: &analysis::Prepared,
     unit: &analysis::Unit,
     reason: &str,
-    control: &dyn WorkControl,
-) -> Result<(Message, Remedy), Error> {
-    let (message, needs) = explain_with_resources(prepared, unit, reason, control, false)?;
-    let remedy = needs.resources.first().map_or_else(
-        || {
-            if reason == crate::server::URL_UNUSABLE && prepared.caller_base_url {
-                Remedy::context("/server/baseUrl").stated()
-            } else {
-                profile_remedy(unit, reason)
-            }
-        },
-        |uri| Remedy::resource(uri.clone()),
-    );
-    Ok((message, remedy))
-}
-
-fn explain_with_resources(
-    prepared: &analysis::Prepared,
-    unit: &analysis::Unit,
-    reason: &str,
-    control: &dyn WorkControl,
+    given: Option<&Remedy>,
     omitting: bool,
-) -> Result<(Message, crate::needs::Needs), Error> {
+    control: &dyn WorkControl,
+) -> Result<(Message, Remedy, crate::needs::Needs), Error> {
+    let caller_base =
+        reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url;
     // An unusable response media key is the declaration's own, whatever else is missing.
     let needs = if reason == "response-media-key-unusable" {
         Default::default()
     } else {
         crate::needs::of_target(&prepared.document, &unit.operation, prepared.kind, control)?
     };
+    let remedy = match (needs.resources.first(), given) {
+        (Some(uri), _) => Remedy::resource(uri),
+        (None, Some(given)) => given.clone(),
+        (None, None) if caller_base => Remedy::context("/server/baseUrl").stated(),
+        (None, None) => profile_remedy(unit, reason),
+    };
     if reason == "operation-description-unavailable"
         && let Some(cause) = needs.sentence()
     {
-        return Ok((cause, needs));
+        return Ok((cause, remedy, needs));
     }
     let failure = unit
         .pull_profile()
@@ -4194,11 +3788,11 @@ fn explain_with_resources(
     let mut message = failure
         .and_then(|failure| failure.message.as_deref())
         .cloned()
-        .unwrap_or_else(|| Message::from(profile_message(reason)));
+        .unwrap_or_else(|| Message::from(reason::of(reason).said()));
     if failure.is_some_and(|failure| failure.complete) {
-        return Ok((message, needs));
+        return Ok((message, remedy, needs));
     }
-    if reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url {
+    if caller_base {
         message.push_str(crate::server::BASE_REPAIR);
     }
     let mut add = |said: &Message| {
@@ -4214,7 +3808,7 @@ fn explain_with_resources(
             .form_schema_issue(None)
             .filter(|issue| issue.reason == reason)
         {
-            return Ok((issue.message.clone(), needs));
+            return Ok((issue.message.clone(), remedy, needs));
         }
         match reason {
             FORM_MISPLACED_DIALECT => {
@@ -4222,12 +3816,12 @@ fn explain_with_resources(
                     .form_defect(None, None)
                     .filter(|d| d.rule == "OA31-019")
                 {
-                    return Ok((defect.sentence, needs));
+                    return Ok((defect.sentence, remedy, needs));
                 }
             }
             FORM_ENCODING => {
                 if let Some(defect) = body.form_defect(None, None) {
-                    return Ok((defect.sentence, needs));
+                    return Ok((defect.sentence, remedy, needs));
                 }
             }
             FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
@@ -4245,18 +3839,16 @@ fn explain_with_resources(
             }
             CHARSET_UNSENDABLE => {
                 if let Some(key) = body.unsendable_charset() {
-                    add(&Message::from("The first such key is ")
-                        .value(crate::stop::quoted(key))
-                        .fixed("."));
+                    add(&message!("The first such key is {:?}.", key));
                 }
             }
-            "request-media-unchosen" | MEDIA_UNUSABLE => return Ok((body.unchosen(None), needs)),
-            "request-media-unimplemented" => add(&Message::from(concat!(
-                "The client cannot read one of its keys as a media type, ",
-                "such as one holding * in a token; the keys are ",
-            ))
-            .part(&body.keys())
-            .fixed(".")),
+            "request-media-unchosen" | MEDIA_UNUSABLE => {
+                return Ok((body.unchosen(None), remedy, needs));
+            }
+            "request-media-unimplemented" => add(&message!(
+                "The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are {}.",
+                body.keys()
+            )),
             _ => {}
         }
     }
@@ -4266,7 +3858,7 @@ fn explain_with_resources(
     if part_media_omission {
         message.push_str(" No binding is written for this operation (OA31-078).");
     }
-    Ok((message, needs))
+    Ok((message, remedy, needs))
 }
 
 /// The rule of the kinds that leaves webhooks out of the targets; the 3.0 kind
@@ -4300,85 +3892,27 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
     {
         return remedy.clone();
     }
-    let pointer = match reason {
-        "path-key-unusable" | "path-dot-segment-unusable" | "ambiguous-path-item-merge" => unit
-            .source_ref
-            .rsplit_once('/')
-            .map_or(unit.source_ref.as_str(), |(path, _)| path)
-            .to_owned(),
-        crate::server::URL_UNUSABLE => format!("{}/servers", unit.source_ref),
-        "operation-responses-absent" | "response-declaration-unusable" => {
-            format!("{}/responses", unit.source_ref)
+    use reason::Place::{Description, Implementation};
+    match (reason, &reason::of(reason).at) {
+        (analysis::QUERY_BODY_EXCLUDED, _) => Remedy::description(format!(
+            "{}/requestBody",
+            unit.operation.value().location().pointer
+        ))
+        .stated(),
+        ("request-media-unchosen", _) => Remedy::binding_data("/media").stated(),
+        (_, Some(Implementation(what))) => Remedy::implementation(*what),
+        (_, Some(Description(".."))) => {
+            let path_item = unit.source_ref.rsplit_once('/').map_or("", |(at, _)| at);
+            Remedy::description(path_item.to_owned())
         }
-        analysis::PARAMETER_REPEATED => {
-            format!("{}/parameters", unit.source_ref)
+        (_, Some(Description(at))) => Remedy::description(format!("{}{at}", unit.source_ref)),
+        (_, None) => {
+            let described = unit.operation.describe().err();
+            let at = described.as_ref().and_then(|cause| cause.location());
+            Remedy::description(at.map_or(&unit.source_ref, |at| &at.pointer).clone())
         }
-        analysis::QUERY_BODY_EXCLUDED => {
-            return Remedy::description(format!(
-                "{}/requestBody",
-                unit.operation.value().location().pointer
-            ))
-            .stated();
-        }
-        "request-media-empty" => format!("{}/requestBody/content", unit.source_ref),
-        "request-media-unchosen" => return Remedy::binding_data("/media").stated(),
-        "server-profile-unimplemented" => {
-            return Remedy::implementation("the declared server profile");
-        }
-        "security-unimplemented" => {
-            return Remedy::implementation("the declared security alternative");
-        }
-        "request-media-unimplemented" => {
-            return Remedy::implementation("the declared request media");
-        }
-        _ => unit
-            .operation
-            .describe()
-            .err()
-            .and_then(|cause| cause.location().map(|at| at.pointer.clone()))
-            .unwrap_or_else(|| unit.source_ref.clone()),
-    };
-    Remedy::description(pointer)
-}
-
-/// What a report says of a target this implementation has no profile or projection for, by
-/// its reason: a reason a kind rule decides names that rule ([`exclusion`]); a reason that
-/// may come from a kind rule or from this implementation says so; and any other reason is
-/// this implementation's alone.
-pub(crate) fn profile_message(reason: &str) -> &'static str {
-    if let Some((_, message)) = exclusion(reason) {
-        return message;
     }
-    KIND_RULES
-        .iter()
-        .find(|(ruled, _)| *ruled == reason)
-        .map_or(PROFILE_UNSUPPORTED, |(_, message)| message)
 }
-
-/// The reasons a kind rule or this implementation may give for leaving a target out, with
-/// what the report says of each.
-const KIND_RULES: [(&str, &str); 5] = [
-    (
-        "request-media-empty",
-        "The required request body declares no content key. Add a media type to its content map (OA31-033).",
-    ),
-    (
-        "operation-description-unavailable",
-        "This implementation could not read a declaration the operation depends on.",
-    ),
-    (
-        "server-profile-unimplemented",
-        "No effective server can be used: each is one this implementation cannot send to, or one a kind rule makes unusable.",
-    ),
-    (
-        crate::projection::FORM_UNIMPLEMENTED,
-        "No body is offered under the required request body's form media.",
-    ),
-    (
-        "security-unimplemented",
-        "No security alternative is one this implementation can use: each needs a client certificate it does not hold, or a scheme it does not implement.",
-    ),
-];
 
 /// What a stale binding's entry says changed, naming each part the proposal carries: the
 /// binding data's members and member map slots, the members the operation's input or output
@@ -4568,8 +4102,8 @@ fn body_loss_notice(
     unit: &analysis::Unit,
     reason: Option<&str>,
     needs: &crate::needs::Needs,
-    code_field: &'static str,
-) -> Result<Json, Error> {
+    field: &'static str,
+) -> Row {
     let message = if let Some(cause) = needs.sentence() {
         cause.into()
     } else if let Some(reason) = reason {
@@ -4577,16 +4111,7 @@ fn body_loss_notice(
     } else {
         projection::loss_message(projection::BODY_LOSS).to_owned()
     };
-    let remedy = if let Some(uri) = needs.resources.first() {
-        let remedy = Remedy::resource(uri.clone());
-        if needs.bundling_requested() {
-            remedy.stated()
-        } else {
-            remedy
-        }
-    } else if let Some(pointer) = needs.pointer() {
-        Remedy::description(pointer.to_owned())
-    } else {
+    let remedy = needs.remedy().unwrap_or_else(|| {
         unit.pull_profile()
             .ok()
             .and_then(|p| p.body.as_ref())
@@ -4598,38 +4123,75 @@ fn body_loss_notice(
             .unwrap_or_else(|| {
                 Remedy::description(format!("{}/requestBody/content", unit.source_ref))
             })
-    };
-    let mut details = resource_details(needs);
-    if needs.omitted_constraint()
-        && let Some(pointer) = needs.pointer()
-    {
-        details.insert("declaration", text(pointer)?);
-    }
+    });
     notice(
-        code_field,
+        field,
         projection::BODY_LOSS,
         &message,
-        Some(&remedy),
-        details,
+        &remedy,
+        needs_details(needs),
     )
 }
 
-fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {
+/// Constraints of the source's schemas that the operation does not check, and the
+/// resources behind them.
+fn schema_loss_notice(needs: &crate::needs::Needs) -> Row {
+    let code = if needs.resources.is_empty() {
+        projection::SCHEMA_LOSS
+    } else {
+        "referenced-resource-missing"
+    };
+    let message = needs
+        .sentence()
+        .unwrap_or_else(|| projection::loss_message(projection::SCHEMA_LOSS).into());
+    let omitted = needs.resources.is_empty() && needs.omitted_constraint();
+    let remedy = (!omitted || needs.pointer().is_none()).then(|| {
+        needs
+            .remedy()
+            .unwrap_or_else(|| Remedy::implementation("projection of the omitted schema"))
+    });
+    notice("reasonCode", code, &message, &remedy, needs_details(needs))
+}
+
+/// What a call through the pulled binding does with a form member sent as octets.
+fn octets_message(name: &str, part: crate::form::Projected, urlencoded: bool) -> String {
+    use crate::form::Projected::*;
+    let null = match part {
+        Base64 { nullable: true }
+        | Base64Items {
+            nullable: true,
+            nullable_items: false,
+        } => " A null member contributes nothing.",
+        Base64Items {
+            nullable: false,
+            nullable_items: true,
+        } => " A null item contributes nothing.",
+        Base64Items {
+            nullable: true,
+            nullable_items: true,
+        } => " A null member or item contributes nothing.",
+        _ => "",
+    };
+    format!(
+        "The form member {} takes canonical Base64. {}{null} Its other schema constraints are left out.",
+        crate::stop::quoted(name),
+        if urlencoded {
+            "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
+        } else {
+            "The multipart part sends the decoded octets (OA31-073)."
+        }
+    )
+}
+
+fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Row {
     let (path, _) = unit.target();
-    let mut notice = BTreeMap::from([
-        ("code", text(&crate::qualified("deprecated-operation"))?),
-        (
-            "message",
-            text(&format!(
-                "The source marks {} {path} deprecated.",
-                unit.operation.method().as_str()
-            ))?,
-        ),
-    ]);
+    let method = unit.operation.method();
+    let message = format!("The source marks {} {path} deprecated.", method.as_str());
+    let mut row = notice("code", "deprecated-operation", &message, None, Row::new());
     if include_target {
-        notice.insert("details", Json(unit.binding.text().to_owned()));
+        row.insert("details", J::Raw(unit.binding.text().to_owned()));
     }
-    object(notice)
+    row
 }
 
 /// Report JSON Pointers relative to the two schemas. Keep the changed required
@@ -4896,7 +4458,7 @@ fn with_authored(
         if index > 0 {
             out.push(',');
         }
-        out.push_str(&text(member.name.as_str().unwrap_or_default())?.0);
+        J::str(member.name.as_str().unwrap_or_default()).write(&mut out);
         out.push(':');
         out.push_str(member.value.text());
     }
@@ -5203,12 +4765,12 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
             _ => (limits.max_nodes, " JSON tokens"),
         };
         (
-            Message::from("Reading the proposed binding data reached ")
-                .fixed(setting)
-                .fixed(" (maximum ")
-                .value(maximum)
-                .fixed(unit)
-                .fixed(")."),
+            message!(
+                "Reading the proposed binding data reached {} (maximum {}{}).",
+                Message::from(setting),
+                maximum,
+                Message::from(unit)
+            ),
             Remedy::implementation("admission of larger binding data"),
         )
     })?;
@@ -5249,17 +4811,33 @@ fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
 }
 
 /// Resource evidence uses the inventory limitation's shape on every report row.
-fn resource_details(needs: &crate::needs::Needs) -> BTreeMap<&'static str, Json> {
-    if needs.resources.is_empty() {
-        BTreeMap::new()
-    } else {
-        BTreeMap::from([(
-            "inventory",
-            Json::serde(&serde_json_compat::json!({
-                "requiredResources": needs.resources
-            })),
-        )])
+fn resource_details(needs: &crate::needs::Needs) -> Row {
+    let mut details = Row::new();
+    if !needs.resources.is_empty() {
+        details.insert("inventory", inventory(&needs.resources));
     }
+    details
+}
+
+fn inventory(resources: &BTreeSet<String>) -> J {
+    let resources = J::Arr(resources.iter().map(|uri| J::str(uri)).collect());
+    Row::from([("requiredResources", resources)]).into()
+}
+
+/// The evidence for what pull leaves out: the resources it needs, or the declaration.
+fn needs_details(needs: &crate::needs::Needs) -> Row {
+    let mut details = resource_details(needs);
+    if needs.omitted_constraint()
+        && let Some(pointer) = needs.pointer()
+    {
+        details.insert("declaration", J::str(pointer));
+    }
+    details
+}
+
+/// Encode notices where an entry lists them.
+fn rows(notices: Vec<Row>) -> J {
+    J::Arr(notices.into_iter().map(J::from).collect())
 }
 
 // Limit the entire search as well as individual comparisons. After the work
@@ -5357,8 +4935,13 @@ impl renames::Proof for Pull<'_> {
         let targets = names.values().cloned().collect();
         let names = names
             .iter()
-            .map(|(from, to)| Ok((from.clone(), text(&format!("#/schemas/{to}"))?.0)))
-            .collect::<Result<_, Error>>()?;
+            .map(|(from, to)| {
+                (
+                    from.clone(),
+                    crate::stop::quoted(&format!("#/schemas/{to}")),
+                )
+            })
+            .collect();
         let scratch = std::cell::Cell::new(work);
         let value = renames::named(left, &names, &scratch, self.control)?
             .unwrap_or_else(|| left.to_owned());
@@ -5369,7 +4952,7 @@ impl renames::Proof for Pull<'_> {
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
-fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Result<Json, Error> {
+fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Row {
     let resources: BTreeSet<_> = prepared
         .document
         .graph_issues()
@@ -5390,18 +4973,15 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Resu
         || Remedy::description("/paths"),
         |uri| Remedy::resource(crate::needs::without_userinfo(uri)),
     );
-    Ok(Json::serde(&serde_json_compat::json!({
-        "code": crate::qualified("inventory-incomplete"),
-        "message": String::from(remedy.render(message.into())),
-        "details": {"inventory": {"requiredResources": resources}, "remedy": remedy.details()}
-    })))
+    let details = Row::from([("inventory", inventory(&resources))]);
+    notice("code", "inventory-incomplete", message, &remedy, details)
 }
 fn parameter_notice(
     field: &'static str,
     unit: &analysis::Unit,
     parameter: &projection::Dropped,
     constant: bool,
-) -> Result<Json, Error> {
+) -> Row {
     let pointer = unit
         .operation
         .describe()
@@ -5411,15 +4991,9 @@ fn parameter_notice(
                 .parameters
                 .iter()
                 .find(|p| {
-                    use dynamic_openapi_client::ParameterLocation::*;
                     p.name() == parameter.name
-                        && matches!(
-                            (p.location(), parameter.location),
-                            (Path, "path")
-                                | (Query, "query")
-                                | (Header, "header")
-                                | (Cookie, "cookie")
-                        )
+                        && p.location() != dynamic_openapi_client::ParameterLocation::QueryString
+                        && projection::place(p.location()) == parameter.location
                 })
                 .map(|p| {
                     let pointer = p.resolved().target.location().pointer;
@@ -5433,12 +5007,12 @@ fn parameter_notice(
                 })
         })
         .unwrap_or_else(|| format!("{}/parameters", unit.source_ref));
-    let mut details = BTreeMap::from([
-        ("in", text(parameter.location)?),
-        ("name", text(&parameter.name)?),
+    let mut details = Row::from([
+        ("in", J::str(parameter.location)),
+        ("name", J::str(&parameter.name)),
     ]);
     if let Some(rule) = parameter.rule {
-        details.insert("rule", text(rule)?);
+        details.insert("rule", J::str(rule));
     }
     let code = if constant {
         projection::CONSTANT_LOSS
@@ -5449,7 +5023,7 @@ fn parameter_notice(
         field,
         code,
         &parameter.sentence(constant),
-        Some(&Remedy::description(pointer)),
+        &Remedy::description(pointer),
         details,
     )
 }
@@ -5462,66 +5036,32 @@ fn cookie_remedy(context: &str) -> Remedy {
     }
 }
 
-/// New entries and existing entries use different SDK fields for the same notice code.
-fn notice(
+/// What a report says of one thing: a code, a sentence with the next step, and details.
+/// Added entries and omissions name their code `reasonCode`, an existing entry's notices
+/// `code`.
+fn notice<'r>(
     field: &'static str,
     code: &str,
     message: &str,
-    remedy: Option<&Remedy>,
-    mut details: BTreeMap<&'static str, Json>,
-) -> Result<Json, Error> {
-    let message = if let Some(remedy) = remedy {
-        details.insert("remedy", Json::serde(&remedy.details()));
-        remedy_message(message, remedy)?
-    } else {
-        text(message)?
+    remedy: impl Into<Option<&'r Remedy>>,
+    mut details: Row,
+) -> Row {
+    let mut row = Row::from([(field, J::str(&crate::qualified(code)))]);
+    let message = match remedy.into() {
+        Some(remedy) => {
+            details.insert("remedy", remedy.into());
+            String::from(remedy.render(Message::default().value(message)))
+        }
+        None => message.to_owned(),
     };
-    let mut row = BTreeMap::from([
-        (field, text(&crate::qualified(code))?),
-        ("message", message),
-    ]);
+    row.insert("message", J::Str(message));
     if !details.is_empty() {
-        row.insert("details", object(details)?);
+        row.insert("details", details.into());
     }
-    object(row)
+    row
 }
 
-fn projection_notice(
-    field: &'static str,
-    unit: &analysis::Unit,
-    (code, message, remedy): &(&str, String, Option<Remedy>),
-    caller_base_url: bool,
-) -> Result<Json, Error> {
-    let remedy = match *code {
-        projection::DEFAULT_ONLY
-        | projection::DEFAULT_RESPONSE
-        | "wildcard-response-json"
-        | "paths-key-components"
-        | "content-key-ignored"
-        | "response-media-excluded"
-        | "form-item-not-sendable"
-        | "form-dynamic-member-excluded" => None,
-        code => Some(remedy.clone().unwrap_or_else(|| match code {
-            "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
-            "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
-            "relative-server-url" => Remedy::description("/servers"),
-            "path-template-shared" => Remedy::description("/paths"),
-            "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
-            "text-body-type" => {
-                Remedy::description(format!("{}/requestBody/content", unit.source_ref))
-            }
-            "parameter-bound-as-constant" => Remedy::binding_data("/input"),
-            _ => unreachable!("projection notes have a designated remedy"),
-        })),
-    };
-    notice(field, code, message, remedy.as_ref(), BTreeMap::new())
-}
-
-fn input_notice(
-    note: &projection::InputNote,
-    data: JsonRef<'_>,
-    field: &'static str,
-) -> Result<Json, Error> {
+fn input_notice(note: &projection::InputNote, data: JsonRef<'_>, field: &'static str) -> Row {
     let pointer = input_pointer(note, data);
     let remedy = match note.code {
         "deep-object-reading" => None,
@@ -5546,11 +5086,11 @@ fn input_notice(
         }
         _ => unreachable!("input notes have a designated remedy"),
     };
-    let mut details = BTreeMap::new();
+    let mut details = Row::new();
     if let Some(pointer) = pointer {
-        details.insert("inputPointer", text(&pointer)?);
+        details.insert("inputPointer", J::Str(pointer));
     }
-    notice(field, note.code, &note.message, remedy.as_ref(), details)
+    notice(field, note.code, &note.message, &remedy, details)
 }
 
 fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<String> {
@@ -5591,100 +5131,22 @@ fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<Stri
     Some(pointer)
 }
 
-fn unmatched(
-    reason: &str,
-    message: &str,
-    remedy: Remedy,
-) -> Result<BTreeMap<&'static str, Json>, Error> {
-    labelled("unmatched", reason, message, remedy)
+fn judged_parts_current(message: &str, remedy: &Remedy) -> Row {
+    let mut entry = unassessed(ONLY_UNJUDGED_MEMBERS, message, remedy);
+    entry.insert("judgedPartsCurrent", J::Bool(true));
+    entry
 }
-fn judged_parts_current(
-    message: &str,
-    remedy: Remedy,
-) -> Result<BTreeMap<&'static str, Json>, Error> {
-    let mut entry = unassessed(ONLY_UNJUDGED_MEMBERS, message, remedy)?;
-    entry.insert("judgedPartsCurrent", Json::boolean(true));
-    Ok(entry)
+fn unassessed(reason: &str, message: &str, remedy: &Remedy) -> Row {
+    labelled("unassessed", reason, message, remedy, Row::new())
 }
-fn unassessed(
-    reason: &str,
-    message: &str,
-    remedy: Remedy,
-) -> Result<BTreeMap<&'static str, Json>, Error> {
-    labelled("unassessed", reason, message, remedy)
-}
-fn labelled(
-    status: &str,
-    reason: &str,
-    message: &str,
-    remedy: Remedy,
-) -> Result<BTreeMap<&'static str, Json>, Error> {
-    Ok(BTreeMap::from([
-        ("status", text(status)?),
-        ("reasonCode", text(&crate::qualified(reason))?),
-        ("message", remedy_message(message, &remedy)?),
-        ("details", remedy_details(&remedy)?),
-    ]))
-}
-fn remedy_message(cause: &str, remedy: &Remedy) -> Result<Json, Error> {
-    text(&remedy.render(Message::default().value(cause)))
-}
-
-fn remedy_details(remedy: &Remedy) -> Result<Json, Error> {
-    object(BTreeMap::from([("remedy", Json::serde(&remedy.details()))]))
+fn labelled(status: &str, reason: &str, message: &str, remedy: &Remedy, details: Row) -> Row {
+    let mut row = notice("reasonCode", reason, message, remedy, details);
+    row.insert("status", J::str(status));
+    row
 }
 
 fn limit<E>(_: E) -> Error {
     Error::over_results("result-limit")
-}
-
-/// The exact JSON text of one part of a pull result. Parts are encoded once and composed
-/// by copying text, so the result is parsed once, when the pull finishes; composing
-/// [`JsonValue`]s would re-parse every nested part at each level.
-#[derive(Clone)]
-struct Json(String);
-impl Json {
-    fn boolean(value: bool) -> Self {
-        Self(if value { "true" } else { "false" }.to_owned())
-    }
-    fn serde(value: &serde_json_compat::Value) -> Self {
-        Self(value.to_string())
-    }
-}
-/// A string, spelled as [`JsonValue::string`] spells it.
-fn text(value: &str) -> Result<Json, Error> {
-    serde_json_compat::to_string(value).map(Json).map_err(limit)
-}
-/// An object of the given members, in key order.
-fn object(fields: BTreeMap<&str, Json>) -> Result<Json, Error> {
-    members(fields.iter().map(|(k, v)| (*k, v)))
-}
-fn map(entries: &BTreeMap<String, Json>) -> Result<Json, Error> {
-    members(entries.iter().map(|(k, v)| (k.as_str(), v)))
-}
-fn members<'v>(fields: impl Iterator<Item = (&'v str, &'v Json)>) -> Result<Json, Error> {
-    let mut out = String::from("{");
-    for (index, (name, value)) in fields.enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(&text(name)?.0);
-        out.push(':');
-        out.push_str(&value.0);
-    }
-    out.push('}');
-    Ok(Json(out))
-}
-fn array(values: Vec<Json>) -> Result<Json, Error> {
-    let mut out = String::from("[");
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(&value.0);
-    }
-    out.push(']');
-    Ok(Json(out))
 }
 
 #[cfg(test)]

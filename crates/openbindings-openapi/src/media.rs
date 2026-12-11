@@ -245,11 +245,11 @@ impl ResponseMedia {
                     continue;
                 }
                 let canonical = Self::key(key).ok_or_else(|| {
-                    Message::from("Response ")
-                        .value(&response.status)
-                        .fixed(" declares the unusable media key ")
-                        .value(crate::stop::quoted(key))
-                        .fixed(" (OA31-105).")
+                    message!(
+                        "Response {} declares the unusable media key {:?} (OA31-105).",
+                        &response.status,
+                        key
+                    )
                 })?;
                 all.insert(canonical.clone());
                 ranges.push(canonical);
@@ -694,9 +694,10 @@ impl RequestMedia {
         let media = media?;
         let selected = self.selection(Some(media))?;
         let form = self.non_object_form(selected)?;
-        let mut cause = Message::from("The binding selects ")
-            .value(crate::stop::quoted(media))
-            .fixed(", which requires an object body (OA31-073). The selected body schema ");
+        let mut cause = message!(
+            "The binding selects {:?}, which requires an object body (OA31-073). The selected body schema ",
+            media
+        );
         cause = if let Some(ty) = form.schema.and_then(|schema| schema.get("type")) {
             cause.fixed("declares type ").value(ty.raw()).fixed(".")
         } else {
@@ -795,14 +796,10 @@ impl RequestMedia {
             _ => return None,
         };
         if multipart && !crate::form::client_charset(sent) {
-            return Some(
-                Message::from("The media type ")
-                    .value(crate::stop::quoted(sent))
-                    .fixed(concat!(
-                        " names a charset other than UTF-8, and the client writes ",
-                        "multipart content only in UTF-8.",
-                    )),
-            );
+            return Some(message!(
+                "The media type {:?} names a charset other than UTF-8, and the client writes multipart content only in UTF-8.",
+                sent
+            ));
         }
         let mut form = self.form(index);
         form.part_media = parts;
@@ -840,11 +837,11 @@ impl RequestMedia {
                 .excluded_multipart()
                 .then_some("the kind sends multipart bodies only as multipart/form-data (OA31-073)")
         })?;
-        let mut message = Message::from("The selected request media ")
-            .value(crate::stop::quoted(sent))
-            .fixed(" is excluded because ")
-            .fixed(reason)
-            .fixed(".");
+        let mut message = message!(
+            "The selected request media {:?} is excluded because {}.",
+            sent,
+            Message::from(reason)
+        );
         let remedy = if let Some(alternative) = self.usable_media(None) {
             message = message
                 .fixed(" Set the binding's media to ")
@@ -1020,51 +1017,52 @@ impl RequestMedia {
     pub fn unchosen(&self, media: Option<&str>) -> Message {
         let keys = self.keys();
         if self.sole_malformed {
-            return Message::from("The sole request content key ").part(&keys).fixed(
-                r#" is malformed. Write a binding for this path and method with the intended concrete media type, for example "media": "application/json", or correct the content key and pull again (OA31-033)."#
+            return message!(
+                "The sole request content key {} is malformed. Write a binding for this path and method with the intended concrete media type, for example \"media\": \"application/json\", or correct the content key and pull again (OA31-033).",
+                keys
             );
         }
         if self.unusable {
-            return Message::from(concat!(
-                "A key of the request body's content is not a media type, ",
-                "carries boundary, holds CR or LF, or equals another, so no ",
-                "body can be sent (OA31-035); the keys are ",
-            ))
-            .part(&keys)
-            .fixed(".");
+            return message!(
+                "A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are {}.",
+                keys
+            );
         }
         match media {
             Some(media) => {
-                let cause = if Media::parse(media).is_some_and(|selected| self.applicable(&selected).is_err()) {
+                let cause = if Media::parse(media)
+                    .is_some_and(|selected| self.applicable(&selected).is_err())
+                {
                     "matches equally specific declared request media keys"
                 } else {
                     "matches no declared request media key"
                 };
-                Message::from("The binding's media ")
-                    .value(crate::stop::quoted(media))
-                    .fixed(" ").fixed(cause)
-                    .fixed(" (OA31-033). The declared keys are ")
-                    .part(&keys).fixed(".")
+                message!(
+                    "The binding's media {:?} {} (OA31-033). The declared keys are {}.",
+                    media,
+                    Message::from(cause),
+                    keys
+                )
             }
             None if self.all_media_unreadable() => {
-                Message::from("The request body declares ")
-                    .part(&keys)
-                    .fixed(if self.keys.iter().all(|key| key.media.repeats_a_parameter()) {
-                        ", whose media types repeat a parameter. This implementation cannot send that media."
-                    } else if self.keys.iter().any(|key| key.media.repeats_a_parameter()) {
-                        ", whose media types repeat a parameter or contain a literal asterisk in their type or subtype. This implementation cannot send that media."
-                    } else {
-                        ", whose type or subtype contains a literal asterisk. This implementation cannot send that media."
-                    })
+                message!(
+                    "The request body declares {}{}",
+                    keys,
+                    Message::from(
+                        if self.keys.iter().all(|key| key.media.repeats_a_parameter()) {
+                            ", whose media types repeat a parameter. This implementation cannot send that media."
+                        } else if self.keys.iter().any(|key| key.media.repeats_a_parameter()) {
+                            ", whose media types repeat a parameter or contain a literal asterisk in their type or subtype. This implementation cannot send that media."
+                        } else {
+                            ", whose type or subtype contains a literal asterisk. This implementation cannot send that media."
+                        }
+                    )
+                )
             }
-            None => Message::from(concat!(
-                "The request body's media keys do not decide the media ",
-                "type: there is neither a sole concrete key nor exactly one ",
-                "concrete JSON type (OA31-033). Write a binding for this path and method with media set to ",
-                "a concrete type admitted by one of the declared keys: ",
-            ))
-            .part(&keys)
-            .fixed("."),
+            None => message!(
+                "The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033). Write a binding for this path and method with media set to a concrete type admitted by one of the declared keys: {}.",
+                keys
+            ),
         }
     }
     pub fn retained_bytes(&self) -> usize {

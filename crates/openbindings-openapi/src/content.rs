@@ -81,13 +81,12 @@ impl ValueProblem {
         {
             return Self::limited(
                 setting,
-                Message::from("reading the JSON requires at least ")
-                    .value(actual)
-                    .fixed(", exceeding ")
-                    .fixed(setting)
-                    .fixed(" (maximum ")
-                    .value(maximum)
-                    .fixed(")"),
+                message!(
+                    "reading the JSON requires at least {}, exceeding {} (maximum {})",
+                    actual,
+                    Message::from(setting),
+                    maximum
+                ),
             );
         }
         past("limits.document_bytes", limits.document_bytes)
@@ -155,10 +154,11 @@ impl Unsendable {
 pub(crate) fn past(setting: &'static str, bound: usize) -> ValueProblem {
     ValueProblem::limited(
         setting,
-        Message::from("it passes the client's ")
-            .fixed(setting)
-            .fixed(", ")
-            .value(bound),
+        message!(
+            "it passes the client's {}, {}",
+            Message::from(setting),
+            bound
+        ),
     )
 }
 /// The reason text under a `charset` the kinds do not send, or non-ASCII text the media

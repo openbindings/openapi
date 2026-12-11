@@ -210,11 +210,11 @@ pub(crate) fn problem(data: &BindingData<'_>, profile: &Profile) -> Option<(Mess
                 .is_some_and(|c| c.formats.formats.contains(&format))
             {
                 return Some((
-                    Message::from("The arrayFormat choice for the ")
-                        .value(at)
-                        .fixed(" field ")
-                        .value(quoted(field))
-                        .fixed(" cannot carry its declared style and shapes (OA31-059)."),
+                    message!(
+                        "The arrayFormat choice for the {} field {:?} cannot carry its declared style and shapes (OA31-059).",
+                        at,
+                        field
+                    ),
                     Remedy::binding_data(format!("/arrayFormat/{at}/{}", pointer_token(field))),
                 ));
             }
@@ -233,13 +233,12 @@ pub(crate) fn problem(data: &BindingData<'_>, profile: &Profile) -> Option<(Mess
 pub(crate) fn missing(at: &str, field: &str, format: ArrayFormat) -> (Message, Remedy) {
     let choice = serde_json_compat::json!({at: {field: name(format)}});
     (
-        Message::from("To serialize the ")
-            .value(at)
-            .fixed(" field ")
-            .value(quoted(field))
-            .fixed(", add ")
-            .value(format!(r#""arrayFormat": {choice}"#))
-            .fixed(" to the binding data (OA31-059)."),
+        message!(
+            "To serialize the {} field {:?}, add {} to the binding data (OA31-059).",
+            at,
+            field,
+            format!(r#""arrayFormat": {choice}"#)
+        ),
         Remedy::binding_data(format!("/arrayFormat/{at}/{}", pointer_token(field))).stated(),
     )
 }

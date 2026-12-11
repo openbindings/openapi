@@ -199,6 +199,7 @@ fn every_refusal_code_has_a_host_class_or_a_documented_undetermined_cause() {
         "body-unsendable",
         "parameter-value-unsendable",
         "request-media-unchosen",
+        "request-unbuildable",
         "server-unusable",
     ];
     for code in direct.difference(&fixed) {

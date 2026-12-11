@@ -82,21 +82,17 @@ impl Server {
     }
 
     fn failure_message(&self) -> Message {
-        let mut message = Message::from("The server ")
-            .value(self.quoted_url())
-            .fixed(" cannot be used: ")
-            .fixed(if self.excluded {
+        let mut message = message!(
+            "The server {} cannot be used: {}.",
+            self.quoted_url(),
+            Message::from(if self.excluded {
                 SCHEME_EXCLUDED
             } else {
                 self.unusable
             })
-            .fixed(".");
+        );
         if let Some(name) = &self.missing_variable {
-            message.push(
-                &Message::from(" The undeclared variable is ")
-                    .value(quoted(name))
-                    .fixed("."),
-            );
+            message.push(&message!(" The undeclared variable is {:?}.", name));
         }
         message
     }
@@ -225,15 +221,11 @@ impl Server {
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
     fn unsendable(&self, choice: &Choice<'_>, target_bytes: usize) -> Stop {
-        let mut message = Message::from("The server ")
-            .value(self.quoted_url())
-            .fixed(concat!(
-                " with the variables chosen does not resolve to an http or ",
-                "https URL with no userinfo, query or fragment, within ",
-                "limits.target_bytes, ",
-            ))
-            .value(target_bytes)
-            .fixed(", so no request can be sent to it (OA31-091, OA31-093)");
+        let mut message = message!(
+            "The server {} with the variables chosen does not resolve to an http or https URL with no userinfo, query or fragment, within limits.target_bytes, {}, so no request can be sent to it (OA31-091, OA31-093)",
+            self.quoted_url(),
+            target_bytes
+        );
         let mut defaults = self
             .variables
             .iter()
@@ -244,7 +236,7 @@ impl Server {
         if defaults.peek().is_some() {
             message.push_str(". To replace the default values, set ");
             message.push(&Message::join(
-                defaults.map(|(name, _)| Message::from("server.variables.").value(name)),
+                defaults.map(|(name, _)| message!("server.variables.{}", name)),
                 ", ",
             ));
             message.push_str(".");
@@ -343,28 +335,31 @@ impl Server {
             .iter()
             .map(|name| format!("/server/variables/{}", crate::request::pointer_token(name)))
             .collect();
-        let message = Message::from("For server ")
-            .value(self.quoted_url())
-            .fixed(change)
-            .part(&Message::join(
+        let message = message!(
+            "For server {}{}{}, changing the request path (OA31-091, OA31-093). Set context at {}.",
+            self.quoted_url(),
+            Message::from(change),
+            Message::join(
                 variables.into_iter().map(|name| {
-                    Message::from(if choice.supplied(name).is_some() {
-                        "the chosen value for "
-                    } else {
-                        "the default for "
-                    })
-                    .value(crate::stop::quoted(name))
+                    message!(
+                        "{}{:?}",
+                        Message::from(if choice.supplied(name).is_some() {
+                            "the chosen value for "
+                        } else {
+                            "the default for "
+                        }),
+                        name
+                    )
                 }),
                 ", ",
-            ))
-            .fixed(", changing the request path (OA31-091, OA31-093). Set context at ")
-            .part(&Message::join(
+            ),
+            Message::join(
                 pointers
                     .iter()
                     .map(|pointer| Message::default().value(pointer)),
                 " and ",
-            ))
-            .fixed(".");
+            )
+        );
         let target = match pointers.as_slice() {
             [pointer] => pointer.clone(),
             _ => "/server/variables".to_owned(),
@@ -492,11 +487,11 @@ impl Server {
                 Err(Unjoined::Unusable) => Ok(None),
                 Err(Unjoined::TooLong) => Err(refused_because(
                     "target-limit",
-                    Message::from("The expansions of the server ")
-                        .value(self.quoted_url())
-                        .fixed(" declared more than once pass the client's limits.target_bytes, ")
-                        .value(target_bytes)
-                        .fixed("."),
+                    message!(
+                        "The expansions of the server {} declared more than once pass the client's limits.target_bytes, {}.",
+                        self.quoted_url(),
+                        target_bytes
+                    ),
                     crate::Remedy::implementation_limit("limits.target_bytes"),
                 )),
             }
@@ -613,40 +608,36 @@ impl Server {
             if declarations().any(|declared| !declared.contains_key(name)) {
                 let declared: Vec<String> = self.variables.keys().map(|n| quoted(n)).collect();
                 return Some(if declared.is_empty() {
-                    Message::from("Context gives a server variable the server ")
-                        .value(url)
-                        .fixed(" does not declare; it declares none (OA31-089).")
+                    message!(
+                        "Context gives a server variable the server {} does not declare; it declares none (OA31-089).",
+                        url
+                    )
                 } else {
-                    Message::from("Context gives a server variable the server ")
-                        .value(url)
-                        .fixed(" does not declare; it declares ")
-                        .part(&Message::list(declared, ", "))
-                        .fixed(" (OA31-089).")
+                    message!(
+                        "Context gives a server variable the server {} does not declare; it declares {} (OA31-089).",
+                        url,
+                        Message::list(declared, ", ")
+                    )
                 });
             }
             let Some(value) = member.value.as_str() else {
-                return Some(
-                    Message::from("Context gives the server variable ")
-                        .value(quoted(name))
-                        .fixed(" of ")
-                        .value(url)
-                        .fixed(" a value that is not a string (OA31-089)."),
-                );
+                return Some(message!(
+                    "Context gives the server variable {:?} of {} a value that is not a string (OA31-089).",
+                    name,
+                    url
+                ));
             };
             for declared in declarations() {
                 if let Some(allowed) = declared.get(name).and_then(|v| v.allowed.as_ref())
                     && !allowed.contains_key(value)
                 {
                     let allowed: Vec<String> = allowed.keys().map(|a| quoted(a)).collect();
-                    return Some(
-                        Message::from("Context gives the server variable ")
-                            .value(quoted(name))
-                            .fixed(" of ")
-                            .value(url)
-                            .fixed(" a value outside its enum, which allows ")
-                            .part(&Message::list(allowed, ", "))
-                            .fixed(" (OA31-089)."),
-                    );
+                    return Some(message!(
+                        "Context gives the server variable {:?} of {} a value outside its enum, which allows {} (OA31-089).",
+                        name,
+                        url,
+                        Message::list(allowed, ", ")
+                    ));
                 }
             }
         }
@@ -725,16 +716,9 @@ impl Lists {
                 variables: None,
                 description: None,
             }]),
-            Some(list) => declared(&list).map_err(|code| {
-                // A list a later level supplies because an earlier one is empty is not the
-                // one the client elects, and only that one's refusal names a class.
-                let elected = operation.inspect().servers;
-                crate::analysis::ProfileFailure {
-                    class: elected
-                        .is_none_or(|elected| identity(&elected) != key)
-                        .then_some(crate::RefusalClass::Unusable),
-                    ..code.into()
-                }
+            Some(list) => declared(&list).map_err(|code| crate::analysis::ProfileFailure {
+                class: Some(crate::RefusalClass::Unusable),
+                ..code.into()
             }),
         };
         let analyzed = match declarations {
@@ -1639,10 +1623,10 @@ pub(crate) fn choose<'s, 'c>(
                     if reasons.len() == 1 {
                         reasons.remove(0)
                     } else {
-                        Message::from(
-                            "No effective server admits the server variables context gives. ",
+                        message!(
+                            "No effective server admits the server variables context gives. {}",
+                            Message::join(reasons, " ")
                         )
-                        .part(&Message::join(reasons, " "))
                     },
                     crate::Remedy::context("/server/variables"),
                 ));
@@ -1669,9 +1653,10 @@ pub(crate) fn choose<'s, 'c>(
         return Err(refused_because(
             "server-variables-unadmitted",
             server.unadmitted(variables).unwrap_or_else(|| {
-                Message::from("Context gives the server ")
-                    .value(server.quoted_url())
-                    .fixed(" variables it does not admit (OA31-089).")
+                message!(
+                    "Context gives the server {} variables it does not admit (OA31-089).",
+                    server.quoted_url()
+                )
             }),
             crate::Remedy::context("/server/variables"),
         ));

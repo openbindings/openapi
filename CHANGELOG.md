@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- One table holds the class, rule, place to correct and sentence of every reason
+  code. A call, its preflight, the source check and pull read it, and each builds
+  a refusal, a notice or a limit error through one function.
+- A malformed `servers` list refuses with the class `unusable` whichever level
+  declares it. It had no class when the client elected the list.
+
 - Request preparation borrows the binding data and shares scalar conversion and input accounting across parameter representations.
 
 - URL-encoded forms use the client’s percent encoder. Multipart style fields reuse the checked pairs when the adapter frames the body.

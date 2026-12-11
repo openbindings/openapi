@@ -94,9 +94,7 @@ pub(crate) fn status_guidance(
     let detail = if head {
         "A response to HEAD carries no content.".into()
     } else if !carries_content(status, head) {
-        Message::from("A response with status ")
-            .value(status)
-            .fixed(" carries no content.")
+        message!("A response with status {} carries no content.", status)
     } else if outcome.raw().is_some_and(|bytes| !bytes.is_empty()) {
         target.push_str(" and its content");
         "The service's response content may explain the status.".into()
@@ -350,20 +348,20 @@ impl Unread {
         let (error, mut sentence, mut remedy) = match self {
             Self::MalformedJson(reason, _) => (
                 crate::invocation::unreadable(),
-                Message::from("The response with status ")
-                    .value(status)
-                    .fixed(" cannot become a value because ")
-                    .part(&reason)
-                    .fixed("."),
+                message!(
+                    "The response with status {} cannot become a value because {}.",
+                    status,
+                    reason
+                ),
                 Remedy::service("the JSON response body"),
             ),
             Self::Unreadable(reason, remedy) | Self::Content(_, reason, remedy) => (
                 crate::invocation::unreadable(),
-                Message::from("The response with status ")
-                    .value(status)
-                    .fixed(" cannot become a value because ")
-                    .part(&reason)
-                    .fixed("."),
+                message!(
+                    "The response with status {} cannot become a value because {}.",
+                    status,
+                    reason
+                ),
                 remedy,
             ),
             Self::ChallengeLimit => {
@@ -377,11 +375,11 @@ impl Unread {
             }
             Self::ValueLimit(maximum) => {
                 let mut why = crate::OpenApiDiagnostic::failure(
-                    Message::from("The response with status ")
-                        .value(status)
-                        .fixed(" exceeds the limit of ")
-                        .value(maximum)
-                        .fixed(" JSON values (limits.nodes)."),
+                    message!(
+                        "The response with status {} exceeds the limit of {} JSON values (limits.nodes).",
+                        status,
+                        maximum
+                    ),
                     Remedy::implementation_limit("limits.nodes"),
                 );
                 why.limit = Some("limits.nodes");
@@ -395,14 +393,13 @@ impl Unread {
                     _ => " JSON tokens",
                 };
                 let mut why = crate::OpenApiDiagnostic::failure(
-                    Message::from("Decoding the response with status ")
-                        .value(status)
-                        .fixed(" exceeds ")
-                        .fixed(limit)
-                        .fixed(" (maximum ")
-                        .value(maximum)
-                        .fixed(bound)
-                        .fixed(")."),
+                    message!(
+                        "Decoding the response with status {} exceeds {} (maximum {}{}).",
+                        status,
+                        Message::from(limit),
+                        maximum,
+                        Message::from(bound)
+                    ),
                     if fixed {
                         Remedy::service(match limit {
                             "JsonLimits.max_depth" => "the nesting of the response body",
@@ -417,27 +414,30 @@ impl Unread {
             }
             Self::ProxyStatus => (
                 crate::invocation::unmapped(),
-                Message::from("The final status is ")
-                    .value(status)
-                    .fixed(". It comes from a proxy and cannot be mapped (OA31-117)."),
+                message!(
+                    "The final status is {}. It comes from a proxy and cannot be mapped (OA31-117).",
+                    status
+                ),
                 Remedy::implementation("proxy authentication"),
             ),
             Self::Status(detail, remedy) => {
                 let (detail, remedy) = redirect.take().unwrap_or((&detail, remedy));
                 (
                     crate::invocation::unmapped(),
-                    Message::from("The final status ")
-                        .value(status)
-                        .fixed(" is not a 2xx (OA31-117). ")
-                        .part(detail),
+                    message!(
+                        "The final status {} is not a 2xx (OA31-117). {}",
+                        status,
+                        detail
+                    ),
                     remedy,
                 )
             }
             Self::Framing => (
                 InvocationError::execution_failed(),
-                Message::from("The transport delivered content for a response with status ")
-                    .value(status)
-                    .fixed(" whose HTTP framing allows none."),
+                message!(
+                    "The transport delivered content for a response with status {} whose HTTP framing allows none.",
+                    status
+                ),
                 Remedy::service("the response framing"),
             ),
             Self::Ended(error) => return (error, None),
@@ -720,11 +720,11 @@ fn value(
     if let Some(selected) = selected
         && (!missing.is_empty() || selected.essence() != media.essence())
     {
-        let mut why = Message::from("its media type ")
-            .value(crate::stop::quoted(&octets(received)))
-            .fixed(" does not match the binding's responseMedia ")
-            .value(crate::stop::quoted(&selected.canonical()))
-            .fixed(" (OA31-117)");
+        let mut why = message!(
+            "its media type {:?} does not match the binding's responseMedia {:?} (OA31-117)",
+            octets(received),
+            selected.canonical()
+        );
         let mut reason = ResponseReason::ResponseMediaMismatch;
         let mut action = Remedy::binding_data("/responseMedia").stated();
         if !media.is_json()
@@ -737,10 +737,7 @@ fn value(
         } else if selected.essence() == media.essence() {
             let shorter = selected.canonical_with(|name| !missing.contains(name));
             why.push(
-                &Message::from(
-                    ". Only the media parameters differ. To accept this response, set responseMedia to ",
-                )
-                .value(crate::stop::quoted(&shorter)),
+                &message!(". Only the media parameters differ. To accept this response, set responseMedia to {:?}", shorter),
             );
         } else {
             why.push_str(". ");
@@ -756,9 +753,10 @@ fn value(
     } else if media.top_level() == "text" || media.parameter("charset").is_some() {
         let text = text(&media, content).map_err(|reason| {
             unreadable(
-                Message::from("the text cannot be decoded: ")
-                    .fixed(reason)
-                    .fixed(" (OA31-121)"),
+                message!(
+                    "the text cannot be decoded: {} (OA31-121)",
+                    Message::from(reason)
+                ),
                 Remedy::service("the response charset"),
             )
         })?;
@@ -849,11 +847,7 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
             _ => InvocationError::execution_failed().into(),
         },
         _ => Unread::MalformedJson(
-            Message::from("the JSON content is not well-formed JSON: it fails at line ")
-                .value(e.line())
-                .fixed(", byte column ")
-                .value(e.byte_column())
-                .fixed(" (OA31-121)"),
+            message!("the JSON content is not well-formed JSON: it fails at line {}, byte column {} (OA31-121)", e.line(), e.byte_column()),
             Some(JsonParsePosition {
                 line: e.line(),
                 byte_column: e.byte_column(),

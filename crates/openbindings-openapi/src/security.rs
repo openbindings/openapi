@@ -290,17 +290,10 @@ fn collision<'p>(profile: &'p Profile, index: usize, emitted: &SuppliedFields) -
 pub(crate) fn credential_collision(name: &str) -> Stop {
     refused_because(
         "credential-collision",
-        Message::from(concat!(
-            "A credential of the elected security alternative goes in ",
-            "the query ",
-        ))
-        .value(quoted(name))
-        .fixed(concat!(
-            ", which a member of an exploded form parameter in the ",
-            "request also names, so the request cannot be sent ",
-            "(OA31-099); rename that member, or elect another ",
-            "alternative with context security.",
-        )),
+        message!(
+            "A credential of the elected security alternative goes in the query {:?}, which a member of an exploded form parameter in the request also names, so the request cannot be sent (OA31-099); rename that member, or elect another alternative with context security.",
+            name
+        ),
         crate::Remedy::context("/security").stated(),
     )
 }
@@ -460,13 +453,12 @@ pub(crate) fn select<'p>(
                 {
                     return Err(refused_because(
                         "credential-form-invalid",
-                        Message::from("The credential context gives for the security scheme ")
-                            .value(quoted(name))
-                            .fixed(" at ")
-                            .value(quoted(&destination.canonical))
-                            .fixed(" is not in its scheme's form, ")
-                            .fixed(family.form())
-                            .fixed(" (OA31-101, OA31-127)."),
+                        message!(
+                            "The credential context gives for the security scheme {:?} at {:?} is not in its scheme's form, {} (OA31-101, OA31-127).",
+                            name,
+                            destination.canonical,
+                            Message::from(family.form())
+                        ),
                         crate::Remedy::context(credential_pointer(&destination.canonical, name)),
                     ));
                 }
@@ -528,9 +520,10 @@ pub(crate) fn select<'p>(
                         ", and ",
                     )
                 };
-                let reason = Message::from("The chosen security alternative is unusable because ")
-                    .part(&reason)
-                    .fixed(".");
+                let reason = message!(
+                    "The chosen security alternative is unusable because {}.",
+                    reason
+                );
                 return Err(offer(
                     &format!("{reason} Choose a usable alternative for "),
                     Some(reason),
@@ -623,13 +616,10 @@ pub(crate) fn select<'p>(
     if profile.trace {
         return Err(refused_because(
             crate::analysis::TRACE_UNSENDABLE,
-            Message::from("The security alternative elected, ")
-                .part(&Message::list(names.iter().map(|n| quoted(n)), " and "))
-                .fixed(concat!(
-                    ", needs a credential, and a TRACE request carries none ",
-                    "(OA31-109); elect the anonymous alternative with context ",
-                    "security [] where the operation declares one.",
-                )),
+            message!(
+                "The security alternative elected, {}, needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security [] where the operation declares one.",
+                Message::list(names.iter().map(|n| quoted(n)), " and ")
+            ),
             crate::Remedy::context("/security").stated(),
         ));
     }
@@ -686,9 +676,10 @@ fn selected_credential(
     let value = value.ok_or_else(|| {
         refused_because(
             "credential-absent",
-            Message::from("Context holds no credential for the security scheme ")
-                .value(quoted(name))
-                .fixed(" at the destination."),
+            message!(
+                "Context holds no credential for the security scheme {:?} at the destination.",
+                name
+            ),
             crate::Remedy::context(credential_pointer(&destination.canonical, name)),
         )
     })?;
@@ -698,11 +689,7 @@ fn selected_credential(
     family.credential(value, origins).ok_or_else(|| {
         refused_because(
             "credential-unsendable",
-            Message::from("The credential context gives for the security scheme ")
-                .value(quoted(name))
-                .fixed(" cannot be sent: ")
-                .fixed(family.unsendable())
-                .fixed(" (OA31-101)."),
+            message!("The credential context gives for the security scheme {:?} cannot be sent: {} (OA31-101).", name, Message::from(family.unsendable())),
             crate::Remedy::context(credential_pointer(&destination.canonical, name)),
         )
     })

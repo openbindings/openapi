@@ -53,11 +53,11 @@ impl<'c> Supplied<'c> {
         if context.bytes().len() > context_bytes {
             return Err(refused_because(
                 "context-limit",
-                Message::from("Reading context would take ")
-                    .value(context.bytes().len())
-                    .fixed(" bytes, exceeding context_bytes (maximum ")
-                    .value(context_bytes)
-                    .fixed(")."),
+                message!(
+                    "Reading context would take {} bytes, exceeding context_bytes (maximum {}).",
+                    context.bytes().len(),
+                    context_bytes
+                ),
                 Remedy::implementation_limit("context_bytes"),
             ));
         }
@@ -73,7 +73,7 @@ impl<'c> Supplied<'c> {
             let invalid = |cause| {
                 refused_because(
                     "context-credentials-invalid",
-                    Message::from(cause).fixed(" (OA31-126, OA31-127)."),
+                    message!("{} (OA31-126, OA31-127).", Message::from(cause)),
                     Remedy::context("/credentials"),
                 )
             };
@@ -90,10 +90,11 @@ impl<'c> Supplied<'c> {
                 if !is_canonical_origin(origin) {
                     return Err(refused_because(
                         "credentials-origin-invalid",
-                        Message::from("Context credentials entry ")
-                            .value(index + 1)
-                            .fixed(" uses a noncanonical origin (OA31-129). ")
-                            .fixed(ORIGIN_INVALID),
+                        message!(
+                            "Context credentials entry {} uses a noncanonical origin (OA31-129). {}",
+                            index + 1,
+                            Message::from(ORIGIN_INVALID)
+                        ),
                         Remedy::context("/credentials").stated(),
                     ));
                 }
@@ -132,13 +133,14 @@ fn check_security(names: JsonRef<'_>) -> Result<BTreeSet<&str>, Stop> {
     for (index, item) in items.enumerate() {
         let invalid = |reason| {
             refused_because(
-            "context-security-invalid",
-            Message::from("Context security entry ")
-                .value(index + 1)
-                .fixed(reason)
-                .fixed(" (OA31-126, OA31-127). Give the distinct scheme names of one alternative, or [] for the anonymous alternative."),
-            Remedy::context(format!("/security/{index}")).stated(),
-        )
+                "context-security-invalid",
+                message!(
+                    "Context security entry {}{} (OA31-126, OA31-127). Give the distinct scheme names of one alternative, or [] for the anonymous alternative.",
+                    index + 1,
+                    Message::from(reason)
+                ),
+                Remedy::context(format!("/security/{index}")).stated(),
+            )
         };
         let name = item.as_str().ok_or_else(|| {
             invalid(if item.kind() == JsonKind::String {
@@ -159,7 +161,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
     let invalid = |pointer, cause| {
         refused_because(
             "context-server-invalid",
-            Message::from(cause).fixed(" (OA31-126, OA31-127)."),
+            message!("{} (OA31-126, OA31-127).", Message::from(cause)),
             Remedy::context(pointer),
         )
     };
