@@ -2006,6 +2006,14 @@ can see. A binding reported with this reason carries `judgedPartsCurrent: true`.
 Every part pull judged is current. The entry stays unassessed and the report
 incomplete. Other reasons give no such assurance.
 
+An `unassessed` binding whose operation pull could read, and an `unassessed` schema, carry
+`details.fingerprint`. It is a SHA-256 hash of the input and output pull would write for that
+operation now, or of that schema, with every schema they reach. The names pull gives schemas
+and the order of members do not enter it. A host that records a person's review of such an entry
+can keep the status, the reason code and the fingerprint, and ask again when one of them changes.
+A newer version of this implementation that projects the same description otherwise gives another
+fingerprint.
+
 When the source marks a bound operation deprecated, every pull reports a notice
 on its existing binding entry. The notice gives the source method and path in
 `details` on any status. It changes no status, proposal, or completeness.

@@ -9,6 +9,7 @@
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
 mod contracts;
+mod fingerprint;
 mod generated;
 mod renames;
 mod targets;
@@ -817,6 +818,9 @@ struct Round {
     /// The whole sides we could project through each binding's maps.
     expected: BTreeMap<String, [Option<JsonValue>; 2]>,
     edits_slots: bool,
+    /// The projection each binding's entry is judged with.
+    offers: BTreeMap<String, usize>,
+    shapes: Memo<String, fingerprint::Shape>,
     /// The document and the offers without the annotations a rename can change.
     unannotated: OnceCell<(ComparisonContext, ComparisonContext)>,
 }
@@ -1309,6 +1313,7 @@ impl<'a> Pull<'a> {
                     let index = projection;
                     let needs = match &self.projections[index] {
                         Some(Ok(projection)) => {
+                            self.round.offers.insert(binding.key().to_owned(), index);
                             let mut needs = projection.input_needs.clone();
                             needs.extend(&projection.output_needs);
                             if projection.losses.contains(&projection::BODY_LOSS) {
@@ -1480,6 +1485,7 @@ impl<'a> Pull<'a> {
                 entry = reason.clone();
                 self.round.expected.remove(binding.key());
             }
+            self.fingerprint_binding(&mut entry, binding.key())?;
             if !notices.is_empty() {
                 entry.insert("notices", rows(notices));
             }
@@ -3615,7 +3621,8 @@ impl<'a> Pull<'a> {
     ) -> Result<PullResult, Error> {
         self.loopback_servers()?;
         schemas.sort_by(|a, b| a.1.cmp(&b.1));
-        for (_, key, mut entry) in schemas {
+        for (offered, key, mut entry) in schemas {
+            self.fingerprint(&mut entry, [format!("/schemas/{offered}")].into())?;
             entry.insert("schema", J::Str(key));
             self.exists(entry)?;
         }

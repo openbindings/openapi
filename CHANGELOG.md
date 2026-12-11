@@ -27,6 +27,9 @@
   used to count as the author's, so they were only listed in the
   `parameters-not-mapped` notice. The same holds for a hand-written map that
   differs from pull's only in the member names of its path slots (AL-244).
+- An `unassessed` binding or schema carries `details.fingerprint`, a hash of what
+  pull would write for it now. A host can tell from it that the publisher changed
+  an entry whose review a person asked it to keep (AL-251, AL-214).
 
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds

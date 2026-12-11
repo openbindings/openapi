@@ -1449,6 +1449,7 @@ async fn conflicting_reference_names_leave_the_schema_change_unassessed() {
     for key in ["DeskTicket", "DispatchTicket"] {
         let entry = entries.iter().find(|entry| entry["schema"] == key).unwrap();
         assert_eq!(entry["status"], "unassessed");
+        assert!(entry["details"]["fingerprint"].is_string(), "{entry}");
         assert_eq!(
             entry["reasonCode"],
             "openbindings.openapi.schema-reference-ambiguous"
@@ -1928,4 +1929,89 @@ async fn extracted_union_branches_do_not_obscure_an_unchanged_named_schema() {
     let status = rows.iter().find(|row| row["schema"] == "Status").unwrap();
     assert_eq!(status["status"], "current", "{result}");
     assert!(status.get("proposal").is_none());
+}
+
+#[tokio::test]
+async fn an_unassessed_entry_says_when_what_the_source_offers_for_it_changed() {
+    let api = json!({
+        "openapi": "3.1.2", "info": {"title": "Orders", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/orders": {"post": {
+            "operationId": "order",
+            "requestBody": {"content": {"application/json": {"schema": {"type": "integer"}}}},
+            "responses": {"200": {"description": "Done", "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/Order"}
+            }}}}
+        }}},
+        "components": {"schemas": {
+            "Order": {"type": "object", "properties": {
+                "buyer": {"$ref": "#/components/schemas/Buyer"},
+                "line": {"$ref": "#/components/schemas/Line"}
+            }},
+            "Buyer": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "Line": {"type": "object", "properties": {
+                "name": {"type": "integer"}, "next": {"$ref": "#/components/schemas/Line"}
+            }}
+        }}
+    });
+    let fingerprint = |api: String, schemas: Value| {
+        let doc = json!({
+            "openbindings": "0.2.0",
+            "operations": {"order": {"input": {"type": "string"}, "output": true}},
+            "schemas": schemas,
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api}}},
+            "bindings": {"order.api": {"operation": "order", "source": "api", "data": {
+                "path": "/orders", "method": "post", "input": "$"
+            }}}
+        });
+        async move {
+            let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+            let entry = result["report"]["existing"][0].clone();
+            assert_eq!(entry["status"], "unassessed", "{entry}");
+            entry["details"]["fingerprint"].clone()
+        }
+    };
+    let text = api.to_string();
+    let before = fingerprint(text.clone(), json!({})).await;
+    assert!(before.as_str().unwrap().starts_with("sha256:"), "{before}");
+
+    // Names of schemas, here or in the source, and the order of members are no change.
+    let held = json!({"Order": {"type": "string"}, "Line": {"type": "boolean"}});
+    assert_eq!(fingerprint(text.clone(), held).await, before);
+    let line = r##""name":{"type":"integer"},"next":{"$ref":"#/components/schemas/Line"}"##;
+    let turned = r##""next":{"$ref":"#/components/schemas/Line"},"name":{"type":"integer"}"##;
+    for (from, to) in [(line, turned), ("Line", "Abc"), ("Buyer", "Person")] {
+        assert!(text.contains(from));
+        let same = fingerprint(text.replace(from, to), json!({})).await;
+        assert_eq!(same, before, "{from}");
+    }
+
+    let order = "/paths/~1orders/post";
+    for (at, to) in [
+        (
+            "/components/schemas/Line/properties/name".to_owned(),
+            json!({"type": "number"}),
+        ),
+        (
+            "/components/schemas/Line/properties/next/$ref".to_owned(),
+            json!("#/components/schemas/Buyer"),
+        ),
+        (
+            "/components/schemas/Buyer/properties".to_owned(),
+            json!({"fullName": {"type": "string"}}),
+        ),
+        (
+            format!("{order}/requestBody/content/application~1json/schema"),
+            json!({}),
+        ),
+        (
+            format!("{order}/responses/200"),
+            json!({"description": "Done"}),
+        ),
+    ] {
+        let mut changed = api.clone();
+        *changed.pointer_mut(&at).unwrap() = to;
+        let other = fingerprint(changed.to_string(), json!({})).await;
+        assert!(other.is_string() && other != before, "{at}");
+    }
 }
