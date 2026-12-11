@@ -67,7 +67,8 @@ pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<Fact>,
     first_pointer: Option<String>,
-    omitted_constraint: bool,
+    /// Whether a keyword was left out.
+    pub(crate) omitted_constraint: bool,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
@@ -245,9 +246,6 @@ impl Needs {
     }
     pub fn pointer(&self) -> Option<&str> {
         self.first_pointer.as_deref()
-    }
-    pub fn omitted_constraint(&self) -> bool {
-        self.omitted_constraint
     }
     /// The first two facts, and how many more there are.
     pub fn sentence(&self) -> Option<Message> {

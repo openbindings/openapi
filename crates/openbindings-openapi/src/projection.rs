@@ -2465,7 +2465,7 @@ impl<'a> Projector<'a> {
             input_refs: input_emit.refs,
             output_refs: output_emit.refs,
             output_unread,
-            output_omits: output_emit.needs.omitted_constraint(),
+            output_omits: output_emit.needs.omitted_constraint,
             external_output_reference,
             unread_members,
             losses: losses.into_iter().collect(),

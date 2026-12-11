@@ -1144,7 +1144,7 @@ impl<'a> Pull<'a> {
             .iter()
             .any(|key| {
                 let schema = self.relocated.get(key);
-                schema.is_some_and(|s| s.needs.omitted_constraint())
+                schema.is_some_and(|s| s.needs.omitted_constraint)
                     && self.schema_verdict(key).0 != Verdict::Same
             })
     }
@@ -1357,7 +1357,7 @@ impl<'a> Pull<'a> {
                             resource_details(&needs),
                         ));
                         self.round.missing_files.extend(needs.resources);
-                    } else if needs.omitted_constraint() {
+                    } else if needs.omitted_constraint {
                         notices.push(schema_loss_notice("code", &needs));
                     }
                     if unit.deprecated() {
@@ -3617,7 +3617,7 @@ impl<'a> Pull<'a> {
                     ])
                 }
             };
-            if relocated.needs.omitted_constraint() {
+            if relocated.needs.omitted_constraint {
                 let notice = schema_loss_notice("code", &relocated.needs);
                 entry.insert("notices", rows(vec![notice]));
             }
@@ -4209,7 +4209,7 @@ fn schema_loss_notice(field: &'static str, needs: &crate::needs::Needs) -> Row {
     let message = needs
         .sentence()
         .unwrap_or_else(|| projection::loss_message(projection::SCHEMA_LOSS).into());
-    let omitted = needs.resources.is_empty() && needs.omitted_constraint();
+    let omitted = needs.resources.is_empty() && needs.omitted_constraint;
     let remedy = (!omitted || needs.pointer().is_none()).then(|| {
         needs
             .remedy()
@@ -4897,7 +4897,7 @@ fn inventory(resources: &BTreeSet<String>) -> J {
 /// The evidence for what pull leaves out: the resources it needs, or the declaration.
 fn needs_details(needs: &crate::needs::Needs) -> Row {
     let mut details = resource_details(needs);
-    if needs.omitted_constraint()
+    if needs.omitted_constraint
         && let Some(pointer) = needs.pointer()
     {
         details.insert("declaration", J::str(pointer));
