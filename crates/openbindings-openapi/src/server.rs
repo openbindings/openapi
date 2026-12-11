@@ -1012,6 +1012,7 @@ impl Lists {
                     message: Some(Arc::new(message)),
                     rule,
                     remedy: servers.iter().find_map(Server::defect_remedy).map(Box::new),
+                    complete: false,
                 })
             },
         )

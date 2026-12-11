@@ -375,7 +375,7 @@ pub(crate) struct ResponseMedia {
 impl ResponseMedia {
     pub fn read(
         d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
-    ) -> Result<Self, ()> {
+    ) -> Result<Self, Message> {
         let mut keys = std::collections::BTreeMap::new();
         let mut all = std::collections::BTreeSet::new();
         for response in &d.responses {
@@ -388,7 +388,13 @@ impl ResponseMedia {
                 if Media::parse(key).is_none() {
                     continue;
                 }
-                let canonical = Self::key(key).ok_or(())?;
+                let canonical = Self::key(key).ok_or_else(|| {
+                    Message::from("Response ")
+                        .value(&response.status)
+                        .fixed(" declares the unusable media key ")
+                        .value(crate::stop::quoted(key))
+                        .fixed(" (OA31-105).")
+                })?;
                 all.insert(canonical.clone());
                 ranges.push(canonical);
             }

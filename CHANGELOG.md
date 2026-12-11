@@ -8,6 +8,10 @@
   property references. Refreshing an OpenAPI 3.2 additional method keeps the
   binding's `media` (OA31-024, OA32-013).
 
+- Analysis words a declaration refusal where it finds it, so a report and a
+  refusal name the same declaration. `parameter-style-unusable`, which no
+  description could reach, is gone.
+
 - Pull shares notice rendering between newly offered and saved bindings. It
   reads projection notes directly when reporting an offer.
 

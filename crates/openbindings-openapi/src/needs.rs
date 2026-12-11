@@ -259,9 +259,6 @@ impl Needs {
     pub fn bundling_requested(&self) -> bool {
         self.bundling_requested
     }
-    pub fn deciding_pointer(&mut self, pointer: String) {
-        self.first_pointer = Some(pointer);
-    }
     pub fn pointer(&self) -> Option<&str> {
         self.first_pointer.as_deref()
     }

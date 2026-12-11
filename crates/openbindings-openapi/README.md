@@ -493,11 +493,9 @@ What the request carries:
   (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
   `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
-  refuses. The deepObject refusal names `explode: true` as the author's fix. The `n/a`
-  combinations are an exclusion of the kinds (OA31-132), so a pull
-  reports such a target `excluded` under `OA31-059` (`parameter-style-unusable`); the
-  bracketed name, which OA31-067 says cannot be sent, is `excluded` under `OA31-067`
-  (`parameter-name-unusable`).
+  refuses. The deepObject refusal names `explode: true` as the author's fix. A pull reports a
+  target that requires a parameter with a bracketed name, which OA31-067 says cannot be
+  sent, as `excluded` under `OA31-067` (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
   it, a query value's reserved characters and valid percent-encoded triples pass
   unencoded, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay encoded, so
@@ -1816,10 +1814,9 @@ something else the kinds' exclusions table lists (OA31-132), under the rule that
 it: a required request body declaring only `multipart/*` types other than
 `multipart/form-data` under `OA31-073` (`request-media-excluded`), every security
 alternative naming an http scheme other than basic or bearer under `OA31-098`
-(`security-scheme-excluded`), every effective server of another scheme than `http` or
+(`security-scheme-excluded`), and every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
-`OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
+`OA31-093` (`server-scheme-excluded`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
 parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
 a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 (`OA31-091`), `path-dot-segment-unusable` (`OA31-027`),

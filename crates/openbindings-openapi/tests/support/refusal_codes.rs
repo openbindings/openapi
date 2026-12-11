@@ -150,6 +150,11 @@ fn forwarded_codes() -> BTreeSet<&'static str> {
             "Err(",
             "map_err(|()| ",
             ": &str = ",
+            // A profile failure's constructors.
+            "explained(",
+            "said(",
+            "ProfileFailure::with(",
+            "unsent(",
         ] {
             codes.extend(
                 source

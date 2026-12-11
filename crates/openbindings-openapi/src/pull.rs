@@ -84,7 +84,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// (OA31-132) a target can meet, each under the rule that applies it, and every other
 /// reason a kind rule decides, a "cannot be sent" pin or an unusable declaration. The 3.0
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
-/// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
+/// the one that applies to the target ([`analysis::ProfileFailure`]); the rule here is
 /// the first of them. With what the report says.
 const EXCLUSIONS: &[(&str, &str, &str)] = &[
     (
@@ -143,11 +143,6 @@ const EXCLUSIONS: &[(&str, &str, &str)] = &[
         "server-scheme-excluded",
         "OA31-093",
         "Every effective server's scheme is neither http nor https, which the kind excludes, and this host accepts no base URL of the caller's own in their place.",
-    ),
-    (
-        "parameter-style-unusable",
-        "OA31-059",
-        "A required parameter's style and explode form a combination OAS marks n/a, which the kind excludes.",
     ),
     (
         crate::analysis::PARAMETER_REPEATED,
@@ -3497,22 +3492,10 @@ impl<'a> Pull<'a> {
         self.round
             .missing_files
             .extend(needs.resources.iter().cloned());
-        let remedy = if let Some(uri) = needs.resources.first() {
-            Remedy::resource(uri.clone())
-        } else if let Some(pointer) = needs.pointer().filter(|_| {
-            matches!(
-                reason,
-                "header-parameter-unusable"
-                    | "content-parameter-unusable"
-                    | "parameter-style-unusable"
-                    | "security-alternative-unusable"
-                    | "security-scheme-excluded"
-            )
-        }) {
-            Remedy::description(pointer.to_owned())
-        } else {
-            remedy
-        };
+        let remedy = needs
+            .resources
+            .first()
+            .map_or(remedy, |uri| Remedy::resource(uri.clone()));
         self.omit_with_details(
             key,
             reason,
@@ -3546,10 +3529,7 @@ impl<'a> Pull<'a> {
         mut details: BTreeMap<&'static str, Json>,
     ) -> Result<(), Error> {
         // A reason several rules decide names the one that applies to this target.
-        let excluded = match exclusion(reason) {
-            Some((rule, _)) => Some(self.rule(unit, reason, rule)?),
-            None => None,
-        };
+        let excluded = exclusion(reason).map(|(rule, _)| self.rule(unit, reason, rule));
         if matches!(
             reason,
             "operation-description-unavailable"
@@ -3623,28 +3603,13 @@ impl<'a> Pull<'a> {
     }
     /// The rule that leaves `unit` out for `reason`, whose first rule is `first`: of the
     /// rules a reason may come from, the one that applies to the target.
-    fn rule(
-        &self,
-        unit: &analysis::Unit,
-        reason: &str,
-        first: &'static str,
-    ) -> Result<&'static str, Error> {
-        if let Err(failure) = unit.pull_profile()
-            && failure.code == reason
-            && let Some(rule) = failure.rule
-        {
-            return Ok(rule);
-        }
-        if let Some((rule, _, _)) =
-            analysis::unusable_parameter(&unit.operation, reason, self.control)?
-        {
-            return Ok(rule);
-        }
-        Ok(match reason {
+    fn rule(&self, unit: &analysis::Unit, reason: &str, first: &'static str) -> &'static str {
+        match (unit.pull_profile(), reason) {
+            (Err(failure), _) if failure.code == reason => failure.rule.unwrap_or(first),
             // The 3.0 kind's own rule replaces OA31-084 (OA30-019).
-            FORM_PART if self.prepared.kind == crate::Kind::OpenApi30 => "OA30-019",
+            (_, FORM_PART) if self.prepared.kind == crate::Kind::OpenApi30 => "OA30-019",
             _ => first,
-        })
+        }
     }
     /// The operation a pull adds for target `index`: the Operation Object's documentation,
     /// the natural input and the output the success responses yield.
@@ -4217,17 +4182,6 @@ pub(crate) fn explained(
         || {
             if reason == crate::server::URL_UNUSABLE && prepared.caller_base_url {
                 Remedy::context("/server/baseUrl").stated()
-            } else if let Some(pointer) = needs.pointer().filter(|_| {
-                matches!(
-                    reason,
-                    "header-parameter-unusable"
-                        | "content-parameter-unusable"
-                        | "parameter-style-unusable"
-                        | "security-alternative-unusable"
-                        | "security-scheme-excluded"
-                )
-            }) {
-                Remedy::description(pointer.to_owned())
             } else {
                 profile_remedy(unit, reason)
             }
@@ -4244,21 +4198,28 @@ fn explain_with_resources(
     control: &dyn WorkControl,
     omitting: bool,
 ) -> Result<(Message, crate::needs::Needs), Error> {
-    let document = &prepared.document;
-    let operation = &unit.operation;
-    let mut needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
+    // An unusable response media key is the declaration's own, whatever else is missing.
+    let needs = if reason == "response-media-key-unusable" {
+        Default::default()
+    } else {
+        crate::needs::of_target(&prepared.document, &unit.operation, prepared.kind, control)?
+    };
     if reason == "operation-description-unavailable"
         && let Some(cause) = needs.sentence()
     {
         return Ok((cause, needs));
     }
-    let mut message = unit
+    let failure = unit
         .pull_profile()
         .err()
-        .filter(|failure| failure.code == reason)
+        .filter(|failure| failure.code == reason);
+    let mut message = failure
         .and_then(|failure| failure.message.as_deref())
         .cloned()
         .unwrap_or_else(|| Message::from(profile_message(reason)));
+    if failure.is_some_and(|failure| failure.complete) {
+        return Ok((message, needs));
+    }
     if reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url {
         message.push_str(crate::server::BASE_REPAIR);
     }
@@ -4267,107 +4228,6 @@ fn explain_with_resources(
         message.push(said);
     };
     let mut part_media_omission = false;
-    match reason {
-        "operation-responses-absent" => {
-            if let Some(reference) = operation.value().get("$ref")
-                && let Some(spelling) = reference.as_str()
-            {
-                return Ok((
-                    Message::from(r#"The Operation Object holds "$ref": "#)
-                        .value(crate::stop::quoted(&crate::needs::display_uri(spelling)))
-                        .fixed(concat!(
-                            ", which OpenAPI 3.0 does not define there, so it is ",
-                            "ignored and the operation lacks its required responses ",
-                            "field (OA30-009).",
-                        )),
-                    needs,
-                ));
-            }
-        }
-        "path-dot-segment-unusable" => {
-            let path = operation.path();
-            let cause = if path.contains('\\') {
-                "a backslash".into()
-            } else {
-                let segment = path
-                    .split('/')
-                    .find(|s| {
-                        matches!(
-                            s.to_ascii_lowercase().replace("%2e", ".").as_str(),
-                            "." | ".."
-                        )
-                    })
-                    .unwrap_or_default();
-                Message::from("the dot segment ").value(crate::stop::quoted(segment))
-            };
-            return Ok((
-                Message::from("The Paths key ")
-                    .value(crate::stop::quoted(path))
-                    .fixed(" contains ")
-                    .part(&cause)
-                    .fixed(
-                        ", which the URL parser changes. No binding can call this path (OA31-027).",
-                    ),
-                needs,
-            ));
-        }
-        analysis::PARAMETER_REPEATED => {
-            if let Some(repeated) = analysis::repeated(document, operation, control)? {
-                add(&repeated.sentence());
-            }
-        }
-        analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
-            if let Some(defect) = analysis::declaration_defect(document, operation, control)? {
-                return Ok((defect.sentence, needs));
-            } else if let Ok(d) = operation.describe()
-                && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
-            {
-                return Ok((said, needs));
-            }
-        }
-        "response-media-key-unusable" => {
-            if let Ok(description) = operation.describe() {
-                for response in &description.responses {
-                    if let Some(content) = response.declaration.target.get("content")
-                        && let Some((key, _)) = content
-                            .members()
-                            .into_iter()
-                            .flatten()
-                            .find(|(key, _)| crate::media::ResponseMedia::key(key).is_none())
-                    {
-                        return Ok((
-                            Message::from("Response ")
-                                .value(&response.status)
-                                .fixed(" declares the unusable media key ")
-                                .value(crate::stop::quoted(key))
-                                .fixed(" (OA31-105)."),
-                            Default::default(),
-                        ));
-                    }
-                }
-            }
-        }
-        "response-declaration-unusable" => {
-            if let Err(diagnostic) = operation.describe()
-                && let Some(said) = analysis::response_defect(document, operation, &diagnostic)
-            {
-                return Ok((said.into(), needs));
-            }
-        }
-        "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
-            if let Some((said, pointer)) =
-                analysis::unusable_security(document, operation, reason, control)?
-            {
-                add(&said);
-                needs.deciding_pointer(pointer);
-            }
-        }
-        _ => {}
-    }
-    if let Some((_, said, pointer)) = analysis::unusable_parameter(operation, reason, control)? {
-        needs.deciding_pointer(pointer);
-        return Ok((said, needs));
-    }
     // The request media or form at fault, by the target's profile.
     if let Ok(profile) = unit.pull_profile()
         && let Some(body) = &profile.body
@@ -4486,9 +4346,6 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         "request-media-unchosen" => return Remedy::binding_data("/media").stated(),
         "server-profile-unimplemented" => {
             return Remedy::implementation("the declared server profile");
-        }
-        "security-alternative-unusable" | "security-scheme-excluded" => {
-            return Remedy::description(scheme_pointer(unit));
         }
         "security-unimplemented" => {
             return Remedy::implementation("the declared security alternative");
@@ -5625,31 +5482,6 @@ fn cookie_remedy(context: &str) -> Remedy {
     } else {
         Remedy::description("/components/securitySchemes")
     }
-}
-
-fn scheme_pointer(unit: &analysis::Unit) -> String {
-    unit.operation
-        .describe()
-        .ok()
-        .and_then(|description| {
-            analysis::undefined_scheme_pointer(&description).or_else(|| {
-                description.security.iter().find_map(|alternative| {
-                    alternative
-                        .authored
-                        .members()
-                        .into_iter()
-                        .flatten()
-                        .next()
-                        .map(|(name, _)| {
-                            format!(
-                                "/components/securitySchemes/{}",
-                                crate::request::pointer_token(name)
-                            )
-                        })
-                })
-            })
-        })
-        .unwrap_or_else(|| "/components/securitySchemes".into())
 }
 
 /// New entries and existing entries use different SDK fields for the same notice code.
