@@ -1973,8 +1973,9 @@ output is judged only when it equals what the 2xx gives.
 
 A keyword pull leaves out, such as a `pattern`, stops no judgment: pull compares and proposes
 what a fresh pull writes. A proposal that leaves one out is at least `dangerous`, and its
-entry carries the `schema-not-projected` notice. An output it makes wider is never `breaking`,
-since the source's own schema may still fit.
+entry carries the `schema-not-projected` notice. Where a changed schema of an output leaves one
+out, the change is never `breaking`, since the source's own schema may still fit. A keyword left
+out of a schema that did not change hides no break.
 
 A side is judged around each member pull cannot judge: one whose projected schema, or a
 schema it reaches, stands for one pull cannot read, such as a reference that does not

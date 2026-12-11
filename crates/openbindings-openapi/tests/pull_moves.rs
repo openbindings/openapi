@@ -1194,6 +1194,48 @@ async fn a_refreshed_side_brings_the_schema_of_a_property_named_as_a_keyword() {
 }
 
 #[tokio::test]
+async fn a_reply_that_loses_a_member_breaks_beside_a_pattern_pull_always_left_out() {
+    let (kind, version) = KINDS[1];
+    let source = |inline: bool, pattern: &str, properties: Value| {
+        let item = json!({"type": "object", "properties": properties});
+        let reference = json!({"$ref": "#/components/schemas/Item"});
+        let schema = if inline { &item } else { &reference };
+        let mut doc = document(
+            kind,
+            version,
+            json!({"/items": {"get": {"operationId": "read", "responses": {"200": {
+                "description": "Item", "content": {"application/json":
+                    {"schema": schema}}}}}}}),
+        );
+        doc["sources"]["api"]["data"]["document"]["components"] = json!({"schemas": {
+            "Name": {"type": "string", "pattern": pattern},
+            "Item": item
+        }});
+        doc
+    };
+    let name = json!({"$ref": "#/components/schemas/Name"});
+    // Only a constraint pull newly leaves out can explain the wider reply.
+    for (before, change) in [(r"[^\s]+", "breaking"), ("^a$", "dangerous")] {
+        for (inline, entry) in [(false, "Item"), (true, "read.api")] {
+            let held = source(
+                inline,
+                before,
+                json!({"name": name, "size": {"type": "integer"}}),
+            );
+            let (_, mut doc, _) = pull(&held, None).await;
+            doc["sources"] = source(inline, r"[^\s]+", json!({"name": name}))["sources"].clone();
+            let (result, _, _) = pull(&doc, None).await;
+            let rows = result["report"]["existing"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["schema"] == entry || row["binding"] == entry)
+                .unwrap();
+            assert_eq!(row["change"], change, "{row}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_pattern_pull_leaves_out_holds_back_neither_the_schema_nor_the_move() {
     let (kind, version) = KINDS[1];
     let source = |path: &str, text: Value, size: bool| {

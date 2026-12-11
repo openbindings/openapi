@@ -423,6 +423,8 @@ pub(crate) struct Projection {
     pub output_refs: BTreeSet<String>,
     /// Whether the output schema, or a schema it reaches, holds one that could not be read.
     pub output_unread: bool,
+    /// Whether the output schema itself leaves a constraint out.
+    pub output_omits: bool,
     /// The absolute reference when the whole output is a missing external schema in
     /// the ordinary 200 JSON response.
     pub external_output_reference: Option<String>,
@@ -2430,6 +2432,7 @@ impl<'a> Projector<'a> {
             input_refs: input_emit.refs,
             output_refs: output_emit.refs,
             output_unread,
+            output_omits: output_emit.needs.omitted_constraint(),
             external_output_reference,
             unread_members,
             losses: losses.into_iter().collect(),

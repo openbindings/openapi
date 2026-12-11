@@ -1141,6 +1141,17 @@ impl<'a> Pull<'a> {
             self.compare(offered.as_ref(), existing.as_ref())
         })
     }
+    /// Whether a schema that changed, among `keys` and those they reach, leaves a constraint
+    /// out. It is wider than its source, so as an output it proves no break.
+    fn changed_omits(&self, keys: impl IntoIterator<Item = String>) -> bool {
+        projection::closure(keys, &self.relocated)
+            .iter()
+            .any(|key| {
+                let schema = self.relocated.get(key);
+                schema.is_some_and(|s| s.needs.omitted_constraint())
+                    && self.schema_verdict(key).0 != Verdict::Same
+            })
+    }
     fn has_schema(&self, key: &str) -> bool {
         self.interface.schema(key).is_some()
     }
@@ -2326,13 +2337,9 @@ impl<'a> Pull<'a> {
         };
         let operation = binding.operation();
         match input {
-            Ok(Some(side)) => self.judge_side(
-                &operation,
-                false,
-                &side,
-                &mut proposal,
-                &projection.input_needs,
-            )?,
+            Ok(Some(side)) => {
+                self.judge_side(&operation, false, &side, &mut proposal, projection)?
+            }
             Ok(None) => {}
             Err(why) => proposal.unassessed(why),
         }
@@ -2376,13 +2383,7 @@ impl<'a> Pull<'a> {
                 {
                     external = Some(uri);
                 } else {
-                    self.judge_side(
-                        &operation,
-                        true,
-                        &side,
-                        &mut proposal,
-                        &projection.output_needs,
-                    )?;
+                    self.judge_side(&operation, true, &side, &mut proposal, projection)?;
                 }
             }
         }
@@ -2532,8 +2533,9 @@ impl<'a> Pull<'a> {
         output: bool,
         side: &through::Side,
         proposal: &mut Proposal,
-        needs: &crate::needs::Needs,
+        projection: &Projection,
     ) -> Result<(), Error> {
+        let needs = [&projection.input_needs, &projection.output_needs][usize::from(output)];
         let partial = !side.unjudged.is_empty();
         let held = self.existing_slot(operation, output);
         let judged = self.judge_slot(operation, output, Some(side));
@@ -2646,11 +2648,12 @@ impl<'a> Pull<'a> {
         }
         // The old operation is the target contract, the projection its candidate
         // realization. The SDK chooses the inclusion direction for the slot. The proposal
-        // preserves the members left unjudged, so only the judged parts are compared. An
-        // offer that leaves a constraint out is wider than its source, so as an output it
-        // establishes no incompatibility.
+        // preserves the members left unjudged, so only the judged parts are compared.
+        let omits = output
+            && (projection.output_omits
+                || self.changed_omits(projection.output_refs.iter().cloned()));
         proposal.change(match &parts {
-            Some(_) if output && needs.omitted_constraint() => Change::Dangerous,
+            Some(_) if omits => Change::Dangerous,
             Some((offered, held)) => {
                 let members = side.unjudged.keys().cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
@@ -3541,9 +3544,7 @@ impl<'a> Pull<'a> {
                 Verdict::Different => {
                     let (schema, refs) = self.proposed(&compared, offered.schema())?;
                     let mut change = Change::Dangerous;
-                    let omits = projection::closure([from.clone()], &self.relocated)
-                        .iter()
-                        .any(|key| self.relocated[key].needs.omitted_constraint());
+                    let omits = self.changed_omits([from.clone()]);
                     for (output, uses) in [(false, &inputs), (true, &outputs)] {
                         if uses.contains(&from) && !(output && omits) {
                             change = change.max(self.schema_change(output, &held, &offered)?);

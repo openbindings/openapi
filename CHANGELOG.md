@@ -7,9 +7,9 @@
   many bindings no longer compares the whole description for each one (AL-240).
 - A refresh proposes a changed schema that holds a keyword pull cannot carry, such
   as the OpenAPI 3.0 pattern `[^\s]+`. It proposes what a fresh pull writes, marks
-  it `dangerous` and adds the `schema-not-projected` notice. Such a schema used to
-  leave every binding that reaches it unassessed, moved paths included. A schema
-  pull cannot read still keeps what the document holds (AL-250).
+  it at least `dangerous` and adds the `schema-not-projected` notice. Such a schema
+  used to leave every binding that reaches it unassessed, moved paths included. A
+  schema pull cannot read still keeps what the document holds (AL-250).
 
 - A pull adds only the schemas that its added operations and the proposals it
   offers reach. It used to add those of a proposal it then withdrew, because the
