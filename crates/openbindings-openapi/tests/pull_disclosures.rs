@@ -1534,6 +1534,17 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
     );
 }
 
+    // A multipart type the kind excludes is left out of the choice, and named.
+    let doc = description(
+        "3.1.2",
+        json!({"/choice":{"post":{"requestBody":{"content":{"multipart/mixed":{},"application/json":{}}},"responses":empty()}}}),
+        json!({}),
+    );
+    let row = added(&report(KIND_31, &doc).await, "post_choice");
+    assert_eq!(
+        row["lossy"][0]["message"],
+        r#"Pull chose "application/json" for the request body. The kind excludes "multipart/mixed" (OA31-073)."#
+    );
 #[tokio::test]
 async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
     const CODE: &str = "openbindings.openapi.loopback-server";

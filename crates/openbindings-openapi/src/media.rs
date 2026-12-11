@@ -932,6 +932,12 @@ impl RequestMedia {
         } else {
             crate::Remedy::description(format!("{}/content", self.body_pointer))
         };
+        let excluded = |(at, key): &(usize, &Key)| *at != index && key.media.excluded_multipart();
+        let excluded: Vec<_> = self.keys.iter().enumerate().filter(excluded).collect();
+        if !excluded.is_empty() {
+            let keys = Message::list(excluded.iter().map(|(_, key)| &key.written));
+            note.push(&message!(" The kind excludes {} (OA31-073).", keys));
+        }
         Some((note, remedy.stated()))
     }
 

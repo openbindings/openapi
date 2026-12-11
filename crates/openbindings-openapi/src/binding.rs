@@ -43,7 +43,7 @@ impl Unacted {
         }
     }
 }
-const MEMBERS: &str = "the member is undefined";
+const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
 const INPUT_SHAPE: &str = "the input location must be an object of parameter slots";
 const OUTPUT_SHAPE: &str = "the header slots must be an object of field names and output members";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
