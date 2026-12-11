@@ -1575,8 +1575,11 @@ pub(crate) fn resource_admission(diagnostic: &Diagnostic, index: usize, kind: Er
     stopped(diagnostic, "resource-admission").unwrap_or_else(|| {
         let target = format!("/resources/{index}");
         let (cause, pointer) = admission_cause(diagnostic, "The supplied resource", &target);
-        Error::new(kind, "resource-admission", Remedy::description(pointer))
-            .with_message(cause.fixed("."))
+        Error {
+            refusal_class: declaration_class(diagnostic),
+            ..Error::new(kind, "resource-admission", Remedy::description(pointer))
+                .with_message(cause.fixed("."))
+        }
     })
 }
 
@@ -3012,6 +3015,19 @@ mod tests {
         let get =
             serde_json_compat::json!({"get": {"responses": {"204": {"description": "empty"}}}});
         let paths: serde_json_compat::Map<_, _> = (0..OPERATIONS)
+        // Two supplied resources at one identity: the cause's own class is passed on.
+        let mut builder = DocumentBuilder::new(Default::default(), Default::default());
+        for bytes in [&b"{\"a\":1}"[..], &b"{\"b\":2}"[..]] {
+            let resource = crate::ResourceInput::at("urn:example:part", bytes).unwrap();
+            let Err(diagnostic) = builder.add(resource) else {
+                continue;
+            };
+            assert_eq!(diagnostic.code(), Code::IdentityCollision);
+            let error = resource_admission(&diagnostic, 1, ErrorKind::Unreadable);
+            assert_eq!(error.refusal_class, Some(Unusable));
+            return;
+        }
+        panic!("two resources at one identity are admitted");
             .map(|n| (format!("/p{n}"), get.clone()))
             .collect();
         let document = serde_json_compat::json!({

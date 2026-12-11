@@ -3,7 +3,7 @@ use crate::RefusalClass;
 
 /// One reason: its code, and what holds in every case that gives it.
 pub(crate) struct Reason {
-    code: &'static str,
+    pub code: &'static str,
     /// The OA31-135 class, unless the causes of one code have several.
     pub class: Option<RefusalClass>,
     /// The rule of the kinds that leaves a target out, the first when several decide it.
@@ -34,11 +34,9 @@ impl Reason {
 
 /// What is fixed for `code`.
 pub(crate) fn of(code: &str) -> &'static Reason {
-    const UNLISTED: &Reason = &NOTHING;
-    REASONS
-        .iter()
-        .find(|reason| reason.code == code)
-        .unwrap_or(UNLISTED)
+    let row = REASONS.iter().find(|reason| reason.code == code);
+    debug_assert!(row.is_some(), "{code} has no row");
+    row.unwrap_or(&NOTHING)
 }
 
 const NOTHING: Reason = Reason {
@@ -71,6 +69,10 @@ reasons! {
     // Source data and the pull request.
     "missing-source":
         "The pull request names a source absent from the interface.";
+    "key-prefix-invalid";
+    "operation-key-unresolved";
+    "binding-key-occupied";
+    "comparison-unavailable";
     "missing-source-data" NotValid:
         "The source has no data (OA31-010).";
     "expected-object" NotValid:
@@ -91,6 +93,8 @@ reasons! {
     // The description.
     "yaml-merge-key" NotValid;
     "document-admission" NotValid;
+    "resource-admission";
+    "graph-admission";
     "location-document-unusable" Unusable;
     "unqualified-description" Excluded;
     "unsupported-kind" NotSupported:
@@ -112,6 +116,7 @@ reasons! {
     "additional-method-excluded" Excluded "OA32-013":
         "CONNECT establishes a tunnel, which the kind excludes (OA32-013).";
     "additional-method-reserved" Unusable;
+    "additional-method-malformed" Unusable;
     "additional-operation-unusable" Unusable;
     "trace-unsendable" CannotBeSent "OA31-109":
         "A TRACE request cannot carry the content, credential, cookie or header the operation requires (OA31-109).";
@@ -217,6 +222,9 @@ reasons! {
     "target-unserialized" CannotBeSent;
     "body-undeclared" CannotBeSent;
     "body-required-absent" CannotBeSent;
+    "body-unsendable";
+    "parameter-value-unsendable";
+    "request-unbuildable";
     // The context.
     "context-server-invalid" CannotBeSent;
     "context-security-invalid" CannotBeSent;
@@ -225,6 +233,7 @@ reasons! {
     "base-url-invalid" CannotBeSent;
     "server-needs-base-url" NotSupported;
     "server-variables-unadmitted" CannotBeSent;
+    "server-unusable";
     "server-url-unsendable" CannotBeSent;
     "security-unusable" Unusable;
     "credentials-origin-invalid" CannotBeSent;

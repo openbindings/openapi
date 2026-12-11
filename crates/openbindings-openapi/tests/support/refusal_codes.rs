@@ -115,6 +115,15 @@ fn the_package_guide_lists_every_refusal_code() {
     );
 }
 
+/// Each code given as the second argument of a call that a marker starts.
+fn second_arguments<'a>(source: &'a str, markers: &[&str]) -> BTreeSet<&'a str> {
+    let calls = markers.iter().flat_map(|call| source.split(*call).skip(1));
+    calls
+        .filter_map(|rest| literal(rest.split_once(',')?.1))
+        .filter(|value| code(value))
+        .collect()
+}
+
 /// Source admission and target preparation forward their reasons through the call driver.
 /// Read their producers too, including the security alternative elected by analysis.
 fn forwarded_codes() -> BTreeSet<&'static str> {
@@ -135,15 +144,8 @@ fn forwarded_codes() -> BTreeSet<&'static str> {
         include_str!("../../src/yaml.rs"),
     ] {
         let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
-        for marker in ["Error::new(", "stopped(", "admission_failure("] {
-            for rest in source.split(marker).skip(1) {
-                if let Some((_, second)) = rest.split_once(',')
-                    && let Some(value) = literal(second).filter(|v| code(v))
-                {
-                    codes.insert(value);
-                }
-            }
-        }
+        let markers = ["Error::new(", "stopped(", "admission_failure("];
+        codes.extend(second_arguments(source, &markers));
         for marker in [
             "error.code = ",
             "code: ",
@@ -186,6 +188,22 @@ fn forwarded_codes() -> BTreeSet<&'static str> {
             .filter(|v| code(v)),
     );
     codes
+}
+
+#[test]
+fn every_code_has_a_row() {
+    // What a pull leaves out or rejects for its own reasons refuses no call.
+    let pull = include_str!("../../src/pull.rs");
+    let pull = second_arguments(
+        pull,
+        &["Error::new(", "self.omit(", "self.omit_with_details("],
+    );
+    assert!(pull.len() > 4, "{pull:?}");
+    let direct = direct_codes(true);
+    let codes = direct.iter().map(String::as_str);
+    for code in codes.chain(forwarded_codes()).chain(pull) {
+        assert_eq!(crate::reason::of(code).code, code);
+    }
 }
 
 #[test]
