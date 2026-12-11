@@ -177,10 +177,6 @@ impl Media {
     pub fn canonical(&self) -> String {
         self.to_string()
     }
-    pub fn canonical_with(&self, keep: impl Fn(&str) -> bool) -> String {
-        self.with_parameters(self.parameters().filter(|(name, _)| keep(name)))
-            .to_string()
-    }
 }
 
 /// The members of a comma-separated list of media types, as an Encoding Object's
@@ -511,15 +507,8 @@ impl RequestMedia {
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
                 &declared.fields
             {
-                let mut examples = crate::formats::Examples::default();
                 for field in fields {
-                    if let Some(choice) = crate::formats::Choice::read(
-                        field.array_formats,
-                        field.schemas.first().map(|s| &s.value),
-                        reader.document,
-                        reader.limits,
-                        &mut examples,
-                    ) {
+                    if let Some(choice) = crate::formats::Choice::read(field.array_formats) {
                         key.formats.insert(field.name.clone(), choice);
                     }
                 }
@@ -694,15 +683,15 @@ impl RequestMedia {
         let media = media?;
         let selected = self.selection(Some(media))?;
         let form = self.non_object_form(selected)?;
-        let mut cause = message!(
-            "The binding selects {:?}, which requires an object body (OA31-073). The selected body schema ",
-            media
-        );
-        cause = if let Some(ty) = form.schema.and_then(|schema| schema.get("type")) {
-            cause.fixed("declares type ").value(ty.raw()).fixed(".")
-        } else {
-            cause.fixed("admits no object.")
+        let schema = match form.schema.and_then(|schema| schema.get("type")) {
+            Some(ty) => message!("declares type {}", ty.raw()),
+            None => "admits no object".into(),
         };
+        let cause = message!(
+            "The binding selects {:?}, which requires an object body (OA31-073), and the schema {}.",
+            media,
+            schema
+        );
         let alternative = self
             .keys
             .iter()
@@ -714,25 +703,14 @@ impl RequestMedia {
                     other != selected && self.projected_at(media, other.0, None).is_some()
                 })
             });
-        let remedy = if let Some(alternative) = alternative {
-            cause = cause
-                .fixed(" Choose ")
-                .value(crate::stop::quoted(alternative))
-                .fixed(" at /media");
-            if required {
-                cause = cause.fixed(".");
-            } else {
-                cause = cause.fixed(", or omit the body if the operation allows it.");
-            }
-            crate::Remedy::binding_data("/media")
-        } else if !required {
-            cause = cause.fixed(" Omit the optional body if the operation allows it.");
-            omit()
-        } else {
-            cause = cause.fixed(" The description needs a usable request media.");
-            crate::Remedy::description(self.body_pointer.clone())
-        };
-        Some((cause, remedy.stated()))
+        Some(match alternative {
+            Some(media) => (
+                message!("{} Set the binding's media to {:?}.", cause, media),
+                crate::Remedy::binding_data("/media").stated(),
+            ),
+            None if required => (cause, crate::Remedy::description(self.body_pointer.clone())),
+            None => (cause, omit().stated()),
+        })
     }
     /// The position of the key at `index` among the keys the client describes, whose
     /// description holds its schema; `None` for a key the client cannot read.
@@ -797,7 +775,7 @@ impl RequestMedia {
         };
         if multipart && !crate::form::client_charset(sent) {
             return Some(message!(
-                "The media type {:?} names a charset other than UTF-8, and the client writes multipart content only in UTF-8.",
+                "The media type {:?} names a charset other than UTF-8, which the client does not write.",
                 sent
             ));
         }
@@ -821,11 +799,7 @@ impl RequestMedia {
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
     }
     /// Explain a declared selection the kind excludes, even when an omitted body can dispatch.
-    pub fn excluded_choice(
-        &self,
-        media: Option<&str>,
-        required: bool,
-    ) -> Option<(Message, crate::Remedy)> {
+    pub fn excluded_choice(&self, media: Option<&str>) -> Option<(Message, crate::Remedy)> {
         let (sent, index) = self.elect_key(media).or_else(|| {
             (media.is_none() && !self.unusable && self.keys.iter().all(|k| k.excluded.is_some()))
                 .then(|| self.keys.first().map(|k| (k.written.as_str(), 0)))
@@ -837,24 +811,21 @@ impl RequestMedia {
                 .excluded_multipart()
                 .then_some("the kind sends multipart bodies only as multipart/form-data (OA31-073)")
         })?;
-        let mut message = message!(
+        let cause = message!(
             "The selected request media {:?} is excluded because {}.",
             sent,
             Message::from(reason)
         );
-        let remedy = if let Some(alternative) = self.usable_media(None) {
-            message = message
-                .fixed(" Set the binding's media to ")
-                .value(crate::stop::quoted(alternative))
-                .fixed(" to send a body.");
-            crate::Remedy::binding_data("/media").stated()
-        } else {
-            crate::Remedy::description(format!("{}/content", self.body_pointer))
-        };
-        if !required {
-            message.push_str(" You can omit the optional body if the operation's input allows it.");
-        }
-        Some((message, remedy))
+        Some(match self.usable_media(None) {
+            Some(media) => (
+                message!("{} Set the binding's media to {:?}.", cause, media),
+                crate::Remedy::binding_data("/media").stated(),
+            ),
+            None => (
+                cause,
+                crate::Remedy::description(format!("{}/content", self.body_pointer)),
+            ),
+        })
     }
 
     /// A concrete selector that can send content, optionally restricted to one representation.
@@ -916,151 +887,103 @@ impl RequestMedia {
             && self.projected_at(&key.written, index, None).is_some()
     }
 
-    /// The elected media, selectable alternatives, and any declarations that were excluded.
+    /// The elected media and the declared keys a binding can choose from instead.
     pub fn election_note(
         &self,
         media: Option<&str>,
         index: usize,
-    ) -> Option<(String, crate::Remedy)> {
+    ) -> Option<(Message, crate::Remedy)> {
         if self.keys.len() + self.unreadable_keys.len() < 2 {
             return None;
         }
         let (sent, _) = self.elect_key(media)?;
         let key = self.keys.get(index)?.written.trim();
-        let via = if key == sent {
-            String::new()
-        } else {
-            format!(" under the declared key {}", crate::stop::quoted(key))
-        };
-        let mut note = format!(
-            "Pull chose {}{via} for the request body.",
-            crate::stop::quoted(sent)
-        );
-        let mut selectable = Vec::new();
-        let mut ranges = Vec::new();
-        let mut excluded = Vec::new();
-        let mut other = self
-            .unreadable_keys
+        let mut note = message!("Pull chose {:?}", sent);
+        if key != sent {
+            note.push(&message!(" under the declared key {:?}", key));
+        }
+        note.push_str(" for the request body.");
+        let mut others = self
+            .keys
             .iter()
-            .map(|(_, key)| crate::stop::quoted(key))
-            .collect::<Vec<_>>();
-        for (i, key) in self.keys.iter().enumerate() {
-            let shown = crate::stop::quoted(&key.written);
-            if key.media.range()
-                && key.media.readable_key()
-                && !key.media.charset_unsendable()
-                && !(key.media.kind() == "multipart" && key.media.suffix_key())
-            {
-                ranges.push(shown);
-            } else if i == index {
-                continue;
-            } else if key.media.excluded_multipart() {
-                excluded.push(shown);
-            } else if self.selectable(i, key) {
-                selectable.push(shown);
-            } else {
-                other.push(shown);
-            }
-        }
-        if !selectable.is_empty() {
-            note.push_str(&format!(
-                " Set the binding's media to one of these selectable alternatives to use it: {}",
-                selectable.join(", ")
+            .enumerate()
+            .filter(|&(at, key)| {
+                if key.media.range() {
+                    key.media.readable_key()
+                        && !key.media.charset_unsendable()
+                        && !(key.media.kind() == "multipart" && key.media.suffix_key())
+                } else {
+                    at != index && self.selectable(at, key)
+                }
+            })
+            .map(|(_, key)| &key.written)
+            .peekable();
+        let remedy = if others.peek().is_some() {
+            note.push(&message!(
+                " The binding's media can also choose from {}.",
+                Message::list(others)
             ));
-        }
-        if !ranges.is_empty() {
-            note.push_str(if selectable.is_empty() {
-                " Set the binding's media to a type under "
-            } else {
-                ", or to a type under "
-            });
-            note.push_str(&ranges.join(" or "));
-        }
-        let remedy = if selectable.is_empty() && ranges.is_empty() {
-            crate::Remedy::description(format!("{}/content", self.body_pointer)).stated()
+            crate::Remedy::binding_data("/media")
         } else {
-            note.push('.');
-            crate::Remedy::binding_data("/media").stated()
+            crate::Remedy::description(format!("{}/content", self.body_pointer))
         };
-        if !excluded.is_empty() {
-            note.push_str(&format!(
-                " The kind excludes these declared media (OA31-073): {}.",
-                excluded.join(", ")
-            ));
-        }
-        if !other.is_empty() {
-            note.push_str(&format!(" Other declared keys: {}.", other.join(", ")));
-        }
-        Some((note, remedy))
+        Some((note, remedy.stated()))
     }
 
-    /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
+    /// The declared keys as written, as a refusal lists them.
     pub fn keys(&self) -> Message {
         if self.sole_malformed {
-            return Message::default().value(crate::stop::quoted(&self.keys[0].written));
+            return Message::list([&self.keys[0].written]);
         }
         let mut readable = self.keys.iter();
         let mut unreadable = self.unreadable_keys.iter().peekable();
         Message::list(
             (0..self.keys.len() + self.unreadable_keys.len()).map(|position| {
-                let name = match unreadable.next_if(|(at, _)| *at == position) {
+                match unreadable.next_if(|(at, _)| *at == position) {
                     Some((_, name)) => name,
                     None => &readable.next().expect("remaining declared key").written,
-                };
-                crate::stop::quoted(name)
+                }
             }),
-            ", ",
         )
     }
     /// Why no body can be sent with `media`, the binding's or `None` for the kinds' own
     /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
     pub fn unchosen(&self, media: Option<&str>) -> Message {
         let keys = self.keys();
+        if self.keys.is_empty() && self.unreadable_keys.is_empty() {
+            return "The request body declares no media type (OA31-033).".into();
+        }
         if self.sole_malformed {
             return message!(
-                "The sole request content key {} is malformed. Write a binding for this path and method with the intended concrete media type, for example \"media\": \"application/json\", or correct the content key and pull again (OA31-033).",
+                "The only request content key {} is malformed, so a binding's media must name the type (OA31-033).",
                 keys
             );
         }
         if self.unusable {
             return message!(
-                "A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are {}.",
+                "The request content keys {} hold a malformed or repeated media type (OA31-035).",
                 keys
             );
         }
         match media {
-            Some(media) => {
-                let cause = if Media::parse(media)
-                    .is_some_and(|selected| self.applicable(&selected).is_err())
-                {
-                    "matches equally specific declared request media keys"
-                } else {
-                    "matches no declared request media key"
-                };
-                message!(
-                    "The binding's media {:?} {} (OA31-033). The declared keys are {}.",
-                    media,
-                    Message::from(cause),
-                    keys
-                )
-            }
-            None if self.all_media_unreadable() => {
-                message!(
-                    "The request body declares {}{}",
-                    keys,
-                    Message::from(
-                        if self.keys.iter().all(|key| key.media.repeats_a_parameter()) {
-                            ", whose media types repeat a parameter. This implementation cannot send that media."
-                        } else if self.keys.iter().any(|key| key.media.repeats_a_parameter()) {
-                            ", whose media types repeat a parameter or contain a literal asterisk in their type or subtype. This implementation cannot send that media."
-                        } else {
-                            ", whose type or subtype contains a literal asterisk. This implementation cannot send that media."
-                        }
-                    )
-                )
-            }
+            Some(media) => message!(
+                "The binding's media {:?} matches {} (OA31-033). The request body declares {}.",
+                media,
+                Message::from(
+                    if Media::parse(media).is_some_and(|m| self.applicable(&m).is_err()) {
+                        "several declared types alike"
+                    } else {
+                        "no declared type"
+                    }
+                ),
+                keys
+            ),
+            None if self.all_media_unreadable() => message!(
+                "This implementation cannot send the request media types {}.",
+                keys
+            ),
             None => message!(
-                "The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033). Write a binding for this path and method with media set to a concrete type admitted by one of the declared keys: {}.",
+                "The request body declares {}, so a binding's media must name a concrete type (OA31-033).",
                 keys
             ),
         }

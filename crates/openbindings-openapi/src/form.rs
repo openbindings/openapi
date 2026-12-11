@@ -453,7 +453,7 @@ pub(crate) fn multipart(
             if !piece.binary() && !client_charset(&piece.media) {
                 return Err(Unsendable::member(
                     name,
-                    "the client writes a part's text only in UTF-8, and its media type names another charset",
+                    "its media type names a charset other than UTF-8, which the client does not write",
                 ).classified(crate::RefusalClass::NotSupported));
             }
             let media = (!style_octets).then_some(piece.media.as_str());
@@ -542,7 +542,7 @@ pub(crate) fn multipart(
                 {
                     return Err(Unsendable::member(
                         name,
-                        "under OAS's default media type, the client would give its part another media type than the kind does",
+                        "the client would give its part another default media type than the kind does",
                     ).classified(crate::RefusalClass::NotSupported));
                 }
             }
@@ -653,7 +653,7 @@ pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, Strin
 }
 
 /// Why a part cannot carry a member's name (OA31-082).
-const PART_NAME: &str = "its name cannot name a multipart part: it is not ASCII, or holds a quote, a backslash or a control character (OA31-082)";
+const PART_NAME: &str = "its name holds a character a multipart part name cannot (OA31-082)";
 /// A form writer whose work count overflows still refuses under the work bound.
 fn form_work_limit(limits: &Limits) -> ValueProblem {
     past("limits.form_work", limits.form_work)
@@ -930,7 +930,8 @@ fn part_name_problem(name: &str) -> ValueProblem {
     }
 }
 
-const MULTIPART_ASCII: &str = "it holds non-ASCII text without a charset, and the form's _charset_ sets the default to US-ASCII (OA31-074). Declare charset=utf-8 on the part or use UTF-8 as the form default";
+const MULTIPART_ASCII: &str =
+    "it holds non-ASCII text without a charset, and the form's _charset_ is US-ASCII (OA31-074)";
 
 /// A style-branch `multipart/form-data` member's exact value for the client to serialize,
 /// after checking and charging each part its pairs make: its name, `name[key]` for a
@@ -1167,9 +1168,9 @@ fn plan<'a>(
     limits: &Limits,
     multipart: bool,
 ) -> Result<Vec<(&'a str, JsonRef<'a>, Plan)>, Unsendable> {
-    let members = body.members().ok_or_else(|| {
-        Unsendable::body("a form body is an object, and the body is not one (OA31-073)")
-    })?;
+    let members = body
+        .members()
+        .ok_or_else(|| Unsendable::body("a form body must be an object (OA31-073)"))?;
     let (rules, schema, properties) = readable(form, multipart).map_err(Unsendable::body)?;
     // Nothing past `form_fields` members that send something is listed.
     let mut sending = Vec::new();
@@ -1333,9 +1334,9 @@ fn part_schema_problem(
             message: crate::form_schema::misplaced_dialect_message(&declaration),
             class: Some(RefusalClass::Unusable),
             limit: None,
-            remedy: Some(Box::new(
-                crate::Remedy::description(declaration.location().pointer).stated(),
-            )),
+            remedy: Some(Box::new(crate::Remedy::description(
+                declaration.location().pointer,
+            ))),
         };
     }
     problem.into()
@@ -1380,11 +1381,11 @@ const MALFORMED_CONTENT_TYPE: FormProblem = FormProblem::new(
 );
 const PART_SCHEMA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the client does not read the schema of each part it makes: an array's prefixItems, an items that is not a schema, a reference that does not resolve, allOf, anyOf, oneOf, not, if, then or else, or under OpenAPI 3.0 a format that is not a string",
+    "the client does not read the schema of its part",
 );
 const PART_TYPE: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the type of each part's schema is one the client does not read to choose a part's media type",
+    "the client cannot choose a media type from the type of its part's schema",
 );
 const CONTENT_TYPE_LIST: FormProblem = FormProblem::new(
     RefusalClass::Excluded,
@@ -1396,14 +1397,14 @@ const NESTED_FORM: FormProblem = FormProblem::new(
 );
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::Excluded,
-    "its Encoding Object declares a contentType list or range. Supply a matching partMedia entry for this member (OA31-078, OA31-132)",
+    "its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132)",
 );
 const CLIENT_MEDIA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "its Encoding Object's contentType is one the client cannot read as a media type",
+    "the client cannot read its contentType as a media type",
 );
 const PART_CHARSET: &str =
-    "its contentType names a charset other than UTF-8, and the client writes a part only in UTF-8";
+    "its contentType names a charset other than UTF-8, which the client does not write";
 const CONFLICTED_DEFAULT: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
     "its schema's type or format constraints give no default media type (OA30-017)",
@@ -1463,19 +1464,19 @@ fn selected(
 /// Why the client does not read the schema it selects for a part ([`selected`]).
 const BODY_COMPOSED: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the client reads the body schema for every part, and it holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose",
+    "the body schema uses a keyword such as allOf or if, which the client does not read for a part",
 );
 const MEMBER_COMPOSED: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type",
+    "its schema uses a keyword such as allOf or if, which the client does not read for a part",
 );
 const UNINDEXED: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the client's schema index does not admit the schema it reads for the part: a $schema it does not read, an $id or anchor it does not admit, or a schema that is not one",
+    "the client does not admit the schema it reads for the part",
 );
 const UNRESOLVED_MEMBERS: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the body schema has patternProperties or unevaluatedProperties, whose members the client does not resolve for a part",
+    "the body schema uses patternProperties or unevaluatedProperties, which the client does not read for a part",
 );
 
 /// Whether the client refuses every fact of a schema it reads for a `multipart/form-data`
@@ -1966,18 +1967,13 @@ pub(crate) struct PartChoice {
 }
 
 impl PartChoice {
-    pub fn message(&self) -> String {
-        let other = self
-            .other
-            .iter()
-            .map(|media| quoted(media))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "Pull chose {} for the {} member {}. The other declared types are {other}. You can change the binding's partMedia choice (OA31-078).",
-            quoted(&self.media),
-            if self.multipart { "multipart" } else { "form" },
-            quoted(&self.name)
+    pub fn message(&self) -> Message {
+        message!(
+            "Pull chose {:?} for the {} member {:?}. The binding's partMedia can also choose from {} (OA31-078).",
+            &self.media,
+            Message::from(if self.multipart { "multipart" } else { "form" }),
+            &self.name,
+            Message::list(&self.other)
         )
     }
 }
@@ -2290,7 +2286,11 @@ pub(crate) fn malformed_content_type(
                     Some(_) => "contains a malformed media type",
                 };
                 (
-                    message!("The Encoding Object of the form member {:?} has a contentType that {}, which makes the request body unusable (OA31-078).", name, Message::from(cause)),
+                    message!(
+                        "The form member {:?} has a contentType that {} (OA31-078).",
+                        name,
+                        Message::from(cause)
+                    ),
                     crate::Remedy::description(declared.location().pointer),
                 )
             })
@@ -2318,7 +2318,7 @@ pub(crate) fn check_part_media(
         .unwrap_or_default();
     if !needs_part_media(&types) {
         return Err(message!(
-            "The binding's partMedia entry for {:?} names no media-branch form member with a contentType list or range under the selected request media (OA31-078).",
+            "The binding's partMedia names {:?}, which is no form member with a contentType list or range (OA31-078).",
             name
         ));
     }
@@ -2331,7 +2331,7 @@ pub(crate) fn check_part_media(
         return Ok(());
     }
     Err(message!(
-        "The binding's partMedia choice {:?} for {:?} matches no type in its declared contentType (OA31-078).",
+        "The binding's partMedia choice {:?} matches no declared contentType of {:?} (OA31-078).",
         choice,
         name
     ))
@@ -2624,7 +2624,7 @@ pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>, multipart: 
 
 pub(crate) fn multipart_media_choice(name: &str) -> Message {
     message!(
-        "The form member {:?} has a contentType with no concrete type. A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132).",
+        "The form member {:?} has a contentType with no concrete type, so a binding's partMedia must name one (OA31-078, OA31-132).",
         name
     )
 }
@@ -2657,7 +2657,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             sentence: crate::form_schema::misplaced_dialect_message(&at),
             body_unusable: true,
             needs_part_media: false,
-            remedy: crate::Remedy::description(at.location().pointer).stated(),
+            remedy: crate::Remedy::description(at.location().pointer),
         });
     }
     if let Some(defect) = range_only_part(form, multipart) {
@@ -2677,7 +2677,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                     return Some(Defect {
                         rule: "OA31-083",
                         sentence: message!(
-                            "The Encoding Object of the multipart member {:?} requires the part header {:?}, which nothing supplies, so the request body is unusable (OA31-083).",
+                            "The multipart member {:?} requires the part header {:?}, which nothing supplies (OA31-083).",
                             name,
                             header
                         ),
@@ -2954,12 +2954,18 @@ fn member_octets(
             .map_err(|stopped| match stopped {
                 Unwritten::Depth => ValueProblem::limited(
                     "limits.depth",
-                    message!("its JSON text is nested deeper than the client's limits.depth, {}", limits.depth),
+                    message!(
+                        "its JSON text is nested deeper than limits.depth, {}",
+                        limits.depth
+                    ),
                 ),
                 Unwritten::Length => past("limits.body_bytes", limits.body_bytes),
                 Unwritten::Numeral => ValueProblem::limited(
                     "limits.number_conversion_chars",
-                    message!("a number's numeral is longer than the client's limits.number_conversion_chars, {}", limits.number_conversion_chars),
+                    message!(
+                        "a number is longer than limits.number_conversion_chars, {}",
+                        limits.number_conversion_chars
+                    ),
                 ),
                 Unwritten::Undecoded => crate::request::SURROGATE.into(),
             }),
@@ -2967,14 +2973,16 @@ fn member_octets(
             let text = match value.kind() {
                 JsonKind::Object | JsonKind::Array => {
                     return Err(
-                        "as text it takes a string, a number or a boolean, and it is not one (OA31-073)"
-                            .into(),
+                        "a text part takes a string, a number or a boolean (OA31-073)".into(),
                     );
                 }
                 _ => crate::request::scalar_text(value, chars).ok_or_else(|| {
                     ValueProblem::limited(
                         "limits.number_conversion_chars",
-                        message!("its number has more than the client's limits.number_conversion_chars, {}, characters", chars),
+                        message!(
+                            "its number is longer than limits.number_conversion_chars, {}",
+                            chars
+                        ),
                     )
                 })?,
             };
@@ -2994,12 +3002,12 @@ fn member_octets(
         }
         Kind::Octets if urlencoded => {
             let text = value.as_str().filter(|_| value.kind() == JsonKind::String)
-                .ok_or("a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)")?;
+                .ok_or("a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020)")?;
             if text.len() > remaining {
                 return Err(past("limits.body_bytes", limits.body_bytes));
             }
             crate::content::decoded(value, remaining, limits.body_bytes)
-                .map_err(|_| "a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)")?;
+                .map_err(|_| "a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020)")?;
             Ok(text.as_bytes().to_vec())
         }
         Kind::Octets => crate::content::decoded(value, remaining, limits.body_bytes),
@@ -3160,13 +3168,15 @@ fn styled_pairs(
                 {
                     Message::from("its data holds a delimiter of deepObject (OA31-067)").into()
                 }
-                Some(DiagnosticReason::AmbiguousStyleDelimiter) => ValueProblem::delimiter(
-                    message!("its data holds a delimiter of {}", style),
-                ),
+                Some(DiagnosticReason::AmbiguousStyleDelimiter) => message!(
+                    "its data holds a delimiter of {} (OA31-067)",
+                    style
+                )
+                .into(),
                 Some(
                     DiagnosticReason::UnsupportedStyleValue
                     | DiagnosticReason::ArrayFormatRequired { .. },
-                ) => message!("its value at {} has no serialization under {} for the selected array format (OA31-059)", if at.is_empty() { "/" } else { at }, style)
+                ) => message!("its value at {} cannot be written in {} style with the chosen array format (OA31-059)", if at.is_empty() { "/" } else { at }, style)
                     .into(),
                 Some(DiagnosticReason::Limit { .. }) => ValueProblem::json_limit(&error, limits),
                 _ => FormProblem::new(
@@ -3341,13 +3351,13 @@ mod tests {
                 r#"{"style":"pipeDelimited"}"#,
                 r#"["bad|item", []]"#,
                 CannotBeSent,
-                "its data holds a delimiter of pipeDelimited (OA31-067). Send it without that character; this style cannot carry it in a value",
+                "its data holds a delimiter of pipeDelimited (OA31-067)",
             ),
             (
                 r#"{"style":"pipeDelimited"}"#,
                 r#"[[], "bad|item"]"#,
                 CannotBeSent,
-                "for the selected array format (OA31-059)",
+                "with the chosen array format (OA31-059)",
             ),
             (
                 r#"{"style":"form","explode":true}"#,
@@ -3417,7 +3427,7 @@ mod tests {
             (
                 "f",
                 "a[x]",
-                "its data holds a delimiter of deepObject (OA31-067). Send it without that character; this style cannot carry it in a value",
+                "its data holds a delimiter of deepObject (OA31-067)",
             ),
         ] {
             let encoding = Value::parse(

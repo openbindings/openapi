@@ -17,7 +17,7 @@ use crate::{
     challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
     request::Totals,
-    stop::{Stop, quoted, refused_because},
+    stop::{Stop, refused_because},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, WorkControl};
@@ -83,9 +83,7 @@ impl Family {
     fn form(self) -> &'static str {
         match self {
             Self::Basic => "an object of two strings, username and password",
-            Self::Certificate => {
-                "no value: a mutualTLS scheme takes a client certificate the host presents"
-            }
+            Self::Certificate => "absent, because the host presents the client certificate",
             _ => "a string",
         }
     }
@@ -94,11 +92,9 @@ impl Family {
     fn unsendable(self) -> &'static str {
         match self {
             Self::Bearer => "a bearer token must be a b64token",
-            Self::Basic => {
-                "a user name cannot hold :, and neither a user name nor a password a control character"
-            }
+            Self::Basic => "a user name holds no :, and neither field a control character",
             Self::Key("header") => {
-                "an API key in a header must be a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab"
+                "an API key in a header is visible US-ASCII, with no space or tab at either end"
             }
             Self::Key("cookie") => "an API key in a cookie must be cookie-octets",
             Self::Key(_) | Self::Excluded | Self::Certificate | Self::Undefined => {
@@ -291,10 +287,10 @@ pub(crate) fn credential_collision(name: &str) -> Stop {
     refused_because(
         "credential-collision",
         message!(
-            "A credential of the elected security alternative goes in the query {:?}, which a member of an exploded form parameter in the request also names, so the request cannot be sent (OA31-099); rename that member, or elect another alternative with context security.",
+            "The elected credential and a member of an exploded form parameter share the query name {:?} (OA31-099).",
             name
         ),
-        crate::Remedy::context("/security").stated(),
+        crate::Remedy::context("/security"),
     )
 }
 
@@ -357,13 +353,13 @@ fn usable(
 /// Why no alternative is usable at a destination, once analysis left some usable: a kind
 /// rule disables each alternative that has a defect, and each left needs a bearer token,
 /// which goes only to an `https` origin or a loopback host.
-const UNUSABLE: &str = "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which requires HTTPS or a connection guaranteed to go directly to a loopback address with no proxy (OA31-098, OA31-102).";
-const UNMATCHED: &str =
-    "The supplied security set names none of the operation's usable security alternatives for ";
-const MISSING: &str = "Supply the credentials of one of the operation's security alternatives for ";
-const SELECT: &str = "Credentials for this destination satisfy several of the operation's security alternatives; choose one for ";
+const UNUSABLE: &str = "Every usable security alternative needs a bearer token, which requires HTTPS or a direct loopback connection (OA31-098, OA31-102).";
+const UNMATCHED: &str = "The supplied security set names no usable security alternative for ";
+const MISSING: &str = "Supply the credentials of one security alternative for ";
+const SELECT: &str = "The credentials satisfy several security alternatives. Choose one for ";
 const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
-const REJECTED: &str = "The request was not authorized; supply the credentials of one of the operation's security alternatives for ";
+const REJECTED: &str =
+    "The request was not authorized. Supply the credentials of one security alternative for ";
 
 /// The alternative a request is sent under: its index in the client, `None` when no
 /// alternative is elected there, and each credential it supplies, released to the
@@ -454,7 +450,7 @@ pub(crate) fn select<'p>(
                     return Err(refused_because(
                         "credential-form-invalid",
                         message!(
-                            "The credential context gives for the security scheme {:?} at {:?} is not in its scheme's form, {} (OA31-101, OA31-127).",
+                            "The credential for the security scheme {:?} at {:?} must be {} (OA31-101, OA31-127).",
                             name,
                             destination.canonical,
                             Message::from(family.form())
@@ -509,17 +505,13 @@ pub(crate) fn select<'p>(
                 .ok_or_else(|| offer(UNMATCHED, None))?;
             if !usable(profile, chosen.1, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
-                let reason = if alternative.defects.is_empty() {
-                    "its bearer token requires HTTPS or a guaranteed direct loopback connection (OA31-102)".into()
-                } else {
-                    Message::join(
-                        alternative
-                            .defects
-                            .iter()
-                            .map(crate::analysis::Defect::phrase),
-                        ", and ",
-                    )
-                };
+                let reason = alternative.defects.first().map_or_else(
+                    || {
+                        "its bearer token requires HTTPS or a direct loopback connection (OA31-102)"
+                            .into()
+                    },
+                    crate::analysis::Defect::phrase,
+                );
                 let reason = message!(
                     "The chosen security alternative is unusable because {}.",
                     reason
@@ -617,10 +609,10 @@ pub(crate) fn select<'p>(
         return Err(refused_because(
             crate::analysis::TRACE_UNSENDABLE,
             message!(
-                "The security alternative elected, {}, needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security [] where the operation declares one.",
-                Message::list(names.iter().map(|n| quoted(n)), " and ")
+                "The security alternative {} needs a credential, which a TRACE request cannot carry (OA31-109).",
+                Message::list(names)
             ),
-            crate::Remedy::context("/security").stated(),
+            crate::Remedy::context("/security"),
         ));
     }
     let alternative = &profile.security[index].schemes;
@@ -689,7 +681,11 @@ fn selected_credential(
     family.credential(value, origins).ok_or_else(|| {
         refused_because(
             "credential-unsendable",
-            message!("The credential context gives for the security scheme {:?} cannot be sent: {} (OA31-101).", name, Message::from(family.unsendable())),
+            message!(
+                "The credential for the security scheme {:?} cannot be sent: {} (OA31-101).",
+                name,
+                Message::from(family.unsendable())
+            ),
             crate::Remedy::context(credential_pointer(&destination.canonical, name)),
         )
     })

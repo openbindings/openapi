@@ -129,12 +129,12 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                 (
                     Some(json!({"body":"*"})),
                     r#"{"tags":[]}"#,
-                    "Supply an input member that produces a part and is not named by another slot.",
+                    "Correct the invocation input at the root value.",
                 ),
                 (
                     Some(json!({"body":{"const":{}}})),
                     "{}",
-                    "Change the binding's constant body to supply a member that produces a part.",
+                    "Correct binding data at /input/body/const.",
                 ),
             ] {
                 let mut data = json!({"path":"/upload","method":"post"});
@@ -152,10 +152,7 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                     Some(openbindings_openapi::RefusalClass::CannotBeSent)
                 );
                 let remedy = match remedy.starts_with('/') {
-                    true if !required => format!(
-                        "Supply a member that produces a part, or leave out {remedy} if the operation's input allows it."
-                    ),
-                    true => "Supply a member that produces a part.".to_owned(),
+                    true => format!("Correct the invocation input at {remedy}."),
                     false => remedy.to_owned(),
                 };
                 assert!(

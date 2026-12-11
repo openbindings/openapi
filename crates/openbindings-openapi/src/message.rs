@@ -156,11 +156,15 @@ impl Message {
         message
     }
 
-    pub fn list(values: impl IntoIterator<Item = String>, separator: &'static str) -> Self {
-        Self::join(
-            values.into_iter().map(|value| Self::default().value(value)),
-            separator,
-        )
+    /// `names` quoted, the first five and how many more.
+    pub fn list(names: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut names = names.into_iter();
+        let shown = names.by_ref().take(5);
+        let shown = Self::join(shown.map(|name| message!("{:?}", name.as_ref())), ", ");
+        match names.count() {
+            0 => shown,
+            more => message!("{} and {} more", shown, more),
+        }
     }
 
     pub fn mask_values(&mut self, sensitive: impl Fn(&str) -> bool) {

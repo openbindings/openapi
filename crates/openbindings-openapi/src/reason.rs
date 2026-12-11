@@ -72,21 +72,21 @@ reasons! {
     "missing-source":
         "The pull request names a source absent from the interface.";
     "missing-source-data" NotValid:
-        "The source has no data; the kind requires an object holding document (OA31-010).";
+        "The source has no data (OA31-010).";
     "expected-object" NotValid:
-        "The source data is not an object holding document, location or both (OA31-010).";
+        "The source data is not an object (OA31-010).";
     "invalid-member-name" NotValid;
     "duplicate-member" NotValid;
     "undefined-member" NotValid;
     "source-data-invalid" NotValid;
     "document-required" NotValid:
-        "The source data holds neither document nor location, so it is not valid under the kind (OA31-010); embed the entry document as document.";
+        "The source data holds neither document nor location (OA31-010).";
     "document-invalid" NotValid:
-        "The source data's document is neither an object nor a string of the entry document's text, so it is not valid under the kind (OA31-010).";
+        "The source data's document is neither an object nor a string (OA31-010).";
     "location-invalid" NotValid:
-        "The source data's location is not an absolute URI with no fragment and no userinfo, so it is not valid under the kind (OA31-010).";
+        "The source data's location is not an absolute URI without fragment or userinfo (OA31-010).";
     "location-unsupported" NotSupported:
-        "The source data's location is an absolute URI the client cannot use as the entry document's identity, which the kind admits and this implementation does not support; give an http or https location, or none.";
+        "This implementation cannot use the source data's location as the document's identity.";
     "document-retrieval-unimplemented" NotSupported;
     // The description.
     "yaml-merge-key" NotValid;
@@ -94,7 +94,7 @@ reasons! {
     "location-document-unusable" Unusable;
     "unqualified-description" Excluded;
     "unsupported-kind" NotSupported:
-        "This provider does not read sources of this kind; it reads local.openapi-3.0.r3, local.openapi-3.1.r3 and local.openapi-3.2.r3.";
+        "This implementation does not read sources of this kind.";
     "poisoned-cache" NotSupported:
         "Source preparation stopped while accessing the saved analysis. Create a new provider and retry.";
     "operation-description-unavailable":
@@ -102,97 +102,97 @@ reasons! {
     // The target.
     "target-absent" Unusable;
     "path-key-unusable" Unusable "OA31-091" @ Description "..":
-        "The Paths key has unmatched or nested braces. Correct its template expressions in the description (OA31-031, OA31-091).";
+        "The Paths key has unmatched or nested braces (OA31-031, OA31-091).";
     "path-dot-segment-unusable" Unusable "OA31-027" @ Description "..":
-        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).";
+        "The Paths key holds a dot segment or a backslash, which the URL parser changes (OA31-027).";
     "path-item-resource-missing" Unusable;
     "ambiguous-path-item-merge" Unusable "OA31-028" @ Description "..":
-        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).";
+        "Two Path Items of the path's reference chain declare the same field (OA31-028).";
     "unqualified-method" NotSupported;
     "additional-method-excluded" Excluded "OA32-013":
-        "CONNECT establishes a tunnel and is excluded by OA32-013.";
+        "CONNECT establishes a tunnel, which the kind excludes (OA32-013).";
     "additional-method-reserved" Unusable;
     "additional-operation-unusable" Unusable;
     "trace-unsendable" CannotBeSent "OA31-109":
-        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).";
+        "A TRACE request cannot carry the content, credential, cookie or header the operation requires (OA31-109).";
     "operation-responses-absent" Unusable "OA30-009" @ Description "/responses":
-        "The operation lacks its required responses field, so its target is unusable (OA30-009).";
+        "The operation lacks its required responses field (OA30-009).";
     "response-declaration-unusable" Unusable "OA31-023" @ Description "/responses":
-        "A response media declaration is malformed, so the target is unusable (OA31-023).";
+        "A response media declaration is malformed (OA31-023).";
     "response-media-key-unusable" Unusable "OA31-105":
-        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).";
+        "A response media key is not a media range, or carries q (OA31-105).";
     // Its parameters.
     "parameter-list-unusable" Unusable "OA31-029" @ Description "/parameters":
-        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).";
+        "A parameters list declares one parameter twice (OA31-029).";
     "parameter-declaration-unusable" Unusable "OA31-023":
-        "An effective parameter's declaration is malformed, lacks a field, or holds a reference that does not resolve, which makes the target unusable (OA31-023).";
+        "A parameter's declaration is malformed, incomplete or unresolved (OA31-023).";
     "path-template-unmatched" Unusable "OA31-031":
-        "A template expression of the path corresponds to no path parameter, or a path parameter to no template expression, which makes the target unusable (OA31-031).";
+        "The path's template expressions do not match its path parameters (OA31-031).";
     "parameter-name-unusable" CannotBeSent "OA31-067":
-        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).";
+        "A required deepObject parameter's name holds a bracket (OA31-067).";
     "header-parameter-unusable" "OA31-104":
-        "A required header parameter names a field the kind owns or a field a header parameter cannot use, or its name is not a token. The target is unusable (OA31-071, OA31-104, OA31-108).";
+        "A required header parameter's name cannot be sent as a header (OA31-071, OA31-104, OA31-108).";
     "cookie-parameter-unusable" CannotBeSent "OA31-072":
-        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).";
+        "A required cookie parameter cannot be sent (OA31-072).";
     "content-parameter-unusable" "OA31-063":
-        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).";
+        "A required content parameter's media type cannot be sent (OA31-063, OA31-074).";
     "querystring-media-excluded" Excluded "OA32-014":
         "A whole query takes an application/x-www-form-urlencoded form (OA32-014).";
     "deep-object-shape-unusable" "OA31-059":
-        "A required deepObject parameter admits no object. Only an object can be sent under this style (OA31-059).";
+        "A required deepObject parameter admits no object (OA31-059).";
     "required-style-value-unsendable" "OA31-059":
         "A required value cannot be sent under its declared style (OA31-059).";
     "parameter-representation-unimplemented" NotSupported;
     // Its request body.
     "query-request-body-excluded" Excluded "OA32-012":
-        "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.";
+        "QUERY needs a request body in a media type the kind can send (OA32-012).";
     "request-media-empty" Unusable @ Description "/requestBody/content":
-        "The required request body declares no content key. Add a media type to its content map (OA31-033).";
+        "The required request body declares no media type (OA31-033).";
     "request-media-unusable" "OA31-035":
-        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).";
+        "A content key of the required request body is unusable (OA31-035).";
     "request-media-excluded" Excluded "OA31-073":
-        "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
+        "The required request body declares only multipart media other than multipart/form-data (OA31-073).";
     "request-media-unimplemented" NotSupported @ Implementation "the declared request media";
     "request-media-unchosen" Unusable;
     "request-charset-unsendable" "OA31-074":
-        "Every key of the required request body is text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).";
+        "The required request body declares only text in a charset that cannot be sent (OA31-074).";
     "request-representation-excluded" "OA32-021":
         "The required body has no representation this kind sends.";
     "request-body-dialect-unusable" Unusable "OA31-079":
-        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).";
+        "A form property's schema uses a dialect the kind does not read (OA31-079).";
     "form-body-unimplemented":
-        "No body is offered under the required request body's form media.";
+        "This implementation cannot send the required form body.";
     "form-body-non-object" "OA31-073":
-        "The form body must be an object, but its declared schema admits no object (OA31-073).";
+        "The form body's schema admits no object (OA31-073).";
     "form-property-schema-unusable" "OA31-079":
-        "A form property schema makes the required request body unusable (OA31-079).";
+        "A form property's schema is unusable (OA31-079).";
     "form-schema-declaration-unusable" "OA31-023":
-        "A defective form schema declaration makes the required request body unusable (OA31-023).";
+        "A schema of the required form body is malformed (OA31-023).";
     "form-schema-dialect-misplaced" "OA31-019":
-        "A misplaced $schema declaration makes the required form body unusable (OA31-019).";
+        "A schema of the required form body holds a misplaced $schema (OA31-019).";
     "form-encoding-declaration-unusable" "OA31-023":
-        "A defective form encoding makes the required request body unusable (OA31-023).";
+        "The encoding of the required form body is malformed (OA31-023).";
     "form-content-type-unusable" "OA31-078":
-        "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078).";
+        "A contentType of the required form body is unusable (OA31-078).";
     "form-header-unusable" "OA31-083":
-        "An Encoding Object of the required multipart body requires a part header other than Content-Type, which nothing supplies, so the body is unusable (OA31-083).";
+        "The required multipart body needs a part header that nothing supplies (OA31-083).";
     "form-part-unsendable" "OA31-084":
-        "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary, so its part cannot be sent (OA31-084).";
+        "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary (OA31-084).";
     // Its servers and security.
     "server-url-unusable" Unusable "OA31-091" @ Description "/servers":
-        "The effective server URL cannot be used. Correct the server URL in the description.";
+        "The effective server URL cannot be used.";
     "server-scheme-excluded" Excluded "OA31-093":
-        "Every effective server's scheme is neither http nor https, which the kind excludes, and this host accepts no base URL of the caller's own in their place.";
+        "No effective server is http or https (OA31-093).";
     "server-profile-unimplemented" @ Implementation "the declared server profile":
-        "No effective server can be used: each is one this implementation cannot send to, or one a kind rule makes unusable.";
+        "No effective server can be used.";
     "security-declaration-unusable" Unusable "OA31-023":
         "The effective security declaration must be an array of Security Requirement Objects (OA31-096, OA31-023).";
     "security-scheme-excluded" Unusable "OA31-098":
-        "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.";
+        "Every security alternative names an http scheme other than basic or bearer.";
     "security-alternative-unusable" Unusable "OA31-098":
-        "Every security alternative is unusable under OA31-098, so no call can elect one.";
+        "No security alternative can be used (OA31-098).";
     "security-unimplemented" NotSupported @ Implementation "the declared security alternative":
-        "No security alternative is one this implementation can use: each needs a client certificate it does not hold, or a scheme it does not implement.";
+        "This implementation supports none of the security alternatives.";
     // The binding's data.
     "binding-data-invalid" NotValid;
     "adaptation-unimplemented" NotSupported;

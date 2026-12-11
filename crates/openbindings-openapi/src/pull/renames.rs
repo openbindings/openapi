@@ -260,14 +260,14 @@ impl Correspondences {
         };
         if let Some(keys) = self.targets.get(source).filter(|keys| keys.len() > 1) {
             format!(
-                "The source schema {} corresponds to several schema names in the document ({}). Use the intended name for every reference to this source schema.",
+                "The source schema {} corresponds to several schemas in the document ({}). Use one name for it.",
                 crate::stop::quoted(source),
                 list(keys)
             )
         } else {
             let keys = &self.sources[target];
             format!(
-                "The document's schema {} corresponds to several source schemas ({}). Give the source schemas distinct names in the interface.",
+                "The document's schema {} corresponds to several source schemas ({}). Give each its own name.",
                 crate::stop::quoted(target),
                 list(keys)
             )
@@ -319,7 +319,7 @@ impl Alignment<'_> {
             shown
         };
         Some(format!(
-            "Pull cannot establish correspondence between the projected references {} and the document's references {} in the combinator branches. Give the corresponding branches matching schema references.",
+            "Pull cannot match the source's references {} with the document's references {} inside a combinator. Use the same references in both.",
             references(&self.uncertain_sources),
             references(&self.uncertain_targets),
         ))

@@ -5,6 +5,10 @@
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.
+- A message says what is wrong and where, and gives at most one next step. Text
+  that listed other choices, gave conditional advice or explained a rule is gone,
+  with the code that searched for it. A list of names shows five and counts the
+  rest. Codes, classes and remedies are unchanged.
 - A malformed `servers` list refuses with the class `unusable` whichever level
   declares it. It had no class when the client elected the list.
 
@@ -161,12 +165,12 @@
 
 - A host-like relative server URL names `server.baseUrl` when callers can set another base.
 
-- When a proposal removes a schema keyword named `nullable`, the comparison explains how a JSON Schema type admits null.
+- When a proposal removes a schema keyword named `nullable`, the comparison says that JSON Schema has no such keyword.
 
-- A delimiter in caller data prompts the caller to send the value without the character (OA31-067). A bracket in a declared deepObject form member name gives the cause alone.
+- A refusal for a delimiter in caller data names the character and where it is (OA31-067).
 
 - A response media type missing from the description for that status has its own reason,
-  `response-media-undeclared`. The diagnostic explains how a corrected description can admit it.
+  `response-media-undeclared`.
 
 - Required content parameters report why they cannot be sent. A server URL with
   a query or fragment after default substitution cites OA31-090. Form refusals distinguish
@@ -182,7 +186,7 @@
 
 - Pull excludes malformed parameter content declarations under OA31-023. When no effective server can be used, the omission names the servers and their causes.
 
-- A JSON cookie refusal explains a quotation mark it cannot carry and identifies an optional input the caller can omit. A query style refusal identifies the input and the condition that failed.
+- A JSON cookie refusal explains a quotation mark it cannot carry. A query style refusal identifies the input and the condition that failed.
 
 - Pull discloses nested members an object style cannot write and collection values a schema-style cookie cannot send (OA31-059, OA31-072).
 
@@ -203,7 +207,7 @@
 
 - OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (panel 11 row 9).
 
-- The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (OA31-078).
+- The range-only multipart exclusion says that a binding's `partMedia` must name a concrete type (OA31-078).
 
 - A non-ASCII text body refusal names a UTF-8 binding `media` when the selected declaration accepts it (OA31-074).
 
@@ -231,7 +235,7 @@
 
 - Count JSON values in response content without counting object names. A refused response names the maximum number of values (AL-119).
 
-- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (OA31-079, OA31-080).
+- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. (OA31-079, OA31-080).
 
 - In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (OA31-020, OA31-023).
 

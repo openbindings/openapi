@@ -53,7 +53,7 @@ impl OpenApiDiagnostic {
         if !first_request {
             let mut why = Self::failure(
                 Message::from(
-                    "The transport did not send the redirect request. The earlier request was already sent. See the transport refusal for details.",
+                    "The transport did not send the redirect request. The earlier request was already sent.",
                 ),
                 Remedy::implementation("the transport refusal").stated(),
             );

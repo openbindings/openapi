@@ -68,7 +68,6 @@ pub(crate) struct Needs {
     facts: BTreeSet<Fact>,
     first_pointer: Option<String>,
     omitted_constraint: bool,
-    bundling_requested: bool,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
@@ -190,7 +189,7 @@ impl Needs {
             })
         {
             self.fact(
-                message!("The reference {:?} at {} points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019).", display_uri(spelling), pointer),
+                message!("The reference {:?} at {} points under definitions, and JSON Schema 2020-12 keeps schemas under $defs (OA31-019).", display_uri(spelling), pointer),
             );
         } else if kind != Kind::OpenApi30
             && spelling.starts_with('#')
@@ -199,7 +198,7 @@ impl Needs {
             && let Ok(full) = dynamic_openapi_client::uri::resolve(spelling, base)
         {
             self.fact(
-                message!("The enclosing $id sets the reference base to {:?}. The reference at {} resolves to {:?}, where no schema was found (OA31-019).", display_uri(base), pointer, display_uri(&full)),
+                message!("The reference at {} resolves against the enclosing $id to {:?}, where there is no schema (OA31-019).", pointer, display_uri(&full)),
             );
         } else {
             self.note(diagnostic, Some(&reference));
@@ -209,14 +208,14 @@ impl Needs {
     pub fn text_parameter(&mut self, pointer: &str) {
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
-            message!("Pull left out the text parameter's schema at {:?} because its declared values exclude strings (OA31-063).", pointer),
+            message!("Pull leaves out the text parameter's schema at {:?}, which excludes strings (OA31-063).", pointer),
         );
     }
     pub fn omitted(&mut self, pointer: &str) {
         self.omitted_constraint = true;
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(message!(
-            "The generated operation does not check the schema constraint at {:?}.",
+            "The operation does not check the schema constraint at {:?}.",
             pointer
         ));
     }
@@ -226,24 +225,11 @@ impl Needs {
             self.first_pointer.clone_from(&other.first_pointer);
         }
         self.omitted_constraint |= other.omitted_constraint;
-        self.bundling_requested |= other.bundling_requested;
         self.resources.extend(other.resources.iter().cloned());
-    }
-    /// Explain the remedy only for an offered input that needs another file.
-    pub fn request_bundling(&mut self) {
-        if !self.resources.is_empty() {
-            self.bundling_requested = true;
-            self.fact("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".into());
-        }
     }
     /// Supply the first resource that is missing.
     pub fn resource_remedy(&self) -> Option<crate::Remedy> {
-        let remedy = crate::Remedy::resource(self.resources.first()?);
-        Some(if self.bundling_requested {
-            remedy.stated()
-        } else {
-            remedy
-        })
+        self.resources.first().map(crate::Remedy::resource)
     }
     /// Supply what is missing, or correct the first declaration named.
     pub fn remedy(&self) -> Option<crate::Remedy> {
@@ -256,8 +242,14 @@ impl Needs {
     pub fn omitted_constraint(&self) -> bool {
         self.omitted_constraint
     }
+    /// The first two facts, and how many more there are.
     pub fn sentence(&self) -> Option<Message> {
-        (!self.facts.is_empty()).then(|| Message::join(self.facts.iter().map(|f| f.0.clone()), " "))
+        const SHOWN: usize = 2;
+        let mut said = Message::join(self.facts.iter().take(SHOWN).map(|f| f.0.clone()), " ");
+        if self.facts.len() > SHOWN {
+            said.push(&message!(" There are {} more.", self.facts.len() - SHOWN));
+        }
+        (!said.is_empty()).then_some(said)
     }
 }
 

@@ -33,13 +33,13 @@ impl Unused {
         let key = key.map_or_else(|| "none".to_owned(), crate::stop::quoted);
         match self {
             Self::Sanitized => format!(
-                "The operationId {id} does not fit the OpenBindings key grammar, so the operation's key is {key}."
+                "The operationId {id} is no valid operation key, so the operation's key is {key}."
             ),
             Self::Duplicated => format!(
-                "Another operation declares the operationId {id} too, so the operation's key, {key}, is derived from its method and path."
+                "Another operation declares the operationId {id} too, so the operation's key is {key}."
             ),
             Self::Collided => format!(
-                "The key the operationId {id} gives is another operation's too, so the operation's key, {key}, is derived from its method and path."
+                "The operationId {id} gives a key another operation has, so the operation's key is {key}."
             ),
         }
     }

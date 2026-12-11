@@ -1,8 +1,6 @@
 //! Binding choices for style-serialized query parameters and form members (OA31-059).
-use crate::{
-    Message, Remedy, analysis::Profile, binding::BindingData, request::pointer_token, stop::quoted,
-};
-use dynamic_openapi_client::{ArrayFormat, ArrayFormats, exact::Value};
+use crate::{Message, Remedy, analysis::Profile, binding::BindingData, request::pointer_token};
+use dynamic_openapi_client::{ArrayFormat, ArrayFormats};
 use openbindings::JsonRef;
 use std::collections::BTreeMap;
 
@@ -28,149 +26,10 @@ fn name(format: ArrayFormat) -> &'static str {
 pub(crate) type Choices = BTreeMap<String, Choice>;
 pub(crate) struct Choice {
     formats: ArrayFormats,
-    example: Option<Value>,
-    limit: usize,
-}
-/// Reuse the two fixed samples for all the parameters of one operation.
-#[derive(Default)]
-pub(crate) struct Examples {
-    flat: Option<Value>,
-    nested: Option<Value>,
-}
-
-impl Examples {
-    fn array(&mut self, nested: bool, limits: &dynamic_openapi_client::Limits) -> Option<Value> {
-        let (slot, text) = if nested {
-            (&mut self.nested, r#"[["a","b"]]"#)
-        } else {
-            (&mut self.flat, r#"["a","b"]"#)
-        };
-        if slot.is_none() {
-            *slot = Value::parse(text, limits.clone()).ok();
-        }
-        slot.clone()
-    }
-
-    fn sample(
-        &mut self,
-        schema: Option<&Value>,
-        document: &dynamic_openapi_client::Document,
-        limits: &dynamic_openapi_client::Limits,
-    ) -> Option<Value> {
-        let is = |v: &Value, ty: &str| v.get("type").is_some_and(|t| t.as_str() == Some(ty));
-        let mut pending: Vec<_> = schema.into_iter().cloned().collect();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut remaining = limits.schema_fact_work;
-        let mut object = false;
-        while let Some(root) = pending.pop() {
-            remaining = remaining.checked_sub(1)?;
-            if let Some(items) = root.get("items") {
-                if items.get("items").is_some() || is(&items, "array") {
-                    return self.array(true, limits);
-                }
-                if items.get("properties").is_some() || is(&items, "object") {
-                    let properties = items.get("properties");
-                    let key = properties
-                        .as_ref()
-                        .and_then(|v| v.members()?.next())
-                        .map_or("item", |(key, _)| key);
-                    return Value::from_serializable(
-                        &serde_json_compat::json!([{(key):"a"}]),
-                        limits.clone(),
-                    )
-                    .ok();
-                }
-            }
-            if let Some(properties) = root.get("properties") {
-                object = true;
-                for (name, field) in properties.members()? {
-                    remaining = remaining.checked_sub(1)?;
-                    if field.get("items").is_some() || is(&field, "array") {
-                        return Value::from_serializable(
-                            &serde_json_compat::json!({(name):["a","b"]}),
-                            limits.clone(),
-                        )
-                        .ok();
-                    }
-                }
-            }
-            object |= is(&root, "object");
-            if root.get("$ref").is_some()
-                && seen.insert((root.source_context().id, root.location().start))
-                && let Some(target) = document
-                    .resources()
-                    .find(|r| r.root().source_context().id == root.source_context().id)
-                    .and_then(|r| r.schema_at(&root.location().pointer).ok())
-                    .and_then(|s| s.references().ok()?.next()?.resolve_static().ok())
-            {
-                pending.push(target.target().authored());
-            }
-            for keyword in ["allOf", "anyOf", "oneOf"] {
-                if let Some(group) = root.get(keyword)
-                    && let Some(parts) = group.elements()
-                {
-                    if parts.len() > remaining.saturating_sub(pending.len()) {
-                        return None;
-                    }
-                    pending.extend(parts);
-                }
-            }
-        }
-        if object {
-            Value::parse(r#"{"item":["a","b"]}"#, limits.clone()).ok()
-        } else {
-            self.array(false, limits)
-        }
-    }
 }
 impl Choice {
-    pub fn read(
-        formats: ArrayFormats,
-        schema: Option<&Value>,
-        document: &dynamic_openapi_client::Document,
-        limits: &dynamic_openapi_client::Limits,
-        examples: &mut Examples,
-    ) -> Option<Self> {
-        if formats.formats.is_empty() && !formats.item_unrepresentable {
-            return None;
-        }
-        let example = if formats.item_unrepresentable {
-            None
-        } else {
-            examples.sample(schema, document, limits)
-        };
-        Some(Self {
-            formats,
-            example,
-            limit: limits.form_metadata_bytes,
-        })
-    }
-
-    fn pairs(&self, field: &str, chosen: ArrayFormat) -> Option<String> {
-        use dynamic_openapi_client::PairEvent;
-        let mut pairs = String::new();
-        self.formats
-            .visit_pairs(field, self.example.as_ref()?, chosen, self.limit, |event| {
-                match event {
-                    PairEvent::Start(name, key) => {
-                        if !pairs.is_empty() {
-                            pairs.push('&');
-                        }
-                        pairs.push_str(name);
-                        if let Some(key) = key {
-                            pairs.push('[');
-                            pairs.push_str(key);
-                            pairs.push(']');
-                        }
-                        pairs.push('=');
-                    }
-                    PairEvent::Text(text, _) | PairEvent::Delimiter(text) => pairs.push_str(text),
-                    PairEvent::End => (),
-                }
-                Ok(())
-            })
-            .ok()?;
-        Some(pairs)
+    pub fn read(formats: ArrayFormats) -> Option<Self> {
+        (!formats.formats.is_empty() || formats.item_unrepresentable).then_some(Self { formats })
     }
 }
 
@@ -211,7 +70,7 @@ pub(crate) fn problem(data: &BindingData<'_>, profile: &Profile) -> Option<(Mess
             {
                 return Some((
                     message!(
-                        "The arrayFormat choice for the {} field {:?} cannot carry its declared style and shapes (OA31-059).",
+                        "The binding's arrayFormat for the {} field {:?} cannot write its declared shapes (OA31-059).",
                         at,
                         field
                     ),
@@ -234,7 +93,7 @@ pub(crate) fn missing(at: &str, field: &str, format: ArrayFormat) -> (Message, R
     let choice = serde_json_compat::json!({at: {field: name(format)}});
     (
         message!(
-            "To serialize the {} field {:?}, add {} to the binding data (OA31-059).",
+            "The {} field {:?} needs {} in the binding data (OA31-059).",
             at,
             field,
             format!(r#""arrayFormat": {choice}"#)
@@ -255,7 +114,7 @@ pub(crate) fn proposed(
         let mut fields = Vec::new();
         for (field, choice) in entries {
             if choice.formats.item_unrepresentable {
-                notes.push(("form-item-not-sendable", format!("The {at} field {} has a declared array item that no form can write as one pair with the original name (OA32-030). Omit the field to send the other members.", quoted(field)), None));
+                notes.push(("form-item-not-sendable", message!("The {} field {:?} has a declared array item that no form can write as one pair (OA32-030).", at, field).into(), None));
                 continue;
             }
             let chosen = get(held.and_then(|b| b.array_format), at, field)
@@ -265,25 +124,22 @@ pub(crate) fn proposed(
                         .then_some(choice.formats.formats[0])
                 });
             if let Some(chosen) = chosen {
-                let forms = choice
-                    .formats
-                    .formats
-                    .iter()
-                    .map(|f| name(*f))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let example = choice
-                    .pairs(field, chosen)
-                    .map(|pairs| format!(" The example pairs are {pairs} before encoding."))
-                    .unwrap_or_default();
-                let message = format!(
-                    "For the {at} field {}, pull chose {} for undefined shapes.{example} Available forms are {forms} (OA31-059).",
-                    quoted(field),
-                    name(chosen)
+                let others = choice.formats.formats.iter().filter(|f| **f != chosen);
+                let others = Message::join(others.map(|f| name(*f).into()), ", ");
+                let message = message!(
+                    "Pull chose the array format {} for the {} field {:?} (OA31-059).{}",
+                    Message::from(name(chosen)),
+                    at,
+                    field,
+                    if others.is_empty() {
+                        others
+                    } else {
+                        message!(" The binding's arrayFormat can also choose {}.", others)
+                    }
                 );
                 notes.push((
                     "array-format-chosen",
-                    message,
+                    message.into(),
                     Some(
                         Remedy::binding_data(format!("/arrayFormat/{at}/{}", pointer_token(field)))
                             .stated(),

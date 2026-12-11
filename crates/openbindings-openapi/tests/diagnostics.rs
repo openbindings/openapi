@@ -152,10 +152,7 @@ async fn a_nested_header_member_remedy_uses_the_declared_header_spelling() {
             message.starts_with(r#"The header parameter "X-Filter""#),
             "{message}"
         );
-        assert!(
-            message.contains(r#"leave "sort" out of "X-Filter""#),
-            "{message}"
-        );
+        assert!(message.contains(r#"the object member "sort""#), "{message}");
         assert!(seen.borrow().is_empty());
     }
 }
@@ -190,7 +187,7 @@ async fn check_pageable(kind: &str, version: &str) {
     for (value, code, sentence) in [(
         r#"{"pageable":{}}"#,
         "parameter-required-absent",
-        "The query parameter \"pageable\" is required, and an empty object sends nothing under a style (OA31-055, OA31-061). Supply a nonempty object with a scalar member the parameter schema admits, such as {\"page\":0} when it declares a numeric page member.",
+        "The query parameter \"pageable\" is required, and an empty object sends nothing (OA31-055, OA31-061). Supply an object with a scalar member.",
     )] {
         let request = sdk::request(kind, &data, &binding, None);
         let (result, why) = sdk::diagnosed(&provider, request, &[value]).await;
@@ -211,7 +208,7 @@ async fn check_pageable(kind: &str, version: &str) {
     assert_eq!(
         why.message(),
         Some(
-            "The binding's member map gives the required query parameter \"pageable\" an empty object, which sends nothing under a style (OA31-055, OA31-061). Supply a nonempty object with a scalar member the parameter schema admits, such as {\"page\":0} when it declares a numeric page member."
+            "The binding's member map gives the required query parameter \"pageable\" an empty object, which sends nothing (OA31-055, OA31-061). Supply an object with a scalar member."
         )
     );
     assert!(seen.borrow().is_empty());
@@ -623,7 +620,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives the server variable "stage" of "https://{stage}.named.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Set context at /server/variables."#
+        r#"Context gives the variable "stage" of the server "https://{stage}.named.example.test" a value outside its enum (OA31-089). It allows "preview", "stable". Set context at /server/variables."#
     );
     assert!(!message.contains("nightly"));
     // A name the server does not declare is never repeated; the declared ones are listed.
@@ -639,9 +636,9 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare; it declares "stage" (OA31-089). Set context at /server/variables."#
+        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare (OA31-089). It declares "stage". Set context at /server/variables."#
     );
-    // Several servers, none admitting the values: each one's reason.
+    // Several servers, none admitting the values: the first one's reason.
     let message = refusal_message(
         call(
             json!({"path": "/multi", "method": "get"}),
@@ -654,7 +651,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"No effective server admits the server variables context gives. Context gives the server variable "stage" of "https://{stage}.one.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Context gives a server variable the server "https://{region}.two.example.test" does not declare; it declares "region" (OA31-089). Set context at /server/variables."#
+        r#"Context gives the variable "stage" of the server "https://{stage}.one.example.test" a value outside its enum (OA31-089). It allows "preview", "stable". Set context at /server/variables."#
     );
     // A text subtype other than text/plain carries no non-ASCII text without a charset;
     // bare text/plain sends it as UTF-8, labelled (OA31-074).
@@ -734,7 +731,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body is an object, and the body is not one (OA31-073). Correct the invocation input at /body."
+        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body must be an object (OA31-073). Correct the invocation input at /body."
     );
     // A member names its input pointer, wherever a member map takes the body from.
     for (binding, at) in [
@@ -760,7 +757,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         assert_eq!(
             message,
             format!(
-                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at {at}."
+                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at {at}."
             )
         );
         assert!(!message.contains("not base64!"));
@@ -780,7 +777,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The request names 3 parameters, more than the 2 this implementation takes in one request (limits.reference_steps). Reduce the work or raise limits.reference_steps."
+        "The request names 3 parameters, more than limits.reference_steps, 2. Reduce the work or raise limits.reference_steps."
     );
 }
 
@@ -862,7 +859,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","sort":["secret one"]}}"#),
-            "The query parameter \"sort\" holds a value that cannot be sent: the item at /query/sort/0 holds a space, which reads as a delimiter of spaceDelimited (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "The query parameter \"sort\" holds a value that cannot be sent: the item at /query/sort/0 holds a space, which reads as a delimiter of spaceDelimited (OA31-067).",
             "secret one",
         ),
         (
@@ -870,7 +867,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"header":{"x-tenant":["secret,two"]}}"#),
-            "The header parameter \"X-Tenant\" holds a value that cannot be sent: an item or member holding , or = reads as a delimiter of the header's value (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "The header parameter \"X-Tenant\" holds a value that cannot be sent: an item or member holds , or =, which delimit the header's value (OA31-067).",
             "secret,two",
         ),
         (
@@ -878,7 +875,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/labels/{tags}", "get"),
             None,
             Some(r#"{"path":{"tags":["secret.three"]}}"#),
-            "The path parameter \"tags\" holds a value that cannot be sent: under the exploded label style, an item or member holding . reads as its delimiter (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "The path parameter \"tags\" holds a value that cannot be sent: an item or member holds ., the delimiter of the label style (OA31-067).",
             "secret.three",
         ),
         (
@@ -886,7 +883,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","pipes":["secret|pipe"]}}"#),
-            "The query parameter \"pipes\" holds a value that cannot be sent: the item at /query/pipes/0 holds |, which reads as a delimiter of pipeDelimited (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "The query parameter \"pipes\" holds a value that cannot be sent: the item at /query/pipes/0 holds |, which reads as a delimiter of pipeDelimited (OA31-067).",
             "secret|pipe",
         ),
         (
@@ -894,7 +891,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","commas":["secret,comma"]}}"#),
-            "The query parameter \"commas\" holds a value that cannot be sent: the item at /query/commas/0 holds a comma under allowReserved, which reads as a delimiter of form (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "The query parameter \"commas\" holds a value that cannot be sent: the item at /query/commas/0 holds a comma under allowReserved, which reads as a delimiter of form (OA31-067).",
             "secret,comma",
         ),
         (
@@ -910,7 +907,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/facets/{facets}", "get"),
             None,
             Some(r#"{"path":{"facets":""}}"#),
-            "The path parameter \"facets\" expands to an empty segment, which names another resource, so it cannot be sent (OA31-068).",
+            "The path parameter \"facets\" expands to an empty segment, which names another resource (OA31-068).",
             "secret",
         ),
         (
@@ -918,7 +915,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/items/{id}", "get"),
             None,
             Some(r#"{"path":{"id":"new"}}"#),
-            "The binding's path \"/items/{id}\" expands, with the input's values, to the path of the Paths key \"/items/new\", which has no templates and which OAS matches first, so it cannot be sent (OA31-092).",
+            "The binding's path \"/items/{id}\" expands to the Paths key \"/items/new\", which matches first (OA31-092).",
             "secret",
         ),
         (
@@ -934,7 +931,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             json!({"path": "/search", "method": "get", "input": "$.secret"}),
             None,
             Some("{}"),
-            r#"The binding's input is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding. An input member map fills request slots from top-level members or constants and gathers remaining members with "*" (OA31-043). A member map evaluates nothing, so it cannot unwrap a member or compute a value."#,
+            r#"The binding's input is a JSONata expression, which this implementation does not evaluate."#,
             "$.secret",
         ),
         (
@@ -942,7 +939,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             json!({"path": "/search", "method": "get", "failure": "$.secret"}),
             None,
             Some("{}"),
-            "The binding's failure is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding.",
+            "The binding's failure is a JSONata expression, which this implementation does not evaluate.",
             "$.secret",
         ),
         (
@@ -950,7 +947,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             json!({"path": "/search", "method": "get", "output": "$.secret"}),
             None,
             Some("{}"),
-            "The binding's output is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding. An output member map places the response value under a member, spreads an object's members with \"*\", and takes header members (OA31-045). A member map evaluates nothing, so it cannot unwrap a member or compute a value.",
+            "The binding's output is a JSONata expression, which this implementation does not evaluate.",
             "$.secret",
         ),
         (
@@ -960,7 +957,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
                 json!({"security": ["Token"], "credentials": {ORIGIN: {"Token": "secret token!"}}}),
             ),
             Some("{}"),
-            "The credential context gives for the security scheme \"Token\" cannot be sent: a bearer token must be a b64token (OA31-101).",
+            "The credential for the security scheme \"Token\" cannot be sent: a bearer token must be a b64token (OA31-101).",
             "secret token!",
         ),
         (
@@ -968,7 +965,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/secured", "get"),
             Some(json!({"credentials": {ORIGIN: {"Login": "secret-login"}}})),
             Some("{}"),
-            "The credential context gives for the security scheme \"Login\" at \"https://pre.example.test\" is not in its scheme's form, an object of two strings, username and password (OA31-101, OA31-127).",
+            "The credential for the security scheme \"Login\" at \"https://pre.example.test\" must be an object of two strings, username and password (OA31-101, OA31-127).",
             "secret-login",
         ),
         (
@@ -976,7 +973,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/secured", "get"),
             Some(json!({"credentials": {"HTTPS://Secret.Example.Test:443": {"Token": "t"}}})),
             Some("{}"),
-            "Use the ASCII serialization of the origin as the credentials key",
+            "The key of context credentials entry 1 is not a canonical origin (OA31-129).",
             "Secret",
         ),
         (
@@ -984,7 +981,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/plain", "get"),
             Some(json!({"credentials": {"http://plain.example.test": {"Token": "secret-token"}}})),
             Some("{}"),
-            "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which requires HTTPS or a connection guaranteed to go directly to a loopback address with no proxy (OA31-098, OA31-102).",
+            "Every usable security alternative needs a bearer token, which requires HTTPS or a direct loopback connection (OA31-098, OA31-102).",
             "secret-token",
         ),
     ];
@@ -1028,7 +1025,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert_eq!(
         message,
-        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
+        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization"; the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
     );
     assert!(!message.contains("secret-token"));
 }
@@ -1068,7 +1065,7 @@ async fn every_supplied_value_for_a_parameter_without_a_description_is_refused()
                 assert_eq!(
                     why.message().unwrap(),
                     format!(
-                        "The {location} parameter \"{name}\" is declared, but a value for it cannot be sent: it declares neither schema nor content (OA31-023). Leave it out of the request."
+                        "The {location} parameter \"{name}\" cannot be sent: it declares neither schema nor content (OA31-023). Leave it out of the request."
                     )
                 );
             }
@@ -1106,7 +1103,7 @@ async fn the_binding_members_named_in_an_expression_refusal_are_fixed_words() {
 }
 
 #[tokio::test]
-async fn an_optional_schema_cookie_names_the_input_member_to_leave_out() {
+async fn a_refused_schema_cookie_names_its_input_member() {
     let mut api = document();
     let mut cookie = json!({"in":"cookie","name":"sid","schema":{"type":"string"}});
     for required in [false, true] {
@@ -1125,13 +1122,8 @@ async fn an_optional_schema_cookie_names_the_input_member_to_leave_out() {
         else {
             panic!("a form cookie cannot send two repeated pairs");
         };
-        assert_eq!(
-            refusal
-                .message()
-                .unwrap()
-                .contains(r#"leave "session" out"#),
-            !required
-        );
+        let message = refusal.message().unwrap();
+        assert!(message.ends_with("input at /session."), "{message}");
     }
 }
 

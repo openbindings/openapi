@@ -43,9 +43,9 @@ impl Unacted {
         }
     }
 }
-const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
-const INPUT_SHAPE: &str = "the input location must be an object of parameter slots. The map uses path, query, header and cookie objects keyed by parameter name, and one body slot. OpenAPI 3.2 also admits a querystring object keyed by parameter name. Each slot names an input member or gives a {\"const\": value} literal, and body also accepts \"*\". Header names must be distinct ignoring case";
-const OUTPUT_SHAPE: &str = "output header slots must form an object of field names mapped to output member names. Field names are HTTP tokens distinct ignoring case. The body slot takes an output member's name or \"*\", and no output member may be named twice";
+const MEMBERS: &str = "the member is undefined";
+const INPUT_SHAPE: &str = "the input location must be an object of parameter slots";
+const OUTPUT_SHAPE: &str = "the header slots must be an object of field names and output members";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
 const NAME: Unacted = Unacted::invalid("a member name holds an unpaired surrogate", "");
 const PATH: Unacted = Unacted::invalid(
@@ -53,7 +53,7 @@ const PATH: Unacted = Unacted::invalid(
     "/path",
 );
 const METHOD: Unacted = Unacted::invalid(
-    "method is not one of the lowercase Path Item method keys get, put, post, delete, options, head, patch and trace",
+    "method is not a lowercase Path Item method key, such as get",
     "/method",
 );
 const MEDIA: Unacted = Unacted::invalid(
@@ -61,7 +61,7 @@ const MEDIA: Unacted = Unacted::invalid(
     "/media",
 );
 const PART_MEDIA: Unacted = Unacted::invalid(
-    "partMedia must be an object of concrete media types with no *, CR or LF, keyed by distinct form member names",
+    "partMedia must map distinct form members to concrete media types",
     "/partMedia",
 );
 const RESPONSE_MEDIA: Unacted = Unacted::invalid(
@@ -77,7 +77,7 @@ const OUTPUT: Unacted = Unacted::invalid(
     "/output",
 );
 const FAILURE: Unacted = Unacted::invalid(
-    "failure is neither a JSONata expression nor an array of distinct non-2xx response keys other than default, such as 404 or 5XX",
+    "failure is neither a JSONata expression nor an array of distinct non-2xx response keys, such as 404 or 5XX",
     "/failure",
 );
 /// Binding data this implementation can act on, borrowed from the binding.
@@ -151,23 +151,18 @@ impl BindingData<'_> {
             ));
         }
         let media = self.media?;
-        let quoted = crate::stop::quoted(media);
         match &profile.body {
             None => Some((
                 "media-unmatched",
                 message!(
-                    "The binding names the request media {}, and the operation declares no request body (OA31-024); remove media.",
-                    quoted
+                    "The binding names the request media {:?}, but the operation declares no request body (OA31-024). Remove media.",
+                    media
                 ),
                 Remedy::binding_data("/media").stated(),
             )),
             Some(body) if profile.body_required && !body.matches(media) => Some((
                 "media-unmatched",
-                message!(
-                    "The binding's media {} matches no declared request media key, or two equally specific ones, so the required body cannot be sent (OA31-033); the keys are {}.",
-                    quoted,
-                    body.keys()
-                ),
+                body.unchosen(self.media),
                 Remedy::binding_data("/media"),
             )),
             Some(_) => None,
@@ -183,30 +178,26 @@ impl BindingData<'_> {
         }
         let body = profile.body.as_ref()?;
         let (sent, _) = body.elect(self.media)?;
-        let reason = match crate::media::Media::parse(sent)?.row() {
-            crate::media::Row::Text => Message::from(
-                "a text media type sends a string (OA31-073). To send text, name one input member in the body slot and let that member supply a string.",
-            ),
-            crate::media::Row::Other => message!(
-                "{:?} takes a Base64 string (OA31-073). To send those bytes, name one input member in the body slot and let that member supply a canonical Base64 string.",
-                sent
-            ),
+        let takes = match crate::media::Media::parse(sent)?.row() {
+            crate::media::Row::Text => "a string",
+            crate::media::Row::Other => "a Base64 string",
             _ => return None,
         };
-        let mut message = message!(
-            "The binding's body slot \"*\" gathers an object (OA31-043), and {}",
-            reason
+        let cause = message!(
+            "The binding's body slot \"*\" gathers an object, and {:?} takes {} (OA31-043, OA31-073).",
+            sent,
+            Message::from(takes)
         );
-        let remedy = if let Some(media) = body.object_json_media() {
-            message = message
-                .fixed(" To send the gathered object, set the binding's media to ")
-                .value(crate::stop::quoted(media))
-                .fixed(".");
-            Remedy::binding_data("/media")
-        } else {
-            Remedy::binding_data("/input/body")
-        };
-        Some((message, remedy.stated()))
+        Some(match body.object_json_media() {
+            Some(media) => (
+                message!("{} Set the binding's media to {:?}.", cause, media),
+                Remedy::binding_data("/media").stated(),
+            ),
+            None => (
+                cause.fixed(" Name one input member in the body slot."),
+                Remedy::binding_data("/input/body").stated(),
+            ),
+        })
     }
 }
 
@@ -260,7 +251,7 @@ pub fn unexposed_output_headers(data: JsonRef<'_>) -> impl Iterator<Item = (&str
             let name = field.name.as_str()?;
             let member = field.value.as_str()?;
             crate::response::ABSENT.iter().any(|absent| name.eq_ignore_ascii_case(absent)).then(|| (
-                name, format!("The output map names the header {}. The response view always omits this field, so it cannot supply the output member {} (OA31-123).",
+                name, format!("The response view always omits the header {}, so it cannot supply the output member {} (OA31-123).",
                 crate::stop::quoted(name), crate::stop::quoted(member))
             ))
         })
@@ -610,7 +601,7 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
         if name == "body" {
             Slot::read(member.value, true).ok_or_else(|| {
                 invalid(
-                    "the body slot must be an input member name, \"*\" or a single const member",
+                    "the body slot must name an input member, be \"*\" or hold one const member",
                 )
             })?;
             continue;
@@ -625,7 +616,7 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
             let invalid_slot = |cause| Unacted::member(cause, &format!("/input/{name}"), parameter);
             Slot::read(slot.value, false).ok_or_else(|| {
                 invalid_slot(
-                    "the parameter slot must be an input member name or a single const member",
+                    "the parameter slot must name an input member or hold one const member",
                 )
             })?;
             let key = if name == "header" {

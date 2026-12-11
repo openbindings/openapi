@@ -8,7 +8,7 @@ use crate::{
     redirect, request, response,
     sealed::Slot,
     security, server,
-    stop::{Refusal, Stop, classified, quoted, refused_because},
+    stop::{Refusal, Stop, classified, refused_because},
 };
 use crate::{Message, Remedy};
 use dynamic_openapi_client::{
@@ -289,40 +289,20 @@ impl<T: Transport> InvocationFuture<'_, T> {
         status: u16,
         received: &[u8],
     ) -> (response::ResponseReason, Message, Remedy) {
-        let options = &self.provider.options;
         let unit = &plan.prepared.units[plan.unit];
         let profile = unit.profile.as_ref().expect("prepared request's profile");
-        let Some(selector) =
-            response::declared_representation(received, &profile.responses, status)
-        else {
-            return (response::ResponseReason::ResponseMediaUndeclared, concat!(
-                "The service sent a media type its description does not declare for this status (OA31-105). ",
-                "Declare the type for this status in the description to select it with responseMedia. ",
-                "If you remove responseMedia to accept the reply, check the operation's output schema ",
-                "and the Accept header sent to the service"
-            ).into(), Remedy::description(format!("{}/responses", unit.source_ref)).stated());
-        };
-        let mut projector = crate::projection::Projector::new(
-            &plan.prepared,
-            &self.work,
-            &self.cancellation,
-            options.result_bytes,
-            &options.limits,
-        );
-        let remedy = if projector.shared_response(unit, &selector) {
-            "The description declares this media type for this status. Remove responseMedia to accept the declared media that share this output".into()
-        } else {
-            message!(
-                "The description declares this media type for this status. Set responseMedia to {:?} and check the operation's output",
-                selector.canonical_with(|name| {
-                    selector.parameter(name).is_some_and(|v| !v.contains('*'))
-                })
-            )
-        };
+        if response::declared_representation(received, &profile.responses, status).is_none() {
+            return (
+                response::ResponseReason::ResponseMediaUndeclared,
+                "The description does not declare this media type for this status (OA31-105)"
+                    .into(),
+                Remedy::description(format!("{}/responses", unit.source_ref)),
+            );
+        }
         (
             response::ResponseReason::ResponseMediaMismatch,
-            remedy,
-            Remedy::binding_data("/responseMedia").stated(),
+            "The description declares this media type for this status".into(),
+            Remedy::binding_data("/responseMedia"),
         )
     }
 
@@ -347,7 +327,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 })
             {
                 return Err(response::Unread::Unreadable(
-                    "The received sequential Content-Type has no single output value mapping (OA32-021)".into(),
+                    "A response in a sequential media type has no single output value (OA32-021)"
+                        .into(),
                     Remedy::service("the response Content-Type and content"),
                 ));
             }
@@ -420,12 +401,12 @@ impl<T: Transport> InvocationFuture<'_, T> {
             // origins the redirect rules prevent sending any credential.
             let (detail, target) = if self.left_origin {
                 (
-                    "Credentials are not sent after a redirect to another origin (OA31-115). Use a binding for the redirect destination directly and supply credentials for that origin.",
+                    "Credentials are not sent after a redirect to another origin (OA31-115). Use a binding for the redirect's destination.",
                     "the redirect across origins",
                 )
             } else {
                 (
-                    "Query credentials are not sent again after a redirect (OA31-115). Use a binding for the redirect destination directly, or ask the service to avoid the redirect when it requires a query credential.",
+                    "Query credentials are not sent again after a redirect (OA31-115). Use a binding for the redirect's destination.",
                     "the redirect that dropped the query credential",
                 )
             };
@@ -567,12 +548,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     Err(redirect::End::Limit(maximum, cause)) => {
                         let mut why = OpenApiDiagnostic::failure(
                             message!(
-                                "The response would require following more than {}{}",
+                                "The response would take more than {} redirects{}.",
                                 maximum,
                                 Message::from(if maximum == redirect::MAX {
-                                    " redirects, the ceiling for following redirects (OA31-113). Shorten the service's redirect chain."
+                                    " (OA31-113)"
                                 } else {
-                                    " redirects, exceeding limits.redirects."
+                                    ", limits.redirects"
                                 })
                             ),
                             if maximum == redirect::MAX {
@@ -738,11 +719,11 @@ impl<T> OpenApi<T> {
 }
 
 const SERVER: &str = "Choose the operation server to send the request to.";
-const BASE: &str = "The operation's server URL is relative and has no base an HTTP request can be sent from; supply a base URL of your own.";
-const LIVE_BASE: &str = "The operation's server comes from a referenced resource on another origin, which also gives its origin; supply a base URL of your own to send the request there.";
-const LIVE: &str = "The operation's server comes from a referenced resource on another origin; name it to send the request there.";
-const BASE_REFUSED: &str = "The operation's server URL is relative and has no base an HTTP request can be sent from, or resolves to a URL that is not http or https, and this host accepts no base URL of the caller's own, so the request cannot be sent (OA31-130).";
-const LIVE_BASE_REFUSED: &str = "The operation's server comes from a referenced resource on another origin, which only a base URL of the caller's own can name, and this host accepts none, so the request cannot be sent (OA31-130).";
+const BASE: &str = "The operation's server URL is relative, with nothing to resolve it against. Supply a base URL.";
+const LIVE_BASE: &str = "The operation's server comes from a resource on another origin. Supply a base URL to send the request there.";
+const LIVE: &str = "The operation's server comes from a resource on another origin. Name it to send the request there.";
+const BASE_REFUSED: &str = "The operation's server has no absolute HTTP(S) URL, and this host accepts no base URL (OA31-130).";
+const LIVE_BASE_REFUSED: &str = "The operation's server comes from a resource on another origin, and this host accepts no base URL to name it (OA31-130).";
 
 /// What can be refused before any input is read or the source is prepared: an unknown
 /// kind, retired labels included, and binding data that is not valid under the kind or
@@ -752,7 +733,10 @@ fn admit(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
     let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
         refused_because(
             "unsupported-kind",
-            message!("The binding's source has the kind {:?}, which this provider does not implement; it implements {} and {}.", binding.source().kind(), Message::from(crate::KIND_31), Message::from(crate::KIND_30)),
+            message!(
+                "This implementation does not act on a source of the kind {:?}.",
+                binding.source().kind()
+            ),
             crate::Remedy::implementation("the binding's kind"),
         )
     })?;
@@ -765,7 +749,7 @@ fn admit(request: &BindingRequest) -> Result<openbindings::Binding, Stop> {
 fn data_absent() -> Stop {
     refused_because(
         "binding-data-invalid",
-        "The binding has no data; the kind requires an object naming the target by path and method (OA31-024).".into(),
+        "The binding has no data (OA31-024).".into(),
         Remedy::binding_data(""),
     )
 }
@@ -778,7 +762,7 @@ pub(crate) fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted)
         return refused_because(
             "binding-data-invalid",
             message!(
-                "The binding data is not valid under the kind: {} (OA31-024).",
+                "The binding data is not valid: {} (OA31-024).",
                 Message::from(why)
             ),
             Remedy::binding_data(pointer),
@@ -804,25 +788,13 @@ pub(crate) fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted)
             "are JSONata expressions",
         ),
     };
-    let mut message = message!(
-        "The binding's {} {}, which this implementation does not evaluate, so it cannot act on the binding.",
-        members,
-        Message::from(verb)
-    );
-    if input {
-        message.push_str(r#" An input member map fills request slots from top-level members or constants and gathers remaining members with "*" (OA31-043)."#);
-    }
-    if output {
-        message.push_str(r#" An output member map places the response value under a member, spreads an object's members with "*", and takes header members (OA31-045)."#);
-    }
-    if input || output {
-        message.push_str(
-            " A member map evaluates nothing, so it cannot unwrap a member or compute a value.",
-        );
-    }
     refused_because(
         unacted.reason(),
-        message,
+        message!(
+            "The binding's {} {}, which this implementation does not evaluate.",
+            members,
+            Message::from(verb)
+        ),
         if input && !output {
             Remedy::binding_data("/input")
         } else if output && !input {
@@ -861,10 +833,7 @@ fn elect<'s, 'c>(
         } else {
             refused_because(
                 "server-needs-base-url",
-                message!(
-                    "{} On a host that accepts it, supply an absolute HTTP(S) URL in context server.baseUrl.",
-                    Message::from(refused)
-                ),
+                refused.into(),
                 Remedy::context("/server/baseUrl").stated(),
             )
         }
@@ -1069,7 +1038,7 @@ fn destination<'s, 'c>(
     match &supplied.base_url {
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
-            "Context gives server.baseUrl, and this host accepts no base URL of the caller's own; name a declared server with server.url instead.".into(),
+            "Context gives server.baseUrl, and this host accepts no base URL. Name a declared server at server.url.".into(),
             Remedy::context("/server/url").stated(),
         )),
         Some((base, written)) => {
@@ -1175,7 +1144,7 @@ fn prepare_request<T>(
         if !profile.shared_keys.is_empty() && value.is_some_and(JsonValue::has_duplicate_names) {
             return Err(refused_because(
                 "input-duplicate-name",
-                "The input repeats an object member. Send each member once.".into(),
+                "The input names an object member twice. Send each member once.".into(),
                 Remedy::input("").stated(),
             ));
         }
@@ -1400,11 +1369,11 @@ fn prepare_request<T>(
             let lower = header.name().to_ascii_lowercase();
             let name = profile.declared_name("header", &lower);
             return Err(request::value_problem(
-            "header",
-            name,
-            "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)".into(),
-            native.parameter_remedy("header", Some(name)),
-        ));
+                "header",
+                name,
+                request::FIELD_VALUE.into(),
+                native.parameter_remedy("header", Some(name)),
+            ));
         }
         check_serialized_target(prepared.target(), &native)?;
         let alternatives =
@@ -1452,9 +1421,7 @@ fn content<'p>(
     if profile.trace {
         return Err(refused_because(
             analysis::TRACE_UNSENDABLE,
-            Message::from(
-                "A TRACE request carries no content (OA31-109), and the request gives a body; leave it out.",
-            ),
+            Message::from("A TRACE request carries no content (OA31-109). Leave the body out."),
             body_place(at, "").stated(),
         ));
     }
@@ -1467,7 +1434,7 @@ fn content<'p>(
         .as_ref()
         .ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media;
-    if let Some((cause, remedy)) = declared.excluded_choice(media, profile.body_required) {
+    if let Some((cause, remedy)) = declared.excluded_choice(media) {
         return Err(classified(
             "body-unsendable",
             cause,
@@ -1568,7 +1535,6 @@ fn content<'p>(
             unsendable_message(
                 sent,
                 at,
-                profile.body_required,
                 &crate::content::Unsendable::body(request::SURROGATE),
             ),
             crate::RefusalClass::CannotBeSent,
@@ -1577,7 +1543,7 @@ fn content<'p>(
     }
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
-        let mut message = unsendable_message(sent, at, profile.body_required, &why);
+        let mut message = unsendable_message(sent, at, &why);
         if body
             .view()
             .as_str()
@@ -1704,29 +1670,22 @@ fn text_body_repair(
     if !excludes_string {
         return None;
     }
-    let mut message =
-        Message::from(" The operation's input schema excludes a string for this body.");
-    let remedy = if let Some(media) = declared.usable_media(Some(crate::media::Row::Json)) {
-        message = message
-            .fixed(" Set the binding's media to ")
-            .value(quoted(media))
-            .fixed(" to send the value as JSON.");
-        Remedy::binding_data("/media")
-    } else {
-        Remedy::obi_document(format!(
-            "/operations/{}/input",
-            request::pointer_token(operation.key())
-        ))
-    };
-    message = if data.input.is_some() {
-        message
-            .fixed(" A pull of the source proposes string input for binding ")
-            .value(quoted(binding.key()))
-            .fixed(".")
-    } else {
-        message.fixed(" To use the text media, change the operation's input schema to admit a string in body and supply a string.")
-    };
-    Some((message, remedy.stated()))
+    Some(match declared.usable_media(Some(crate::media::Row::Json)) {
+        Some(media) => (
+            message!(
+                " Set the binding's media to {:?} to send the value as JSON.",
+                media
+            ),
+            Remedy::binding_data("/media").stated(),
+        ),
+        None => (
+            " The operation's input schema excludes a string here.".into(),
+            Remedy::obi_document(format!(
+                "/operations/{}/input",
+                request::pointer_token(operation.key())
+            )),
+        ),
+    })
 }
 
 /// Follow the document-local schema references used by pull to name a held body.
@@ -1766,15 +1725,13 @@ fn request_media(sent: &str) -> Result<crate::media::Media, Stop> {
     crate::media::Media::parse(sent)
         .filter(crate::media::Media::client_reads)
         .ok_or_else(|| {
-            let cause = if sent.contains('*') {
-                " contains a literal asterisk the request writer cannot carry."
-            } else {
-                " does not parse as an admitted request media type."
-            };
             refused_because(
                 "request-media-unimplemented",
-                message!("The request media {:?}{} Name another concrete type the description admits in the binding's media.", sent, Message::from(cause)),
-                Remedy::binding_data("/media").stated(),
+                message!(
+                    "This implementation cannot write the request media type {:?}.",
+                    sent
+                ),
+                Remedy::binding_data("/media"),
             )
         })
 }
@@ -1787,11 +1744,7 @@ fn exact_request_json(
         if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
             crate::content::ValueProblem::json_limit(&diagnostic, limits)
         } else {
-            message!(
-                "the request representation contains malformed JSON: {}",
-                &diagnostic
-            )
-            .into()
+            message!("it is malformed JSON: {}", &diagnostic).into()
         }
     })
 }
@@ -1819,9 +1772,7 @@ fn body_remedy(at: Option<&str>, why: &crate::content::Unsendable) -> Remedy {
         _ => String::new(),
     };
     let remedy = body_place(at, &member);
-    if matches!(why.subject, BodySubject::EmptyMultipart)
-        || why.reason.remedy.as_deref().is_some_and(Remedy::is_stated)
-    {
+    if why.reason.remedy.as_deref().is_some_and(Remedy::is_stated) {
         remedy.stated()
     } else {
         remedy
@@ -1831,12 +1782,7 @@ fn body_remedy(at: Option<&str>, why: &crate::content::Unsendable) -> Remedy {
 /// What a `body-unsendable` refusal says: where the body, or the body member that caused it,
 /// is in the input value, or that it is the binding's literal, then the media type it cannot
 /// be sent as and why. A pointer names where a value is, never the value.
-fn unsendable_message(
-    sent: &str,
-    at: Option<&str>,
-    required: bool,
-    why: &crate::content::Unsendable,
-) -> Message {
+fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsendable) -> Message {
     use crate::content::BodySubject;
     let member = match &why.subject {
         BodySubject::Member(name) => Some(format!("/{}", request::pointer_token(name))),
@@ -1844,12 +1790,9 @@ fn unsendable_message(
     };
     let what = match (at, &member) {
         (Some(at), Some(member)) => message!("The body member at {}{}", at, member),
-        (Some(""), None) => "The body, the input members no other slot names,".into(),
+        (Some(""), None) => "The body from the input's other members".into(),
         (Some(at), None) => message!("The body at {}", at),
-        (None, Some(member)) => message!(
-            "The body member at {} of the binding's literal body",
-            member
-        ),
+        (None, Some(member)) => message!("The member at {} of the binding's literal body", member),
         (None, None) => "The binding's literal body".into(),
     };
     let mut message = message!(
@@ -1865,20 +1808,6 @@ fn unsendable_message(
     );
     if !why.reason.message.ends_with('.') {
         message.push_str(".");
-    }
-    if matches!(why.subject, BodySubject::EmptyMultipart) {
-        match at {
-            None => message.push_str(
-                " Change the binding's constant body to supply a member that produces a part.",
-            ),
-            Some("") => message.push_str(
-                " Supply an input member that produces a part and is not named by another slot.",
-            ),
-            Some(at) if !required => message.push(
-                &message!(" Supply a member that produces a part, or leave out {} if the operation's input allows it.", at),
-            ),
-            Some(_) => message.push_str(" Supply a member that produces a part."),
-        }
     }
     message
 }
@@ -1966,7 +1895,7 @@ fn unbuildable(
         (_, Some(Why::ConcretePath { template, concrete })) => refused_because(
             "path-concrete-collision",
             message!(
-                "The binding's path {:?} expands, with the input's values, to the path of the Paths key {:?}, which has no templates and which OAS matches first, so it cannot be sent (OA31-092).",
+                "The binding's path {:?} expands to the Paths key {:?}, which matches first (OA31-092).",
                 template,
                 concrete
             ),
@@ -1984,7 +1913,7 @@ fn unbuildable(
             classified(
                 "parameter-unsendable",
                 message!(
-                    "The {} parameters {:?} and {:?} emit the same name. Two parameters cannot supply one name (OA32-033).",
+                    "The {} parameters {:?} and {:?} send the same name (OA32-033).",
                     location,
                     first,
                     second
@@ -1997,7 +1926,7 @@ fn unbuildable(
             classified(
                 "body-unsendable",
                 message!(
-                    "The applicable schemas give conflicting serialization declarations for the form member {:?} (OA32-020).",
+                    "The schemas of the form member {:?} declare conflicting serializations (OA32-020).",
                     name
                 ),
                 Unusable,
@@ -2008,7 +1937,7 @@ fn unbuildable(
             classified(
                 "body-unsendable",
                 message!(
-                    "The form member {:?} depends on a patternProperties or additionalProperties schema for its representation (OA32-020). Omit the member or declare its exact representation.",
+                    "Only a patternProperties or additionalProperties schema describes the form member {:?} (OA32-020).",
                     name
                 ),
                 Excluded,
@@ -2024,14 +1953,12 @@ fn unbuildable(
         ) => {
             let cause = match why {
                 Why::UnsupportedStyleValue => {
-                    "has no serialization under its selected style and array format (OA31-059)."
+                    "cannot be written in its style and array format (OA31-059)."
                 }
                 Why::Form(FormReason::ItemPair) => {
-                    "cannot carry this value. A styled array item must yield one pair with the original name (OA32-030)."
+                    "has an array item that does not make one pair under its name (OA32-030)."
                 }
-                _ => {
-                    "has a value its declared representation cannot carry. For a non-identity content coding, supply the encoded string (OA31-084, OA30-019)."
-                }
+                _ => "has a value its declared representation cannot carry (OA31-084, OA30-019).",
             };
             classified(
                 "body-unsendable",
@@ -2043,7 +1970,7 @@ fn unbuildable(
         (Some(At::PreparedRequest), None) if code == Code::InvalidDestination => refused_because(
             "path-dot-segment",
             message!(
-                "The path {:?} expands, with the values given, to a path with a . or .. segment, which would be removed, so it cannot be sent (OA31-068).",
+                "The path {:?} expands to a path with a . or .. segment, which would be removed (OA31-068).",
                 path
             ),
             native.parameter_remedy("path", None),
@@ -2058,15 +1985,13 @@ fn unbuildable(
         ) => request::value_problem(
             "path",
             name,
-            crate::content::ValueProblem::delimiter(
-                "under the exploded label style, an item or member holding . reads as its delimiter",
-            ),
+            "an item or member holds ., the delimiter of the label style (OA31-067)".into(),
             native.parameter_remedy("path", Some(name)),
         ),
         (_, Some(Why::ConflictingCredentials { first, second })) => refused_because(
             "credential-collision",
             message!(
-                "The elected credential group holds different values under {:?} and {:?} (OA31-098).",
+                "The credentials {:?} and {:?} must hold the same value (OA31-098).",
                 first,
                 second
             ),
@@ -2195,7 +2120,7 @@ fn check_serialized_target(target: &str, native: &request::Native<'_>) -> Result
     if url::Url::parse(target).map_or(true, |url| url.as_str() != target) {
         return Err(refused_because(
             "target-unserialized",
-            "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".into(),
+            "The target URL built from these values would change when parsed (OA31-091).".into(),
             native.parameter_remedy("path", None),
         ));
     }
@@ -2220,7 +2145,7 @@ mod tests {
             (media.remedy().kind(), media.remedy().target()),
             ("bindingData", "/media")
         );
-        assert!(media.sentence().contains("literal asterisk"));
+        assert!(media.sentence().contains("application/x*y"));
 
         let problem =
             exact_request_json("{", &dynamic_openapi_client::Limits::default()).unwrap_err();

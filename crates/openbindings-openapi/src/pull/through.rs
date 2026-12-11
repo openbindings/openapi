@@ -53,12 +53,12 @@ impl Side {
 
 /// What a report says of a member map this implementation does not project the input
 /// through.
-const MEDIA: &str = "Pull cannot project a body under the binding's selected media, and its body slot gathers members with \"*\", so it does not judge the operation's input.";
-const PART_MEDIA: &str = "The binding's partMedia choices change the body projection. Its body slot gathers members with \"*\", so pull leaves the operation's input unjudged.";
-const BODY: &str = "The binding's body slot gathers members with \"*\" into a request body this implementation leaves out of its projection, as it cannot send it under its declared media, so it does not judge the operation's input.";
-const SPREAD: &str = "The binding's output places the content's members with \"*\" beside header members, and this implementation cannot establish that the content's schema admits those members and declares none of them, so it does not judge the operation's output.";
-const UNCERTAIN: &str = "The binding's output places the content's members with \"*\", and not every documented success response declares content, so this implementation does not judge the operation's output.";
-const REST: &str = "The binding's body slot gathers the input's other members with \"*\", beside members other slots name, and this implementation cannot establish that the body's schema admits those members and declares none of them, so it does not judge the operation's input.";
+const MEDIA: &str = "Pull leaves the operation's input unjudged, because it cannot project the body that the binding's body slot gathers.";
+const PART_MEDIA: &str = "Pull leaves the operation's input unjudged, because the binding's partMedia changes the body its body slot gathers.";
+const BODY: &str = "Pull leaves the operation's input unjudged, because it cannot send the body that the binding's body slot gathers.";
+const SPREAD: &str = "Pull leaves the operation's output unjudged, because it cannot tell how the content's schema treats the header members of the binding's output.";
+const UNCERTAIN: &str = "Pull leaves the operation's output unjudged, because the binding's output spreads the content and not every success response declares any.";
+const REST: &str = "Pull leaves the operation's input unjudged, because it cannot tell how the body's schema treats the members that other slots name.";
 
 /// Charge `bytes` copied into a side to what remains of the budget for sides,
 /// `Options.result_bytes`, so authored maps naming large schemas from many slots cannot

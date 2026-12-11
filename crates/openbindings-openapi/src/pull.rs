@@ -73,23 +73,21 @@ pub(crate) fn form_reason(rule: &str) -> &'static str {
         _ => FORM_PART,
     }
 }
-const CALLER_BASE_URL: &str = " The context member server.baseUrl sets another base URL.";
-const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
-const COMPARISON: &str = concat!(
-    "The operation's schemas could not be compared with what the source offers. ",
-    "Schema comparison allows 128 levels of nesting and reserves up to 64 MiB for intermediate storage."
-);
+const CALLER_BASE_URL: &str = " Context server.baseUrl sets another.";
+const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target";
+const COMPARISON: &str =
+    "The operation's schemas could not be compared with what the source offers.";
 const CONFLICT: &str =
     "The document already identifies an operation by this key, with other schemas.";
 const SCHEMA_CONFLICT: &str =
     "The operation needs a schema the document already holds under this key with another shape.";
 const STALE: &str = "The binding or its operation differs from what the source now describes.";
 /// What a report says of an author's member map naming a slot pull does not project.
-const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
-const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what this implementation projects, which does not carry every source constraint.";
-const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what this implementation projects, which does not carry every source constraint.";
-const FAILURE: &str = "Pull can compare success responses, but cannot judge whether the operation's output also accepts values from the binding's failure map. Review the mapped failure values and record a keep for this binding.";
-const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
+const NOT_ASSESSED: &str = "Pull leaves the operation's input unjudged, because the binding's member map names a slot it does not project.";
+const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what pull projects, which leaves out some source constraints.";
+const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what pull projects, which leaves out some source constraints.";
+const FAILURE: &str = "Pull cannot judge whether the operation's output accepts the values of the binding's failure map. Review them and record a keep for this binding.";
+const INVENTORY: &str = "The supplied resources do not establish every operation of the source";
 
 impl<T> SourcePuller for OpenApi<T> {
     type Error = Error;
@@ -670,38 +668,32 @@ fn unjudged_notes(
             .filter(|(_, w)| **w == why)
             .map(|(name, _)| name.as_str())
             .collect();
-        let (members, them) = match names.as_slice() {
+        let members = match names.as_slice() {
             [] => continue,
-            [one] => (format!("member {one}"), "it"),
-            [first @ .., last] => (format!("members {} and {last}", first.join(", ")), "them"),
+            [one] => format!("member {one}"),
+            [first @ .., last] => format!("members {} and {last}", first.join(", ")),
         };
-        let (reason, message) = match why {
+        let (reason, cause) = match why {
             Why::Lossy => (
                 "schema-contract-not-projected",
-                format!(
-                    "This implementation does not carry every source constraint of the operation's {side} {members}, so it leaves {them} unjudged."
-                ),
+                "it leaves out some source constraints",
             ),
             Why::Media => (
                 "input-map-not-assessed",
-                format!(
-                    "Pull cannot project a body under the binding's selected media, so it leaves the operation's input {members} unjudged."
-                ),
+                "it cannot project a body under the binding's media",
             ),
             Why::PartMedia => (
                 "input-map-not-assessed",
-                format!(
-                    "The binding's partMedia choices change the body projection, so pull leaves the operation's input {members} unjudged."
-                ),
+                "the binding's partMedia changes the body",
             ),
             Why::Unsent => (
                 "input-map-not-assessed",
-                format!(
-                    "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input {members} unjudged."
-                ),
+                "it cannot send the optional request body",
             ),
             Why::NonObjectForm { .. } => unreachable!("the form body has its own cause"),
         };
+        let message =
+            format!("Pull leaves the operation's {side} {members} unjudged, because {cause}.");
         notes.push((
             reason,
             message,
@@ -1931,7 +1923,7 @@ impl<'a> Pull<'a> {
             notices.push(notice(
                 "code",
                 "response-media-unmatched",
-                &format!("{message} Every call through the binding as written is refused."),
+                &message,
                 &Remedy::binding_data("/responseMedia"),
                 Row::new(),
             ));
@@ -1939,7 +1931,7 @@ impl<'a> Pull<'a> {
         if let Some((cause, remedy)) = profile
             .body
             .as_ref()
-            .and_then(|body| body.excluded_choice(data.media, profile.body_required))
+            .and_then(|body| body.excluded_choice(data.media))
         {
             notices.push(notice("code", MEDIA_EXCLUDED, &cause, &remedy, Row::new()));
         }
@@ -2090,7 +2082,7 @@ impl<'a> Pull<'a> {
                 else {
                     return Ok(Err(unassessed(
                         "binding-repair-unavailable",
-                        "Pull cannot preserve the input at every renamed path slot with a member map.",
+                        "No member map can keep the input at every renamed path slot.",
                         &Remedy::binding_data("/input/path"),
                     )));
                 };
@@ -2170,7 +2162,7 @@ impl<'a> Pull<'a> {
             {
                 return Ok(Err(unassessed(
                     "binding-repair-unavailable",
-                    "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots.",
+                    "The next pull would take the repaired member map for its own and change its input members.",
                     &Remedy::binding_data("/input/path"),
                 )));
             }
@@ -2228,7 +2220,7 @@ impl<'a> Pull<'a> {
                         None if repaired.is_some() => Ok(None),
                         None => Err((
                             "input-not-mapped",
-                            "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.".into(),
+                            "Pull leaves the operation's input unjudged, because the binding has no member map.".into(),
                             Remedy::binding_data("/input"),
                         )),
                     };
@@ -2249,7 +2241,7 @@ impl<'a> Pull<'a> {
             }) {
             Err((
                 "output-adapted",
-                "The binding selects a responseMedia other than the one pull projects, so pull leaves its output unjudged.".into(),
+                "Pull leaves the operation's output unjudged, because the binding selects another responseMedia than pull projects.".into(),
                 Remedy::binding_data("/responseMedia"),
             ))
         } else if let Some(map) = &data.output {
@@ -2384,7 +2376,7 @@ impl<'a> Pull<'a> {
             let uri = crate::stop::quoted(&crate::needs::display_uri(uri));
             judged_parts_current(
                 &format!(
-                    "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+                    "The whole output refers to {uri}, and pull cannot see changes inside that file."
                 ),
                 &Remedy::resource(resource),
             )
@@ -2599,11 +2591,12 @@ impl<'a> Pull<'a> {
         if compared.verdict == Verdict::Unassessed || side.whole {
             let comparison = Remedy::implementation("comparison of the held and offered schemas");
             proposal.unassessed(if !notes.is_empty() {
-                let cause = concat!(
-                    "Pull could not compare the schemas around the unjudged members. ",
-                    "Schema comparison allows 128 levels of nesting and reserves up to 64 MiB for intermediate storage."
-                );
-                ("comparison-around-members-unavailable", cause.into(), comparison)
+                let cause = "Pull could not compare the schemas around the unjudged members.";
+                (
+                    "comparison-around-members-unavailable",
+                    cause.into(),
+                    comparison,
+                )
             } else if compared.verdict == Verdict::Unassessed {
                 ("comparison-unavailable", COMPARISON.into(), comparison)
             } else {
@@ -2980,7 +2973,7 @@ impl<'a> Pull<'a> {
         }
         for name in &projection.legacy_binary {
             let message = format!(
-                "The string schema for form member {} defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079).",
+                "The form member {} is sent as text/plain, though its schema describes binary data (OA31-078, OA31-079).",
                 crate::stop::quoted(name),
             );
             let details = Row::from([("name", J::str(name))]);
@@ -3007,8 +3000,8 @@ impl<'a> Pull<'a> {
                     }
                 }
                 projection::OCTETS_LOSS => {
-                    for (name, part) in &projection.octets {
-                        let message = octets_message(name, *part, projection.urlencoded);
+                    for name in &projection.octets {
+                        let message = octets_message(name, projection.urlencoded);
                         let details = Row::from([("name", J::str(name))]);
                         entries.push(notice(FIELD, code, &message, None, details));
                     }
@@ -3033,13 +3026,13 @@ impl<'a> Pull<'a> {
                     missing.extend(needs.resources);
                 }
                 projection::HEADERS_LOSS if let Some(context) = projection.cookie_context => {
-                    let mut message = format!("{} {context}", projection::COOKIE_NOT_PROJECTED);
-                    let remedy = if projection.other_success_headers {
-                        message.push_str(" The operation's output also leaves out the other declared success response headers.");
-                        Remedy::binding_data("/output/header")
+                    let (said, remedy) = if projection.other_success_headers {
+                        let remedy = Remedy::binding_data("/output/header");
+                        (projection::HEADERS_NOT_PROJECTED, remedy)
                     } else {
-                        cookie_remedy(context)
+                        (projection::COOKIE_NOT_PROJECTED, cookie_remedy(context))
                     };
+                    let message = format!("{said} {context}");
                     entries.push(notice(FIELD, code, &message, &remedy, Row::new()));
                 }
                 _ => {
@@ -3380,7 +3373,7 @@ impl<'a> Pull<'a> {
             let base = crate::needs::display_uri(&base);
             let origin = crate::needs::display_uri(origin);
             let mut message = format!(
-                "The only effective server for {scope} is {base}, on this machine. The description came from {origin}."
+                "The only effective server for {scope} is {base}, on this machine, and the description came from {origin}."
             );
             if self.options.caller_base_url {
                 message.push_str(CALLER_BASE_URL);
@@ -3683,7 +3676,7 @@ impl<'a> Pull<'a> {
             let target = format!("/webhooks/{}", crate::request::pointer_token(name));
             let remedy = Remedy::description("/paths").stated();
             let message = format!(
-                "The webhook {} describes requests the API makes. Only a Paths operation can be a binding target (OA31-025). Use an operation declared under paths.",
+                "The webhook {} is not a Paths operation, so no binding can name it (OA31-025).",
                 crate::stop::quoted(name)
             );
             let details = Row::from([("target", J::Str(target))]);
@@ -3748,12 +3741,11 @@ impl<'a> Pull<'a> {
 }
 
 /// What a report, and a call's refusal, says of a target this implementation has no profile
-/// or projection for: the reason's own sentence ([`reason::Reason::said`]), followed by what the
-/// target's declarations show of it: the parameter a list holds twice, the declaration a
-/// kind rule makes unusable, what makes each security alternative unusable, the request
-/// media or form at fault, the client's own diagnostic for a target it cannot describe, and
-/// what the declarations it depends on need that this implementation was not given. The
-/// remedy supplies the first missing resource, or is `given`, or the reason's own.
+/// or projection for: what the target's declarations show of it, such as the parameter a
+/// list holds twice, the request media or form at fault, or the client's own diagnostic for
+/// a target it cannot describe, else the reason's own sentence ([`reason::Reason::said`]);
+/// then what the declarations it depends on need that this implementation was not given.
+/// The remedy supplies the first missing resource, or is `given`, or the reason's own.
 pub(crate) fn explained(
     prepared: &analysis::Prepared,
     unit: &analysis::Unit,
@@ -3773,7 +3765,7 @@ pub(crate) fn explained(
     let remedy = match (needs.resources.first(), given) {
         (Some(uri), _) => Remedy::resource(uri),
         (None, Some(given)) => given.clone(),
-        (None, None) if caller_base => Remedy::context("/server/baseUrl").stated(),
+        (None, None) if caller_base => Remedy::context("/server/baseUrl"),
         (None, None) => profile_remedy(unit, reason),
     };
     if reason == "operation-description-unavailable"
@@ -3792,14 +3784,6 @@ pub(crate) fn explained(
     if failure.is_some_and(|failure| failure.complete) {
         return Ok((message, remedy, needs));
     }
-    if caller_base {
-        message.push_str(crate::server::BASE_REPAIR);
-    }
-    let mut add = |said: &Message| {
-        message.push_str(" ");
-        message.push(said);
-    };
-    let mut part_media_omission = false;
     // The request media or form at fault, by the target's profile.
     if let Ok(profile) = unit.pull_profile()
         && let Some(body) = &profile.body
@@ -3810,53 +3794,34 @@ pub(crate) fn explained(
         {
             return Ok((issue.message.clone(), remedy, needs));
         }
-        match reason {
-            FORM_MISPLACED_DIALECT => {
-                if let Some(defect) = body
-                    .form_defect(None, None)
-                    .filter(|d| d.rule == "OA31-019")
-                {
-                    return Ok((defect.sentence, remedy, needs));
-                }
-            }
-            FORM_ENCODING => {
-                if let Some(defect) = body.form_defect(None, None) {
-                    return Ok((defect.sentence, remedy, needs));
-                }
-            }
-            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
-                match body.form_defect(None, None) {
-                    Some(defect) => {
-                        part_media_omission = omitting && defect.needs_part_media;
-                        add(&defect.sentence);
-                    }
-                    None => {
-                        if let Some(said) = body.form_unprojected(None, None) {
-                            add(&said);
-                        }
-                    }
-                }
-            }
-            CHARSET_UNSENDABLE => {
-                if let Some(key) = body.unsendable_charset() {
-                    add(&message!("The first such key is {:?}.", key));
-                }
-            }
-            "request-media-unchosen" | MEDIA_UNUSABLE => {
-                return Ok((body.unchosen(None), remedy, needs));
-            }
-            "request-media-unimplemented" => add(&message!(
-                "The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are {}.",
+        let said = match reason {
+            FORM_MISPLACED_DIALECT
+            | FORM_ENCODING
+            | FORM_CONTENT_TYPE
+            | FORM_HEADER
+            | FORM_PART
+            | projection::FORM_UNIMPLEMENTED => body
+                .form_defect(None, None)
+                .map(|defect| defect.sentence)
+                .or_else(|| body.form_unprojected(None, None)),
+            CHARSET_UNSENDABLE => body.unsendable_charset().map(|key| {
+                message!(
+                    "The required request body declares only text in a charset that cannot be sent, such as {:?} (OA31-074).",
+                    key
+                )
+            }),
+            "request-media-unchosen" | MEDIA_UNUSABLE => Some(body.unchosen(None)),
+            "request-media-unimplemented" => Some(message!(
+                "The request body declares {}, and this implementation cannot read every one.",
                 body.keys()
             )),
-            _ => {}
-        }
+            _ => None,
+        };
+        message = said.unwrap_or(message);
     }
     if let Some(sentence) = needs.sentence() {
-        add(&sentence);
-    }
-    if part_media_omission {
-        message.push_str(" No binding is written for this operation (OA31-078).");
+        message.push_str(" ");
+        message.push(&sentence);
     }
     Ok((message, remedy, needs))
 }
@@ -3943,7 +3908,7 @@ fn stale_said(
             && new.get("responseMedia").is_none()
         {
             said.push(format!(
-                "A fresh pull writes no responseMedia here because every success media type projects the same output. Pull proposes removing responseMedia {}.",
+                "Every success media type gives the same output, so pull proposes removing responseMedia {}.",
                 crate::stop::quoted(selected)
             ));
         }
@@ -3951,7 +3916,7 @@ fn stale_said(
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
             said.push(format!(
-                "Pull proposes responseMedia {} to select that media type for successful response content (OA31-105).",
+                "Pull proposes responseMedia {} (OA31-105).",
                 crate::stop::quoted(selected)
             ));
         }
@@ -3966,7 +3931,7 @@ fn stale_said(
     }
     if proposal.remove_output {
         said.push(
-            "The source now gives no value from the operation's success responses, so its output would be removed."
+            "The source now declares no success value, so the operation's output would be removed."
                 .to_owned(),
         );
     }
@@ -4107,7 +4072,7 @@ fn body_loss_notice(
     let message = if let Some(cause) = needs.sentence() {
         cause.into()
     } else if let Some(reason) = reason {
-        format!("{reason} Pull leaves the optional request content out of the operation's input.")
+        format!("{reason} Pull leaves the optional body out.")
     } else {
         projection::loss_message(projection::BODY_LOSS).to_owned()
     };
@@ -4154,31 +4119,14 @@ fn schema_loss_notice(needs: &crate::needs::Needs) -> Row {
 }
 
 /// What a call through the pulled binding does with a form member sent as octets.
-fn octets_message(name: &str, part: crate::form::Projected, urlencoded: bool) -> String {
-    use crate::form::Projected::*;
-    let null = match part {
-        Base64 { nullable: true }
-        | Base64Items {
-            nullable: true,
-            nullable_items: false,
-        } => " A null member contributes nothing.",
-        Base64Items {
-            nullable: false,
-            nullable_items: true,
-        } => " A null item contributes nothing.",
-        Base64Items {
-            nullable: true,
-            nullable_items: true,
-        } => " A null member or item contributes nothing.",
-        _ => "",
-    };
+fn octets_message(name: &str, urlencoded: bool) -> String {
     format!(
-        "The form member {} takes canonical Base64. {}{null} Its other schema constraints are left out.",
+        "The form member {} takes canonical Base64 and sends {}. Its other schema constraints are left out.",
         crate::stop::quoted(name),
         if urlencoded {
-            "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
+            "the Base64 text (OA31-085, OA30-020)"
         } else {
-            "The multipart part sends the decoded octets (OA31-073)."
+            "the decoded octets (OA31-073)"
         }
     )
 }
@@ -4340,7 +4288,7 @@ fn schema_differences(
         format!("{subject} {}.", changes.join(", "))
     };
     if removed_nullable {
-        message.push_str(r#" "nullable" is not a JSON Schema keyword, so it has no effect in this schema; a type that lists "null" admits null."#);
+        message.push_str(r#" "nullable" is not a JSON Schema keyword and has no effect here."#);
     }
     message
 }

@@ -171,7 +171,7 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
             sdk::rejected(&provider, kind, &undefined).await,
             (
                 "openbindings.openapi.undefined-member".to_owned(),
-                "Source data member \"/surprise\" is undefined (OA31-010). Remove it or use an x- member for extension data.".to_owned()
+                r#"Source data member "/surprise" is undefined (OA31-010). Remove it."#.to_owned()
             )
         );
         let extended = json!({"document": text, "x-origin": {"tool": "fixture"}}).to_string();
@@ -353,29 +353,25 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             (
                 format!(r#"{{"document":{}}}"#, document(other)),
                 format!("The entry document declares \"{other}\" at /openapi"),
-                format!("Use source kind {other_kind} or supply a description of kind {kind}."),
+                format!("Use the source kind {other_kind}."),
             ),
             (
                 r#"{"document":"{}"}"#.to_owned(),
                 "The entry document lacks /openapi".to_owned(),
-                format!(
-                    "A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind {kind}."
-                ),
+                "Correct the description at the root value.".to_owned(),
             ),
             (
                 r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
                     .to_owned(),
                 "The entry document declares a Swagger version at /swagger".to_owned(),
-                format!(
-                    "A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind {kind}."
-                ),
+                "Correct the description at the root value.".to_owned(),
             ),
         ] {
             assert_eq!(
                 sdk::rejected(&provider, kind, &data).await,
                 (
                     "openbindings.openapi.unqualified-description".to_owned(),
-                    format!("{cause}. {action}")
+                    format!("{cause}, so the source kind {kind} cannot read it. {action}")
                 ),
                 "{kind} {data}"
             );
@@ -387,11 +383,7 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             "openbindings.openapi.document-retrieval-unimplemented"
         );
         assert!(
-            message.contains(LOCATION) && message.contains("has no supplied entry document"),
-            "{message}"
-        );
-        assert!(
-            message.contains("embed the entry document as document"),
+            message.starts_with("No entry document was supplied") && message.contains(LOCATION),
             "{message}"
         );
     }

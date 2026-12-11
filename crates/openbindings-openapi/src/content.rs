@@ -64,12 +64,6 @@ impl ValueProblem {
         self.remedy = Some(Box::new(remedy));
         self
     }
-    pub fn delimiter(cause: impl Into<Message>) -> Self {
-        Self::from(cause.into().fixed(
-            " (OA31-067). Send it without that character; this style cannot carry it in a value",
-        ))
-        .with_remedy(crate::Remedy::input("").stated())
-    }
 
     pub fn json_limit(cause: &crate::Diagnostic, limits: &Limits) -> Self {
         if let (
@@ -114,7 +108,6 @@ impl ValueProblem {
 pub(crate) enum BodySubject {
     Body,
     Member(String),
-    EmptyMultipart,
 }
 /// Why a body cannot be sent under the media type chosen, as a refusal says it: the name of
 /// the body member that caused it, when one did, and the reason, which names what the
@@ -133,10 +126,7 @@ impl Unsendable {
         }
     }
     pub fn empty_multipart() -> Self {
-        Self {
-            subject: BodySubject::EmptyMultipart,
-            reason: "the form has no part".into(),
-        }
+        Self::body("the form has no part")
     }
     pub fn classified(mut self, class: crate::RefusalClass) -> Self {
         self.reason.class = Some(class);
@@ -180,7 +170,7 @@ pub(crate) fn charset(
                 .into(),
         ),
         Some(_) => Some(ValueProblem::excluded(
-            "its media type names a charset other than utf-8 or us-ascii, which cannot be sent (OA31-074)",
+            "its media type names a charset other than utf-8 or us-ascii (OA31-074)",
         )),
     }
 }
@@ -250,9 +240,10 @@ pub(crate) fn content(
             .map(|text| Content::Octets(text.into_bytes())),
         // The client frames multipart content only in UTF-8.
         Row::Multipart if !crate::form::client_charset(sent) => Err(whole(
-            "the client writes multipart content only in UTF-8, and the media type names another charset"
+            "its media type names a charset other than UTF-8, which the client does not write"
                 .into(),
-        ).classified(crate::RefusalClass::NotSupported)),
+        )
+        .classified(crate::RefusalClass::NotSupported)),
         Row::Multipart => crate::form::multipart(body, form, limits).map(|(fields, attempt)| {
             if let Some(attempt) = attempt {
                 let (bytes, boundary) = crate::form::frame_parts(fields, attempt);
@@ -262,8 +253,9 @@ pub(crate) fn content(
             }
         }),
         Row::Excluded => Err(whole(
-            "the kind excludes multipart media other than multipart/form-data (OA31-073)".into(),
-        ).classified(crate::RefusalClass::Excluded)),
+            "the kind sends multipart bodies only as multipart/form-data (OA31-073)".into(),
+        )
+        .classified(crate::RefusalClass::Excluded)),
     }
 }
 
@@ -290,7 +282,7 @@ fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, Value
         && xml_text(media)
         && xml_encoding(text).is_some_and(|encoding| !encoding.eq_ignore_ascii_case("utf-8"))
     {
-        return Err("the XML declaration names an encoding other than UTF-8, which would disagree with charset=utf-8 (OA31-074)".into());
+        return Err("its XML declaration names an encoding other than UTF-8 (OA31-074)".into());
     }
     Ok(text.as_bytes().to_vec())
 }

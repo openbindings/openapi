@@ -152,7 +152,7 @@ pub(crate) fn check_keys(
         };
         return Err(Error {
             message: Some(message!(
-                "The description has {} at line {}, path {:?} (OA31-012, OA30-008). Expand the merge or quote the literal key as \"<<\".",
+                "The description has {} at line {}, path {:?} (OA31-012, OA30-008). Expand the merge.",
                 keys,
                 line,
                 pointer

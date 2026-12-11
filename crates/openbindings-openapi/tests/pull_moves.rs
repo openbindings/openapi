@@ -151,7 +151,7 @@ async fn a_path_rename_keeps_the_callers_input() {
             }})
         );
         let said = row["message"].as_str().unwrap();
-        assert!(said.starts_with("The source renamed this operation's path parameters. GET /pots/{pot} is now GET /pots/{id}. The path member map keeps the input member \"pot\"."), "{said}");
+        assert!(said.starts_with("The source renamed this operation's path parameters: GET /pots/{pot} is now GET /pots/{id}. The path member map keeps the input member \"pot\"."), "{said}");
         apply(&mut doc, row);
         assert_eq!(doc["operations"], operations);
         let (again, _, _) = pull(&doc, None).await;
@@ -618,7 +618,7 @@ fn assert_unstable_repair(result: &Value) {
     );
     assert_eq!(
         row["message"],
-        "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots. Correct binding data at /input/path."
+        "The next pull would take the repaired member map for its own and change its input members. Correct binding data at /input/path."
     );
     assert!(row.get("proposal").is_none());
     assert_eq!(result["additions"], json!({}));

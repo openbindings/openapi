@@ -281,16 +281,16 @@ pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
 /// Why a target whose required form body nothing can be sent under is not offered.
 pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The response view's cookie rule in the success header disclosure.
-pub(crate) const COOKIE_API_KEY: &str =
-    "A cookie API key declared in this description takes the cookie as context.";
+pub(crate) const COOKIE_API_KEY: &str = "A declared cookie API key takes the cookie as context.";
 pub(crate) const COOKIE_NOT_PROJECTED: &str =
-    "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
+    "The operation's output never carries the cookie that Set-Cookie sets (OA31-123).";
+pub(crate) const HEADERS_NOT_PROJECTED: &str = "The operation's output leaves out the declared headers and the cookie that Set-Cookie sets (OA31-123).";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
         SCHEMA_LOSS => "Part of the source schema could not be projected.",
         DEFAULT_RESPONSE => {
-            "The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+            "The output includes the default response, which can describe an undeclared 2xx status."
         }
         DEFAULT_ONLY => {
             "The output comes only from the default response, which can describe an undeclared 2xx status."
@@ -299,23 +299,19 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "The success response reaches the caller as a string, or its media range admits content read in more than one way. Pull cannot project a more specific output for it."
+            "The success response is a string, or its media can be read in more than one way, so the output stays open."
         }
-        CALLBACKS_LOSS => {
-            "The operation declares callbacks, requests the API makes, which no operation here represents."
-        }
+        CALLBACKS_LOSS => "The operation declares callbacks, which no operation here represents.",
         BODY_LOSS => {
-            "The optional request body cannot be sent by this implementation under its declared media, so the operation's input and binding leave it out."
+            "This implementation cannot send the optional request body, so the operation's input leaves it out."
         }
         SERVER_LOSS => {
-            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093): only a base URL of the caller's own in context (server.baseUrl) reaches this target, and a call without one is refused."
+            "No effective server is http or https (OA31-093), so a call needs server.baseUrl in context."
         }
         CONSTANT_LOSS => {
-            "A required parameter's schema admits one value, which a call could not send, so the operation's input keeps the parameter as a member rather than a constant of the binding."
+            "A call would refuse the only value a required parameter admits, so the operation's input keeps the parameter."
         }
-        _ => {
-            "An optional parameter cannot be sent under the kind, so the operation's input leaves it out."
-        }
+        _ => "An optional parameter cannot be sent, so the operation's input leaves it out.",
     }
 }
 
@@ -337,12 +333,12 @@ impl Dropped {
         let quoted = crate::stop::quoted(&self.name);
         if constant {
             format!(
-                "The required {} parameter {quoted} admits one value, which the binding does not carry as a constant because a call giving it is refused. {} The operation's input keeps it as a member.",
+                "A call would refuse the only value of the required {} parameter {quoted}, so the operation's input keeps it. {}",
                 self.location, self.why
             )
         } else {
             format!(
-                "The optional {} parameter {quoted} cannot be sent: {}. The operation's input leaves it out.",
+                "The operation's input leaves out the optional {} parameter {quoted}: {}.",
                 self.location, self.why
             )
         }
@@ -442,7 +438,7 @@ pub(crate) struct Projection {
     /// The required parameters whose one admitted value a call could not send.
     pub unsent_constants: Vec<Dropped>,
     /// Form members projected as canonical Base64.
-    pub octets: Vec<(String, crate::form::Projected)>,
+    pub octets: Vec<String>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
@@ -1772,12 +1768,7 @@ impl<'a> Projector<'a> {
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, member, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
-            Err(crate::stop::Stop::Refused(refusal)) => {
-                let cause = refusal.cause();
-                // The input value here comes from a schema. There is no caller input to edit.
-                Some(cause.strip_suffix(" Send it without that character; this style cannot carry it in a value.")
-                    .unwrap_or(cause).to_owned())
-            }
+            Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.cause().to_owned()),
             _ => None,
         }
     }
@@ -1856,22 +1847,19 @@ impl<'a> Projector<'a> {
             } else {
                 crate::needs::display_uri(path)
             };
-            let sample = shown.split('#').next().unwrap_or(&shown);
-            let mut example = sample.to_owned();
-            for name in analysis::template_names(sample) {
-                example = example.replace(&format!("{{{name}}}"), "example");
-            }
-            let example = url::Url::parse(&format!("https://example.invalid{example}"))
-                .map(|url| url.to_string())
-                .unwrap_or(example);
             if let Some(keys) = &unit.conflicting_paths {
-                notes.push(("path-template-shared", format!(
-                    "The Paths keys {keys} share a template. This binding selects {}. Example URL: {example}.",
-                    crate::stop::quoted(&shown)), None));
+                notes.push((
+                    "path-template-shared",
+                    format!(
+                        "The Paths keys {keys} share a template, and this binding selects {}.",
+                        crate::stop::quoted(&shown)
+                    ),
+                    None,
+                ));
             }
             if path.contains(['?', '#']) || encoded {
                 notes.push(("paths-key-components", format!(
-                    "The exact Paths key {} selects the operation. Literal text is encoded, its query comes first and its fragment is omitted. Example URL: {example}.",
+                    "The Paths key {} is sent with its text encoded, its query first and its fragment left out.",
                     crate::stop::quoted(&shown)), None));
             }
         }
@@ -1934,7 +1922,7 @@ impl<'a> Projector<'a> {
         }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(
-                "The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.",
+                "The server URL {} is relative (OA31-090). It starts with a host name, so it may be missing a scheme.",
                 server.quoted_url()
             );
             self.charge(message.len())?;
@@ -1953,7 +1941,7 @@ impl<'a> Projector<'a> {
             let parts = binding.and_then(|b| b.part_media);
             if profile.body_required
                 && let Some((message, remedy)) =
-                    requested.excluded_choice(binding.and_then(|b| b.media), true)
+                    requested.excluded_choice(binding.and_then(|b| b.media))
             {
                 return Ok(Err(Omission {
                     code: "request-representation-excluded",
@@ -2045,7 +2033,7 @@ impl<'a> Projector<'a> {
                 && let Some(note) = requested.election_note(written.as_deref(), index)
             {
                 self.charge(note.0.len() + note.1.target().len())?;
-                request_media_note = Some(note);
+                request_media_note = Some((note.0.into(), note.1));
             }
             urlencoded = row == Row::Form;
             if let Some(form) = &mut projected {
@@ -2111,14 +2099,14 @@ impl<'a> Projector<'a> {
                                 }
                             }
                         }
-                        body_octets.push((name.clone(), *member));
+                        body_octets.push(name.clone());
                     }
                     if !body_octets.is_empty() {
                         losses.insert(OCTETS_LOSS);
                     }
                     for (field, coding) in &form.transfer {
                         let message = format!(
-                            "The multipart member {} sends its encoded text with Content-Transfer-Encoding: {coding}. To send raw octets, declare format: binary without a non-identity coding and use a binary media type where the edition requires it (OA31-084, OA30-019).",
+                            "The multipart member {} is sent as encoded text with Content-Transfer-Encoding: {coding} (OA31-084, OA30-019).",
                             crate::stop::quoted(field)
                         );
                         notes.push((
@@ -2131,7 +2119,7 @@ impl<'a> Projector<'a> {
                         ));
                     }
                     if form.dynamic_members {
-                        notes.push(("form-dynamic-member-excluded", "A form member whose representation comes from a matching patternProperties or additionalProperties schema cannot be sent (OA32-020). Supply members with an exact representation or omit that member.".into(), None));
+                        notes.push(("form-dynamic-member-excluded", "A form member that only a patternProperties or additionalProperties schema describes cannot be sent (OA32-020).".into(), None));
                     }
                     for (name, issue, remedy) in form.unusable_members {
                         notes.push((
@@ -2181,7 +2169,7 @@ impl<'a> Projector<'a> {
                 (Row::Text, schema, _) => {
                     if let Some(schema) = schema {
                         if self.excludes(&schema.value, Values::String)? {
-                            let message = "This media type sends the body as a string (OA31-073). The declared schema excludes strings.";
+                            let message = "The body is sent as a string, which the declared schema excludes (OA31-073).";
                             self.charge(message.len())?;
                             notes.push(("text-body-type", message.into(), None));
                         } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
@@ -2258,7 +2246,7 @@ impl<'a> Projector<'a> {
                     format!("a constant ({} bytes of JSON)", constant.len())
                 };
                 let message = format!(
-                    "The binding supplies the required {} parameter {} as {display}. The operation's input leaves it out.",
+                    "The binding supplies the required {} parameter {} as {display}.",
                     LOCATIONS[location],
                     crate::stop::quoted(&name)
                 );
@@ -2349,9 +2337,8 @@ impl<'a> Projector<'a> {
                 many => Some(format!("Statuses {} declare no content", many.join(", "))),
             };
             if let Some(reason) = reason {
-                let message = format!(
-                    "{reason}, so the output comes only from the default response, which can describe an undeclared 2xx status."
-                );
+                let message =
+                    format!("{reason}, so the output comes only from the default response.");
                 self.charge(message.len())?;
                 losses.remove(DEFAULT_ONLY);
                 notes.push((DEFAULT_ONLY, message, None));
@@ -2377,7 +2364,7 @@ impl<'a> Projector<'a> {
             Some(if self.has_cookie_api_key()? {
                 COOKIE_API_KEY
             } else {
-                "The description declares no cookie API key, so a call has no way to send the cookie back."
+                "No declared cookie API key can send the cookie back."
             })
         } else {
             None
@@ -2417,8 +2404,7 @@ impl<'a> Projector<'a> {
             }
             needs
         };
-        let mut input_needs = needs(&input_emit);
-        input_needs.request_bundling();
+        let input_needs = needs(&input_emit);
         let output_needs = needs(&output_emit);
         let input = input.text();
         let output = output.map(|o| o.text());
@@ -2536,9 +2522,8 @@ impl<'a> Projector<'a> {
         };
         // A required form member can still supply an undefined value (OA31-061).
         if let Some(reason) = &shape.reason {
-            let message = format!(
-                "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
-            );
+            let message =
+                format!("No non-empty value of {label} can be sent, because {reason} (OA31-059).");
             self.charge(message.len())?;
             notes.push(InputNote {
                 code: "style-member-not-sendable",
@@ -2552,7 +2537,7 @@ impl<'a> Projector<'a> {
         let mut properties = Vec::new();
         for name in &shape.nested {
             let message = format!(
-                "The member {} of {label} admits only arrays, objects or null. Its style cannot write it (OA31-059).",
+                "The member {} of {label} admits only arrays, objects or null, which its style cannot write (OA31-059).",
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
@@ -2865,7 +2850,7 @@ impl<'a> Projector<'a> {
             }
             if !param.api_keys.is_empty() {
                 let message = format!(
-                    "The {location} parameter {} is optional in the operation input. A held credential supplies it when the caller omits it (OA31-098).",
+                    "The {location} parameter {} is optional in the operation's input, because a credential can supply it (OA31-098).",
                     crate::stop::quoted(param.name())
                 );
                 notes.push(InputNote {
@@ -2883,7 +2868,7 @@ impl<'a> Projector<'a> {
             if deep && location == "query" && param.array_formats.scalar {
                 let explode = declaration.get("explode").and_then(|v| v.as_bool());
                 let mut message = format!(
-                    "The query parameter {} uses deepObject. A primitive is sent under the parameter name (OA31-059).",
+                    "The query parameter {} uses deepObject, and a primitive is sent under its name (OA31-059).",
                     crate::stop::quoted(param.name())
                 );
                 if explode != Some(true) {
@@ -2907,7 +2892,7 @@ impl<'a> Projector<'a> {
                     || !self.excludes(&schema.value, Values::Object)?
                 {
                     let message = format!(
-                        "The cookie parameter {} must expand to one pair with its declared name. A one-item array of scalars can be sent (OA31-072, OA31-133).",
+                        "The cookie parameter {} can be sent only when it makes one pair under its name (OA31-072, OA31-133).",
                         crate::stop::quoted(param.name())
                     );
                     self.charge(message.len())?;
@@ -3412,23 +3397,6 @@ impl<'a> Projector<'a> {
         Ok(false)
     }
 
-    /// Whether every success representation gives the same projected output and reading.
-    /// Invocation only needs this comparison after a declared type mismatches the selector.
-    pub fn shared_response(&mut self, unit: &Unit, received: &Media) -> bool {
-        let Ok(d) = unit.operation.describe_with_cancellation(self.cancellation) else {
-            return false;
-        };
-        matches!(
-            self.output(
-                &d,
-                OutputMedia::Common(received),
-                &mut Emit::default(),
-                &mut BTreeSet::new()
-            ),
-            Ok(Some(_))
-        )
-    }
-
     /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
     /// A sole wildcard can elect JSON only if every schema under it calls for JSON.
     fn project_response(
@@ -3472,7 +3440,7 @@ impl<'a> Projector<'a> {
                 {
                     excluded_success |= response.status != "default";
                     let message = format!(
-                        "The sequential response media {} is left out of Accept because this kind cannot read its items (OA32-021).",
+                        "Accept leaves out the sequential response media {}, whose items the kind cannot read (OA32-021).",
                         crate::stop::quoted(key)
                     );
                     self.charge(message.len())?;
@@ -3496,7 +3464,7 @@ impl<'a> Projector<'a> {
         if typed_wildcard && keys.len() == 1 {
             let range = keys.first_key_value().unwrap().0;
             let message = format!(
-                "The only success media is {}. Pull reads the output as application/json and names application/json in Accept.",
+                "Pull reads the only success media, {}, as application/json and names that in Accept.",
                 crate::stop::quoted(range)
             );
             self.charge(message.len())?;
@@ -3538,16 +3506,12 @@ impl<'a> Projector<'a> {
                 return Ok((ResponseChoice::SharedOutput, Some(schema)));
             }
             let key = chosen.canonical();
-            let others = keys
-                .keys()
-                .filter(|k| **k != key)
-                .map(|k| crate::stop::quoted(k))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let note = format!(
-                "Pull chose {} for successful response content. The other declared media are {others}.",
-                crate::stop::quoted(&key)
-            );
+            let note: String = message!(
+                "Pull chose {:?} for successful response content. The other declared media are {}.",
+                &key,
+                crate::Message::list(keys.keys().filter(|k| **k != key))
+            )
+            .into();
             self.charge(note.len())?;
             notes.push(("response-media-chosen", note, None));
         }

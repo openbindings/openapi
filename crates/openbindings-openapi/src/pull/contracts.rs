@@ -117,7 +117,7 @@ impl Pull<'_> {
             self.round.expected.remove(binding.key());
             let mut guarded = unassessed(
                 "operation-contract-shared",
-                "Pull could not establish that changing this operation's schema would preserve the contracts that share it. Give the dependent bindings their own operations or schemas.",
+                "Changing this operation's schema may break the contracts that share it. Give the dependent bindings their own operations.",
                 &Remedy::obi_document(format!("/operations/{}", binding.operation_key())).stated(),
             );
             guarded.insert("binding", J::str(binding.key()));

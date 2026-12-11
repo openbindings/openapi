@@ -649,13 +649,13 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
                 r##"target-absent: The Path Item reference for "/items" names "parts.json#/components/pathItems/items", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref."##,
             ),
             Some("Q32-016") => Some(
-                r##"target-absent: The Path Item at "/items" declares no additional method named "manage". It declares "Manage". Method names are case-sensitive (OA32-013). Correct binding data at /additionalMethod."##,
+                r#"target-absent: The Path Item at "/items" declares no additional method named "manage". It declares "Manage" (OA32-013). Correct binding data at /additionalMethod."#,
             ),
             Some("Q32-017") => Some(
-                r##"additional-method-reserved: The method "GET" belongs to the fixed Path Item field "get" and cannot be selected from additionalOperations (OA32-013). Correct binding data at /additionalMethod."##,
+                r##"additional-method-reserved: The method "GET" belongs to the Path Item field "get", not to additionalOperations (OA32-013). Correct binding data at /additionalMethod."##,
             ),
             Some("Q32-018") => Some(
-                r##"additional-method-excluded: The CONNECT method establishes a tunnel, which OA32-013 excludes. Correct binding data at /additionalMethod."##,
+                r##"additional-method-excluded: The kind excludes the CONNECT method (OA32-013). Correct binding data at /additionalMethod."##,
             ),
             Some("Q32-019") => Some(
                 r##"ambiguous-path-item-merge: Referenced Path Items both declare the additional method "REPORT" at "/paths/~1items/additionalOperations/REPORT" and "/components/pathItems/extra/additionalOperations/REPORT" (OA32-013). Correct the description at /components/pathItems/extra/additionalOperations/REPORT."##,

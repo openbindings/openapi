@@ -90,18 +90,20 @@ pub(crate) fn status_guidance(
             Remedy::context(credential_pointer(&url.origin().ascii_serialization(), scheme)).stated(),
         );
     }
-    let mut target = format!("the response with status {status}");
-    let detail = if head {
-        "A response to HEAD carries no content.".into()
-    } else if !carries_content(status, head) {
-        message!("A response with status {} carries no content.", status)
-    } else if outcome.raw().is_some_and(|bytes| !bytes.is_empty()) {
-        target.push_str(" and its content");
-        "The service's response content may explain the status.".into()
+    let content =
+        carries_content(status, head) && outcome.raw().is_some_and(|bytes| !bytes.is_empty());
+    let (detail, target) = if content {
+        (
+            "The service's response content may explain the status.",
+            format!("the response with status {status} and its content"),
+        )
     } else {
-        "The service sent no response content.".into()
+        (
+            "The service sent no response content.",
+            format!("the response with status {status}"),
+        )
     };
-    Unread::Status(detail, Remedy::service(target).stated())
+    Unread::Status(detail.into(), Remedy::service(target).stated())
 }
 
 /// Whether an error value belongs to a Bearer challenge in the supplied
@@ -376,7 +378,7 @@ impl Unread {
             Self::ValueLimit(maximum) => {
                 let mut why = crate::OpenApiDiagnostic::failure(
                     message!(
-                        "The response with status {} exceeds the limit of {} JSON values (limits.nodes).",
+                        "The response with status {} holds more than {} JSON values, limits.nodes.",
                         status,
                         maximum
                     ),
@@ -414,10 +416,7 @@ impl Unread {
             }
             Self::ProxyStatus => (
                 crate::invocation::unmapped(),
-                message!(
-                    "The final status is {}. It comes from a proxy and cannot be mapped (OA31-117).",
-                    status
-                ),
+                message!("The final status {} comes from a proxy (OA31-117).", status),
                 Remedy::implementation("proxy authentication"),
             ),
             Self::Status(detail, remedy) => {
@@ -435,7 +434,7 @@ impl Unread {
             Self::Framing => (
                 InvocationError::execution_failed(),
                 message!(
-                    "The transport delivered content for a response with status {} whose HTTP framing allows none.",
+                    "The transport delivered content for status {}, whose HTTP framing allows none.",
                     status
                 ),
                 Remedy::service("the response framing"),
@@ -561,7 +560,7 @@ impl Output {
             }
             (Some(None), Some(value)) => {
                 let spread = value.view().members().ok_or_else(|| {
-                    unreadable("the binding's output spreads the members of the content's value, which is not an object (OA31-045)", Remedy::binding_data("/output/body"))
+                    unreadable("the binding's output spreads its members, and it is not an object (OA31-045)", Remedy::binding_data("/output/body"))
                 })?;
                 for member in spread {
                     let name = member.name.as_str().ok_or_else(|| {
@@ -700,7 +699,7 @@ fn value(
         });
     if fields.next().is_some() {
         return Err(unreadable(
-            "the response has more than one Content-Type field, so its media type is unknown (OA31-121)",
+            "it has more than one Content-Type field (OA31-121)",
             Remedy::service("the Content-Type response field"),
         ));
     }
@@ -726,7 +725,7 @@ fn value(
             selected.canonical()
         );
         let mut reason = ResponseReason::ResponseMediaMismatch;
-        let mut action = Remedy::binding_data("/responseMedia").stated();
+        let mut action = Remedy::binding_data("/responseMedia");
         if !media.is_json()
             && let Some(reason) = unreadable_charset(&media)
         {
@@ -734,12 +733,7 @@ fn value(
             why.push_str(". The text cannot be decoded: ");
             why.push_str(reason);
             why.push_str(" (OA31-121)");
-        } else if selected.essence() == media.essence() {
-            let shorter = selected.canonical_with(|name| !missing.contains(name));
-            why.push(
-                &message!(". Only the media parameters differ. To accept this response, set responseMedia to {:?}", shorter),
-            );
-        } else {
+        } else if selected.essence() != media.essence() {
             why.push_str(". ");
             let (cause, sentence, correction) = mismatch(received);
             reason = cause;
@@ -847,7 +841,11 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
             _ => InvocationError::execution_failed().into(),
         },
         _ => Unread::MalformedJson(
-            message!("the JSON content is not well-formed JSON: it fails at line {}, byte column {} (OA31-121)", e.line(), e.byte_column()),
+            message!(
+                "its JSON is not well-formed at line {}, byte column {} (OA31-121)",
+                e.line(),
+                e.byte_column()
+            ),
             Some(JsonParsePosition {
                 line: e.line(),
                 byte_column: e.byte_column(),
@@ -856,7 +854,7 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     })?;
     if unpaired_surrogate_escape(content) {
         return Err(Unread::MalformedJson(
-            "the JSON content holds a JSON escape denoting an unpaired surrogate, which cannot be read (OA31-121)".into(),
+            "its JSON holds an unpaired surrogate escape (OA31-121)".into(),
             None,
         ));
     }

@@ -688,7 +688,7 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
         assert_eq!(required["details"]["class"], "unusable", "{version}");
         assert_eq!(
             required["message"],
-            r#"The sole request content key "not a media type" is malformed. Write a binding for this path and method with the intended concrete media type, for example "media": "application/json", or correct the content key and pull again (OA31-033)."#
+            r#"The only request content key "not a media type" is malformed, so a binding's media must name the type (OA31-033)."#
         );
         let mut several: Value = serde_json_compat::from_str(&document).unwrap();
         several["paths"]["/required"]["post"]["requestBody"]["content"]["also malformed"] =
@@ -822,9 +822,9 @@ async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
             "{version}"
         );
         for (entry, named) in omitted.iter().zip([
-            r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
-            r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
-            r#"The Path Item's parameters list holds the parameter with name "X-Note" and in "header" twice."#,
+            r#"The Operation Object's parameters list declares the path parameter "slug" twice"#,
+            r#"The Operation Object's parameters list declares the path parameter "slug" twice"#,
+            r#"The Path Item's parameters list declares the header parameter "X-Note" twice"#,
         ]) {
             assert_eq!(entry["status"], "excluded", "{version}");
             assert_eq!(
@@ -835,7 +835,10 @@ async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
             let message = entry["message"].as_str().unwrap();
             assert!(message.contains("(OA31-029)"), "{version}: {message}");
             assert!(message.contains(named), "{version}: {message}");
-            assert!(!message.contains("not declared invalid"), "{version}: {message}");
+            assert!(
+                !message.contains("not declared invalid"),
+                "{version}: {message}"
+            );
         }
         assert!(sdk::binding_for(&result, "/kept/{slug}", "get").is_some());
         // A call of such a target refuses before any request, for the same reason.
@@ -1236,10 +1239,7 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
         assert!(message.contains(named), "{path}: {message}");
         assert!(message.contains(&format!("({rule}).")), "{path}: {message}");
         if reason == "header-parameter-unusable" {
-            assert!(
-                message.starts_with("No binding can call this target"),
-                "{path}: {message}"
-            );
+            assert!(message.contains("cannot be sent: "), "{path}: {message}");
         }
     }
     assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
@@ -1270,7 +1270,11 @@ async fn bundling_a_missing_request_schema_restores_input_checking() {
         warning.contains("https://descriptions.example.invalid/parts.json#/Lot"),
         "{warning}"
     );
-    assert!(warning.ends_with("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema."), "{warning}");
+    assert!(
+        warning
+            .ends_with("Supply the resource at https://descriptions.example.invalid/parts.json."),
+        "{warning}"
+    );
 
     // The bundle inlines the schema the external pointer identifies.
     api["paths"]["/lots"]["post"]["requestBody"]["content"]["application/json"]["schema"] =

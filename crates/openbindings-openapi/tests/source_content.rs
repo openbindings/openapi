@@ -289,7 +289,7 @@ async fn plain_untagged_yaml_merge_key_reports_line_and_path_on_each_read() {
             assert_eq!((why.code(), why.class()), (code, Some(class)));
             let message = why.message().unwrap();
             assert!(message.contains(&fragment), "{message}");
-            assert!(message.contains(r#"Expand the merge or quote the literal key as "<<""#));
+            assert!(message.ends_with("Expand the merge."), "{message}");
             assert_eq!(
                 call(&provider, &source(kind, data), "/items", "{}")
                     .await

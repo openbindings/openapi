@@ -1644,8 +1644,7 @@ async fn an_unsendable_server_variable_default_can_be_replaced_at_the_call() {
             );
             let message = why.message().unwrap();
             assert!(
-                message.contains("OA31-091, OA31-093")
-                    && message.contains("server.variables.agent_url"),
+                message.contains("OA31-091, OA31-093") && message.contains("{agent_url}"),
                 "{message}"
             );
             let context = served(json!({"variables":{"agent_url":"api.example.test"}}));
@@ -1686,7 +1685,7 @@ async fn pull_omits_a_template_without_a_sendable_substitution() {
                 assert_eq!(entry["details"]["remedy"]["target"], "/servers/0/url");
                 "its URL with its defaults has an invalid port (OA31-091, OA31-093)"
             } else {
-                "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
+                "its URL with its defaults makes no http or https URL without userinfo, query or fragment that parsing leaves unchanged (OA31-091, OA31-093)"
             };
             assert!(
                 entry["message"].as_str().unwrap().contains(cause),
@@ -1981,7 +1980,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.code(), "server-url-unusable");
             let message = refusal.message().unwrap();
             assert!(
-                message.contains("server.baseUrl") && message.contains(cause),
+                message.contains(" /server/baseUrl.") && message.contains(cause),
                 "{message}"
             );
             let pull = sdk::pull_document(&provider, request.interface, sdk::SOURCE)
@@ -1994,7 +1993,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
                 existing["message"]
                     .as_str()
                     .unwrap()
-                    .contains("server.baseUrl"),
+                    .contains(" /server/baseUrl."),
                 "{existing}"
             );
 
@@ -2013,7 +2012,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.remedy().kind(), "context");
             assert_eq!(refusal.remedy().target(), "/server/baseUrl");
             assert!(
-                message.contains(cause) && message.contains("server.baseUrl"),
+                message.contains(cause) && message.contains(" /server/baseUrl."),
                 "{message}"
             );
 

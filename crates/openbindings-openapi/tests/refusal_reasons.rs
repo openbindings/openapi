@@ -100,7 +100,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/charges", "get"),
             None,
             Some(r#"{"query":{"expand":["secret-customer"]}}"#),
-            r#"add "arrayFormat": {"query":{"expand":"brackets"}}"#,
+            r#"needs "arrayFormat": {"query":{"expand":"brackets"}}"#,
             "OA31-067",
         ),
         (
@@ -108,7 +108,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/cookie", "get"),
             None,
             Some(r#"{"cookie":{"prefs":"secret-cookie"}}"#),
-            r#"its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072). If the operation's input allows it, leave "prefs" out."#,
+            r#"its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)."#,
             "secret-cookie",
         ),
         (
@@ -124,7 +124,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","nope":"secret-1"}}"#),
-            r#"The request gives the query parameter "nope", which the operation does not declare in query; it declares "q", so it cannot be sent (OA31-053)."#,
+            r#"The operation declares no query parameter "nope", only "q" (OA31-053)."#,
             "secret-1",
         ),
         (
@@ -140,7 +140,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"header":{"Connection":"secret-3"}}"#),
-            r#"The header parameter "Connection" is declared, but a value for it cannot be sent: it names a field a header parameter cannot be sent as (OA31-108). Leave it out of the request."#,
+            r#"The header parameter "Connection" cannot be sent: it names a field a header parameter cannot be sent as (OA31-108). Leave it out of the request."#,
             "secret-3",
         ),
         (
@@ -148,7 +148,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"cookie":{"sid":["secret-4","second"]}}"#),
-            r#"The cookie parameter "sid" must expand to exactly one pair with its declared name"#,
+            r#"The cookie parameter "sid" holds an array or object, which does not make one cookie pair under its name (OA31-072)."#,
             "secret-4",
         ),
         (
@@ -156,7 +156,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"querry":{"q":"secret-5"}}"#),
-            "The input member at /querry cannot be sent: a native request is an object whose members are among path, query, header, cookie and body",
+            "The input member /querry is none of path, query, header, cookie and body (OA31-053).",
             "secret-5",
         ),
         (
@@ -164,7 +164,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"["secret-6"]"#),
-            "The input value, which is not an object, cannot be sent",
+            "The input is not an object (OA31-053).",
             "secret-6",
         ),
         (
@@ -180,7 +180,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             json!({"path": "/search", "method": "GET"}),
             None,
             None,
-            "The binding data is not valid under the kind: method is not one of the lowercase Path Item method keys",
+            "The binding data is not valid: method is not a lowercase Path Item method key",
             "secret",
         ),
         (
@@ -188,7 +188,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             json!({"path": "/search", "method": "get", "input": {"query": {"q": "q", "zzz": "z"}}}),
             None,
             None,
-            r#"The binding's member map has a slot for the query parameter "zzz", which the operation does not declare in query (OA31-054)"#,
+            r#"The operation declares no query parameter "zzz" for the member map's slot (OA31-054)."#,
             "secret",
         ),
         (
@@ -196,7 +196,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             json!({"path": "/search", "method": "get", "input": {}}),
             None,
             None,
-            r#"The query parameter "q" is required, and the binding's member map has no slot for it"#,
+            r#"The query parameter "q" is required, and the member map has no slot for it (OA31-055)."#,
             "secret",
         ),
         (
@@ -204,7 +204,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             json!({"path": "/nobody", "method": "get", "media": "application/json"}),
             None,
             None,
-            r#"The binding names the request media "application/json", and the operation declares no request body (OA31-024); remove media."#,
+            r#"The binding names the request media "application/json", but the operation declares no request body (OA31-024). Remove media."#,
             "secret",
         ),
         (
@@ -212,7 +212,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/nobody", "get"),
             None,
             Some(r#"{"body":"secret-8"}"#),
-            "The request gives a body, and the operation declares no request body, so it cannot be sent (OA31-055).",
+            "The request gives a body, and the operation declares no request body (OA31-055).",
             "secret-8",
         ),
         (
@@ -220,7 +220,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/required", "post"),
             None,
             Some("{}"),
-            "The operation's request body is required, and the request gives no body (OA31-055).",
+            "The request body is required, and the request gives none (OA31-055).",
             "secret",
         ),
         (
@@ -228,7 +228,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/choice", "post"),
             None,
             Some(r#"{"body":"secret-9"}"#),
-            r#"Write a binding for this path and method with media set to a concrete type admitted by one of the declared keys: "application/xml", "text/csv"."#,
+            r#"declares "application/xml", "text/csv", so a binding's media must name a concrete type (OA31-033)."#,
             "secret-9",
         ),
         (
@@ -236,7 +236,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/items/{id}", "get"),
             None,
             Some(r#"{"path":{"id":".."}}"#),
-            r#"The path "/items/{id}" expands, with the values given, to a path with a . or .. segment"#,
+            r#"The path "/items/{id}" expands to a path with a . or .. segment"#,
             "secret",
         ),
         (
@@ -244,7 +244,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/trace", "trace"),
             Some(token.clone()),
             None,
-            r#"The security alternative elected, "Token", needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security []"#,
+            r#"The security alternative "Token" needs a credential, which a TRACE request cannot carry (OA31-109)."#,
             "secret-token",
         ),
         (
@@ -252,7 +252,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/keyed", "get"),
             Some(json!({"credentials": {ORIGIN: {"Key": "secret-key"}}})),
             Some(r#"{"query":{"filter":{"api_key":"secret-10"}}}"#),
-            r#"A credential of the elected security alternative goes in the query "api_key", which a member of an exploded form parameter in the request also names"#,
+            r#"The elected credential and a member of an exploded form parameter share the query name "api_key" (OA31-099)."#,
             "secret-10",
         ),
         (
@@ -260,7 +260,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/nobody", "get"),
             Some(json!({"server": {"secret": 1}})),
             None,
-            "Context server has an undefined member",
+            "Context server has a member other than url, variables and baseUrl",
             "secret\"",
         ),
         (
@@ -345,7 +345,9 @@ async fn a_host_setting_a_refusal_follows_is_named() {
             assert_eq!(refusal.code(), "caller-base-url-refused");
             let message = refusal.message().unwrap();
             assert!(
-                message.starts_with("Context gives server.baseUrl, and this host accepts no base URL of the caller's own"),
+                message.starts_with(
+                    "Context gives server.baseUrl, and this host accepts no base URL."
+                ),
                 "{message}"
             );
             assert!(!message.contains("secret"));
@@ -375,7 +377,7 @@ async fn limits_name_the_setting_and_its_bound() {
             assert_eq!(
                 refusal.message(),
                 Some(
-                    "Reading context would take 15 bytes, exceeding context_bytes (maximum 8). Reduce the work or raise context_bytes."
+                    "The context takes 15 bytes, more than context_bytes, 8. Reduce the work or raise context_bytes."
                 )
             );
         }
@@ -413,7 +415,7 @@ async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
                     assert_eq!(refusal.code(), "body-unsendable");
                     assert!(
                         refusal.message().unwrap().contains(
-                            "it holds a string or member name with an unpaired surrogate, which cannot be sent (OA31-053)."
+                            "it holds a string or member name with an unpaired surrogate (OA31-053)."
                         ),
                         "{refusal}"
                     );
@@ -450,7 +452,7 @@ async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
 }
 
 #[tokio::test]
-async fn a_quoted_json_cookie_names_the_optional_input_that_can_be_left_out() {
+async fn a_quoted_json_cookie_names_its_input_member() {
     for required in [true, false] {
         let mut api = document("3.1.2");
         api["paths"]["/cookie"]["get"]["parameters"][0]["required"] = json!(required);
@@ -461,7 +463,7 @@ async fn a_quoted_json_cookie_names_the_optional_input_that_can_be_left_out() {
         let provider = OpenApi::default();
         for (value, cause) in [
             (json!("private"), "requires a quotation mark"),
-            (json!([1, 2]), "carries only cookie-octets"),
+            (json!([1, 2]), "holds a character a cookie cannot carry"),
         ] {
             let call = provider
                 .call_result(&request, Some(&sdk::value(&json!({"choice":value}))))
@@ -471,7 +473,7 @@ async fn a_quoted_json_cookie_names_the_optional_input_that_can_be_left_out() {
             };
             let message = why.message().unwrap();
             assert!(message.contains(cause), "{message}");
-            assert_eq!(message.contains(r#"leave "choice" out"#), !required);
+            assert!(message.ends_with("input at /choice."), "{message}");
             assert!(!message.contains("private"));
         }
         if !required {
