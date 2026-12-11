@@ -996,20 +996,27 @@ fn referenced_objects(
     let bytes = document.resources().fold(0usize, |bytes, resource| {
         bytes.saturating_add(resource.root().raw().len())
     });
+    // Without the budget for another pass, what it would type is not worth listing.
+    let list = |document: &Document, remaining: usize| {
+        if remaining < bytes {
+            Vec::new()
+        } else {
+            document.untyped_targets()
+        }
+    };
     let mut remaining = options.result_bytes;
+    let mut listed = list(&document, remaining);
     let mut visited = Vec::new();
     let mut refused = Vec::new();
-    while let Some(id) = document
-        .untyped_targets()
-        .iter()
-        .map(|target| target.resource)
-        .find(|id| !visited.contains(id))
+    while let Some(id) =
+        (listed.iter().map(|target| target.resource)).find(|resource| !visited.contains(resource))
     {
         visited.push(id);
         for _ in 0..options.limits.reference_steps {
             check(control)?;
-            let mut targets = document.untyped_targets();
-            targets.retain(|target| target.resource == id && !refused.contains(target));
+            let targets = (listed.iter())
+                .filter(|target| target.resource == id && !refused.contains(*target));
+            let targets: Vec<_> = targets.cloned().collect();
             if targets.is_empty() {
                 break;
             }
@@ -1030,6 +1037,7 @@ fn referenced_objects(
                 }) {
                 Ok(enriched) => {
                     document = enriched;
+                    listed = list(&document, remaining);
                     continue;
                 }
                 Err(issue) => issue,
@@ -1047,8 +1055,8 @@ fn referenced_objects(
                 break;
             };
             let at = format!("{}/", at.pointer);
-            targets.retain(|target| at.starts_with(&format!("{}/", target.pointer)));
             refused = targets;
+            refused.retain(|target| at.starts_with(&format!("{}/", target.pointer)));
             if refused.is_empty() {
                 break;
             }
@@ -3007,14 +3015,6 @@ mod tests {
                 }));
             }
         }
-    }
-
-    #[test]
-    fn a_target_is_found_without_examining_every_operation() {
-        const OPERATIONS: usize = 2000;
-        let get =
-            serde_json_compat::json!({"get": {"responses": {"204": {"description": "empty"}}}});
-        let paths: serde_json_compat::Map<_, _> = (0..OPERATIONS)
         // Two supplied resources at one identity: the cause's own class is passed on.
         let mut builder = DocumentBuilder::new(Default::default(), Default::default());
         for bytes in [&b"{\"a\":1}"[..], &b"{\"b\":2}"[..]] {
@@ -3028,6 +3028,14 @@ mod tests {
             return;
         }
         panic!("two resources at one identity are admitted");
+    }
+
+    #[test]
+    fn a_target_is_found_without_examining_every_operation() {
+        const OPERATIONS: usize = 2000;
+        let get =
+            serde_json_compat::json!({"get": {"responses": {"204": {"description": "empty"}}}});
+        let paths: serde_json_compat::Map<_, _> = (0..OPERATIONS)
             .map(|n| (format!("/p{n}"), get.clone()))
             .collect();
         let document = serde_json_compat::json!({
