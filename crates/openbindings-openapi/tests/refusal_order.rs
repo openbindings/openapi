@@ -633,6 +633,39 @@ async fn incompatible_pattern_types_refuse_the_supplied_form_member() {
 }
 
 #[tokio::test]
+async fn a_styled_query_array_with_only_undefined_items_uses_the_held_key() {
+    let mut target = document(
+        Ask::Credential,
+        "/items",
+        "get",
+        query(
+            json!([{"name":"filters","in":"querystring","content":{"application/x-www-form-urlencoded":{
+                "schema":{"properties":{"api_key":{"type":"array","items":{"type":"array"}}}},
+                "encoding":{"api_key":{"style":"form","explode":false}}
+            }}}]),
+        ),
+        Some(json!([{"Key": []}])),
+    );
+    target["openapi"] = json!("3.2.1");
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    wire::call(
+        &provider,
+        &wire::source(kind_of(&target), &target, None),
+        "/items",
+        "get",
+        &[r#"{"querystring":{"filters":{"api_key":[[null]]}}}"#],
+        Some(&json!({"credentials":{ORIGIN:{"Key":"held"}}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        seen.borrow()[0].target,
+        format!("{ORIGIN}/items?api_key=held")
+    );
+}
+
+#[tokio::test]
 async fn a_credential_sharing_a_name_only_the_input_emits_still_needs_election() {
     let operation = query(json!([
         {"name": "filters", "in": "query", "schema": {"type": "object"}}

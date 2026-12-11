@@ -725,8 +725,12 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
 }
 
 fn form_member_defined(value: JsonRef<'_>, style: Option<&QueryStyle>) -> bool {
-    if style.is_some() {
+    if let Some(query) = style {
         !undefined(value, style)
+            && (query.keeps_nulls()
+                || value
+                    .elements()
+                    .is_none_or(|mut items| items.any(|item| !undefined(item, style))))
     } else {
         value.kind() != JsonKind::Null
             && value
