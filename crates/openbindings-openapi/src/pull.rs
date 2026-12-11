@@ -620,8 +620,8 @@ impl Proposal {
 /// around it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Why {
-    /// Its projected schema, or one it reaches, leaves part of a source schema out.
-    Lossy,
+    /// Its projected schema, or one it reaches, holds one that could not be read.
+    Unread,
     /// Pull cannot project a body under the media selected by this binding.
     Media,
     /// The selected form excludes objects. Preserve whether the held input requires its member.
@@ -668,7 +668,7 @@ fn unjudged_notes(
             remedy.clone(),
         ));
     }
-    for why in [Why::Lossy, Why::Media, Why::PartMedia, Why::Unsent] {
+    for why in [Why::Unread, Why::Media, Why::PartMedia, Why::Unsent] {
         let names: Vec<&str> = unjudged
             .iter()
             .filter(|(_, w)| **w == why)
@@ -680,7 +680,7 @@ fn unjudged_notes(
             [first @ .., last] => format!("members {} and {last}", first.join(", ")),
         };
         let (reason, cause) = match why {
-            Why::Lossy => (
+            Why::Unread => (
                 "schema-contract-not-projected",
                 "it leaves out some source constraints",
             ),
@@ -2280,12 +2280,12 @@ impl<'a> Pull<'a> {
         index: usize,
         output: bool,
     ) -> Option<through::Side> {
-        let lossy = projection.lossy_members.iter().filter(|_| !output);
+        let unread = projection.unread_members.iter().filter(|_| !output);
         Some(through::Side {
             value: self.offered_slot(index, output)?.schema().clone(),
             generated: Some(index),
-            unjudged: lossy.map(|member| (member.clone(), Why::Lossy)).collect(),
-            whole: output && projection.output_lossy,
+            unjudged: unread.map(|member| (member.clone(), Why::Unread)).collect(),
+            whole: output && projection.output_unread,
         })
     }
 
@@ -2424,6 +2424,16 @@ impl<'a> Pull<'a> {
         };
         self.round.edits_slots |=
             proposal.sides.iter().any(Option::is_some) || proposal.remove_output;
+        let mut omits = crate::needs::Needs::default();
+        let sides = [&projection.input_needs, &projection.output_needs];
+        for (side, needs) in proposal.sides.iter().zip(sides) {
+            if side.is_some() && needs.omitted_constraint() {
+                omits.extend(needs);
+            }
+        }
+        if omits.omitted_constraint() && omits.resources.is_empty() {
+            notices.push(schema_loss_notice("code", &omits));
+        }
         let held = binding.data().expect("matched binding has target data");
         let message = proposal.said(&stale_said(
             held.view(),
@@ -2628,8 +2638,11 @@ impl<'a> Pull<'a> {
         }
         // The old operation is the target contract, the projection its candidate
         // realization. The SDK chooses the inclusion direction for the slot. The proposal
-        // preserves the members left unjudged, so only the judged parts are compared.
+        // preserves the members left unjudged, so only the judged parts are compared. An
+        // offer that leaves a constraint out is wider than its source, so as an output it
+        // establishes no incompatibility.
         proposal.change(match &parts {
+            Some(_) if output && needs.omitted_constraint() => Change::Dangerous,
             Some((offered, held)) => {
                 let members = side.unjudged.keys().cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
@@ -3028,7 +3041,7 @@ impl<'a> Pull<'a> {
                 projection::SCHEMA_LOSS => {
                     let mut needs = projection.input_needs.clone();
                     needs.extend(&projection.output_needs);
-                    entries.push(schema_loss_notice(&needs));
+                    entries.push(schema_loss_notice("reasonCode", &needs));
                     missing.extend(needs.resources);
                 }
                 projection::HEADERS_LOSS if let Some(context) = projection.cookie_context => {
@@ -3503,7 +3516,7 @@ impl<'a> Pull<'a> {
             let at = format!("/schemas/{to}");
             compared.change_behind(self.changed_sites.contains(&at));
             let entry = match compared.verdict {
-                Verdict::Different if relocated.lossy => unassessed(
+                Verdict::Different if relocated.unread => unassessed(
                     "schema-contract-not-projected",
                     &relocated.needs.sentence().unwrap_or_else(|| {
                         "Pull cannot represent all constraints of the held schema.".into()
@@ -3519,8 +3532,11 @@ impl<'a> Pull<'a> {
                 Verdict::Different => {
                     let (schema, refs) = self.proposed(&compared, offered.schema())?;
                     let mut change = Change::Dangerous;
+                    let omits = projection::closure([from.clone()], &self.relocated)
+                        .iter()
+                        .any(|key| self.relocated[key].needs.omitted_constraint());
                     for (output, uses) in [(false, &inputs), (true, &outputs)] {
-                        if uses.contains(&from) {
+                        if uses.contains(&from) && !(output && omits) {
                             change = change.max(self.schema_change(output, &held, &offered)?);
                         }
                     }
@@ -3535,12 +3551,17 @@ impl<'a> Pull<'a> {
                     let proposal = Row::from([("schema", J::Raw(schema.text().to_owned()))]);
                     work.extend(refs.iter().map(|key| (key.clone(), key.clone())));
                     self.round.needed.extend(refs);
-                    Row::from([
+                    let mut entry = Row::from([
                         ("status", J::str("stale")),
                         ("change", J::str(change.label())),
                         ("proposal", proposal.into()),
                         ("message", J::Str(message)),
-                    ])
+                    ]);
+                    if relocated.needs.omitted_constraint() {
+                        let notice = schema_loss_notice("code", &relocated.needs);
+                        entry.insert("notices", rows(vec![notice]));
+                    }
+                    entry
                 }
             };
             schemas.push((from, to, entry));
@@ -4106,7 +4127,7 @@ fn body_loss_notice(
 
 /// Constraints of the source's schemas that the operation does not check, and the
 /// resources behind them.
-fn schema_loss_notice(needs: &crate::needs::Needs) -> Row {
+fn schema_loss_notice(field: &'static str, needs: &crate::needs::Needs) -> Row {
     let code = if needs.resources.is_empty() {
         projection::SCHEMA_LOSS
     } else {
@@ -4121,7 +4142,7 @@ fn schema_loss_notice(needs: &crate::needs::Needs) -> Row {
             .remedy()
             .unwrap_or_else(|| Remedy::implementation("projection of the omitted schema"))
     });
-    notice("reasonCode", code, &message, &remedy, needs_details(needs))
+    notice(field, code, &message, &remedy, needs_details(needs))
 }
 
 /// What a call through the pulled binding does with a form member sent as octets.

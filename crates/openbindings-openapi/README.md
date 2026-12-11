@@ -1965,9 +1965,15 @@ declare content and the content's schema to provably admit those members and dec
 of them. `failure` maps other responses to values pull does not project, so beside it an
 output is judged only when it equals what the 2xx gives.
 
+A keyword pull leaves out, such as a `pattern`, stops no judgment: pull compares and proposes
+what a fresh pull writes. A proposal that leaves one out is at least `dangerous`, and its
+entry carries the `schema-not-projected` notice. An output it makes wider is never `breaking`,
+since the source's own schema may still fit.
+
 A side is judged around each member pull cannot judge: one whose projected schema, or a
-schema it reaches, leaves part of a source schema out, and a body member pull has no schema
-for because it cannot project the selected representation or send the optional body. Pull compares the side with each such member's
+schema it reaches, stands for one pull cannot read, such as a reference that does not
+resolve, and a body member pull has no schema for because it cannot project the selected
+representation or send the optional body. Pull compares the side with each such member's
 schema set to `{}` on both, where the operation's schema is an object holding no reference
 or applicator that could also describe it. When only those members differ, the binding is
 `unassessed`, its message naming each; when another part differs, the binding is `stale`,
@@ -2018,7 +2024,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
 | Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and the nested keyword pointers and required names that differ |
-| A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
+| A pull-written output that differs where the projection holds a schema pull could not read, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A side that would be unassessed for a schema contract that pull cannot project because a file was not supplied | `unassessed`, `referenced-resource-missing`, naming the reference and its pointer and giving a `resource` remedy |
 | A side that differs, with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to five references per side and counting the rest |
 | A target this implementation cannot represent | `unassessed`, with its reason |

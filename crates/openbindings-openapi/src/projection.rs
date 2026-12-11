@@ -364,9 +364,9 @@ pub(crate) struct Relocated {
     pub schema: String,
     /// The keys its references name.
     pub refs: BTreeSet<String>,
-    /// Whether part of the source schema is left out of it.
-    pub lossy: bool,
-    /// What the references it leaves out because they do not resolve here need.
+    /// Whether a source schema in it could not be read, so `{}` stands for that schema.
+    pub unread: bool,
+    /// What it leaves out, and what the references that do not resolve here need.
     pub needs: Needs,
 }
 
@@ -421,15 +421,14 @@ pub(crate) struct Projection {
     /// The keys the input and the output refer to directly.
     pub input_refs: BTreeSet<String>,
     pub output_refs: BTreeSet<String>,
-    /// Whether the output schema, or a schema it reaches, leaves part of a source schema
-    /// out.
-    pub output_lossy: bool,
+    /// Whether the output schema, or a schema it reaches, holds one that could not be read.
+    pub output_unread: bool,
     /// The absolute reference when the whole output is a missing external schema in
     /// the ordinary 200 JSON response.
     pub external_output_reference: Option<String>,
-    /// The input members whose schema, or a schema it reaches, leaves part of a source
-    /// schema out.
-    pub lossy_members: BTreeSet<String>,
+    /// The input members whose schema, or a schema it reaches, holds one that could not be
+    /// read.
+    pub unread_members: BTreeSet<String>,
     /// Each loss disclosed, once, by reason code. [`PARAMETER_LOSS`] and [`CONSTANT_LOSS`]
     /// are disclosed once for each parameter in `dropped` and `unsent_constants` instead.
     pub losses: Vec<&'static str>,
@@ -517,22 +516,28 @@ struct Facts {
 #[derive(Default)]
 struct Emit {
     refs: BTreeSet<String>,
-    lossy: bool,
-    /// What the references left out because they do not resolve here need.
+    /// Whether `{}` stands for a schema that could not be read.
+    unread: bool,
+    /// What is left out, and what the references that do not resolve here need.
     needs: Needs,
 }
 impl Emit {
+    /// Leave out a keyword of a schema that is otherwise written.
     fn omit(&mut self, value: &Value) {
-        self.lossy = true;
         self.needs.omitted(&value.location().pointer);
+    }
+    /// Leave out a whole schema.
+    fn skip(&mut self, value: &Value) {
+        self.unread = true;
+        self.omit(value);
     }
     /// Fold what one input member's schema collected into its side's, keeping the member's
     /// own loss and the keys its schema refers to directly.
     fn fold(&mut self, member: Emit) -> (bool, BTreeSet<String>) {
-        self.lossy |= member.lossy;
+        self.unread |= member.unread;
         self.refs.extend(member.refs.iter().cloned());
         self.needs.extend(&member.needs);
-        (member.lossy, member.refs)
+        (member.unread, member.refs)
     }
 }
 
@@ -1167,7 +1172,7 @@ impl<'a> Projector<'a> {
                 Relocated {
                     schema: String::new(),
                     refs: BTreeSet::new(),
-                    lossy: false,
+                    unread: false,
                     needs: Needs::default(),
                 },
             );
@@ -1215,7 +1220,7 @@ impl<'a> Projector<'a> {
                     self.emit(&handle.authored(), identity.0, side, &mut emit, 0, true)?
                 }
                 _ => {
-                    emit.lossy = true;
+                    emit.unread = true;
                     emit.needs.omitted(&identity.1);
                     J::any()
                 }
@@ -1227,7 +1232,7 @@ impl<'a> Projector<'a> {
                 Relocated {
                     schema: text,
                     refs: emit.refs,
-                    lossy: emit.lossy,
+                    unread: emit.unread,
                     needs: emit.needs,
                 },
             );
@@ -1238,7 +1243,7 @@ impl<'a> Projector<'a> {
     /// A schema the description holds at an operation's own position, written for `side`.
     fn root(&mut self, value: &Value, side: Side, emit: &mut Emit) -> Result<J, Error> {
         let Some(handle) = self.handle(value).filter(SchemaHandle::keywords_supported) else {
-            emit.omit(&value.get("$schema").unwrap_or_else(|| value.clone()));
+            emit.skip(&value.get("$schema").unwrap_or_else(|| value.clone()));
             return Ok(J::any());
         };
         let schema = self.emit(
@@ -1270,7 +1275,7 @@ impl<'a> Projector<'a> {
             let mut schemas = Vec::new();
             for root in roots {
                 let Some(handle) = self.handle(root) else {
-                    emit.omit(root);
+                    emit.skip(root);
                     continue;
                 };
                 let mut schema =
@@ -1304,14 +1309,14 @@ impl<'a> Projector<'a> {
     ) -> Result<J, Error> {
         check(self.control)?;
         if depth > self.limits.depth {
-            emit.omit(&value.get("$schema").unwrap_or_else(|| value.clone()));
+            emit.skip(&value.get("$schema").unwrap_or_else(|| value.clone()));
             return Ok(J::any());
         }
         match value.kind() {
             ValueKind::Boolean => return Ok(J::Bool(value.as_bool() == Some(true))),
             ValueKind::Object => {}
             _ => {
-                emit.omit(value);
+                emit.skip(value);
                 return Ok(J::any());
             }
         }
@@ -1320,7 +1325,7 @@ impl<'a> Projector<'a> {
         if value.get("$ref").is_some()
             && let Some(dynamic) = value.get("$dynamicRef")
         {
-            emit.omit(&dynamic);
+            emit.skip(&dynamic);
         }
         let written = if reference && write_reference {
             let target = match self.handle_at(resource, value) {
@@ -1334,7 +1339,7 @@ impl<'a> Projector<'a> {
                     Some(format!("#/schemas/{key}"))
                 }
                 None => {
-                    emit.lossy = true;
+                    emit.unread = true;
                     None
                 }
             }
@@ -2372,29 +2377,24 @@ impl<'a> Projector<'a> {
         if set_cookie || other_success_headers {
             losses.insert(HEADERS_LOSS);
         }
-        // Losses of the relocated schemas each side reaches count for that side.
-        let reach_lossy = |refs: &BTreeSet<String>, relocated: &BTreeMap<String, Relocated>| {
+        // What the relocated schemas each side reaches leave out counts for that side.
+        let reach_unread = |refs: &BTreeSet<String>, relocated: &BTreeMap<String, Relocated>| {
             closure(refs.iter().cloned(), relocated)
                 .iter()
-                .any(|k| relocated.get(k).is_some_and(|r| r.lossy))
+                .any(|k| relocated.get(k).is_some_and(|r| r.unread))
         };
-        let input_lossy = input_emit.lossy || reach_lossy(&input_emit.refs, &self.relocated);
-        let lossy_members = member_emits
+        let unread_members: BTreeSet<_> = member_emits
             .into_iter()
-            .filter(|(_, (lossy, refs))| *lossy || reach_lossy(refs, &self.relocated))
+            .filter(|(_, (unread, refs))| *unread || reach_unread(refs, &self.relocated))
             .map(|(name, _)| name)
             .collect();
-        let output_lossy = output_emit.lossy || reach_lossy(&output_emit.refs, &self.relocated);
-        if input_lossy || output_lossy {
-            losses.insert(SCHEMA_LOSS);
-        }
-        let external_output_reference = if output_emit.lossy && output == Some(J::any()) {
+        let output_unread = output_emit.unread || reach_unread(&output_emit.refs, &self.relocated);
+        let external_output_reference = if output_emit.unread && output == Some(J::any()) {
             self.external_output_reference(&d)?
         } else {
             None
         };
-        // What the references each side leaves out need, its own and those of the schemas
-        // it reaches.
+        // What each side leaves out, its own and that of the schemas it reaches.
         let needs = |emit: &Emit| {
             let mut needs = emit.needs.clone();
             for key in closure(emit.refs.iter().cloned(), &self.relocated) {
@@ -2406,6 +2406,13 @@ impl<'a> Projector<'a> {
         };
         let input_needs = needs(&input_emit);
         let output_needs = needs(&output_emit);
+        if !unread_members.is_empty()
+            || output_unread
+            || input_needs.sentence().is_some()
+            || output_needs.sentence().is_some()
+        {
+            losses.insert(SCHEMA_LOSS);
+        }
         let input = input.text();
         let output = output.map(|o| o.text());
         self.charge(
@@ -2422,9 +2429,9 @@ impl<'a> Projector<'a> {
             data,
             input_refs: input_emit.refs,
             output_refs: output_emit.refs,
-            output_lossy,
+            output_unread,
             external_output_reference,
-            lossy_members,
+            unread_members,
             losses: losses.into_iter().collect(),
             dropped,
             unsent_constants,
@@ -2980,7 +2987,7 @@ impl<'a> Projector<'a> {
                                         analysis::Representation::Text { .. }
                                     ) && self.excludes(&schema, Values::String)?
                                     {
-                                        own.lossy = true;
+                                        own.unread = true;
                                         own.needs.text_parameter(&schema.location().pointer);
                                         J::any()
                                     } else {

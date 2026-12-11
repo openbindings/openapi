@@ -5,6 +5,11 @@
 - `OpenApi::prepare_source` reads a source once and returns a `PreparedSource`,
   which answers `preflight_details` for that source's bindings. A host that judges
   many bindings no longer compares the whole description for each one (AL-240).
+- A refresh proposes a changed schema that holds a keyword pull cannot carry, such
+  as the OpenAPI 3.0 pattern `[^\s]+`. It proposes what a fresh pull writes, marks
+  it `dangerous` and adds the `schema-not-projected` notice. Such a schema used to
+  leave every binding that reaches it unassessed, moved paths included. A schema
+  pull cannot read still keeps what the document holds (AL-250).
 
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds

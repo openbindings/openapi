@@ -1187,3 +1187,73 @@ async fn a_refreshed_side_brings_the_schema_of_a_property_named_as_a_keyword() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_pattern_pull_leaves_out_holds_back_neither_the_schema_nor_the_move() {
+    let (kind, version) = KINDS[1];
+    let source = |path: &str, text: Value, size: bool| {
+        let mut properties = json!({"name": text});
+        if size {
+            properties["size"] = json!({"type": "integer"});
+        }
+        json!({"openapi": version, "info": {"title": "Inventory", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {(path): {"get": {"operationId": "read",
+                "parameters": [{"in": "query", "name": "name", "schema": text}],
+                "responses": {"200": {"description": "Item", "content": {"application/json":
+                    {"schema": {"$ref": "#/components/schemas/Item"}}}}}}}},
+            "components": {"schemas": {"Item": {"type": "object", "properties": properties}}}})
+    };
+    let pattern = |pattern: &str| json!({"type": "string", "pattern": pattern});
+    let mut doc = document(kind, version, json!({}));
+    doc["sources"]["api"]["data"]["document"] = source("/v1/items", pattern("^a$"), false);
+    let (_, held, _) = pull(&doc, None).await;
+
+    // In OpenAPI 3.0 this class takes one UTF-16 unit, which no pattern pull writes can say.
+    let mut doc = held.clone();
+    doc["sources"]["api"]["data"]["document"] = source("/v2/items", pattern("[^\\s]+"), true);
+    let (result, _, complete) = pull(&doc, None).await;
+    assert!(complete, "{result}");
+    let moved = existing(&result, "read.api").clone();
+    let item = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["schema"] == "Item")
+        .unwrap()
+        .clone();
+    assert_eq!(moved["proposal"]["data"]["path"], "/v2/items");
+    let name = json!({"type": "string"});
+    assert_eq!(moved["proposal"]["input"]["properties"]["name"], name);
+    assert_eq!(
+        item["proposal"]["schema"]["properties"],
+        json!({"name": name, "size": {"type": "integer"}})
+    );
+    for row in [&moved, &item] {
+        assert_eq!(row["status"], "stale", "{result}");
+        assert_eq!(row["change"], "dangerous");
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.schema-not-projected"
+        );
+    }
+    apply(&mut doc, &moved);
+    doc["schemas"]["Item"] = item["proposal"]["schema"].clone();
+    let (result, _, _) = pull(&doc, None).await;
+    for row in result["report"]["existing"].as_array().unwrap() {
+        assert_eq!(row["status"], "current", "{result}");
+    }
+
+    // A schema pull cannot read keeps what the document holds.
+    let mut doc = held;
+    doc["sources"]["api"]["data"]["document"] = source(
+        "/v1/items",
+        json!({"$ref": "#/components/schemas/None"}),
+        true,
+    );
+    let (result, _, _) = pull(&doc, None).await;
+    for row in result["report"]["existing"].as_array().unwrap() {
+        assert_eq!(row["status"], "unassessed", "{result}");
+        assert!(row.get("proposal").is_none());
+    }
+}
