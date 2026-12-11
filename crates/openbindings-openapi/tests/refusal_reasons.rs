@@ -256,14 +256,6 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             "secret-token",
         ),
         (
-            "credential-collision",
-            at("/keyed", "get"),
-            Some(json!({"credentials": {ORIGIN: {"Key": "secret-key"}}})),
-            Some(r#"{"query":{"filter":{"api_key":"secret-10"}}}"#),
-            r#"The elected credential and a member of an exploded form parameter share the query name "api_key" (OA31-099)."#,
-            "secret-10",
-        ),
-        (
             "context-server-invalid",
             at("/nobody", "get"),
             Some(json!({"server": {"secret": 1}})),
@@ -395,9 +387,7 @@ async fn limits_name_the_setting_and_its_bound() {
 
 #[tokio::test]
 async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
-    // OA31-053: a string holding an unpaired surrogate cannot be sent. `text/json` is sent as
-    // the body's own text, so it was the one way such a string could reach the server; it is
-    // refused there as under `application/json`, and in a parameter, before any request.
+    // OA31-053 refuses an unpaired surrogate in JSON or a parameter before any request.
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
         let source = wire::source(kind, &document(version), None);
         let seen = Seen::default();
@@ -784,7 +774,7 @@ async fn required_parameter_names_and_owned_headers_follow_their_rules() {
         ),
         (
             "header",
-            "Content-Length",
+            "Content-Encoding",
             "header-parameter-unusable",
             Unusable,
         ),

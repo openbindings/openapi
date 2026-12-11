@@ -257,9 +257,8 @@ async fn values_outside_the_native_request_are_refused_before_any_request() {
             r#"{"path":{"id":"a","limit":1},"query":{"q":"x"},"body":{}}"#,
             // An empty path segment names another resource.
             r#"{"path":{"id":""},"query":{"q":"x"},"body":{}}"#,
-            // An item or member value that is an array, an object or null under a style.
+            // An item or member value that is an array or object under a style.
             r#"{"path":{"id":"a"},"query":{"q":[["x"]]},"body":{}}"#,
-            r#"{"path":{"id":"a"},"query":{"q":[null,"x"]},"body":{}}"#,
             r#"{"path":{"id":"a"},"query":{"q":{"x":{"y":1}}},"body":{}}"#,
             // An undefined value for a path parameter, which is required, cannot be sent.
             r#"{"path":{"id":null},"query":{"q":"x"},"body":{}}"#,
@@ -284,7 +283,7 @@ async fn values_outside_the_native_request_are_refused_before_any_request() {
         // Arrays and objects of scalars are sent: numbers as their canonical numerals, and
         // object members in ascending order of their names.
         for (query, sent) in [
-            (r#"{"q":[1e2,true,"a b"]}"#, "q=100&q=true&q=a%20b"),
+            (r#"{"q":[1e2,null,true,"a b"]}"#, "q=100&q=true&q=a%20b"),
             (r#"{"q":{"b":1.50,"a":"x"}}"#, "a=x&b=1.5"),
         ] {
             let input = format!(r#"{{"path":{{"id":"a"}},"query":{query},"body":{{}}}}"#);

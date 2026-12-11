@@ -423,7 +423,6 @@ pub(crate) fn client_limit(error: &Diagnostic) -> Option<&'static str> {
         TargetBytes => "limits.target_bytes",
         HeaderCount => "limits.headers",
         BodyBytes => "limits.body_bytes",
-        FormFields => "limits.form_fields",
         FormParts => "limits.form_parts",
         FormMetadataBytes => "limits.form_metadata_bytes",
         FormWork => "limits.form_work",
@@ -439,7 +438,12 @@ pub(crate) fn preparation_remedy(cause: &Diagnostic) -> Remedy {
     use crate::diagnostics::{Code, DiagnosticReason, SelectionKind};
     use dynamic_openapi_client::form::FormReason;
     if let Some(setting) = client_limit(cause) {
-        return Remedy::implementation_limit(setting);
+        let remedy = Remedy::implementation_limit(setting);
+        return if setting.starts_with("limits.form_") {
+            remedy.stated()
+        } else {
+            remedy
+        };
     }
     let description = || {
         Remedy::description(

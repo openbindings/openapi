@@ -2158,9 +2158,6 @@ impl<'a> Projector<'a> {
                             ))),
                         ));
                     }
-                    if form.dynamic_members {
-                        notes.push(("form-dynamic-member-excluded", "A form member that only a patternProperties or additionalProperties schema describes cannot be sent (OA32-020).".into(), None));
-                    }
                     for (name, issue, remedy) in form.unusable_members {
                         notes.push((
                             "form-member-not-sendable",
@@ -2170,17 +2167,6 @@ impl<'a> Projector<'a> {
                             ),
                             Some(remedy),
                         ));
-                    }
-                    for name in form.missing_part_media {
-                        let message = String::from(crate::form::multipart_media_choice(&name));
-                        self.charge(message.len())?;
-                        input_notes.push(InputNote {
-                            code: "form-part-media-required",
-                            message,
-                            location: "body",
-                            name,
-                            nested: None,
-                        });
                     }
                     let mut projected = self.form_root(
                         &schema.value,

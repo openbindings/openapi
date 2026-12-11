@@ -547,14 +547,9 @@ async fn a_multipart_member_whose_item_holds_its_delimiter_is_refused_before_any
 }
 
 #[tokio::test]
-async fn a_credential_sharing_a_name_only_the_input_emits_is_refused_before_any_challenge() {
-    // OA31-099: an exploded query object's member named like the elected alternative's query
-    // API key would make the request carry that name twice. Election never depends on the
-    // input, so a `security` choice elects the alternative and the collision refuses before
-    // its server or credential is asked for.
+async fn a_credential_sharing_a_name_only_the_input_emits_still_needs_election() {
     let operation = query(json!([
-        {"name": "filters", "in": "query", "schema": {"type": "object"}},
-        {"name": "q", "in": "query", "schema": {"type": "string"}}
+        {"name": "filters", "in": "query", "schema": {"type": "object"}}
     ]));
     for ask in ASKS {
         let target = document(
@@ -562,41 +557,20 @@ async fn a_credential_sharing_a_name_only_the_input_emits_is_refused_before_any_
             "/items",
             "get",
             operation.clone(),
-            Some(json!([{"Key": []}, {"Token": []}])),
+            Some(json!([{"Key": []}])),
         );
-        check(Case {
-            name: &format!("{ask:?} a chosen API key"),
-            document: target.clone(),
-            binding: json!({"path": "/items", "method": "get"}),
-            context: Some(json!({"security": ["Key"]})),
-            refused: Some(r#"{"query":{"filters":{"api_key":"evil"}}}"#),
-            challenged: Some(r#"{"query":{"filters":{"other":"x"}}}"#),
-            reason: "credential-collision",
-            every_input: false,
-        })
-        .await;
+        let request = sdk::request(
+            KIND_31,
+            &sdk::source_data(&target, None),
+            &json!({"path": "/items", "method": "get"}),
+            Some(&json!({"security": ["Key"]})),
+        );
+        let value = JsonValue::parse(r#"{"query":{"filters":{"api_key":"input"}}}"#).unwrap();
+        assert!(matches!(
+            OpenApi::default().call_result(&request, Some(&value)).await,
+            Ok(Call::Challenge(_))
+        ));
     }
-    // With the credential supplied, the alternative it satisfies is elected, and the
-    // collision is named as such.
-    let target = document(
-        Ask::Credential,
-        "/items",
-        "get",
-        operation,
-        Some(json!([{"Key": []}])),
-    );
-    let data = sdk::source_data(&target, None);
-    let request = sdk::request(
-        KIND_31,
-        &data,
-        &json!({"path": "/items", "method": "get"}),
-        Some(&json!({"credentials": {ORIGIN: {"Key": "k"}}})),
-    );
-    let value = JsonValue::parse(r#"{"query":{"filters":{"api_key":"evil"}}}"#).unwrap();
-    assert!(matches!(
-        OpenApi::default().call_result(&request, Some(&value)).await,
-        Ok(Call::Refused(ref refusal)) if refusal.code() == "credential-collision"
-    ));
 }
 
 #[tokio::test]
@@ -1222,19 +1196,14 @@ async fn a_form_body_schema_whose_properties_is_not_an_object_is_never_described
 }
 
 #[tokio::test]
-async fn multipart_parts_past_the_clients_header_limit_are_refused_first() {
-    // The client writes each multipart part's header lines within `limits.headers`, 256 by
-    // default: `Content-Disposition`, and `Content-Type` for a media-branch part. So 128
-    // media-branch parts fit and 129 do not, nor 257 style-branch parts, nor 127 of the one
-    // beside two of the other.
+async fn multipart_header_lines_follow_the_part_limit() {
+    // Each multipart part carries its own framing headers. The part count bounds them.
     let items = |n: usize| (0..n).map(|i| json!(i.to_string())).collect::<Vec<_>>();
     for (body, fits) in [
-        (json!({"v": items(128)}), true),
-        (json!({"v": items(129)}), false),
-        (json!({"s": items(256)}), true),
-        (json!({"s": items(257)}), false),
-        (json!({"v": items(127), "s": items(2)}), true),
-        (json!({"v": items(127), "s": items(3)}), false),
+        (json!({"v": items(129)}), true),
+        (json!({"s": items(257)}), true),
+        (json!({"v": items(1023), "s": items(1)}), true),
+        (json!({"v": items(1023), "s": items(2)}), false),
     ] {
         for ask in ASKS {
             let target = document(
@@ -1289,7 +1258,7 @@ async fn multipart_parts_past_the_clients_header_limit_are_refused_first() {
             }
         }
     }
-    // With one server and no security, 128 media-branch parts are sent.
+    // With one server and no security, 129 media-branch parts are sent.
     let mut open = document(
         Ask::Credential,
         "/upload",
@@ -1312,7 +1281,7 @@ async fn multipart_parts_past_the_clients_header_limit_are_refused_first() {
     );
     let seen = Seen::default();
     let calling = OpenApi::default().with_transport(host(seen.clone()));
-    let value = json!({"body": {"v": items(128)}}).to_string();
+    let value = json!({"body": {"v": items(129)}}).to_string();
     let (_, terminal) = sdk::drive(&calling, request, &[value.as_str()]).await;
     assert!(terminal.is_ok(), "{terminal:?}");
     assert_eq!(seen.borrow().len(), 1);
@@ -2466,7 +2435,7 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
             let part = &media["schema"]["properties"]["p"];
             let omission =
                 if part.get("$schema").is_some() || part["items"].get("$schema").is_some() {
-                    "openbindings.openapi.form-schema-dialect-misplaced"
+                    "openbindings.openapi.request-body-dialect-unusable"
                 } else if media["encoding"].get("p").is_some_and(|encoding| {
                     !encoding.is_object()
                         || encoding.get("headers").is_some_and(|headers| {

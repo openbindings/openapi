@@ -61,8 +61,7 @@ async fn a_large_list_that_many_operations_inherit_is_charged_once() {
         .map(sdk::operational)
         .unwrap();
         assert_eq!(error.code(), "result-limit", "{version}");
-        // Any declared URL can be chosen, the one declared again with other variables
-        // included: neither declaration's variables appear in it, so both expand alike.
+        // The repeated address with different variables needs a base URL of its own.
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
         for (url, target) in [
@@ -71,7 +70,6 @@ async fn a_large_list_that_many_operations_inherit_is_charged_once() {
                 "https://s4999.example.test/r7",
             ),
             ("https://s0.example.test", "https://s0.example.test/r7"),
-            ("https://s7.example.test", "https://s7.example.test/r7"),
         ] {
             let sent = seen.borrow().len();
             let context = json!({"server": {"url": url}});

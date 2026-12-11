@@ -1178,7 +1178,7 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
         "info": {"title": "Ruled", "version": "1"},
         "servers": [{"url": "https://api.example.test"}],
         "paths": {
-            "/owned": get(json!({"name": "Content-Length", "in": "header", "required": true, "schema": {"type": "integer"}})),
+            "/owned": get(json!({"name": "Content-Encoding", "in": "header", "required": true, "schema": {"type": "integer"}})),
             "/host": get(json!({"name": "Host", "in": "header", "required": true, "schema": {"type": "string"}})),
             "/spaced": get(json!({"name": "X Note", "in": "header", "required": true, "schema": {"type": "string"}})),
             "/form": get(json!({"name": "f", "in": "query", "required": true,
@@ -1197,7 +1197,7 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
             "owned",
             "header-parameter-unusable",
             "OA31-104",
-            r#"header parameter "Content-Length""#,
+            r#"header parameter "Content-Encoding""#,
         ),
         (
             "host",

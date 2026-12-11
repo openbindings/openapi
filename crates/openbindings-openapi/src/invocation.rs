@@ -912,22 +912,13 @@ fn elect<'s, 'c>(
             ));
         }
         server::Chosen::BaseUrl => return Err(needs_base_url(BASE, BASE_REFUSED)),
+        server::Chosen::AmbiguousUrl => {
+            return Err(needs_base_url(
+                "The same server URL declares different variables. Supply a base URL (OA31-089).",
+                "The same server URL declares different variables and needs server.baseUrl (OA31-089).",
+            ));
+        }
     };
-    // One URL declared with different variables elects a server only when the supplied
-    // variables make every declaration expand alike; otherwise the missing ones are asked
-    // for, beside the ones already chosen.
-    let undecided = server.undecided(&choice, options.limits.target_bytes)?;
-    if !undecided.is_empty() {
-        return Err(challenge::server(
-            SERVER,
-            Remedy::context("/server/variables").stated(),
-            &[server.declared()],
-            &choice.kept(server),
-            &undecided,
-            base_url,
-            options.result_bytes,
-        ));
-    }
     // The destination keys the credentials: the origin of the server URL after election,
     // variable substitution and relative resolution. The client builds the target from the
     // URL Standard's serialization of that server URL.
@@ -1134,7 +1125,6 @@ fn preflight(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
-    security::named_collides(profile, &supplied, &emitted)?;
     let Elected {
         destination,
         applied,
@@ -1275,10 +1265,7 @@ fn prepare_request<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        // A chosen alternative whose credential would share a name only the input emits refuses
-        // before its server or credential is asked for: election never depends on the input.
         let emitted = request::emitted(&native, profile);
-        security::named_collides(profile, &supplied, &emitted)?;
         match body {
             Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
             Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
@@ -1825,7 +1812,12 @@ fn body_remedy(at: Option<&str>, why: &crate::content::Unsendable) -> Remedy {
         return remedy.clone();
     }
     if let Some(setting) = why.reason.limit {
-        return Remedy::implementation_limit(setting);
+        let remedy = Remedy::implementation_limit(setting);
+        return if setting.starts_with("limits.form_") {
+            remedy.stated()
+        } else {
+            remedy
+        };
     }
     let member = match &why.subject {
         BodySubject::Member(name) => format!("/{}", request::pointer_token(name)),
@@ -1896,7 +1888,6 @@ pub(crate) fn constant_defects<'d>(
         None => (
             security::SuppliedFields {
                 keys: profile.fixed_keys.clone(),
-                ..Default::default()
             },
             request::Totals::default(),
         ),
@@ -1967,21 +1958,20 @@ fn unbuildable(
             Unusable,
             declared(),
         ),
-        (_, Some(Why::ParameterNameCollision { first, second })) => {
-            let query = code == Code::InvalidQuery;
-            let location = if query { "query" } else { "cookie" };
-            classified(
-                "parameter-unsendable",
-                message!(
-                    "The {} parameters {:?} and {:?} send the same name (OA32-033).",
-                    location,
-                    first,
-                    second
-                ),
-                CannotBeSent,
-                native.parameter_remedy(location, Some(second)),
-            )
-        }
+        (
+            Some(At::FormField { .. }),
+            Some(Why::Schema(SchemaReason::InvalidDialectSite | SchemaReason::OpaqueDialect)),
+        ) => classified(
+            crate::pull::BODY_DIALECT,
+            crate::form_schema::dialect_message(
+                &diagnostic
+                    .location()
+                    .map(|at| at.pointer.clone())
+                    .unwrap_or_default(),
+            ),
+            Unusable,
+            declared(),
+        ),
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {
             classified(
                 "body-unsendable",
@@ -1993,15 +1983,15 @@ fn unbuildable(
                 declared(),
             )
         }
-        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::DynamicField))) => {
+        (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PropertyPattern))) => {
             classified(
                 "body-unsendable",
                 message!(
-                    "Only a patternProperties or additionalProperties schema describes the form member {:?} (OA32-020).",
+                    "A pattern needed to read the form member {:?} cannot be evaluated (OA32-020).",
                     name
                 ),
-                Excluded,
-                given(name, None),
+                CannotBeSent,
+                declared(),
             )
         }
         (

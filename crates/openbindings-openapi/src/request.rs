@@ -456,9 +456,6 @@ pub(crate) fn protect_credentials(
             } else {
                 name.to_owned()
             };
-            if !profile.shared_keys.contains_key(&(location, key)) {
-                continue;
-            }
             let value = match map {
                 None => Some(slot.value),
                 Some(_) => slot
@@ -466,7 +463,25 @@ pub(crate) fn protect_credentials(
                     .as_str()
                     .and_then(|member| input.view().get(member)),
             };
-            let mut pending: Vec<_> = value.into_iter().collect();
+            let mut pending: Vec<_> = if location == "querystring" {
+                value
+                    .and_then(|value| value.members())
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| {
+                        entry.name.as_str().is_some_and(|name| {
+                            profile
+                                .shared_keys
+                                .contains_key(&(location, name.to_owned()))
+                        })
+                    })
+                    .map(|entry| entry.value)
+                    .collect()
+            } else if profile.shared_keys.contains_key(&(location, key)) {
+                value.into_iter().collect()
+            } else {
+                continue;
+            };
             while let Some(value) = pending.pop() {
                 if let Some(text) = value.as_str() {
                     tokens.insert(text);
@@ -724,18 +739,22 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
         })
 }
 
-/// The query names only the input's values emit that a credential could share: the member
-/// names of an exploded `form` object, each of which is a pair's name. A credential of the
-/// elected alternative sharing one cannot be sent (OA31-099). A `deepObject` parameter's
-/// pairs, `name[member]`, come from the value too, but hold `[` and `]`, which no usable API
-/// key's name holds: one whose name is not a token makes its alternative unusable
-/// (OA31-098). Every other query name is a declared parameter's.
+/// Credential groups already supplied by the request.
 pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security::SuppliedFields {
     let mut fields = crate::security::SuppliedFields {
         keys: profile.fixed_keys.clone(),
-        ..Default::default()
     };
     for (location, name, value, _) in &native.parameters {
+        if *location == "querystring" {
+            for member in value.members().into_iter().flatten() {
+                if let Some(name) = member.name.as_str()
+                    && let Some(groups) = profile.shared_keys.get(&("querystring", name.to_owned()))
+                    && !undefined(member.value, false)
+                {
+                    fields.keys.extend(groups.iter().cloned());
+                }
+            }
+        }
         let slot = (
             *location,
             if *location == "header" {
@@ -745,26 +764,24 @@ pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security
             },
         );
         if let Some(groups) = profile.shared_keys.get(&slot)
-            && (!undefined(*value) || profile.content.contains_key(&slot))
+            && (!undefined(
+                *value,
+                profile
+                    .query_styles
+                    .get(*name)
+                    .is_some_and(|q| q.style == QueryKind::DeepObject),
+            ) || profile.content.contains_key(&slot))
             && !(*location == "query"
                 && value.members().is_some()
                 && profile
                     .query_styles
                     .get(*name)
                     .is_some_and(|q| q.style == QueryKind::Form && q.explode)
-                && value.get(name).is_none())
+                && value
+                    .get(name)
+                    .is_none_or(|member| member.kind() == JsonKind::Null))
         {
             fields.keys.extend(groups.iter().cloned());
-        }
-        let exploded = *location == "query"
-            && profile
-                .query_styles
-                .get(*name)
-                .is_some_and(|q| q.style == QueryKind::Form && q.explode);
-        if exploded && let Some(members) = value.members() {
-            fields
-                .query
-                .extend(members.filter_map(|m| m.name.as_str().map(str::to_owned)));
         }
     }
     fields
@@ -787,7 +804,8 @@ pub(crate) fn parameters(
         input = input.take().map(|input| {
             if location == ParameterLocation::QueryString {
                 let fields = value.members().into_iter().flatten().map(|(name, v)| {
-                    let field = dynamic_openapi_client::form::FormField::exact(name, v);
+                    let field =
+                        dynamic_openapi_client::form::FormField::exact(name, v).named_properties();
                     match crate::formats::get(formats, "querystring", name) {
                         Some(f) => field.array_format(f),
                         None => field,
@@ -1064,8 +1082,20 @@ fn checked<'n>(
         // OA31-061 defines empty values only for the style branch.
         if *location != "querystring"
             && content.is_none()
-            && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
-            && undefined(*value)
+            && !matches!(
+                unsent,
+                Some(
+                    &crate::analysis::UNSENT_MISSING_DESCRIPTION
+                        | &crate::analysis::UNSENT_CODING_HEADER
+                )
+            )
+            && undefined(
+                *value,
+                profile
+                    .query_styles
+                    .get(*name)
+                    .is_some_and(|q| q.style == QueryKind::DeepObject),
+            )
         {
             if value.kind() == JsonKind::Object {
                 values
@@ -1107,8 +1137,11 @@ fn checked<'n>(
         let sole_item = form_cookie
             .then(|| value.elements())
             .flatten()
-            .filter(|items| items.len() == 1)
-            .and_then(|mut items| items.next())
+            .and_then(|items| {
+                let mut items = items.filter(|item| item.kind() != JsonKind::Null);
+                let first = items.next()?;
+                items.next().is_none().then_some(first)
+            })
             .filter(|item| {
                 matches!(
                     item.kind(),
@@ -1170,20 +1203,28 @@ fn checked<'n>(
         if *location == "querystring"
             || *location == "cookie" && profile.raw_cookies.contains(*name)
             || *location == "query"
+                && profile
+                    .query_styles
+                    .get(*name)
+                    .is_some_and(|q| q.style == QueryKind::DeepObject)
+                && value
+                    .members()
+                    .is_some_and(|mut members| members.any(|m| m.value.kind() == JsonKind::Null))
+            || *location == "query"
                 && profile.query_formats.contains_key(*name)
                 && profile.query_styles.get(*name).is_none_or(|style| {
                     query_accepts_kind(style.style, value.kind())
-                        && (value.elements().into_iter().flatten().any(|v| {
-                            matches!(
-                                v.kind(),
-                                JsonKind::Array | JsonKind::Object | JsonKind::Null
-                            )
-                        }) || value.members().into_iter().flatten().any(|v| {
-                            matches!(
-                                v.value.kind(),
-                                JsonKind::Array | JsonKind::Object | JsonKind::Null
-                            )
-                        }))
+                        && (value
+                            .elements()
+                            .into_iter()
+                            .flatten()
+                            .any(|v| matches!(v.kind(), JsonKind::Array | JsonKind::Object))
+                            || value.members().into_iter().flatten().any(|v| {
+                                matches!(
+                                    v.value.kind(),
+                                    JsonKind::Array | JsonKind::Object | JsonKind::Null
+                                )
+                            }))
                 })
         {
             let value = client_value(value.text(), limits).map_err(unsendable)?;
@@ -1412,18 +1453,23 @@ fn query_problem(
             Some(issue(&i.to_string(), false, reason))
         })
     } else {
-        value.members()?.find_map(|member| {
-            let name = member.name.as_str()?;
-            if let Some(problem) = delimiter(name, true) {
-                Some(issue(name, true, problem))
-            } else {
-                Some(issue(
-                    name,
-                    false,
-                    delimiter(member.value.as_str()?, false)?,
-                ))
-            }
-        })
+        value
+            .members()?
+            .filter(|member| {
+                query.style == QueryKind::DeepObject || member.value.kind() != JsonKind::Null
+            })
+            .find_map(|member| {
+                let name = member.name.as_str()?;
+                if let Some(problem) = delimiter(name, true) {
+                    Some(issue(name, true, problem))
+                } else {
+                    Some(issue(
+                        name,
+                        false,
+                        delimiter(member.value.as_str()?, false)?,
+                    ))
+                }
+            })
     }
 }
 
@@ -1543,7 +1589,13 @@ fn canonical<'v>(
     match value.kind() {
         JsonKind::Array => {
             text.push('[');
-            for (i, item) in value.elements().into_iter().flatten().enumerate() {
+            for (i, item) in value
+                .elements()
+                .into_iter()
+                .flatten()
+                .filter(|item| item.kind() != JsonKind::Null)
+                .enumerate()
+            {
                 if i > 0 {
                     text.push(',');
                 }
@@ -1555,7 +1607,12 @@ fn canonical<'v>(
             text.push(']');
         }
         JsonKind::Object => {
-            let mut members: Vec<_> = value.members().into_iter().flatten().collect();
+            let mut members: Vec<_> = value
+                .members()
+                .into_iter()
+                .flatten()
+                .filter(|member| member.value.kind() != JsonKind::Null)
+                .collect();
             for member in &members {
                 let name = member.name.as_str().ok_or(SURROGATE)?;
                 if delimited(name) || member.value.as_str().is_some_and(delimited) {
@@ -1714,11 +1771,15 @@ fn representation<'v>(
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
-fn undefined(value: JsonRef<'_>) -> bool {
+fn undefined(value: JsonRef<'_>, deep: bool) -> bool {
     match value.kind() {
         JsonKind::Null => true,
-        JsonKind::Array => value.elements().is_some_and(|mut e| e.next().is_none()),
-        JsonKind::Object => value.members().is_some_and(|mut m| m.next().is_none()),
+        JsonKind::Array => value
+            .elements()
+            .is_some_and(|mut e| e.all(|item| !deep && item.kind() == JsonKind::Null)),
+        JsonKind::Object => value
+            .members()
+            .is_some_and(|mut m| m.all(|member| !deep && member.value.kind() == JsonKind::Null)),
         _ => false,
     }
 }

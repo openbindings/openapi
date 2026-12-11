@@ -105,12 +105,6 @@ impl Media {
             _ => false,
         }
     }
-    /// Whether the client sends and reads this media type as JSON itself: a JSON media type
-    /// other than `text/json`, which RFC 6839 does not make JSON. The client refuses JSON
-    /// content, and represents no `content` parameter, under `text/json`.
-    pub fn client_json(&self) -> bool {
-        self.json() && !self.is("text", "json")
-    }
     /// The first value of the parameter `name`, which is lowercase.
     pub fn parameter(&self, name: &str) -> Option<&str> {
         #[cfg(test)]
@@ -404,6 +398,7 @@ pub(crate) struct RequestMedia {
 impl RequestMedia {
     /// Read the request media and prepare the schema facts a form writer needs.
     pub fn declared(
+        operation: &dynamic_openapi_client::Operation,
         body: &RequestBodyDescription,
         query: bool,
         reader: &crate::form_schema::Reader<'_>,
@@ -519,6 +514,25 @@ impl RequestMedia {
                 }
             }
             key.encoding = declared.encoding.clone();
+            if edition32
+                && key.media.concrete()
+                && matches!(key.media.row(), Row::Form | Row::Multipart)
+            {
+                for (name, _) in key
+                    .encoding
+                    .as_ref()
+                    .and_then(Value::members)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !key.formats.contains_key(name)
+                        && let Ok(field) = operation.describe_form_field(&key.written, name)
+                        && let Some(choice) = crate::formats::Choice::read(field.array_formats)
+                    {
+                        key.formats.insert(name.to_owned(), choice);
+                    }
+                }
+            }
             key.schema = reader.read(declared.schema.as_ref(), form_read(&key.media), budget)?;
         }
         // A QUERY needs a representation even when the Request Body Object is optional.
@@ -1690,19 +1704,18 @@ mod tests {
     }
 
     #[test]
-    fn text_json_is_json_media_the_client_does_not_send_as_json() {
-        for (text, json, client) in [
-            ("application/json", true, true),
-            ("application/problem+json; charset=utf-8", true, true),
-            ("model/gltf+json", true, true),
-            ("text/json", true, false),
-            ("Text/JSON; charset=utf-8", true, false),
-            ("text/plain", false, false),
-            ("text/*", false, false),
+    fn json_media_matches_the_content_table() {
+        for (text, json) in [
+            ("application/json", true),
+            ("application/problem+json; charset=utf-8", true),
+            ("model/gltf+json", true),
+            ("text/json", true),
+            ("Text/JSON; charset=utf-8", true),
+            ("text/plain", false),
+            ("text/*", false),
         ] {
             let media = Media::parse(text).unwrap();
             assert_eq!(media.json(), json, "{text}");
-            assert_eq!(media.client_json(), client, "{text}");
             assert_eq!(media.row() == super::Row::Json, json, "{text}");
         }
     }

@@ -39,6 +39,20 @@
   input already holds the name pull would use, pull adds nothing and the notice
   gives a free member name (AL-244).
 
+- Apply the OpenAPI kind rules from specification commit
+  `cbff32f51af249820335e34bb32642b29ec5fd8a`. The first request supplies required
+  Accept-Encoding and Content-Length. Styled values omit null items and members
+  where their serialization allows it.
+- OpenAPI 3.2 sends query keys after whole-query forms, reads properties through
+  applicable patterns and additional property schemas, and sends pairs with
+  repeated names. An API key can accompany an input that emits the same name.
+- Server expansions reject dot segments and a second leading slash on a relative
+  path. Equal variable maps collapse repeated server addresses. Unequal maps
+  require a base URL.
+- Form bodies report one dialect refusal and use the binding's concrete part
+  media type for declared ranges. The part and body budgets bound multipart
+  headers. The adapter sends `text/json` through its JSON request writer.
+
 - One table holds the class, rule, place to correct and sentence of every reason
   code. A call, its preflight, the source check and pull read it, and each builds
   a refusal, a notice or a limit error through one function.

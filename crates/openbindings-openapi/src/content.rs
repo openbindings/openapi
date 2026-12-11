@@ -222,8 +222,7 @@ pub(crate) fn content(
     let whole = |reason: ValueProblem| Unsendable::body(reason);
     match row(&media) {
         Row::Json if body.text().len() > limit => Err(whole(past("limits.body_bytes", limit))),
-        Row::Json if media.client_json() => Ok(Content::Json),
-        Row::Json => Ok(Content::Octets(body.text().as_bytes().to_vec())),
+        Row::Json => Ok(Content::Json),
         Row::Text => text(&media, body, limit)
             .map(|octets| {
                 if unlabelled_utf8(&media) && !octets.is_ascii() {

@@ -52,7 +52,6 @@ fn options(x: &Value) -> Options {
         schema_fact_work,
         schema_fact_depth,
         body_bytes,
-        form_fields,
         form_parts,
         form_metadata_bytes,
         form_work,
