@@ -13,6 +13,8 @@
 //! than `utf-8` or `us-ascii` cannot be sent, nor a non-ASCII string unless the media type
 //! carries `charset=utf-8`, but under `text/plain` with no `charset`, which is sent as UTF-8
 //! and labelled `charset=utf-8` when it holds a non-ASCII character (OA31-036, OA31-074).
+//! A supplied `Content-Encoding` decides the coding of every row's content but the last's,
+//! whose octets the caller supplied (OA31-104).
 //! The client holds every request body to its `body_bytes`, so
 //! content past it is refused here, before any challenge, and never built. Each refusal
 //! says why ([`Unsendable`]), never repeating the body's values.
@@ -26,8 +28,10 @@ use openbindings::{JsonKind, JsonRef};
 pub(crate) enum Content {
     /// JSON text, which the client sends with its numbers exact.
     Json,
-    /// The octets sent, a `text/json` body's JSON text among them.
+    /// The octets the body's Base64 encodes, sent as they are.
     Octets(Vec<u8>),
+    /// Text or a URL-encoded form.
+    Written(Vec<u8>),
     /// Non-ASCII text sent with a UTF-8 label after the chosen media type (OA31-036, OA31-074).
     Labelled(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
@@ -228,7 +232,7 @@ pub(crate) fn content(
                 if unlabelled_utf8(&media) && !octets.is_ascii() {
                     Content::Labelled(octets)
                 } else {
-                    Content::Octets(octets)
+                    Content::Written(octets)
                 }
             })
             .map_err(whole),
@@ -236,7 +240,7 @@ pub(crate) fn content(
             .map(Content::Octets)
             .map_err(whole),
         Row::Form => crate::form::urlencoded(body, form, limits)
-            .map(|text| Content::Octets(text.into_bytes())),
+            .map(|text| Content::Written(text.into_bytes())),
         // The client frames multipart content only in UTF-8.
         Row::Multipart if !crate::form::client_charset(sent) => Err(whole(
             "its media type names a charset other than UTF-8, which the client does not write"

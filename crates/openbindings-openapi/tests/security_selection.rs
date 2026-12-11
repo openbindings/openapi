@@ -1092,12 +1092,12 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         let mut document = document(version);
         let schemes = &mut document["components"]["securitySchemes"];
         schemes["Login"] = json!({"type": "http", "scheme": "basic"});
-        schemes["CookieKey"] = json!({"type": "apiKey", "in": "header", "name": "Cookie"});
+        schemes["HostKey"] = json!({"type": "apiKey", "in": "header", "name": "Host"});
         schemes["Digest"] = json!({"type": "http", "scheme": "digest"});
         let paths = document["paths"].as_object_mut().unwrap();
         let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
         paths.insert("/two".into(), get(json!([{"Login": [], "Token": []}])));
-        paths.insert("/cookie".into(), get(json!([{"CookieKey": []}])));
+        paths.insert("/host".into(), get(json!([{"HostKey": []}])));
         let mut collide = get(json!([{"Key": []}, {"Digest": []}]));
         collide["get"]["parameters"] =
             json!([{"name": "X-KEY", "in": "header", "schema": {"type": "string"}}]);
@@ -1131,8 +1131,8 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
                 r#""Login" and "Token": two of its credentials go in the header "authorization" (OA31-098)."#,
             ),
             (
-                "cookie",
-                r#"the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
+                "host",
+                r#"the API key "HostKey" goes in the header "Host", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
             ),
         ] {
             let entry = omitted
@@ -1147,7 +1147,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
             assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
             let pointer = match path {
                 "two" => "/paths/~1two/get/security/0",
-                "cookie" => "/components/securitySchemes/CookieKey",
+                "host" => "/components/securitySchemes/HostKey",
                 "query" => "/paths/~1query/get/parameters/0",
                 "collide" => "/paths/~1collide/get/parameters/0",
                 _ => unreachable!(),

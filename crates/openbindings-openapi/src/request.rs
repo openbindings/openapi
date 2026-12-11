@@ -429,14 +429,21 @@ pub(crate) fn identity<'a>(
 
 /// A name in a refusal can come from a gathered input or a concrete Paths key.
 /// Compare only when a refusal has evidence to display. A member supplying more
-/// than one slot keeps its credential protection in every placement.
+/// than one slot keeps its credential protection in every placement. A header named
+/// `Cookie` holds credentials as its pairs do.
 pub(crate) fn protect_credentials(
     mut stop: Stop,
     map: Option<JsonRef<'_>>,
     input: Option<&JsonValue>,
     profile: &Profile,
 ) -> Stop {
-    if profile.shared_keys.is_empty() {
+    let secret = |location, name: String| {
+        location == "header" && name == "cookie"
+            || location != "querystring" && profile.shared_keys.contains_key(&(location, name))
+    };
+    if profile.shared_keys.is_empty()
+        && !(profile.parameters.get("header")).is_some_and(|names| names.contains_key("cookie"))
+    {
         return stop;
     }
     let (Stop::Refused(refusal), Some(input)) = (&mut stop, input) else {
@@ -463,7 +470,7 @@ pub(crate) fn protect_credentials(
                     .as_str()
                     .and_then(|member| input.view().get(member)),
             };
-            if !profile.shared_keys.contains_key(&(location, key)) || location == "querystring" {
+            if !secret(location, key) {
                 continue;
             }
             let mut pending: Vec<_> = value.into_iter().collect();
@@ -801,7 +808,11 @@ pub(crate) fn parameters(
                 });
                 return input.querystring_fields(name, fields);
             }
-            let input = if location == ParameterLocation::Header {
+            // A content coding describes the content, which a redirect to another origin
+            // keeps, so it is no secret (OA31-115).
+            let input = if location == ParameterLocation::Header
+                && !name.eq_ignore_ascii_case("content-encoding")
+            {
                 input.sensitive_parameter(location, name, &HeaderParameter(value))
             } else {
                 input.parameter_exact(location, name, value)
@@ -1680,10 +1691,8 @@ fn representation<'v>(
             let text = scalar_text(value, chars).ok_or_else(|| match value.kind() {
                 JsonKind::Number => numeral(limits),
                 JsonKind::String => SURROGATE.into(),
-                _ => {
-                    "its content media type is text, and the value is an array or object (OA31-063)"
-                        .into()
-                }
+                _ => "its content media type is text, which takes a string, number or boolean (OA31-063)"
+                    .into(),
             })?;
             if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
                 return Err("it holds non-ASCII text, and its content media type has no charset=utf-8 (OA31-074)".into());

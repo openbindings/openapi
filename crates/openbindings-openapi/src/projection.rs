@@ -2972,6 +2972,48 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
+            let quoted = crate::stop::quoted(param.name());
+            let mut said = Vec::new();
+            if let Some(range) = declaration
+                .get("content")
+                .and_then(|content| Some(content.members()?.next()?.0.to_owned()))
+                && crate::media::Media::parse(&range).is_some_and(|m| m.text_range())
+            {
+                said.push((
+                    "parameter-range-reading",
+                    format!(
+                        "The {location} parameter {quoted} declares content under {range}, \
+                         which is read as text/plain (OA31-063)."
+                    ),
+                ));
+            }
+            match (slot.0, slot.1.as_ref()) {
+                ("header", "cookie") => said.push((
+                    "cookie-header-placement",
+                    format!(
+                        "The value of the header parameter {quoted} goes first in the Cookie \
+                         field, before any cookie pairs (OA31-072)."
+                    ),
+                )),
+                ("header", "content-encoding") => said.push((
+                    "content-coding-values",
+                    format!(
+                        "The header parameter {quoted} must be gzip or identity when the body \
+                         is text, JSON or a form (OA31-104)."
+                    ),
+                )),
+                _ => {}
+            }
+            for (code, message) in said {
+                self.charge(message.len())?;
+                notes.push(InputNote {
+                    code,
+                    message,
+                    location,
+                    name: param.name().to_owned(),
+                    nested: None,
+                });
+            }
             let required = param.required() && param.api_keys.is_empty();
             let constant = match (&description, required) {
                 (Some(description), true) => self.single_value(description)?,

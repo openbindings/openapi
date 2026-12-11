@@ -135,8 +135,8 @@ reasons! {
         "The path's template expressions do not match its path parameters (OA31-031).";
     "parameter-name-unusable" CannotBeSent "OA31-067":
         "A required deepObject parameter's name holds a bracket (OA31-067).";
-    "header-parameter-unusable" "OA31-104":
-        "A required header parameter's name cannot be sent as a header (OA31-071, OA31-104, OA31-108).";
+    "header-parameter-unusable" "OA31-108":
+        "A required header parameter's name cannot be sent as a header (OA31-071, OA31-108).";
     "cookie-parameter-unusable" CannotBeSent "OA31-072":
         "A required cookie parameter cannot be sent (OA31-072).";
     "content-parameter-unusable" "OA31-063":

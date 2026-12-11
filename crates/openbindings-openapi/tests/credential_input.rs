@@ -31,7 +31,7 @@ fn private(text: &str) {
     }
 }
 
-async fn refusal(doc: &Value, binding: &Value, input: &str, code: &str) {
+async fn refusal(doc: &Value, binding: &Value, input: &str, code: &str) -> String {
     let seen = wire::Seen::default();
     let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
     let req = sdk::request(KIND_31, &sdk::source_data(doc, None), binding, None);
@@ -49,6 +49,29 @@ async fn refusal(doc: &Value, binding: &Value, input: &str, code: &str) {
         refusal.remedy().target()
     ));
     assert!(seen.borrow().is_empty());
+    refusal.message().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_supplied_cookie_header_is_masked_whole_at_any_length() {
+    let mut doc = description("header", "/x");
+    doc["security"] = json!([]);
+    doc["paths"]["/x"]["post"]["parameters"] = json!([{"in":"header","name":"Cookie","schema":{}}]);
+    let mapped = json!({"method":"post","path":"/x","input":{"header":{"Cookie":"provided"}}});
+    let native = json!({"method":"post","path":"/x"});
+    for secret in ["7", "a=1; b=2", SECRET] {
+        let mut input = json!({"provided":secret});
+        input[secret] = json!(0);
+        let message = refusal(&doc, &mapped, &input.to_string(), "input-member-unplaced").await;
+        assert_eq!(
+            message,
+            "The binding's member map has no slot for the input member [redacted] (OA31-044). Correct the invocation input at [redacted]."
+        );
+        let mut input = json!({"header":{"cookie":secret}});
+        input["query"][secret] = json!(0);
+        let message = refusal(&doc, &native, &input.to_string(), "parameter-undeclared").await;
+        assert!(message.contains("[redacted]"), "{message}");
+    }
 }
 
 #[tokio::test]

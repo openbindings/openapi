@@ -45,6 +45,7 @@ fn document(version: &str) -> Value {
             }},
             "/labels": {"get":{"parameters":[{"name":"tags","in":"query","style":"spaceDelimited","explode":false,"schema":{"type":"array","items":{"type":"string"}}}],"responses":empty}},
             "/cookie": {"get":{"parameters":[{"in":"cookie","name":"prefs","content":{"application/json":{"schema":{"type":"string"}}}}],"responses":empty}},
+            "/note": {"get":{"parameters":[{"in":"query","name":"note","content":{"*/*":{}}}],"responses":empty}},
             "/binary": {"post": {"requestBody":{"content":{"application/octet-stream":{}}},"responses":empty}},
             "/textjson": {"post": {
                 "requestBody": {"content": {"text/json": {}}},
@@ -110,6 +111,14 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             Some(r#"{"cookie":{"prefs":"secret-cookie"}}"#),
             r#"its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)."#,
             "secret-cookie",
+        ),
+        (
+            "parameter-value-unsendable",
+            at("/note", "get"),
+            None,
+            Some(r#"{"query":{"note":null}}"#),
+            "its content media type is text, which takes a string, number or boolean (OA31-063).",
+            "array or object",
         ),
         (
             "body-unsendable",
@@ -757,7 +766,7 @@ async fn a_required_content_parameter_preserves_its_declaration_class() {
 }
 
 #[tokio::test]
-async fn required_parameter_names_and_owned_headers_follow_their_rules() {
+async fn required_parameter_names_follow_their_rules() {
     use openbindings_openapi::RefusalClass::{CannotBeSent, Unusable};
     for (location, name, code, class) in [
         (
@@ -771,12 +780,6 @@ async fn required_parameter_names_and_owned_headers_follow_their_rules() {
             "bad name",
             "header-parameter-unusable",
             CannotBeSent,
-        ),
-        (
-            "header",
-            "Content-Encoding",
-            "header-parameter-unusable",
-            Unusable,
         ),
         ("header", "Host", "header-parameter-unusable", Unusable),
     ] {

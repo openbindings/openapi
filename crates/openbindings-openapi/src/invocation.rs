@@ -173,8 +173,10 @@ pub(crate) fn unreadable() -> InvocationError {
 enum Sent {
     /// JSON text, sent with its numbers exact.
     Json(Value),
-    /// The octets the content table gives.
+    /// The octets the caller supplied.
     Octets(Vec<u8>),
+    /// Any other octets the content table gives, which take a supplied content coding.
+    Written(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
     Multipart(Vec<crate::form::Field>),
     Fields(Vec<(String, Value)>),
@@ -1286,6 +1288,9 @@ fn prepare_request<T>(
         match body {
             Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
             Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
+            Some((media, Sent::Written(octets), _)) => {
+                input = input.media(media).serialized_body(octets)
+            }
             Some((media, Sent::Fields(fields), _)) => {
                 use dynamic_openapi_client::form::{FormField, Part};
                 let choices = |name: &str| data.part_media.and_then(|p| p.get(name)?.as_str());
@@ -1667,9 +1672,10 @@ fn content<'p>(
             totals.value(&value);
             Sent::Json(value)
         }
-        Content::Octets(octets)
+        Content::Octets(octets) => Sent::Octets(octets),
+        Content::Written(octets)
         | Content::Labelled(octets)
-        | Content::FramedMultipart(octets, _) => Sent::Octets(octets),
+        | Content::FramedMultipart(octets, _) => Sent::Written(octets),
         Content::Multipart(fields) => {
             for field in &fields {
                 totals.text(field.name.len());
@@ -2085,6 +2091,14 @@ fn unbuildable(
             "an item or member cannot be written in its style and array format (OA31-059)".into(),
             native.parameter_remedy("query", Some(name)),
         ),
+        (Some(At::Parameter { name, .. }), Some(Why::UnsupportedContentCoding)) => {
+            request::value_problem(
+                "header",
+                name,
+                "text, JSON and form content is sent only as gzip or identity (OA31-104)".into(),
+                native.parameter_remedy("header", Some(name)),
+            )
+        }
         (Some(At::PreparedRequest), None) if code == Code::InvalidDestination => refused_because(
             "path-dot-segment",
             message!(

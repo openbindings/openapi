@@ -57,6 +57,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Write as _,
+    io::Read as _,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -827,6 +828,25 @@ fn parts(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
     }
 }
 
+/// `body` without the `gzip` coding the kind applied, which request equality leaves out
+/// (OA31-116). `None` for anything else, octets the binding supplies included.
+fn decoded(headers: &[(String, Vec<u8>)], body: &[u8]) -> Option<Vec<u8>> {
+    let field = |name: &str| {
+        let found = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+        found.map(|(_, v)| v.as_slice())
+    };
+    let (essence, _) = media(field("content-type")?)?;
+    let written = essence.starts_with("text/")
+        || json_media(&essence)
+        || essence == "application/x-www-form-urlencoded"
+        || essence == "multipart/form-data";
+    let mut out = vec![];
+    (written && field("content-encoding")?.eq_ignore_ascii_case(b"gzip"))
+        .then(|| flate2::read::MultiGzDecoder::new(body).read_to_end(&mut out))?
+        .ok()?;
+    Some(out)
+}
+
 /// Why `sent` is not the request `expected` describes under request equality, or `None`.
 fn differs(sent: &Sent, expected: JsonRef<'_>) -> Option<String> {
     let method = string(expected, "method").unwrap();
@@ -859,18 +879,19 @@ fn differs(sent: &Sent, expected: JsonRef<'_>) -> Option<String> {
         ));
     }
     let body = hex(string(expected, "bodyHex").unwrap_or(""));
+    let (content, body) = match (decoded(&sent.headers, &sent.body), decoded(&wanted, &body)) {
+        (Some(content), Some(body)) => (content, body),
+        _ => (sent.body.clone(), body),
+    };
     let content_type = wanted
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
         .and_then(|(_, v)| media(v));
     let same = match &content_type {
         Some((essence, _)) if json_media(essence) => {
-            match (
-                JsonValue::parse(&sent.body[..]),
-                JsonValue::parse(&body[..]),
-            ) {
+            match (JsonValue::parse(&content[..]), JsonValue::parse(&body[..])) {
                 (Ok(a), Ok(b)) => a.semantic_eq(&b) == Some(true),
-                _ => sent.body == body,
+                _ => content == body,
             }
         }
         Some((essence, Some(boundary))) if essence == "multipart/form-data" => {
@@ -882,18 +903,18 @@ fn differs(sent: &Sent, expected: JsonRef<'_>) -> Option<String> {
                 .and_then(|(_, b)| b);
             match actual {
                 Some(actual) => {
-                    parts(&sent.body, &actual).is_some()
-                        && parts(&sent.body, &actual) == parts(&body, boundary)
+                    parts(&content, &actual).is_some()
+                        && parts(&content, &actual) == parts(&body, boundary)
                 }
                 None => false,
             }
         }
-        _ => sent.body == body,
+        _ => content == body,
     };
     (!same).then(|| {
         format!(
             "content {:?} where {:?} is expected",
-            String::from_utf8_lossy(&sent.body),
+            String::from_utf8_lossy(&content),
             String::from_utf8_lossy(&body)
         )
     })
