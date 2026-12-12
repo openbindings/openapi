@@ -19,7 +19,7 @@ product repository. The current immutable Git pins are SDK
 **Change, 2026-12-11.** The adapter evaluates JSONata expressions through the new
 `openbindings-jsonata` crate. That crate holds one artifact this repository does not build,
 `crates/openbindings-jsonata/src/guest.wasm`, SHA-256
-`18b6313f97b5997a8299b4a7522697932023018a05c7f2db862279a1593f693d`. It was compiled for
+`76640ee9f6eacc497407ee5450408d6524c295bdd1af07e4191bd8ada5d60a30`. It was compiled for
 wasm32-unknown-unknown by rustc 1.99.0 from jlens-core 0.36.0 and an OpenBindings wrapper
 around it. `THIRD-PARTY-NOTICES.txt` holds its packages' notices as its build wrote them.
 `BILL-OF-MATERIALS.json` lists the packages, taken from the build's own record, whose

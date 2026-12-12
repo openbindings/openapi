@@ -67,7 +67,7 @@ and `$millis` there.
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`18b6313f97b5997a8299b4a7522697932023018a05c7f2db862279a1593f693d`, which a test checks. The
+`76640ee9f6eacc497407ee5450408d6524c295bdd1af07e4191bd8ada5d60a30`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.
