@@ -3,15 +3,15 @@
   "embedded": {
     "artifact": {
       "path": "crates/openbindings-jsonata/src/guest.wasm",
-      "sha256": "e1715f09c2324b43600b6fa0b854f847e40638e6235d58cdacaa8bcf797374da"
+      "sha256": "18b6313f97b5997a8299b4a7522697932023018a05c7f2db862279a1593f693d"
     },
     "inventory": {
       "path": "crates/openbindings-jsonata/BILL-OF-MATERIALS.json",
-      "sha256": "6cf0f34feb9f737190bb3b6caa6c5705c7f6f2e0d6a3f579ba6b661b6ab64937"
+      "sha256": "417d480dd4218916a048b885be5883ca44cfb60b81bac84fda5ae5544d34b427"
     },
     "notices": {
       "path": "crates/openbindings-jsonata/THIRD-PARTY-NOTICES.txt",
-      "sha256": "9fecfc1a314a44715282b81dc88e5a71ba3369896cee8aede798ea154e65eb2c"
+      "sha256": "af268b72ae4e1b69dc3c6fe98538603eacd87ff00ecf17505fc4ac6bd7697808"
     }
   },
   "packages": [

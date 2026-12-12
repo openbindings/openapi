@@ -93,7 +93,7 @@ fn failure(error: JsonRef<'_>) -> Error {
     let message = text("message");
     Error::Declined(match text("code") {
         "U1006" => return Error::Limit(Limit::Work),
-        "G0003" | "G0007" | "D1011" => return Error::Limit(Limit::Depth),
+        "G0007" | "D1011" => return Error::Limit(Limit::Depth),
         // The library gives this code to its limits and to other errors.
         "U1001"
             if message.starts_with("The expression is nested too deeply")
@@ -110,7 +110,7 @@ fn failure(error: JsonRef<'_>) -> Error {
         "G0008" => "this host gives it no clock",
         "G0010" => "a date lies outside the years 1 to 9999",
         "G0850" => "it reads Base64 text outside the Latin-1 range, or text that is not Base64",
-        "G0851" => "a number it reads or gives cannot be carried exactly in binary64",
+        "G0851" => "it cannot carry a number it reads exactly",
         _ => return Error::Failed,
     })
 }

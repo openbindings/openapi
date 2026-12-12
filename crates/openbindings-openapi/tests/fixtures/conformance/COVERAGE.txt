@@ -5,7 +5,6 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q045 profile expression-declined -- The evaluator module fails a read of the integer 9007199254740993, a plain copy included, where OA31-050 keeps its exact value.
 Q097 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
 Q100 profile target-absent -- The Path Item reference for "/items" names "pieces/part.json#/item", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
 Q120 profile security-unimplemented -- No security alternative is one this implementation can use: each needs a client certificate it does not hold, or a scheme it does not implement. "cert": "cert" is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate. Use an implementation that supports the declared security alternative.
@@ -16,7 +15,4 @@ Q186 profile parameter-value-unsendable -- The expression gives the exact number
 Q221 profile target-absent -- The Path Item reference for "/items" names "https://cdn.example/pieces/item.json#/item", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
 Q235 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
 Q254 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
-Q275 profile expression-declined -- The evaluator module fails a read of the integer 9007199254740993, a plain copy included, where OA31-050 keeps its exact value.
-Q327 profile expression-declined -- The evaluation is refused as declined (notSupported), where the vector expects cannotBeSent. The module gives one code for this cast and for a copy it cannot carry, so the adapter cannot tell them apart.
-Q328 profile expression-declined -- The evaluation is refused as declined (notSupported), where the vector expects cannotBeSent. The module gives one code for this cast and for a copy it cannot carry, so the adapter cannot tell them apart.
 S037 known outcome success where openbindings.openapi.response is expected -- The vector gives the host a limit this expression reaches. The evaluator's limits are fixed and it reaches none, so the call succeeds.

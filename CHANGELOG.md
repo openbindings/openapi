@@ -8,10 +8,11 @@
   up. A string that is not an expression is `binding-data-invalid` before the call reads
   its input. `expression-failed`, `expression-limit` and `expression-declined` say why an
   expression gave no result, and never show the value it read. JSONata means what
-  jsonata-js 2.2.2 does, with the kinds' departures. An expression that reads a number
-  binary64 cannot hold exactly is declined, never rounded.
+  jsonata-js 2.2.2 does, with the kinds' departures. A number an expression copies keeps
+  its exact value, and an integer binary64 cannot hold exactly fails the expression where
+  it computes with, compares or writes it as text. Such a number is never rounded.
 - The conformance corpora are taken from specification commit
-  `e98c596ad9c115ae968d06815ee46f3702a02ce9`.
+  `684be18298ca5df3d634b02d2f2335562cfb6da4`.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output

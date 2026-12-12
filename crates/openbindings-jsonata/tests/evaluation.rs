@@ -19,7 +19,7 @@ fn the_module_is_the_recorded_one() {
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         hex,
-        "e1715f09c2324b43600b6fa0b854f847e40638e6235d58cdacaa8bcf797374da"
+        "18b6313f97b5997a8299b4a7522697932023018a05c7f2db862279a1593f693d"
     );
 }
 
@@ -51,19 +51,41 @@ fn variables_are_seen_by_name_and_only_where_given() {
 }
 
 #[test]
-fn a_copied_number_is_exact_or_declined() {
+fn a_copied_number_keeps_its_exact_value() {
     let copy = |number| over("{\"n\": n}", &format!(r#"{{"n": {number}, "other": 1}}"#));
-    for number in ["9007199254740992", "0.1", "1e-323"] {
+    for number in [
+        "9007199254740992",
+        "0.1",
+        "1e-323",
+        "9007199254740993",
+        "0.1234567890123456789",
+    ] {
         let copied = json(&copy(number).unwrap().unwrap());
         let copied = copied.get("n").unwrap().to_owned();
         assert_eq!(copied.semantic_eq(&json(number)), Some(true), "{number}");
     }
-    for number in ["9007199254740993", "0.1234567890123456789"] {
-        assert!(matches!(copy(number), Err(Error::Declined(_))), "{number}");
-    }
     // A number the expression does not read does not matter.
     let beside = r#"{"n": 1, "other": 9007199254740993}"#;
     assert_eq!(over("n", beside).unwrap().as_deref(), Some("1"));
+}
+
+#[test]
+fn an_integer_binary64_cannot_hold_fails_where_it_is_computed() {
+    let big = r#"{"n": 9007199254740993}"#;
+    for expression in ["n + 0", "'u-' & n", "n > 1", "$string(n)", "$sort([n, 1])"] {
+        assert_eq!(over(expression, big), Err(Error::Failed), "{expression}");
+    }
+    // Where the evaluator cannot tell how a number is read, it declines.
+    assert!(matches!(
+        over("n = 1", big),
+        Err(Error::Failed | Error::Declined(_))
+    ));
+    let held = over("n + 0", r#"{"n": 1152921504606846976}"#);
+    assert!(
+        matches!(&held, Ok(Some(v)) if v == "1152921504606847000")
+            || matches!(held, Err(Error::Declined(_))),
+        "{held:?}"
+    );
 }
 
 #[test]

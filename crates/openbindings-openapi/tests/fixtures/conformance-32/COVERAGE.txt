@@ -13,5 +13,4 @@ Q32-087 profile operation-description-unavailable -- Analysis follows the broken
 Q32-090 profile path-item-resource-missing -- The adapter accepts supplied resources by address. The test service redirects the external description, and the relative server requires that resource’s final retrieval URI.
 Q32-100 profile body-unsendable -- Both refuse the nested URL-encoded part. The adapter reports a body the writer cannot send. The kind excludes nested form encoding on this named multipart field.
 Q32-116 profile operation-description-unavailable -- Analysis follows a broken response media value reference. The elected type matching the range and the readable named failure media can both be listed in Accept from the content keys.
-S32-014 known outcome openbindings.openapi.response where success is expected -- The evaluator module fails a read of the integer 9007199254740993, a plain copy included, where OA31-050 keeps its exact value.
 S32-022 profile operation-description-unavailable -- Analysis stops at the broken media value reference before dispatch. The response in the vector can be decoded from the received media type.

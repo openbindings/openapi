@@ -31,14 +31,16 @@ An error says why there is no result and holds no part of the expression or its 
 | `Syntax` | The text is not a JSONata expression |
 | `Failed` | The evaluation failed, or its result is not a JSON value |
 | `Limit` | The call reached a limit below |
-| `Declined` | The evaluator declines an expression it cannot evaluate as the kinds require, such as one that reads a number it cannot carry exactly, and says why |
+| `Declined` | The evaluator declines an expression it cannot evaluate as the kinds require, such as one that computes with a number it may not carry exactly, and says why |
 
 ## Limits
 
 Each call may take 65,000,000 steps, 200,000 bytes of evaluation stack and 8 MiB of memory,
 which holds the values given, the evaluation and the result. There is no setting for them.
-As a guide, copying a list of 2,800 records of about 100 bytes each stays within the steps,
-and one of 3,000 does not.
+The steps go mostly to the members of the values read, not to their length. As a guide,
+copying a list of 1,600 records of six members, about 110 bytes each, stays within the
+steps, and one of 1,700 does not; reshaping a list of 60 GitHub issues, 1.5 MB, took 42
+million.
 
 A call blocks its thread until it ends, and nothing interrupts it. In a release build on an
 Apple M-series laptop, a small reshape took about 0.7 ms, a check of its syntax about the
@@ -47,11 +49,13 @@ process also reads the module, which took about 27 ms.
 
 ## Numbers
 
-Numbers are IEEE 754 binary64, as in jsonata-js. A number that binary64 cannot hold
-exactly, such as the integer 9007199254740993, fails the evaluation when the expression
-reads it, whether to copy, compare, compute or write it as text. It is declined, never
-rounded. A number the expression does not read does not matter. Carry an identifier that
-can pass 2^53 as a JSON string.
+Numbers are IEEE 754 binary64, as in jsonata-js, and a number the expression copies, by
+navigation, a variable, a constructor, a condition or a function that copies values, keeps
+its exact JSON value. An integer that binary64 cannot hold exactly, such as
+9007199254740993, fails the evaluation where arithmetic, a comparison or a cast to text
+reaches it. It is never rounded. The evaluator may decline an expression that computes with
+an integer above 2^53 or a decimal written with more digits than binary64 keeps, even one
+binary64 holds. Carry an identifier that can pass 2^53 as a JSON string to compute with it.
 
 ## Other limits of the evaluator
 
@@ -63,7 +67,7 @@ and `$millis` there.
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`e1715f09c2324b43600b6fa0b854f847e40638e6235d58cdacaa8bcf797374da`, which a test checks. The
+`18b6313f97b5997a8299b4a7522697932023018a05c7f2db862279a1593f693d`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.

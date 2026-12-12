@@ -300,7 +300,7 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 ## Kind contract
 
 The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at OpenBindings specification commit `e98c596a`.
+conformance corpora at OpenBindings specification commit `684be182`.
 The coverage files below record the implementation's edition-specific results.
 
 Where the kinds allow something this implementation does not handle yet, it refuses before
@@ -312,8 +312,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 568 vectors give 553 passes and 13 refusals, with 2 known differences,
-the 3.2 delta corpus's 182 vectors give 172 passes and 9 refusals, with 1 known difference,
+the 3.1 corpus's 568 vectors give 557 passes and 9 refusals, with 2 known differences,
+the 3.2 delta corpus's 182 vectors give 173 passes and 9 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -510,11 +510,12 @@ There is nothing to set up. The evaluator comes with the adapter on every target
 - Each evaluation has fixed limits of steps, nesting and memory, which the evaluator's guide
   gives. An evaluation blocks its thread. A cancelled call ends before an evaluation starts
   or once it ends, not during it.
-- **Numbers.** Numbers are IEEE 754 binary64, as in jsonata-js. An expression that reads a
-  number binary64 cannot hold exactly is declined, whether it copies, compares, computes
-  with or writes the number as text (OA31-050), so `'user-' & id` over the `id`
-  9007199254740993 refuses the call. Use a member map for such a number, or have the
-  operation carry it as a string.
+- **Numbers.** Numbers are IEEE 754 binary64, as in jsonata-js, and a number an expression
+  copies keeps its exact JSON value (OA31-050). An integer binary64 cannot hold exactly
+  fails the expression where arithmetic, a comparison or a cast to text reaches it, so
+  `{'id': id}` over the `id` 9007199254740993 copies it and `'user-' & id` refuses the call
+  with `expression-failed`. To compute with such a number, have the operation carry it as a
+  string.
 - On `wasm32-unknown-unknown` there is no clock, so `$now` and `$millis` are declined there.
 
 What the request carries:
