@@ -136,6 +136,22 @@ impl Message {
         }));
     }
 
+    /// The first `length` bytes.
+    pub fn until(&self, length: usize) -> Self {
+        let mut kept = Self::default();
+        for span in &self.spans {
+            let room = length.saturating_sub(kept.text.len());
+            match *span {
+                MessageSpan::Fixed(text) => kept.push_str(&text[..text.len().min(room)]),
+                MessageSpan::Value { .. } if room == 0 => {}
+                MessageSpan::Value { start, end } => {
+                    kept = kept.value(&self.text[start..end.min(start + room)]);
+                }
+            }
+        }
+        kept
+    }
+
     pub fn push_str(&mut self, fixed: &'static str) {
         if fixed.is_empty() {
             return;

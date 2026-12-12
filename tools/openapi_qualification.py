@@ -22,6 +22,8 @@ SDK_PATHS = [
     "crates/openbindings-schema-comparison", "crates/openbindings-json-schema-evaluator",
 ]
 SDK_NAMES = {Path(p).name for p in SDK_PATHS}
+# This repository's own packages, each after those it depends on.
+ADAPTER_NAMES = ["openbindings-jsonata", "openbindings-openapi"]
 # Renamed forks and retired companions earlier SDK revisions carried; the pinned SDK
 # carries none of them.
 SDK_FORKS = {
@@ -46,7 +48,7 @@ def input_hashes():
 
 
 def check_pins():
-    for manifest in [ROOT / "crates/openbindings-openapi/Cargo.toml", *sorted((ROOT / "examples").glob("*/Cargo.toml"))]:
+    for manifest in [*(ROOT / "crates" / name / "Cargo.toml" for name in ADAPTER_NAMES), *sorted((ROOT / "examples").glob("*/Cargo.toml"))]:
         data = tomllib.loads(manifest.read_text())
         for section in [data, *data.get("target", {}).values()]:
             for kind in ["dependencies", "dev-dependencies", "build-dependencies"]:
@@ -71,7 +73,7 @@ def check_metadata(metadata, sources=None):
     identities = {}
     for package in metadata["packages"]:
         name = package["name"]
-        if name not in SDK_NAMES and not name.startswith("dynamic-openapi-client") and name != "openbindings-openapi":
+        if name not in SDK_NAMES and not name.startswith("dynamic-openapi-client") and name not in ADAPTER_NAMES:
             continue
         if name in identities:
             raise SystemExit(f"Multiple source identities for {name}")
@@ -98,8 +100,8 @@ def check_metadata(metadata, sources=None):
                 raise SystemExit("Client path override must be clean and match OPENAPI_CLIENT_CHECKOUT_REV")
             subprocess.run([*git, "merge-base", "--is-ancestor", CLIENT_REV, head], check=True)
             identities[name] = f"{path}@{head}"
-        elif path != ROOT / "crates/openbindings-openapi":
-            raise SystemExit("Unexpected adapter source")
+        elif path != ROOT / "crates" / name:
+            raise SystemExit(f"Unexpected adapter source: {name}")
     if "dynamic-openapi-client" not in identities:
         raise SystemExit("Pinned client missing from resolved graph")
     return identities
@@ -144,9 +146,10 @@ def consumer_manifest(fixture, adapter):
 
 
 def patch_table(sources):
+    adapter = "".join(f"{name} = {{ path = {json.dumps(str(sources[name]))} }}\n" for name in ADAPTER_NAMES if name in sources)
     rows = "".join(f"{name} = {{ path = {json.dumps(str(path))} }}\n" for name, path in sorted(sources.items()) if name in SDK_NAMES)
     clients = "".join(f'{name} = {{ git = "{CLIENT_URL}", rev = "{CLIENT_REV}" }}\n' for name in ["dynamic-openapi-client", "dynamic-openapi-client-reqwest"])
-    return '\n[patch.crates-io]\n' + rows + clients + f'\n[patch."{SDK_URL}"]\n' + rows
+    return '\n[patch.crates-io]\n' + rows + adapter + clients + f'\n[patch."{SDK_URL}"]\n' + rows
 
 
 class Run:
@@ -177,13 +180,17 @@ class Run:
 def package_sources(run, sdk_source):
     sdk_source, identity = verified_sdk_source(sdk_source)
     sources, hashes = {}, {}
-    for source in [*(sdk_source / p for p in SDK_PATHS), ROOT / "crates/openbindings-openapi"]:
-        package = tomllib.loads((source / "Cargo.toml").read_text())["package"]
-        name = package["name"]
-        version = package["version"]
+    package = ["cargo", "package", "--locked", "--offline", "--allow-dirty", "--no-verify", "--exclude-lockfile"]
+    # Packaging the two together lets Cargo resolve the one that names the other.
+    run("package-adapter", [*package, *(flag for name in ADAPTER_NAMES for flag in ("-p", name))])
+    for source in [*(sdk_source / p for p in SDK_PATHS), *(ROOT / "crates" / name for name in ADAPTER_NAMES)]:
+        declared = tomllib.loads((source / "Cargo.toml").read_text())["package"]
+        name = declared["name"]
+        version = declared["version"]
         if not isinstance(version, str):
             version = "0.2.0-alpha.1"
-        run("package-" + name, ["cargo", "package", "--locked", "--offline", "--allow-dirty", "--no-verify", "--exclude-lockfile", "--manifest-path", source / "Cargo.toml"])
+        if name not in ADAPTER_NAMES:
+            run("package-" + name, [*package, "--manifest-path", source / "Cargo.toml"])
         archive = run.target / "package" / f"{name}-{version}.crate"
         hashes[archive.name] = sha(archive)
         extracted = run.out / "cargo" / archive.stem
@@ -303,7 +310,7 @@ def qualify_minimal():
                 raise SystemExit("Qualified archive inputs changed")
         if receipt["sdkSource"]["commit"] != SDK_REV:
             raise SystemExit("Unexpected SDK archive identity")
-        sources = {name: Path(path) for name, path in receipt["sources"].items() if name in SDK_NAMES or name == "openbindings-openapi"}
+        sources = {name: Path(path) for name, path in receipt["sources"].items() if name in SDK_NAMES or name in ADAPTER_NAMES}
     consumer, identities = make_consumer(run, ROOT / "examples/openapi-invocation-only", sources)
     run("consumer-check", ["cargo", "check", "--locked", "--offline"], consumer)
     run("consumer-lint", ["cargo", "clippy", "--locked", "--offline", "--", "-D", "warnings"], consumer)

@@ -40,6 +40,12 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)>
             Remedy::service("the unexpected 101 response"),
         ));
     }
+    if status < 200 {
+        return Err((
+            "The transport delivered an interim response as the final one.",
+            Remedy::implementation("final response delivery"),
+        ));
+    }
     if outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
@@ -288,6 +294,12 @@ pub enum ResponseReason {
     ResponseMediaMismatch,
     /// No media declaration for this status covers the received type.
     ResponseMediaUndeclared,
+    /// The binding's `output` or `failure` expression failed.
+    ExpressionFailed,
+    /// The binding's `output` or `failure` expression reached a limit of this implementation.
+    ExpressionLimit,
+    /// The evaluator declined the binding's `output` or `failure` expression.
+    ExpressionDeclined,
 }
 
 /// A parser location in the JSON response, with one-based lines and byte columns.
@@ -307,6 +319,9 @@ impl ResponseReason {
             Self::MalformedJson => "malformed-json",
             Self::ResponseMediaMismatch => "response-media-mismatch",
             Self::ResponseMediaUndeclared => "response-media-undeclared",
+            Self::ExpressionFailed => "expression-failed",
+            Self::ExpressionLimit => "expression-limit",
+            Self::ExpressionDeclined => "expression-declined",
         }
     }
 }
@@ -333,6 +348,14 @@ pub(crate) enum Unread {
     Ended(InvocationError),
 }
 impl Unread {
+    /// Whether the kinds cannot read the content, rather than this implementation or the
+    /// exchange stopping short of it.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreadable(..) | Self::Content(..) | Self::MalformedJson(..)
+        )
+    }
     pub(crate) fn completion(
         self,
         status: u16,
@@ -444,7 +467,15 @@ impl Unread {
         if let Some((reason, action)) = redirect {
             sentence.push_str(" ");
             sentence.push(reason);
-            if content_reason != Some(ResponseReason::InvalidContentCoding) {
+            if !matches!(
+                content_reason,
+                Some(
+                    ResponseReason::InvalidContentCoding
+                        | ResponseReason::ExpressionFailed
+                        | ResponseReason::ExpressionLimit
+                        | ResponseReason::ExpressionDeclined
+                )
+            ) {
                 remedy = action;
             }
         }

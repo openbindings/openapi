@@ -60,6 +60,28 @@ impl Refusal {
         self.remedy.mask_target(&sensitive);
     }
 
+    /// Make this refusal, of a request the binding's `input` expression made, one of the
+    /// expression: what asks for another input asks for another expression, and the values
+    /// `hidden` names are masked.
+    pub(crate) fn of_expression(&mut self, hidden: impl Fn(&str) -> bool) {
+        let input = self.remedy.kind() == "input";
+        if input {
+            let cause = self.cause().len();
+            let message = self.message.take().unwrap_or_default();
+            self.message = Some(
+                Message::from(
+                    "The binding's input expression makes a request that cannot be sent. ",
+                )
+                .part(&message.until(cause))
+                .fixed(" Correct the expression at /input, or the value it reads."),
+            );
+        }
+        self.mask_values(hidden);
+        if input {
+            *self.remedy = Remedy::binding_data("/input").stated();
+        }
+    }
+
     /// The stable reason code, outside the portable record.
     pub fn code(&self) -> &'static str {
         self.code

@@ -263,11 +263,11 @@ async fn a_refusal_has_a_static_reason_outside_the_portable_record() {
             "binding-data-invalid",
         ),
         (
-            "an expression",
-            json!({"path": "/items/{id}", "method": "get", "input": "{\"path\": {\"id\": id}}"}),
+            "an expression that fails",
+            json!({"path": "/items/{id}", "method": "get", "input": "$error('no')"}),
             None,
             None,
-            "adaptation-unimplemented",
+            "expression-failed",
         ),
         (
             "a member map naming an undeclared parameter",
@@ -927,30 +927,6 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             "secret",
         ),
         (
-            "adaptation-unimplemented",
-            json!({"path": "/search", "method": "get", "input": "$.secret"}),
-            None,
-            Some("{}"),
-            r#"The binding's input is a JSONata expression, which this implementation does not evaluate (OA31-043)."#,
-            "$.secret",
-        ),
-        (
-            "adaptation-unimplemented",
-            json!({"path": "/search", "method": "get", "failure": "$.secret"}),
-            None,
-            Some("{}"),
-            "The binding's failure is a JSONata expression, which this implementation does not evaluate.",
-            "$.secret",
-        ),
-        (
-            "adaptation-unimplemented",
-            json!({"path": "/search", "method": "get", "output": "$.secret"}),
-            None,
-            Some("{}"),
-            "The binding's output is a JSONata expression, which this implementation does not evaluate (OA31-045).",
-            "$.secret",
-        ),
-        (
             "credential-unsendable",
             at("/secured", "get"),
             Some(
@@ -1070,35 +1046,6 @@ async fn every_supplied_value_for_a_parameter_without_a_description_is_refused()
                 );
             }
         }
-    }
-}
-
-#[tokio::test]
-async fn the_binding_members_named_in_an_expression_refusal_are_fixed_words() {
-    for names in [
-        &["input"][..],
-        &["output", "failure"],
-        &["input", "output", "failure"],
-    ] {
-        let mut binding = json!({"path":"/items/mine","method":"get"});
-        for name in names {
-            binding[*name] = json!("$.value");
-        }
-        let request = request(binding, None, KIND_31);
-        let Call::Refused(why) = OpenApi::default()
-            .call_result(&request, None)
-            .await
-            .unwrap()
-        else {
-            panic!("expression must refuse")
-        };
-        assert_eq!(why.code(), "adaptation-unimplemented");
-        assert!(
-            why.message_spans()
-                .unwrap()
-                .iter()
-                .all(|s| matches!(s, openbindings_openapi::MessageSpan::Fixed(_)))
-        );
     }
 }
 

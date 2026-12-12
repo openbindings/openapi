@@ -2,6 +2,20 @@
 
 ## Working draft
 
+- A binding whose `input`, `output` or `failure` is a JSONata expression runs. It used to
+  be refused with `adaptation-unimplemented`, a code that is gone. The evaluator is the new
+  `openbindings-jsonata` crate, which the adapter brings on every target with nothing to set
+  up. A string that is not an expression is `binding-data-invalid` before the call reads
+  its input. `expression-failed`, `expression-limit` and `expression-declined` say why an
+  expression gave no result, and never show the value it read. JSONata means what
+  jsonata-js 2.2.2 does, with the kinds' departures. A number an expression copies keeps
+  its exact value, and an integer binary64 cannot hold exactly fails the expression where
+  it computes with, compares or writes it as text. Such a number is never rounded. The
+  evaluator's README lists the rare expressions whose result differs from jsonata-js's.
+- The conformance corpora are taken from specification commit
+  `684be18298ca5df3d634b02d2f2335562cfb6da4`.
+- Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
+  or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output
   schema reaches the caller marked unvalidated. It used to end the call (sdk#144).
 - A header parameter or a header API key named `Cookie` is sent as supplied. Its value

@@ -349,10 +349,7 @@ async fn jsonata_at_a_renamed_target_stays_unassessed() {
         let (result, _, _) = pull(&doc, None).await;
         let row = existing(&result, "read.api");
         assert_eq!(row["status"], "unassessed");
-        assert_eq!(
-            row["reasonCode"],
-            "openbindings.openapi.adaptation-unimplemented"
-        );
+        assert_eq!(row["reasonCode"], "openbindings.openapi.input-not-mapped");
         assert!(row.get("proposal").is_none());
         assert_eq!(result["additions"], json!({}));
         assert_eq!(result["report"]["omitted"], json!([]));

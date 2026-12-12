@@ -16,6 +16,7 @@ mod content;
 mod context;
 mod description;
 mod diagnostic;
+mod expression;
 mod form;
 mod form_schema;
 mod formats;
