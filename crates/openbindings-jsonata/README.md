@@ -67,6 +67,37 @@ one byte for each character, so text outside the Latin-1 range, or text that is 
 Base64, is declined. On `wasm32-unknown-unknown` there is no clock, so it declines `$now`
 and `$millis` there.
 
+## Where it differs from jsonata-js
+
+These expressions are known to give a result jsonata-js 2.2.2 does not give, though the kinds
+require its result. Each is rare in transforms of API values.
+
+- A number cast to text at 15 significant digits, as in `$string(v)` or `'' & v`, rounds a
+  tie to even, where jsonata-js rounds as `toPrecision(15)` does.
+- `$formatNumber` writes every digit of a number of 1e21 or more, and writes an integer
+  between 2^53 and 1e21 as its shortest decimal padded with zeros.
+- Within an evaluation, an object with a member named like an array index, such as `"1"`,
+  keeps its members in the order they were added for `$keys`, `$string`, `$spread` and
+  `$each`. The result is written in JavaScript's order.
+- `$split(s, '')` and regular expressions read text by code point, not by UTF-16 unit, which
+  differs for text outside the Basic Multilingual Plane. A pattern's `\u+041` is not read as
+  ECMA-262's Annex B reads it.
+- `$fromMillis` with a negative zone that has minutes, such as `-0930`.
+- `$max` and `$min` skip NaN, `$average` does not overflow, `$round(1, 400)` gives 1, and a
+  quotient that reaches Infinity in a test fails. jsonata-js gives a non-finite result,
+  which fails the evaluation, or answers the test.
+- A partial application of a built-in function, such as `$count(?)(1)`.
+- `$number` of hexadecimal, octal or binary text above 2^64 gives NaN.
+- A path step that binds `#$i` or `@$v` and builds an array keeps each array, where
+  jsonata-js flattens them.
+- A `/` just after `[`, `(`, `{`, a unary `-` or a transform's `|` starts a regular
+  expression, where jsonata-js reads a division and fails.
+- `%` inside an array constructor, a partial application or `$eval` text; upper-case month
+  names read by `$toMillis`; `$formatNumber` with 20 fraction digits; an assignment made
+  by `$eval` inside a function.
+- Where jsonata-js loses a regular expression's result through `??`, or writes into an empty
+  input array while grouping, this crate gives the result its documentation describes.
+
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
