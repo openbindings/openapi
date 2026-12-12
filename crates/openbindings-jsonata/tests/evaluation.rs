@@ -75,16 +75,15 @@ fn an_integer_binary64_cannot_hold_fails_where_it_is_computed() {
     for expression in ["n + 0", "'u-' & n", "n > 1", "$string(n)", "$sort([n, 1])"] {
         assert_eq!(over(expression, big), Err(Error::Failed), "{expression}");
     }
-    // Where the evaluator cannot tell how a number is read, it declines.
-    assert!(matches!(
-        over("n = 1", big),
-        Err(Error::Failed | Error::Declined(_))
-    ));
-    let held = over("n + 0", r#"{"n": 1152921504606846976}"#);
-    assert!(
-        matches!(&held, Ok(Some(v)) if v == "1152921504606847000")
-            || matches!(held, Err(Error::Declined(_))),
-        "{held:?}"
+    // The kind fails this comparison; the evaluator, unable to tell how the number is
+    // read, declines it, which also gives no result.
+    assert!(matches!(over("n = 1", big), Err(Error::Declined(_))));
+    // An integer binary64 holds is computed and written as binary64.
+    assert_eq!(
+        over("n + 0", r#"{"n": 1152921504606846976}"#)
+            .unwrap()
+            .as_deref(),
+        Some("1152921504606847000")
     );
 }
 

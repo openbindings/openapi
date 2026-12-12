@@ -27,8 +27,8 @@ pub enum Error {
     /// The call reached a limit this crate keeps.
     Limit(Limit),
     /// The evaluator declines an expression it cannot evaluate as the kinds require, such
-    /// as one that computes with a number it may not carry exactly. The text is a fixed clause that
-    /// says why, such as "this host gives it no clock".
+    /// as one where it cannot tell whether a number is copied or computed. The text is a
+    /// fixed clause that says why, such as "this host gives it no clock".
     Declined(&'static str),
 }
 
@@ -68,10 +68,10 @@ pub fn check(expression: &str) -> Result<(), Error> {
 /// its name. Without a `root`, `$` is undefined. `Ok(None)` is an undefined result, and JSON
 /// `null` is a value.
 ///
-/// Numbers are binary64, as in jsonata-js, and a number the expression copies keeps its exact
-/// JSON value. An integer that binary64 cannot hold exactly fails the evaluation where
-/// arithmetic, a comparison or a cast reaches it, and is never rounded. It binds the variable names
-/// `status` and `headers` only, and declines any other.
+/// Numbers are binary64, as in jsonata-js, and a number the expression copies keeps its
+/// exact JSON value. An integer that binary64 cannot hold exactly fails the evaluation where
+/// arithmetic, a comparison or a cast reaches it, and is never rounded. It binds the
+/// variable names `status` and `headers` only, and declines any other.
 ///
 /// On `wasm32-unknown-unknown` there is no clock, so a call of `$now` or `$millis` is
 /// declined.
