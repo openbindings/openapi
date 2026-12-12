@@ -43,9 +43,9 @@ steps, and one of 1,700 does not; reshaping a list of 60 GitHub issues, 1.5 MB, 
 million.
 
 A call blocks its thread until it ends, and nothing interrupts it. In a release build on an
-Apple M-series laptop, a small reshape took about 0.7 ms, a check of its syntax about the
-same, and a reshape of 1,000 records of about 100 bytes each 110 ms. The first call in a
-process also reads the module, which took about 27 ms.
+Apple M-series laptop, a small reshape took about 0.85 ms, a check of its syntax about
+0.7 ms, and a reshape of 1,000 of those six-member records 240 ms. The first call in a
+process also reads the module, which took about 30 ms.
 
 ## Numbers
 
@@ -67,7 +67,7 @@ and `$millis` there.
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`76640ee9f6eacc497407ee5450408d6524c295bdd1af07e4191bd8ada5d60a30`, which a test checks. The
+`1280308cfe2c53950c33abccaa96906375f38635de13ad4479dcda69a843d6b7`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.

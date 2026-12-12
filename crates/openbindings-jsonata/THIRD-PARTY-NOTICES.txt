@@ -1,4 +1,4 @@
-Portable JSONata guest v18. Registry notices include active and inactive guest-lock packages.
+Portable JSONata guest v19. Registry notices include active and inactive guest-lock packages.
 
 ========================================================================
 ar_archive_writer-0.5.5/LICENSE.txt
