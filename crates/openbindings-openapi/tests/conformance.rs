@@ -91,7 +91,9 @@ fn check_totals(
     failed: usize,
 ) -> Vec<String> {
     let total = passed + profile + known + failed;
-    let mut stated = format!("{label} {total} vectors give {passed} passes and {profile} refusals");
+    let s = if profile == 1 { "" } else { "s" };
+    let mut stated =
+        format!("{label} {total} vectors give {passed} passes and {profile} refusal{s}");
     if known == 1 {
         stated.push_str(", with 1 known difference");
     } else if known > 1 {
@@ -115,6 +117,7 @@ fn check_totals(
                         " known differences",
                         " known difference",
                         " refusals",
+                        " refusal",
                     ]
                     .into_iter()
                     .find_map(|last| line[at..].find(last).map(|end| at + end + last.len()))
@@ -592,6 +595,8 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
             .into_iter()
             .flatten()
             .map(reply)
+            // An HTTP client keeps interim responses to itself (RFC 9110 §15.2).
+            .filter(|reply| !(100..200).contains(&reply.status) || reply.status == 101)
             .collect(),
     );
     let host = Rc::new(host);
@@ -1556,8 +1561,7 @@ async fn reason(vector: JsonRef<'_>) -> String {
     if let Some(code) = entry.filter(|code| {
         matches!(
             code.as_str(),
-            "adaptation-unimplemented"
-                | "binding-data-invalid"
+            "binding-data-invalid"
                 | "additional-method-unimplemented"
                 | "binding-data-unrecognized"
                 | "target-absent"

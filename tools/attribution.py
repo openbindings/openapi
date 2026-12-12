@@ -16,6 +16,8 @@ TypeScript contributes LICENSE.txt and ThirdPartyNoticeText.txt. Hash original
 bytes; normalize CRLF/CR to LF and strip trailing whitespace only when rendering
 notice bodies. JSON uses two-space indentation, ASCII escapes and a final LF.
 Notice headings and sections retain the adapter's original byte format.
+The evaluator module the workspace embeds was built elsewhere, so it is one entry: its
+hash, and the hashes of the inventory and notices that ship beside it.
 Acquire sources with cargo fetch --locked and npm ci --ignore-scripts first.
 """
 
@@ -35,7 +37,16 @@ SCOPE = (
     "Resolved Cargo graph, including development and platform-specific packages, "
     "plus the pinned npm development tool; not a runtime-only claim."
 )
-PREAMBLE = "OpenBindings OpenAPI implementation dependency attribution\n"
+EVALUATOR = Path("crates/openbindings-jsonata")
+EMBEDDED = {
+    "artifact": EVALUATOR / "src/guest.wasm",
+    "inventory": EVALUATOR / "BILL-OF-MATERIALS.json",
+    "notices": EVALUATOR / "THIRD-PARTY-NOTICES.txt",
+}
+PREAMBLE = (
+    "OpenBindings OpenAPI implementation dependency attribution\n"
+    f"The notices of the evaluator module it embeds are in {EMBEDDED['notices'].as_posix()}.\n"
+)
 
 
 def json_bytes(value):
@@ -94,6 +105,13 @@ def package_record(package, paths):
     }, bodies
 
 
+def embedded_record():
+    return {
+        role: {"path": path.as_posix(), "sha256": hashlib.sha256((ROOT / path).read_bytes()).hexdigest()}
+        for role, path in EMBEDDED.items()
+    }
+
+
 def typescript_record():
     lock = json.loads((ROOT / "package-lock.json").read_text(encoding="utf-8"))
     spec = lock["packages"]["node_modules/typescript"]
@@ -129,7 +147,9 @@ def generate():
             notices += f"\n===== {record['name']} {record['version']}: {relative} =====\n"
             notices += bodies[relative] + "\n"
     return {
-        Path("DEPENDENCIES.json"): json_bytes({"scope": SCOPE, "packages": [r for r, _ in items]}),
+        Path("DEPENDENCIES.json"): json_bytes({
+            "scope": SCOPE, "embedded": embedded_record(), "packages": [r for r, _ in items],
+        }),
         Path("THIRD-PARTY-NOTICES.txt"): notices.encode("utf-8"),
     }
 

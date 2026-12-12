@@ -27,6 +27,12 @@ PATTERNS = [
     re.compile(r'\brounds/\d+/(?:oracle|design|authors)/', re.I),
     re.compile(r'\bAmendment\s+\d+\b'),
 ]
+# The evaluator module's records, copied as its build wrote them, list upstream packages and
+# their targets; only their names are product content.
+BUILD_RECORDS = {
+    'crates/openbindings-jsonata/BILL-OF-MATERIALS.json',
+    'crates/openbindings-jsonata/THIRD-PARTY-NOTICES.txt',
+}
 SECTION_CITATION = re.compile(r'\b(?:Annex|Appendix)\s+D-[A-Z0-9-]+\b')
 
 
@@ -40,6 +46,8 @@ def violations(name, content):
     result = [f'{name}: filename contains a campaign label'] if (
         matches(name) or re.search(r'(?:^|/)' + SLICE + r'(?:[_.-]|$)', name, re.I)
     ) else []
+    if name in BUILD_RECORDS:
+        return result
     for number, line in enumerate(content.splitlines(), 1):
         # Reconstruction patches retain upstream identifiers in removed/context
         # lines; only additions are maintained product content.
@@ -106,6 +114,9 @@ def self_test():
     assert violations('docs/migration.md', label)
     assert violations('docs/new.md', label)
     assert not violations('docs/upstream.patch', '-' + label)
+    assert not violations('crates/openbindings-jsonata/BILL-OF-MATERIALS.json', '"name":"s' + '2d_test"')
+    assert violations('crates/openbindings-jsonata/BILL-OF-MATERIALS.json.' + label, '')
+    assert violations('crates/openbindings-jsonata/README.md', 's' + '2d_test')
     assert violations('docs/upstream.patch', '+' + label)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

@@ -1,7 +1,5 @@
 //! Binding data: an exact Paths key and a lowercase method, closed but for members
-//! beginning `x-`. The JSONata forms of `input`, `output` and `failure` are refused before
-//! any request, since no evaluator is adopted; the member map and `failure` keys are not
-//! expressions and are acted on.
+//! beginning `x-`.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -11,7 +9,7 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings_invocation::{BindingInvoker, BindingRequest, OperationRequest};
+use openbindings_invocation::{BindingInvoker, BindingRequest};
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -74,85 +72,23 @@ async fn call<P: BindingInvoker>(
 }
 
 #[tokio::test]
-async fn expressions_are_refused_before_any_request() {
+async fn extension_members_carry_no_meaning() {
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
         let src = source(version);
         let calls = Rc::new(Cell::new(0));
         let provider = OpenApi::default().with_transport(host(calls.clone()));
         let target = json!({"path": "/tasks/{id}", "method": "get"});
-        assert_eq!(
-            call(&provider, kind, &src, &target, r#"{"path":{"id":"t-1"}}"#)
-                .await
-                .unwrap(),
-            [r#"{"task_id":"t-1"}"#]
-        );
-        assert_eq!(calls.get(), 1);
-        // Extension members carry no meaning.
         let mut extended = target.clone();
         extended["x-generated-by"] = json!({"tool": "fixture"});
-        assert_eq!(
-            call(&provider, kind, &src, &extended, r#"{"path":{"id":"t-1"}}"#)
-                .await
-                .unwrap(),
-            [r#"{"task_id":"t-1"}"#]
-        );
+        for data in [target, extended] {
+            assert_eq!(
+                call(&provider, kind, &src, &data, r#"{"path":{"id":"t-1"}}"#)
+                    .await
+                    .unwrap(),
+                [r#"{"task_id":"t-1"}"#]
+            );
+        }
         assert_eq!(calls.get(), 2);
-        for (member, expression, input) in [
-            ("input", r#"{"path": {"id": id}}"#, r#"{"id":"t-1"}"#),
-            // Each is refused even when the input is the native request it would not need.
-            ("input", "$", r#"{"path":{"id":"t-1"}}"#),
-            ("output", r#"{"id": task_id}"#, r#"{"path":{"id":"t-1"}}"#),
-            (
-                "failure",
-                r#"$status = 404 ? {"missing": true}"#,
-                r#"{"path":{"id":"t-1"}}"#,
-            ),
-        ] {
-            let mut data = target.clone();
-            data[member] = json!(expression);
-            let error = call(&provider, kind, &src, &data, input).await.unwrap_err();
-            assert_eq!(error.code(), "ERR_REFUSED", "{member}");
-            assert!(error.data().is_none());
-        }
-        let mut all = target.clone();
-        all["input"] = json!("$");
-        all["output"] = json!("$");
-        all["failure"] = json!("$");
-        assert_eq!(
-            call(&provider, kind, &src, &all, r#"{"path":{"id":"t-1"}}"#)
-                .await
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
-        );
-        assert_eq!(calls.get(), 2, "no expression reaches the host");
-
-        // The same refusal through a manually authored document and the operation invoker.
-        let mut adapted = target.clone();
-        adapted["output"] = json!(r#"{"id": task_id}"#);
-        for (binding, accepted) in [(&target, true), (&adapted, false)] {
-            let saved = json!({
-                "openbindings": "0.2.0",
-                "operations": {"getTask": {}},
-                "sources": {"api": {"kind": kind, "data": {"document": description(version)}}},
-                "bindings": {"getTask": {"operation": "getTask", "source": "api", "data": binding}}
-            })
-            .to_string();
-            let invoker = sdk::operations(&provider);
-            let before = calls.get();
-            let request = OperationRequest::operation(sdk::conformant(&saved), "getTask");
-            let (values, outcome) =
-                sdk::operate(&invoker, request, &[r#"{"path":{"id":"t-1"}}"#]).await;
-            if accepted {
-                assert_eq!(values, [r#"{"task_id":"t-1"}"#]);
-                outcome.unwrap();
-                assert_eq!(calls.get(), before + 1);
-            } else {
-                assert!(values.is_empty());
-                assert_eq!(outcome.unwrap_err().code(), "ERR_REFUSED");
-                assert_eq!(calls.get(), before);
-            }
-        }
     }
 }
 

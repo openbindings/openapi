@@ -3,3 +3,6 @@
 # Generated attribution inventories retain their exact bytes on every platform.
 /DEPENDENCIES.json -text
 /THIRD-PARTY-NOTICES.txt -text
+# The evaluator module's own inventory and notices, whose hashes are recorded.
+/crates/openbindings-jsonata/BILL-OF-MATERIALS.json -text
+/crates/openbindings-jsonata/THIRD-PARTY-NOTICES.txt -text -whitespace

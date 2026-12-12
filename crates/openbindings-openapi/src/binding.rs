@@ -3,8 +3,8 @@
 //! The data is closed. Any other member makes it not valid under the kind, except members
 //! whose names begin with `x-`, which carry no meaning. `input` and `output` are each a
 //! member map (an object) or a JSONata expression (a string); `failure` is an array of
-//! response keys or a JSONata expression. No evaluator is adopted, so the expression forms
-//! are valid data this implementation refuses before any effect.
+//! response keys or a JSONata expression. Reading takes an expression as text, and
+//! [`crate::expression`] checks and evaluates it.
 use crate::{Message, Remedy, request::pointer_token};
 use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -16,31 +16,22 @@ pub(crate) const METHODS: [&str; 8] = [
 /// The native request's members, which a member map mirrors.
 pub(crate) const NATIVE: [&str; 6] = ["path", "query", "header", "cookie", "body", "querystring"];
 
-/// Why binding data cannot be acted on.
+/// Why binding data cannot be acted on: it is not valid under the kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Unacted {
-    /// The data is not valid under the kind: what is wrong, as a clause naming the member
-    /// at fault and what the kind admits there.
-    Invalid(&'static str, Cow<'static, str>),
-    /// The data is valid but carries an expression, which needs an evaluator.
-    Expression,
+pub(crate) struct Unacted {
+    /// What is wrong, as a clause naming the member at fault and what the kind admits there.
+    pub cause: &'static str,
+    /// Where it is in the data.
+    pub pointer: Cow<'static, str>,
 }
 impl Unacted {
-    const fn invalid(cause: &'static str, pointer: &'static str) -> Self {
-        Self::Invalid(cause, Cow::Borrowed(pointer))
+    pub const fn invalid(cause: &'static str, pointer: &'static str) -> Self {
+        let pointer = Cow::Borrowed(pointer);
+        Self { cause, pointer }
     }
     fn member(cause: &'static str, parent: &str, name: &str) -> Self {
-        Self::Invalid(
-            cause,
-            Cow::Owned(format!("{parent}/{}", pointer_token(name))),
-        )
-    }
-    /// The reason a call refuses such data, as a pull reports it.
-    pub fn reason(&self) -> &'static str {
-        match self {
-            Self::Invalid(..) => "binding-data-invalid",
-            Self::Expression => "adaptation-unimplemented",
-        }
+        let pointer = Cow::Owned(format!("{parent}/{}", pointer_token(name)));
+        Self { cause, pointer }
     }
 }
 const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
@@ -99,6 +90,28 @@ pub(crate) struct BindingData<'a> {
     /// The output member map, when `output` is one; without it a 2xx's value is the
     /// output value.
     pub output: Option<OutputMap<'a>>,
+    /// The members written as JSONata expressions, which the three fields above leave out.
+    pub expressions: Expressions<'a>,
+}
+
+/// The text of each member written as a JSONata expression.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Expressions<'a> {
+    pub input: Option<&'a str>,
+    pub output: Option<&'a str>,
+    pub failure: Option<&'a str>,
+}
+impl<'a> Expressions<'a> {
+    /// Each expression with the pointer of its member.
+    pub fn each(self) -> impl Iterator<Item = (&'static str, &'a str)> {
+        [
+            ("/input", self.input),
+            ("/output", self.output),
+            ("/failure", self.failure),
+        ]
+        .into_iter()
+        .filter_map(|(at, text)| Some((at, text?)))
+    }
 }
 
 impl BindingData<'_> {
@@ -391,6 +404,11 @@ impl<'a> BindingData<'a> {
         }
         Self::read(data)
     }
+    /// The data of a binding that adapts by maps alone, which a pull can judge, or `None`
+    /// for one with an expression, whose text does not say what it takes or gives.
+    pub fn mapped(data: JsonRef<'a>) -> Result<Option<Self>, Unacted> {
+        Self::read(data).map(|data| data.expressions.each().next().is_none().then_some(data))
+    }
     pub fn read(data: JsonRef<'a>) -> Result<Self, Unacted> {
         let members = data.members().ok_or(NOT_OBJECT)?;
         let mut names = BTreeSet::new();
@@ -400,7 +418,7 @@ impl<'a> BindingData<'a> {
         let mut response_media = None;
         let mut part_media = None;
         let mut array_format = None;
-        let mut expression = false;
+        let mut expressions = Expressions::default();
         for member in members {
             let name = member.name.as_str().ok_or(NAME)?;
             if !names.insert(name) {
@@ -496,7 +514,7 @@ impl<'a> BindingData<'a> {
                     );
                 }
                 "input" => match value.kind() {
-                    JsonKind::String => expression = true,
+                    JsonKind::String => expressions.input = Some(value.as_str().ok_or(INPUT)?),
                     JsonKind::Object => {
                         member_map(value)?;
                         input = Some(value);
@@ -504,12 +522,12 @@ impl<'a> BindingData<'a> {
                     _ => return Err(INPUT),
                 },
                 "output" => match value.kind() {
-                    JsonKind::String => expression = true,
+                    JsonKind::String => expressions.output = Some(value.as_str().ok_or(OUTPUT)?),
                     JsonKind::Object => output = Some(OutputMap::read(value)?),
                     _ => return Err(OUTPUT),
                 },
                 "failure" => match value.kind() {
-                    JsonKind::String => expression = true,
+                    JsonKind::String => expressions.failure = Some(value.as_str().ok_or(FAILURE)?),
                     JsonKind::Array => {
                         for key in value.elements().ok_or(FAILURE)? {
                             let key = key.as_str().and_then(Selector::parse).ok_or(FAILURE)?;
@@ -533,9 +551,6 @@ impl<'a> BindingData<'a> {
                 Unacted::invalid("the target method is missing", "/method")
             });
         };
-        if expression {
-            return Err(Unacted::Expression);
-        }
         Ok(Self {
             path,
             method,
@@ -547,6 +562,7 @@ impl<'a> BindingData<'a> {
             input,
             failure,
             output,
+            expressions,
         })
     }
 }
@@ -723,14 +739,14 @@ mod tests {
             r#"{"path":"/a","method":"get","input":{"header":{"A":"a","a":"b"}}}"#,
             r#"[]"#,
         ] {
-            assert!(matches!(read(text), Err(Unacted::Invalid(..))), "{text}");
+            assert!(read(text).is_err(), "{text}");
         }
         for text in [
             r#"{"path":"/a","method":"get","input":"$"}"#,
             r#"{"path":"/a","method":"get","output":"$"}"#,
             r#"{"path":"/a","method":"get","failure":"$status = 404"}"#,
         ] {
-            assert_eq!(read(text), Err(Unacted::Expression), "{text}");
+            assert_eq!(read(text), Ok(()), "{text}");
         }
         // An invalid member outranks an expression.
         assert_eq!(

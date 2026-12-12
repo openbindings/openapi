@@ -265,9 +265,9 @@ async fn binding_data_the_kinds_cannot_act_on_is_refused_before_preparing_the_so
     let provider = OpenApi::default().with_transport(counting_host(calls.clone()));
     for binding in [
         json!({"path": "/ping", "method": "get", "faliure": ["404"]}),
-        json!({"path": "/ping", "method": "get", "output": "$"}),
-        json!({"path": "/ping", "method": "get", "input": "{'path': $}"}),
-        json!({"path": "/ping", "method": "get", "failure": "$status = 404"}),
+        json!({"path": "/ping", "method": "get", "output": "$ +"}),
+        json!({"path": "/ping", "method": "get", "input": "{'path': $"}),
+        json!({"path": "/ping", "method": "get", "failure": "$status = "}),
         json!({"path": "/ping", "method": "GET"}),
     ] {
         let request = sdk::request(KIND_31, &data, &binding, None);

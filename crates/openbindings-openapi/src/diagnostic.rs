@@ -213,7 +213,8 @@ impl OpenApiDiagnostic {
         self.limit
     }
 
-    /// The typed cause when successful response content could not be read or had different media.
+    /// The typed cause when successful response content could not be read or had different
+    /// media, or the binding's response expression gave no result.
     pub fn response_reason(&self) -> Option<crate::ResponseReason> {
         self.response_reason
     }

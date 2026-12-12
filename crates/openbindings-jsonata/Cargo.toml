@@ -1,0 +1,20 @@
+[package]
+name = "openbindings-jsonata"
+description = "JSONata evaluation with fixed limits, for OpenBindings kinds"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "1c0016ab9eb7d52d6a9a58e43ba6362942e0449b" }
+wasmi = { version = "2.0.3", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }
+
+[dev-dependencies]
+sha2 = "0.10"

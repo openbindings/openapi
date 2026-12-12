@@ -86,6 +86,7 @@ const NOT_ASSESSED: &str = "Pull leaves the operation's input unjudged, because 
 const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what pull projects, which leaves out some source constraints.";
 const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what pull projects, which leaves out some source constraints.";
 const FAILURE: &str = "Pull cannot judge whether the operation's output accepts the values of the binding's failure map. Review them and record a keep for this binding.";
+const EXPRESSION: &str = "Pull leaves this binding unjudged, because it adapts with a JSONata expression and pull cannot tell what one takes or gives. Review it and record a keep for this binding.";
 const INVENTORY: &str = "The supplied resources do not establish every operation of the source";
 
 impl<T> SourcePuller for OpenApi<T> {
@@ -206,7 +207,7 @@ impl<T> OpenApi<T> {
             } else {
                 &raw
             };
-            let Ok(mut data) = BindingData::read(raw.view()) else {
+            let Ok(Some(mut data)) = BindingData::mapped(raw.view()) else {
                 continue;
             };
             let default = projections[*index].as_ref().and_then(|p| p.as_ref().ok());
@@ -381,7 +382,7 @@ fn rename_part(
     let Some(parts) = raw.get("partMedia") else {
         return Ok(None);
     };
-    let Ok(data) = BindingData::read(raw.view()) else {
+    let Ok(Some(data)) = BindingData::mapped(raw.view()) else {
         return Ok(None);
     };
     let Some(body) = &profile.body else {
@@ -1622,7 +1623,7 @@ impl<'a> Pull<'a> {
                 continue;
             }
             let Some(raw) = binding.data() else { continue };
-            let Ok(data) = BindingData::read(raw.view()) else {
+            let Ok(Some(data)) = BindingData::mapped(raw.view()) else {
                 continue;
             };
             let operation = binding.operation();
@@ -1827,7 +1828,7 @@ impl<'a> Pull<'a> {
         ) else {
             return Ok(None);
         };
-        let Ok(original) = BindingData::read(raw.view()) else {
+        let Ok(Some(original)) = BindingData::mapped(raw.view()) else {
             return Ok(None);
         };
         let operation = binding.operation();
@@ -1935,22 +1936,29 @@ impl<'a> Pull<'a> {
         let unit = &self.prepared.units[target];
         let held = binding.data().expect("matched binding has target data");
         let original = renamed.unwrap_or(&held);
-        let data = match BindingData::read(original.view()) {
-            Err(unacted) => {
-                let crate::stop::Stop::Refused(refusal) =
-                    crate::invocation::unacted_refusal(original.view(), unacted)
-                else {
-                    unreachable!("binding admission yields a refusal");
-                };
+        let refused = |stop| match stop {
+            crate::stop::Stop::Refused(refusal) => {
                 let remedy = refusal.remedy().clone().stated();
-                return Ok(Err(unassessed(
+                Ok(Err(unassessed(
                     refusal.code(),
                     &refusal.sentence(),
                     &remedy,
-                )));
+                )))
             }
+            crate::stop::Stop::Ended(_) => Err(Error::cancelled()),
+        };
+        let data = match BindingData::read(original.view()) {
+            Err(unacted) => return refused(crate::invocation::unacted_refusal(unacted)),
             Ok(data) => data,
         };
+        if let Err(stop) = crate::expression::check(data.expressions, self.control) {
+            return refused(stop);
+        }
+        if data.expressions.each().next().is_some()
+            && let Err(unacted) = BindingData::for_kind(original.view(), self.prepared.graph.kind)
+        {
+            return refused(crate::invocation::unacted_refusal(unacted));
+        }
         let profile = match unit.pull_profile() {
             Ok(profile) => profile,
             Err(reason) => {
@@ -1963,6 +1971,13 @@ impl<'a> Pull<'a> {
                 return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
         };
+        if let Some(row) = expression_unjudged(binding, data.expressions) {
+            // A call refuses what no input can repair, so no expression is worth keeping there.
+            return Ok(Err(match data.unusable_because(profile) {
+                Some((code, said, remedy)) => unassessed(code, &said, &remedy),
+                None => row,
+            }));
+        }
         let body_slot = data
             .input
             .and_then(|map| Slot::read(map.get("body")?, true));
@@ -4825,8 +4840,7 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
     let data = match BindingData::read(value.view()) {
         Ok(data) => data,
         Err(unacted) => {
-            let crate::stop::Stop::Refused(refusal) =
-                crate::invocation::unacted_refusal(value.view(), unacted)
+            let crate::stop::Stop::Refused(refusal) = crate::invocation::unacted_refusal(unacted)
             else {
                 unreachable!("binding admission yields a refusal");
             };
@@ -4856,6 +4870,21 @@ fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
         .and_then(|declared| declared.get(&compared))
         .copied()
         == Some(true)
+}
+
+/// The entry of a valid binding with an expression, which its author reviews.
+fn expression_unjudged(
+    binding: &openbindings::Binding,
+    expressions: crate::binding::Expressions<'_>,
+) -> Option<Row> {
+    let (first, _) = expressions.each().next()?;
+    let code = match first {
+        "/input" => "input-not-mapped",
+        _ => "output-adapted",
+    };
+    let at = crate::request::pointer_token(binding.key());
+    let remedy = Remedy::obi_document(format!("/bindings/{at}")).stated();
+    Some(unassessed(code, EXPRESSION, &remedy))
 }
 
 /// Resource evidence uses the inventory limitation's shape on every report row.
@@ -5398,7 +5427,7 @@ mod tests {
             (
                 "post",
                 r#"{"path":"/pets/{petId}","method":"post","input":"$"}"#,
-                false,
+                true,
             ),
             (
                 "delete",

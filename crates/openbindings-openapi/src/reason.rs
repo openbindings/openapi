@@ -198,7 +198,9 @@ reasons! {
         "This implementation supports none of the security alternatives.";
     // The binding's data.
     "binding-data-invalid" NotValid;
-    "adaptation-unimplemented" NotSupported;
+    "expression-failed" CannotBeSent;
+    "expression-limit" NotSupported;
+    "expression-declined" NotSupported;
     "member-map-unusable" Unusable;
     "media-unmatched" Unusable;
     "part-media-unmatched" Unusable;

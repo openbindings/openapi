@@ -6,4 +6,3 @@
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 Q30-034 profile body-unsendable -- The multipart schema reader rejects a type expressed as an array. OA30-017 calls for the supplied value’s JSON type in this case.
-S30-004 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.

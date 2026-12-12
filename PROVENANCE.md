@@ -16,6 +16,16 @@ product repository. The current immutable Git pins are SDK
 `1c0016ab9eb7d52d6a9a58e43ba6362942e0449b` and client
 `916842428ce18928e623054da64b7a8ed922c54d`, both from GitHub.
 
+**Change, 2026-12-11.** The adapter evaluates JSONata expressions through the new
+`openbindings-jsonata` crate. That crate holds one artifact this repository does not build,
+`crates/openbindings-jsonata/src/guest.wasm`, SHA-256
+`1280308cfe2c53950c33abccaa96906375f38635de13ad4479dcda69a843d6b7`. It was compiled for
+wasm32-unknown-unknown by rustc 1.99.0 from jlens-core 0.36.0 and an OpenBindings wrapper
+around it. `THIRD-PARTY-NOTICES.txt` holds its packages' notices as its build wrote them.
+`BILL-OF-MATERIALS.json` lists the packages, taken from the build's own record, whose
+SHA-256 it gives. A test checks the module's hash. The wasmi 2.0.3 interpreter runs it and joins the dependency graph with its own
+dependencies.
+
 **Change, 2026-12-11.** From the SDK at `1c0016ab`, the operation invoker delivers an
 output that does not pass its schema, marked unvalidated. The records below say it is
 withheld, which was true of the pins they describe.
