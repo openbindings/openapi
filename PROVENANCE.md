@@ -16,6 +16,14 @@ product repository. The current immutable Git pins are SDK
 `1c0016ab9eb7d52d6a9a58e43ba6362942e0449b` and client
 `916842428ce18928e623054da64b7a8ed922c54d`, both from GitHub.
 
+**Change, 2026-12-12.** The ordinary guest is the `inline.wasm` output of
+`scripts/reproduce` in openbindings/jsonata at revision
+`b2d51e2773a97856cc9bc5f555b0608205158f6d`.
+Its SHA-256 is `5249b0f2292c5dc2a6ad8f161b2f93d798a5d95bea738e8ae3e0f01211be755a`.
+Two clean offline Linux arm64 builds agreed on all 15 stage and profile
+hashes. The updated bill of materials and notices accompany the guest.
+Native and Wasm targets embed the same bytes.
+
 **Change, 2026-12-11.** The adapter evaluates JSONata expressions through the new
 `openbindings-jsonata` crate. That crate holds one artifact this repository does not build,
 `crates/openbindings-jsonata/src/guest.wasm`, SHA-256

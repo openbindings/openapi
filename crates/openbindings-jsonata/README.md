@@ -67,46 +67,54 @@ one byte for each character, so text outside the Latin-1 range, or text that is 
 Base64, is declined. On `wasm32-unknown-unknown` there is no clock, so it declines `$now`
 and `$millis` there.
 
-## Where it differs from jsonata-js
+## Compatibility and limits with jsonata-js 2.2.2
 
-These expressions are known to give a result jsonata-js 2.2.2 does not give, though the kinds
-require its result. Each is rare in transforms of API values.
+Syntax checks can decline dynamic evaluation, partial applications except on
+inline lambdas and certain regex patterns. These checks include unselected
+branches. Other limits depend on evaluation. Examples include conflicting
+accesses to a variable in array siblings, a regex over a subject containing
+supplementary characters, splitting such text into UTF-16 units, certain
+date pictures, extreme numeric scaling and ambiguous numeric provenance.
 
-- A number cast to text at 15 significant digits, as in `$string(v)` or `'' & v`, rounds a
-  tie to even, where jsonata-js rounds as `toPrecision(15)` does.
-- `$formatNumber` writes every digit of a number of 1e21 or more, and writes an integer
-  between 2^53 and 1e21 as its shortest decimal padded with zeros.
-- Within an evaluation, an object with a member named like an array index, such as `"1"`,
-  keeps its members in the order they were added for `$keys`, `$string`, `$spread` and
-  `$each`. The result is written in JavaScript's order.
-- `$split(s, '')` and regular expressions read text by code point, not by UTF-16 unit, which
-  differs for text outside the Basic Multilingual Plane. A pattern's `\u+041` is not read as
-  ECMA-262's Annex B reads it.
-- `$fromMillis` with a negative zone that has minutes, such as `-0930`.
-- `$max` and `$min` skip NaN, `$average` does not overflow, `$round(1, 400)` gives 1, and a
-  quotient that reaches Infinity in a test fails. jsonata-js gives a non-finite result,
-  which fails the evaluation, or answers the test.
-- A partial application of a built-in function, such as `$count(?)(1)`.
-- `$number` of hexadecimal, octal or binary text above 2^64 gives NaN.
-- A path step that binds `#$i` or `@$v` and builds an array keeps each array, where
-  jsonata-js flattens them.
-- A `/` just after `[`, `(`, `{`, a unary `-` or a transform's `|` starts a regular
-  expression, where jsonata-js reads a division and fails.
-- `%` inside an array constructor, a partial application or `$eval` text; upper-case month
-  names read by `$toMillis`; `$formatNumber` with 20 fraction digits; an assignment made
-  by `$eval` inside a function.
-- Where jsonata-js loses a regular expression's result through `??`, or writes into an empty
-  input array while grouping, this crate gives the result its documentation describes.
+Transforms resolve `$clone` in their captured environment at evaluation time.
+A custom copier must return an unshared object with scalar fields. Other
+shapes decline before any update to protect shared input. A non-function
+fails with T2013. An unrelated binding leaves the built-in copier available.
+Conflicting reads and writes of the clone binding in sibling array items
+also decline.
+
+Direct regex calls match a missing field as the string "undefined".
+Null, boolean and finite numeric subjects also use their string values.
+Flat numeric arrays join their values with commas. Other non-string
+subjects and continuing a coerced match with next() can decline. Built-in
+string functions keep their own missing-field behavior.
+
+Aliases, next() and string built-ins share the regex function's UTF-16
+search position. Evaluating the same literal again creates a new function.
+A search past the end fails even if the pattern accepts an empty match.
+Boolean and numeric string offsets use the same conversion as numbers.
+Array, object and function offsets decline. Sharing a matcher between
+potentially concurrent array items or grouped values can also decline.
+
+Explicit callable arguments get a fresh identity on ordinary calls, including
+calls to built-ins. A tail call forwards the value it received. This matters
+for equality and for the text inserted by a string-pattern replacement.
+
+A string-pattern replacement can concatenate the JS reference's function
+wrapper text. A regex-pattern replacement can invoke a callback. The guest
+distinguishes NaN during evaluation from JSON null and declines NaN at the
+JSON boundary. A decline means this evaluator cannot guarantee the result.
+An output or failure expression can reach a limit after the request was sent.
 
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`1280308cfe2c53950c33abccaa96906375f38635de13ad4479dcda69a843d6b7`, which a test checks. The
+`5249b0f2292c5dc2a6ad8f161b2f93d798a5d95bea738e8ae3e0f01211be755a`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.
 
 [`BILL-OF-MATERIALS.json`](BILL-OF-MATERIALS.json) lists the packages it was built from,
-jlens-core 0.36.0 (MIT) among them, and
+a modified jlens-core 0.36.0 (MIT) among them, and
 [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt) holds their notices and those of the
 Rust standard library.

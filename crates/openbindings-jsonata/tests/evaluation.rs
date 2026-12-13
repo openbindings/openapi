@@ -19,7 +19,7 @@ fn the_module_is_the_recorded_one() {
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         hex,
-        "1280308cfe2c53950c33abccaa96906375f38635de13ad4479dcda69a843d6b7"
+        "5249b0f2292c5dc2a6ad8f161b2f93d798a5d95bea738e8ae3e0f01211be755a"
     );
 }
 
@@ -122,4 +122,258 @@ fn each_limit_is_named() {
 fn a_clock_is_read_where_there_is_one() {
     let now = alone("$millis()").unwrap().unwrap();
     assert!(now.parse::<u64>().unwrap() > 1_700_000_000_000);
+}
+
+#[test]
+fn incompatible_forms_decline_during_check_even_before_a_response() {
+    for expr in [
+        "[$count(?)(1)]",
+        "[$string(?)(1)]",
+        "[$sum(?)(1)]",
+        r#"$eval("$contains('abc', /b/u)")"#,
+        r"$contains('uu041', /^\u+041$/)",
+    ] {
+        assert!(matches!(check(expr), Err(Error::Declined(_))), "{expr}");
+        assert!(matches!(alone(expr), Err(Error::Declined(_))), "{expr}");
+    }
+    assert_eq!(
+        alone("'$eval $round(?)'").unwrap().unwrap(),
+        r#""$eval $round(?)""#
+    );
+}
+
+#[test]
+fn divergent_intermediate_numbers_do_not_turn_into_successful_results() {
+    for expr in [
+        "$max([1,$number('120o7'),3])",
+        "$min([1,$number('120o7'),3])",
+        "$number('0x' & $pad('',300,'F')) > 1",
+        "$average([1e308,1e308])",
+        "$round(1,400)",
+        "$formatNumber(1e21,'0')",
+        "$formatNumber(1152921504606846976,'#')",
+    ] {
+        assert_eq!(check(expr), Ok(()), "{expr}");
+        assert!(matches!(alone(expr), Err(Error::Declined(_))), "{expr}");
+    }
+    assert!(matches!(
+        over("$average(values)", r#"{"values":[1e308,1e308]}"#),
+        Err(Error::Declined(_))
+    ));
+    assert_eq!(
+        alone("[$average([1,2,3]),$round(1.23,1),$number('0xff'),$formatNumber(42,'00')]")
+            .unwrap()
+            .unwrap(),
+        r#"[2,1.2,255,"42"]"#
+    );
+    assert_eq!(
+        over("$number(n)", r#"{"n":9007199254740993}"#)
+            .unwrap()
+            .unwrap(),
+        "9007199254740993"
+    );
+}
+
+#[test]
+fn text_conversion_checks_do_not_change_exact_copies() {
+    let root = r#"{"v":944197078768878.5}"#;
+    for expr in ["$string(v)", "'' & v"] {
+        assert_eq!(check(expr), Ok(()));
+        assert_eq!(
+            over(expr, root).unwrap().as_deref(),
+            Some(r#""944197078768879""#)
+        );
+    }
+    assert_eq!(over("v", root).unwrap().unwrap(), "944197078768878.5");
+    assert_eq!(
+        alone("$string(944197078768879.5)").unwrap().unwrap(),
+        r#""944197078768880""#
+    );
+    assert!(matches!(
+        alone("$contains('😀',/^.$/)"),
+        Err(Error::Declined(_))
+    ));
+    assert!(matches!(
+        over("$split(s,'')", r#"{"s":"😀ab"}"#),
+        Err(Error::Declined(_))
+    ));
+    assert_eq!(
+        alone("$merge([{'b':1},{'1':3}])~>$keys()")
+            .unwrap()
+            .as_deref(),
+        Some(r#"["1","b"]"#)
+    );
+    assert_eq!(
+        over("a#$i.[n,$i]", r#"{"a":[{"n":3},{"n":5}]}"#)
+            .unwrap()
+            .as_deref(),
+        Some("[3,0,5,1]")
+    );
+    assert_eq!(
+        alone("$fromMillis(0,'[H01]:[m01][Z]','-0930')")
+            .unwrap()
+            .as_deref(),
+        Some(r#""13:30-10:30""#)
+    );
+    assert_eq!(alone("(function($x){$x})(?)(42)").unwrap().unwrap(), "42");
+}
+
+#[test]
+fn release_guest_recovers_answers_and_preserves_an_explicit_refusal() {
+    assert_eq!(
+        alone("$type($parseInteger('none','0'))")
+            .unwrap()
+            .as_deref(),
+        Some(r#""object""#)
+    );
+    assert_eq!(
+        alone("$toMillis('0001-01-01Z')").unwrap().as_deref(),
+        Some("978307200000")
+    );
+    let shared = "($x:=1;$read:=function(){$x};[$x:=2,$read()][1])";
+    assert_eq!(check(shared), Ok(()));
+    assert!(matches!(alone(shared), Err(Error::Declined(_))));
+    assert_eq!(
+        alone("[$x:=2,false ? $x : 1]").unwrap().as_deref(),
+        Some("[2,1]")
+    );
+}
+
+#[test]
+fn explicit_callable_arguments_keep_their_wrapper_in_tail_position() {
+    let wrapped = alone("$replace('abc','b',$string)").unwrap().unwrap();
+    assert!(wrapped.starts_with(r#""aasync function"#));
+    for expr in [
+        "(function(){$replace('abc','b',$distinct($string))})()",
+        "($f:=function(){1};(function(){$replace('abc','b',$distinct($f))})())",
+    ] {
+        assert_eq!(alone(expr).unwrap(), Some(wrapped.clone()));
+    }
+    assert_eq!(
+        alone("(function(){$replace('abc','b',$string)})()")
+            .unwrap()
+            .as_deref(),
+        Some(r#""a[object Object]c""#)
+    );
+}
+
+#[test]
+fn each_explicit_callable_argument_has_a_fresh_identity() {
+    for expr in [
+        "(function($f){ [(function($g){ $g = $f })($f)] })(function(){1})[0]",
+        "($f:=function(){1};$distinct($f)=$f)",
+        "($f:=function(){1};$distinct($f)=$distinct($f))",
+    ] {
+        assert_eq!(alone(expr).unwrap().as_deref(), Some("false"));
+    }
+    assert_eq!(
+        alone("($f:=$distinct($string);$f=$f)").unwrap().as_deref(),
+        Some("true")
+    );
+}
+
+#[test]
+fn a_transform_checks_its_own_clone_binding_at_runtime() {
+    for expr in [
+        "($clone:=function($o){{'c':1}};{'a':1} ~> |$|{'b':2}|)",
+        "(function($clone){{'a':1} ~> |$|{'b':2}|})(function($o){{'c':1}})",
+    ] {
+        assert_eq!(check(expr), Ok(()));
+        assert_eq!(alone(expr).unwrap().as_deref(), Some(r#"{"c":1,"b":2}"#));
+    }
+    for expr in [
+        "($o:={'a':1};$clone:=function($v){$v};$o ~> |$|{'b':2}|)",
+        "($clone:=function($v){{'a':{'n':1}}};{'n':1} ~> |a|{'x':2}|)",
+        "[{'a':1} ~> |$|{'b':2}|,$clone:=function($o){{'c':1}}][0]",
+    ] {
+        assert!(matches!(alone(expr), Err(Error::Declined(_))));
+    }
+    assert_eq!(
+        alone("((function($clone){1})(2);{'a':1} ~> |$|{'b':2}|)")
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"a":1,"b":2}"#)
+    );
+}
+
+#[test]
+fn direct_regex_calls_see_missing_fields_after_a_custom_copy() {
+    let expr = "($clone:=function($x){{'c':1}}; {'s':'b'} ~> |$|{'r':($r:=/b*/;$r(s).start),'groups':($r:=/(a)?([^a]+)/;$r(s).groups)}|)";
+    assert_eq!(
+        alone(expr).unwrap().as_deref(),
+        Some(r#"{"c":1,"r":0,"groups":[null,"undefined"]}"#)
+    );
+    assert!(matches!(
+        alone("($r:=/e/;$r(missing).next())"),
+        Err(Error::Declined(_))
+    ));
+}
+
+#[test]
+fn direct_regex_calls_keep_numeric_subjects() {
+    for expr in ["/,2/([1,2,3]).start", "/2/(12).start"] {
+        assert_eq!(alone(expr).unwrap().as_deref(), Some("1"));
+    }
+    assert_eq!(alone("$map([1,2],/a/)").unwrap(), None);
+}
+
+#[test]
+fn invalid_millis_remain_explicit_declines() {
+    for expr in [
+        "$fromMillis($toMillis('2024-13'))",
+        "$fromMillis($parseInteger('x','0'))",
+    ] {
+        assert!(matches!(alone(expr), Err(Error::Declined(_))));
+    }
+}
+
+#[test]
+fn regex_cursor_is_shared_only_by_aliases_and_continuations() {
+    for (expr, expected) in [
+        (
+            "($r:=/a/;$m:=$r('aaa');$r('zzzz');$m.next().start)",
+            Some("0"),
+        ),
+        ("($r:=/a/;$m:=$r('aaa');$r('xxxa');$m.next().start)", None),
+        (
+            "($r:=/a/;$m:=$r('aaa');$contains('zzz',$r);$m.next().start)",
+            Some("0"),
+        ),
+        (
+            "($r:=/a/;$m:=$r('aaa');$m.next();$m.next().start)",
+            Some("2"),
+        ),
+        (
+            "($r:=/a/;$m:=$r('aaa');/a/('zzzz');$m.next().start)",
+            Some("1"),
+        ),
+        (
+            "($r:=/a/;$m:=$r('aaaa');$s:=$r;$split('éa',$s);$m.next().start)",
+            Some("2"),
+        ),
+    ] {
+        assert_eq!(alone(expr).unwrap().as_deref(), expected, "{expr}");
+    }
+    assert!(matches!(
+        alone("($r:=/a/;$m:=$r('aaa');[$r('zzz').start,$m.next().start])"),
+        Err(Error::Declined(_))
+    ));
+}
+
+#[test]
+fn regex_offsets_distinguish_the_end_from_past_it() {
+    for (expr, expected) in [
+        ("/b*/('ab',10).start", None),
+        ("/a/('aa',true).start", Some("1")),
+        ("/a/('aa','1').start", Some("1")),
+        ("/a/('aa',1).start", Some("1")),
+        ("/b*/('ab',2).start", Some("2")),
+        ("/b*/('é汉',3).start", None),
+    ] {
+        assert_eq!(alone(expr).unwrap().as_deref(), expected, "{expr}");
+    }
+    assert!(matches!(
+        alone("/a/('aaa',[1]).start"),
+        Err(Error::Declined(_))
+    ));
 }

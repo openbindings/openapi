@@ -110,6 +110,7 @@ fn failure(error: JsonRef<'_>) -> Error {
         "G0008" => "this host gives it no clock",
         "G0010" => "a date lies outside the years 1 to 9999",
         "G0850" => "it reads Base64 text outside the Latin-1 range, or text that is not Base64",
+        "G0869" => "the evaluator cannot guarantee the specified JSONata result",
         "G0851" => "it cannot tell whether a number it reads is copied or computed",
         _ => return Error::Failed,
     })
