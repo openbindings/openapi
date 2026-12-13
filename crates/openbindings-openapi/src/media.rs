@@ -374,6 +374,8 @@ pub(crate) struct Form<'a> {
     pub schema_issue: Option<&'a crate::form_schema::SchemaIssue>,
     pub encoding: Option<&'a Value>,
     pub part_media: Option<openbindings::JsonRef<'a>>,
+    /// A body projection must choose media compatible with the whole query.
+    pub whole_query: Option<&'a crate::form::WholeQuery>,
     /// Whether the body is read under the 3.0 kind, whose form rules differ (OA30-014 to
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
     /// on `format` and its Schema Object's one `type` name.
@@ -727,7 +729,7 @@ impl RequestMedia {
             .chain(["application/json", "text/plain"])
             .find(|media| {
                 self.selection(Some(media)).is_some_and(|other| {
-                    other != selected && self.projected_at(media, other.0, None).is_some()
+                    other != selected && self.projected_at(media, other.0, None, None).is_some()
                 })
             });
         Some(match alternative {
@@ -904,7 +906,7 @@ impl RequestMedia {
                     self.keys[index].excluded.is_none()
                         && admits(index)
                         && row.is_none_or(|row| row == found)
-                        && self.projected_at(media, index, None).is_some()
+                        && self.projected_at(media, index, None, None).is_some()
                 })
             })
     }
@@ -916,7 +918,7 @@ impl RequestMedia {
             && !key.media.charset_unsendable()
             && key.excluded.is_none()
             && !key.media.excluded_multipart()
-            && self.projected_at(&key.written, index, None).is_some()
+            && self.projected_at(&key.written, index, None, None).is_some()
     }
 
     /// The elected media and the declared keys a binding can choose from instead.
@@ -1174,6 +1176,7 @@ impl RequestMedia {
             schema_issue,
             encoding: key.encoding.as_ref(),
             part_media: None,
+            whole_query: None,
             openapi30: self.openapi30,
             openapi32: self.openapi32,
             binary_format_default: self.binary_format_default,
@@ -1190,16 +1193,14 @@ impl RequestMedia {
     /// names no charset but UTF-8 and every member its schema declares can be sent as a part
     /// ([`crate::form::projected`]); and another `multipart` type, which the kinds exclude,
     /// never. The one test a pull's choice and its projection make.
-    pub fn projected(&self, media: Option<&str>) -> Option<crate::form::FormProjection> {
-        self.projected_with_parts(media, None)
-    }
     pub fn projected_with_parts<'a>(
         &'a self,
         media: Option<&'a str>,
         part_media: Option<openbindings::JsonRef<'a>>,
+        query: Option<&crate::form::WholeQuery>,
     ) -> Option<crate::form::FormProjection> {
         let (sent, index) = self.elect_key(media)?;
-        self.projected_at(sent, index, part_media)
+        self.projected_at(sent, index, part_media, query)
     }
     /// The applicable declared key and wire representation for an authored request.
     /// One wildcard key may select different content table rows.
@@ -1232,14 +1233,16 @@ impl RequestMedia {
         })
     }
     /// How a pull projects each member under the `Content-Type` `sent`, whose applicable key
-    /// is at `index`, as [`Self::projected`] says.
+    /// is at `index`, as [`Self::projected_with_parts`] says.
     fn projected_at(
         &self,
         sent: &str,
         index: usize,
         part_media: Option<openbindings::JsonRef<'_>>,
+        query: Option<&crate::form::WholeQuery>,
     ) -> Option<crate::form::FormProjection> {
         let mut form = self.form(index);
+        form.whole_query = query;
         form.part_media = part_media;
         let parsed = Media::parse(sent)?;
         match parsed.row() {
@@ -1259,7 +1262,7 @@ impl RequestMedia {
     /// key's position and the content table row of what is sent. Without `media`, the
     /// kinds' own choice stands. Otherwise the first concrete declared key that can be sent
     /// is written, a JSON type before a form-urlencoded, multipart, text or any other type,
-    /// a form no body is offered under ([`Self::projected`]) passed over; then a range: a
+    /// a form no body is offered under ([`Self::projected_with_parts`]) passed over; then a range: a
     /// `*/*` or `application/*` as `application/json`, a `text/*` as `text/plain`. A
     /// `multipart` type other than `multipart/form-data`, which the kinds exclude, is never
     /// written, nor a key the client cannot read ([`Media::client_reads`]); when the kinds'
@@ -1297,7 +1300,7 @@ impl RequestMedia {
         // A form is written only when a body is offered under it, and text only in a charset
         // that can be sent (OA31-074).
         let offered = |sent: &str, index: usize, row: Row| match row {
-            Row::Form | Row::Multipart => self.projected_at(sent, index, None).is_some(),
+            Row::Form | Row::Multipart => self.projected_at(sent, index, None, None).is_some(),
             _ => Media::parse(sent).is_some_and(|m| !m.charset_unsendable()),
         };
         for row in [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other] {

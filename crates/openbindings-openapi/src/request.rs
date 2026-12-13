@@ -805,21 +805,43 @@ pub(crate) fn parameters(
     limits: &Limits,
     control: &dyn WorkControl,
     input: RequestBuilder,
-    formats: Option<JsonRef<'_>>,
+    data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
+    let formats = data.and_then(|d| d.array_format);
+    let part_media = data.and_then(|d| d.part_media);
+    if let (Some(query), Some(parts)) = (&profile.whole_query, part_media)
+        && native.parameters.iter().any(|p| p.0 == "querystring")
+    {
+        crate::form::check_choices(query.view(), false, parts, |name, choice| {
+            profile
+                .body
+                .as_ref()
+                .is_some_and(|b| b.matches_part_media(data.and_then(|d| d.media), name, choice))
+        })?;
+    }
     let mut input = Some(input);
     let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
         input = input.take().map(|input| {
             if location == ParameterLocation::QueryString {
-                let fields = value.members().into_iter().flatten().map(|(name, v)| {
-                    let field =
-                        dynamic_openapi_client::form::FormField::exact(name, v).named_properties();
-                    match crate::formats::get(formats, "querystring", name) {
-                        Some(f) => field.array_format(f),
-                        None => field,
-                    }
-                });
-                return input.querystring_fields(name, fields);
+                let fields: Vec<_> = value
+                    .members()
+                    .into_iter()
+                    .flatten()
+                    .map(|(field, value)| (field.to_owned(), value))
+                    .collect();
+                return crate::form::send_fields(
+                    input,
+                    Some(name),
+                    &fields,
+                    |field| {
+                        let choice = part_media?.get(field)?.as_str()?;
+                        (profile.body.is_none()
+                            || profile.whole_query.as_ref()?.matches(field, choice))
+                        .then_some(choice)
+                    },
+                    formats,
+                    true,
+                );
             }
             // A content coding describes the content, which a redirect to another origin
             // keeps, so it is no secret (OA31-115).
@@ -1205,8 +1227,12 @@ fn checked<'n>(
                 "a whole query takes a form object (OA32-014)".into(),
             ));
         }
-        if *location == "querystring"
-            || *location == "cookie" && profile.raw_cookies.contains(*name)
+        if *location == "querystring" {
+            let value = crate::form::canonical_field(*value, limits).map_err(unsendable)?;
+            place_value(parameter_location, name, &value);
+            continue;
+        }
+        if *location == "cookie" && profile.raw_cookies.contains(*name)
             || *location == "query"
                 && profile.query_formats.contains_key(*name)
                 && profile.query_styles.get(*name).is_none_or(|style| {
