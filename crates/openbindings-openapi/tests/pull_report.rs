@@ -296,6 +296,151 @@ async fn recursive_output_is_current_through_a_differently_spelled_reference() {
     assert!(result["additions"].as_object().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn a_missing_side_reuses_the_name_established_by_another_binding() {
+    let source = json!({
+        "openapi":"3.1.0","info":{"title":"Store","version":"1"},
+        "paths":{"/price":{"post":{"operationId":"read",
+        "requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Money"}}}},
+        "responses":{"200":{
+            "description":"price","content":{"application/json":{"schema":{
+                "type":"object","properties":{"amount":{"$ref":"#/components/schemas/Money"}}
+            }}}
+        }}}}},
+        "components":{"schemas":{"Money":{"type":"number"}}}
+    });
+    let pulled = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&source, None),
+    )
+    .await
+    .ok()
+    .unwrap();
+    for name in ["another", "second"] {
+        let mut doc: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
+        let price = doc["schemas"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Money")
+            .unwrap();
+        doc["schemas"]["Price"] = price;
+        let member = doc["bindings"]["read.api"]["data"]["input"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        doc["operations"]["read"]["input"]["properties"][&member]["$ref"] =
+            json!("#/schemas/Price");
+        doc["operations"]["read"]["output"]["properties"]["amount"]["$ref"] =
+            json!("#/schemas/Price");
+        doc["operations"][name] = json!({});
+        doc["bindings"][name] = json!({"operation":name,"source":sdk::SOURCE,"data":{"path":"/price","method":"post","input":{"body":"payload"}}});
+        let (result, pulled) = report(sdk::conformant(&doc.to_string())).await;
+        assert!(pulled.complete(), "{result}");
+        let row = result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["binding"] == name)
+            .unwrap();
+        assert_eq!(
+            row["proposal"]["output"]["properties"]["amount"]["$ref"], "#/schemas/Price",
+            "{result}"
+        );
+        assert_eq!(
+            row["proposal"]["input"]["properties"]["payload"]["$ref"], "#/schemas/Price",
+            "{result}"
+        );
+        assert!(result["additions"].get("schemas").is_none(), "{result}");
+
+        // A matching shape outside a corresponding position is not evidence.
+        doc["schemas"]["Amount"] = json!({"type":"number"});
+        doc["schemas"]["Price"] = json!({"type":"string"});
+        let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+        let row = result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["binding"] == name)
+            .unwrap();
+        let target = &row["proposal"]["output"]["properties"]["amount"]["$ref"];
+        assert_eq!(target, "#/schemas/Money", "{result}");
+
+        // Two held positions name different equal schemas. Neither wins.
+        doc["schemas"]["Price"] = json!({"type":"number"});
+        doc["operations"]["other"] = doc["operations"]["read"].clone();
+        doc["operations"]["other"]["output"]["properties"]["amount"]["$ref"] =
+            json!("#/schemas/Amount");
+        doc["bindings"]["other"] = json!({"operation":"other","source":sdk::SOURCE,"data":{"path":"/price","method":"post","input":{"body":member}}});
+        let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+        let row = result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["binding"] == name)
+            .unwrap();
+        assert_eq!(
+            row["proposal"]["output"]["properties"]["amount"]["$ref"], "#/schemas/Money",
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unrelated_proposal_preserves_a_renamed_annotated_recursive_schema() {
+    let get = |name, schema| {
+        json!({"get":{"operationId":name,"responses":{"200":{
+            "description":"OK","content":{"application/json":{"schema":{"$ref":schema}}}
+        }}}})
+    };
+    let source = json!({
+        "openapi":"3.1.0","info":{"title":"Trees","version":"2"},
+        "paths":{
+            "/tree":get("getTree", "#/components/schemas/Tree"),
+            "/other":get("getOther", "#/components/schemas/Other")
+        },
+        "components":{"schemas":{
+            "Tree":{"type":"object","properties":{
+                "name":{"type":"string"},
+                "children":{"type":"array","items":{"$ref":"#/components/schemas/Tree"}}
+            }},
+            "Other":{"type":"integer"}
+        }}
+    });
+    let pulled = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&source, None),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let mut doc: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
+    let mut node = doc["schemas"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Tree")
+        .unwrap();
+    node["description"] = json!("Local description");
+    node["properties"]["children"]["items"]["$ref"] = json!("#/schemas/Node");
+    doc["schemas"]["Node"] = node;
+    doc["operations"]["getTree"]["output"]["$ref"] = json!("#/schemas/Node");
+    doc["schemas"]["Other"] = json!({"type":"string"});
+
+    for (name_type, status) in [("string", "current"), ("integer", "stale")] {
+        doc["schemas"]["Node"]["properties"]["name"]["type"] = json!(name_type);
+        let (result, pulled) = report(sdk::conformant(&doc.to_string())).await;
+        assert!(pulled.complete(), "{result}");
+        let rows = result["report"]["existing"].as_array().unwrap();
+        let schema = |name: &str| rows.iter().find(|e| e["schema"] == name).unwrap();
+        assert_eq!(schema("Other")["status"], "stale", "{result}");
+        assert_eq!(schema("Node")["status"], status, "{result}");
+        if status == "current" {
+            assert!(result["additions"].get("schemas").is_none(), "{result}");
+        }
+    }
+}
+
 const FACETS_REFERENCE: &str = "http://127.0.0.1:19732/schemas/common.json#/$defs/FacetList";
 const FACETS_RELATIVE: &str = "schemas/common.json#/$defs/FacetList";
 const FACETS_LOCATION: &str = "http://127.0.0.1:19732/openapi.json";

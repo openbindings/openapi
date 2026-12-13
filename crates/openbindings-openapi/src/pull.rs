@@ -1166,7 +1166,8 @@ impl<'a> Pull<'a> {
         projection::closure(keys, &self.relocated)
     }
 
-    /// Discover direct correspondence before any unordered branch asks for it.
+    /// Discover direct correspondence before any unordered branch or missing
+    /// operation slot asks for it, independent of binding order.
     /// Reuse the binding's actual authored sides, including renamed wire slots.
     fn collect_direct_pairs(
         &mut self,
@@ -1188,8 +1189,7 @@ impl<'a> Pull<'a> {
                             .is_some_and(|value| value.text().contains(keyword))
                     })
             });
-        if !has_combinators
-            || !self.relocated.keys().any(|key| !self.has_schema(key))
+        if !self.relocated.keys().any(|key| !self.has_schema(key))
             || !self
                 .original
                 .document()
@@ -1208,6 +1208,22 @@ impl<'a> Pull<'a> {
             return Ok(());
         }
 
+        if !has_combinators
+            && !bindings.iter().any(|(binding, target)| {
+                let targets::Bound::Target(index, _) = target else {
+                    return false;
+                };
+                let index = *binding_projections.get(binding.key()).unwrap_or(index);
+                let Some(Ok(p)) = &self.projections[index] else {
+                    return false;
+                };
+                let op = binding.operation();
+                !p.input_refs.is_empty() && op.input().is_none()
+                    || !p.output_refs.is_empty() && op.output().is_none()
+            })
+        {
+            return Ok(());
+        }
         self.direct_only = true;
         let sides = self.round.sides.get();
         for (binding, target) in bindings {
@@ -2431,10 +2447,13 @@ impl<'a> Pull<'a> {
                 }
             }
             Ok(Some(side)) if !maps_output && operation.output().is_none() => {
-                proposal.sides[1] = Some(side.value);
+                let mut refs = projection.output_refs.clone();
+                let value = self.name_missing_side(side.value, &mut refs)?;
+                proposal.sides[1] = Some(value);
                 proposal.change(Change::Dangerous);
-                let reached = self.reach(index, false, true);
-                proposal.reached.extend(reached);
+                proposal
+                    .reached
+                    .extend(projection::closure(refs, &self.relocated));
             }
             Ok(Some(side)) => {
                 if !maps_output
@@ -2562,6 +2581,40 @@ impl<'a> Pull<'a> {
         };
         check(self.control)?;
         Ok(moved.or_else(|| repair(&MovedSlots::new())))
+    }
+
+    /// An absent slot cannot establish a name. Follow only a unique pair
+    /// observed on this source's other slots, and only for an unchanged,
+    /// fully read leaf. Equal shapes alone cannot establish identity.
+    fn name_missing_side(
+        &self,
+        value: JsonValue,
+        refs: &mut BTreeSet<String>,
+    ) -> Result<JsonValue, Error> {
+        let mut names = BTreeMap::new();
+        for from in refs.iter() {
+            check(self.control)?;
+            if !self.has_schema(from)
+                && let Some(to) = self.round.direct.target(from)
+                && let Some(schema) = self.relocated.get(from)
+                && !schema.unread
+                && schema.refs.is_empty()
+                && let Some(held) = self.interface.schema(&to)
+                && let Some(offered) = self.offer_at(&format!("/schemas/{from}"))
+                && offered.schema().semantic_eq(&held.json()) == Some(true)
+            {
+                names.insert(
+                    from.clone(),
+                    crate::stop::quoted(&format!("#/schemas/{to}")),
+                );
+            }
+        }
+        if let Some(named) = renames::named(value.view(), &names, &self.round.sides, self.control)?
+        {
+            refs.retain(|key| !names.contains_key(key));
+            return Ok(named);
+        }
+        Ok(value)
     }
 
     /// Judge one side pull writes for a binding, `side`, against the operation's input or
@@ -2709,6 +2762,9 @@ impl<'a> Pull<'a> {
         });
         let offered = parts.as_ref().map_or(&side.value, |(offered, _)| offered);
         let (mut value, mut refs) = self.proposed(&compared, offered)?;
+        if held.is_none() && !partial {
+            value = self.name_missing_side(value, &mut refs)?;
+        }
         if partial && let Some(held) = &held {
             // What it relies on: the judged parts, and each member left unjudged that it
             // keeps as projected, which the operation does not declare.

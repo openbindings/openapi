@@ -404,7 +404,14 @@ impl Pull<'_> {
         );
         let before = self.changed_sites.len();
         for (pointer, expected, held) in candidates {
-            let actual = updated.schema(held.clone());
+            // Select the retained site in each document. Passing the old
+            // node to the new context detaches it, so a self-reference
+            // reaches a second copy instead of closing the same cycle.
+            let site = updated
+                .document()
+                .at(&pointer)
+                .expect("retained schema site");
+            let actual = updated.schema(site.to_owned());
             if self.compare(Some(&expected), Some(&actual)).0 == Verdict::Different
                 && self
                     .compare(Some(&expected), Some(&self.original.schema(held)))
