@@ -437,3 +437,76 @@ async fn a_response_that_is_only_informational_never_reaches_an_expression() {
         }
     }
 }
+
+#[tokio::test]
+async fn static_declines_prevent_dispatch_but_response_values_are_known_only_afterwards() {
+    for kind in KINDS {
+        let known = call(
+            kind,
+            orders("get", "output", "$count(?)(1)"),
+            &["{}"],
+            json_reply(200, "{}"),
+        )
+        .await;
+        assert!(known.sent.is_empty());
+        assert_eq!(known.stopped().0, "ERR_REFUSED");
+        assert_eq!(known.stopped().1, "expression-declined");
+        assert_eq!(known.target.as_deref(), Some("/output"));
+
+        for (member, status) in [("output", 200), ("failure", 400)] {
+            let late = call(
+                kind,
+                orders("get", member, "$average(values)"),
+                &["{}"],
+                json_reply(status, r#"{"values":[1e308,1e308]}"#),
+            )
+            .await;
+            assert_eq!(late.sent.len(), 1);
+            assert_eq!(late.stopped().0, CODE_RESPONSE);
+            assert_eq!(late.stopped().1, "expression-declined");
+            assert!(!late.stopped().3.contains("1e308"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn runtime_limits_and_declines_stop_at_the_transform_that_uses_them() {
+    for kind in KINDS {
+        for (expr, reason) in [
+            (
+                "($down:=function($n){$n=0 ? 0 : $down($n - 1)};$down(10000000))",
+                "expression-limit",
+            ),
+            (
+                "($x:=1;$read:=function(){$x};[$x:=2,$read()][1])",
+                "expression-declined",
+            ),
+            (
+                "($o:={'a':1};$clone:=function($v){$v};$o ~> |$|{'b':2}|)",
+                "expression-declined",
+            ),
+        ] {
+            for (member, status) in [("input", 200), ("output", 200), ("failure", 429)] {
+                let called = call(
+                    kind,
+                    orders("get", member, expr),
+                    if member == "input" {
+                        &[r#"{"secret":"private-marker"}"#]
+                    } else {
+                        &["{}"]
+                    },
+                    json_reply(status, r#"{"q":"private-marker"}"#),
+                )
+                .await;
+                let before = member == "input";
+                assert_eq!(called.sent.len(), usize::from(!before), "{member} {reason}");
+                let (code, cause, _, sentence) = called.stopped();
+                assert_eq!(code, if before { "ERR_REFUSED" } else { CODE_RESPONSE });
+                assert_eq!(cause, reason, "{member}");
+                assert!(sentence.contains(member));
+                assert!(!sentence.contains("private-marker"));
+                assert!(!called.debug.contains("private-marker"));
+            }
+        }
+    }
+}

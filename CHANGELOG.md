@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- JSONata expressions preserve function argument identity and share the
+  search position across aliases of a regex function. A transform checks
+  the result of a custom copier before updating it. Concurrent uses of the
+  same matcher can return `expression-declined`.
+
 - A binding whose `input`, `output` or `failure` is a JSONata expression runs. It used to
   be refused with `adaptation-unimplemented`, a code that is gone. The evaluator is the new
   `openbindings-jsonata` crate, which the adapter brings on every target with nothing to set
@@ -11,7 +16,7 @@
   jsonata-js 2.2.2 does, with the kinds' departures. A number an expression copies keeps
   its exact value, and an integer binary64 cannot hold exactly fails the expression where
   it computes with, compares or writes it as text. Such a number is never rounded. The
-  evaluator's README lists the rare expressions whose result differs from jsonata-js's.
+  evaluator's README describes the limits and which expressions can be declined.
 - The conformance corpora are taken from specification commit
   `684be18298ca5df3d634b02d2f2335562cfb6da4`.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
