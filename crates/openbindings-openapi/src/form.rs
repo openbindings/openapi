@@ -85,6 +85,43 @@ use dynamic_openapi_client::{
 use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
 
+/// The effective OA32-014 Media Type Object. The client owns wire schema
+/// resolution. Pull uses the original schema and its resource for relocation.
+pub(crate) struct WholeQuery {
+    pub schema: Option<Value>,
+    pub encoding: Option<Value>,
+}
+
+impl WholeQuery {
+    pub fn view(&self) -> Form<'_> {
+        Form {
+            schema: self.schema.as_ref(),
+            encoding: self.encoding.as_ref(),
+            openapi32: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn matches(&self, name: &str, choice: &str) -> bool {
+        check_part_media(self.view(), false, name, choice).is_ok()
+    }
+
+    /// Named encodings also apply to pattern and additional properties in 3.2.
+    pub fn choices(&self) -> impl Iterator<Item = Result<PartChoice, &str>> {
+        let rules = self.view().rules(false);
+        self.encoding
+            .as_ref()
+            .and_then(Value::members)
+            .into_iter()
+            .flatten()
+            .filter_map(move |(name, entry)| {
+                first_part_media(name, Some(&entry), rules)
+                    .map(Ok)
+                    .or_else(|| range_only_encoding(name, &entry, rules).then_some(Err(name)))
+            })
+    }
+}
+
 /// How a member's value becomes octets in the media branch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -1056,7 +1093,7 @@ fn styled_parts(
     }))
 }
 
-fn canonical_field(value: JsonRef<'_>, limits: &Limits) -> Result<Value, ValueProblem> {
+pub(crate) fn canonical_field(value: JsonRef<'_>, limits: &Limits) -> Result<Value, ValueProblem> {
     let text = compact(
         value,
         limits.number_conversion_chars,
@@ -1197,7 +1234,9 @@ fn plan<'a>(
             value.kind() == JsonKind::Array,
             rules,
             conflict,
-            form.part_media.and_then(|parts| parts.get(name)?.as_str()),
+            form.part_media
+                .and_then(|parts| parts.get(name)?.as_str())
+                .filter(|_| form.takes_choice(name, multipart)),
             || selected(schema, property.as_ref(), rules),
         )
         .map_err(|why| {
@@ -1931,6 +1970,13 @@ pub(crate) struct PartChoice {
 
 impl PartChoice {
     pub fn message(&self) -> Message {
+        if self.other.is_empty() {
+            return message!(
+                "Pull chose {:?} for member {:?}. The binding's partMedia must match both the body and the whole query (OA31-078, OA32-014).",
+                &self.media,
+                &self.name
+            );
+        }
         message!(
             "Pull chose {:?} for the {} member {:?}. The binding's partMedia can also choose from {} (OA31-078).",
             &self.media,
@@ -2068,12 +2114,32 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             ));
             continue;
         }
-        let authored = form.part_media.and_then(|parts| parts.get(name)?.as_str());
-        let choice = if authored.is_none() {
+        let authored = form
+            .part_media
+            .and_then(|parts| parts.get(name)?.as_str())
+            .filter(|_| form.takes_choice(name, multipart));
+        let mut choice = if authored.is_none() {
             first_part_media(name, encoding.as_ref(), rules)
         } else {
             None
         };
+        // Choose before computing the body schema: changing representation
+        // can also change the value the caller has to supply.
+        if let (Some(query), Some(part)) = (form.whole_query, choice.as_mut())
+            && query.view().takes_choice(name, false)
+        {
+            if !query.matches(name, &part.media)
+                && let Some(common) = part.other.iter_mut().find(|candidate| {
+                    !candidate.contains('*')
+                        && Media::parse(candidate).is_some_and(|m| m.concrete())
+                        && query.matches(name, candidate)
+                })
+            {
+                std::mem::swap(&mut part.media, common);
+            }
+            part.other
+                .retain(|candidate| query.matches(name, candidate));
+        }
         let chosen = authored.or(choice.as_ref().map(|part| part.media.as_str()));
         let range_only = encoding
             .as_ref()
@@ -2266,6 +2332,47 @@ pub(crate) fn malformed_content_type(
         })
 }
 
+/// Check all entries, including absent members. A body and a whole query
+/// share the binding's map. A choice belonging only to the other form does
+/// not set this form's representation.
+pub(crate) fn check_choices(
+    form: Form<'_>,
+    multipart: bool,
+    parts: JsonRef<'_>,
+    other_matches: impl Fn(&str, &str) -> bool,
+) -> Result<(), crate::stop::Stop> {
+    for part in parts.members().into_iter().flatten() {
+        let name = part.name.as_str().expect("validated partMedia name");
+        let choice = part.value.as_str().expect("validated partMedia value");
+        if let Err(why) = check_part_media(form, multipart, name, choice)
+            && (form.takes_choice(name, multipart) || !other_matches(name, choice))
+        {
+            return Err(crate::stop::refused_because(
+                "part-media-unmatched",
+                why,
+                crate::Remedy::binding_data(format!(
+                    "/partMedia/{}",
+                    crate::request::pointer_token(name)
+                )),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Form<'_> {
+    pub(crate) fn takes_choice(self, name: &str, multipart: bool) -> bool {
+        self.encoding
+            .and_then(|e| e.get(name))
+            .filter(|e| !self.rules(multipart).styled(Some(e)))
+            .and_then(|e| e.get("contentType"))
+            .is_some_and(|v| {
+                v.as_str()
+                    .is_some_and(|s| needs_part_media(&media::list(s)))
+            })
+    }
+}
+
 /// Check a well-formed binding choice against the selected Media Type Object, including
 /// when that member is absent from the request's value.
 pub(crate) fn check_part_media(
@@ -2448,6 +2555,60 @@ fn transfer(property: Option<&Value>, openapi30: bool, array: bool) -> Option<St
     (!identity_coding(&coding))
         .then(|| coding.as_str().map(str::to_owned))
         .flatten()
+}
+
+/// OA32-014 uses the same form fields as a body, including one chosen
+/// representation per array item. The builder copies the parts before return.
+pub(crate) fn send_fields<'a>(
+    input: dynamic_openapi_client::RequestBuilder,
+    query: Option<&str>,
+    fields: &[(String, Value)],
+    choices: impl Fn(&str) -> Option<&'a str>,
+    formats: Option<JsonRef<'_>>,
+    openapi32: bool,
+) -> dynamic_openapi_client::RequestBuilder {
+    let location = if query.is_some() {
+        "querystring"
+    } else {
+        "body"
+    };
+    let parts: Vec<_> = fields
+        .iter()
+        .map(|(name, value)| {
+            choices(name).and_then(|media| {
+                Some(
+                    value
+                        .elements()?
+                        .filter(|v| openapi32 || v.kind() != ValueKind::Null)
+                        .map(|v| Part::value(v).media_type(media))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        })
+        .collect();
+    let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
+        let field = match (parts, choices(name)) {
+            (Some(items), _) => FormField::parts(name.as_str(), items),
+            (None, Some(media)) => {
+                FormField::part(name.as_str(), Part::value(value.clone()).media_type(media))
+            }
+            _ => FormField::exact(name.as_str(), value.clone()),
+        };
+        let field = if openapi32 {
+            field.named_properties()
+        } else {
+            field
+        };
+        match crate::formats::get(formats, location, name) {
+            Some(format) => field.array_format(format),
+            None => field,
+        }
+    });
+
+    match query {
+        Some(name) => input.querystring_fields(name, fields),
+        None => input.form_fields(fields),
+    }
 }
 
 /// Prepare logical fields for shapes and codings the client serializes itself.

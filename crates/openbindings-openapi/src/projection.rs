@@ -2070,7 +2070,11 @@ impl<'a> Projector<'a> {
             // of the input and the binding. A form's members sent as octets are projected
             // as the Base64 strings their values are.
             let mut projected = chosen.as_ref().and_then(|(written, ..)| {
-                requested.projected_with_parts(written.as_deref(), parts)
+                requested.projected_with_parts(
+                    written.as_deref(),
+                    parts,
+                    profile.whole_query.as_ref(),
+                )
             });
             if projected.is_none() && profile.body_required {
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
@@ -2327,6 +2331,59 @@ impl<'a> Projector<'a> {
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
+        if let Some(query) = &profile.whole_query {
+            // A binding has just one partMedia map. Never emit duplicate
+            // keys when a body and a whole query choose the same member.
+            let body_choices: BTreeMap<_, _> = part_choices
+                .iter()
+                .map(|part| (part.name.clone(), part.media.clone()))
+                .collect();
+            for choice in query.choices() {
+                let name = match &choice {
+                    Ok(part) => &part.name,
+                    Err(name) => *name,
+                };
+                if binding
+                    .and_then(|b| b.part_media)
+                    .and_then(|p| p.get(name)?.as_str())
+                    .is_some_and(|choice| {
+                        profile.matches_part_media(media.as_deref(), name, choice)
+                    })
+                {
+                    continue;
+                }
+                if let Some(selected) = body_choices.get(name) {
+                    if !query.matches(name, selected) {
+                        return Ok(Err(Omission {
+                            code: FORM_UNIMPLEMENTED,
+                            message: Some(format!(
+                                "Pull chose {} for the body member {}, but the whole query does not admit that choice (OA31-078, OA32-014). Use one partMedia value that both admit or give the members distinct names in the description.",
+                                crate::stop::quoted(selected),
+                                crate::stop::quoted(name)
+                            )),
+                            remedy: crate::Remedy::description(
+                                query
+                                    .encoding
+                                    .as_ref()
+                                    .expect("named encoding")
+                                    .location()
+                                    .pointer,
+                            )
+                            .stated(),
+                        }));
+                    }
+                    continue;
+                }
+                match choice {
+                    Ok(part) => part_choices.push(part),
+                    Err(name) => {
+                        let (message, remedy) = crate::form::part_media_required(name);
+                        self.charge(message.len())?;
+                        notes.push(("part-media-required", message.into(), Some(remedy)));
+                    }
+                }
+            }
+        }
         if !part_choices.is_empty() || binding.and_then(|b| b.part_media).is_some() {
             let mut parts: Vec<_> = part_choices
                 .iter()
@@ -2334,7 +2391,11 @@ impl<'a> Projector<'a> {
                 .collect();
             if let Some(authored) = binding.and_then(|b| b.part_media).and_then(|p| p.members()) {
                 parts.extend(authored.filter_map(|p| {
-                    Some((p.name.as_str()?.to_owned(), J::str(p.value.as_str()?)))
+                    let name = p.name.as_str()?;
+                    let choice = p.value.as_str()?;
+                    (profile.whole_query.is_none()
+                        || profile.matches_part_media(media.as_deref(), name, choice))
+                    .then(|| (name.to_owned(), J::str(choice)))
                 }));
             }
             data.push(("partMedia", J::Obj(parts)));
@@ -3041,6 +3102,12 @@ impl<'a> Projector<'a> {
                     let mut schema = match &description {
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
+                        }
+                        None if location == "querystring" => {
+                            match profile.whole_query.as_ref().and_then(|q| q.schema.as_ref()) {
+                                Some(schema) => self.root(schema, Side::Request, &mut own)?,
+                                None => J::obj(vec![("type", J::str("object"))]),
+                            }
                         }
                         None => {
                             let schema = declaration

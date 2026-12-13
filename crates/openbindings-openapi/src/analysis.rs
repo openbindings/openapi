@@ -710,6 +710,7 @@ pub(crate) struct Profile {
     pub fixed_keys: BTreeSet<String>,
     pub raw_cookies: BTreeSet<String>,
     pub query_formats: crate::formats::Choices,
+    pub whole_query: Option<crate::form::WholeQuery>,
     pub whole_query_formats: crate::formats::Choices,
     /// The effective servers, one per distinct URL, shared
     /// with every operation whose effective list they are and charged once with it.
@@ -746,6 +747,33 @@ pub(crate) struct Profile {
     pub distinct: Vec<usize>,
 }
 impl Profile {
+    /// partMedia is keyed by member name only. A shared choice must work
+    /// in every form that takes it, even when the caller omits the field.
+    pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
+        let query = self.whole_query.as_ref().map(|q| (q.view(), false));
+        let body = self
+            .body
+            .as_ref()
+            .and_then(|b| b.elect(media))
+            .map(|(sent, form)| {
+                (
+                    form,
+                    crate::media::Media::parse(sent)
+                        .is_some_and(|m| m.is("multipart", "form-data")),
+                )
+            });
+        let mut matched = false;
+        for (form, multipart) in [query, body].into_iter().flatten() {
+            if form.takes_choice(name, multipart) {
+                if crate::form::check_part_media(form, multipart, name, choice).is_err() {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+        matched
+    }
+
     /// Whether the target declares a parameter of this name in `location`.
     pub fn declares(&self, location: &str, name: &str) -> bool {
         self.parameters.get(location).is_some_and(|declared| {
@@ -2115,6 +2143,7 @@ fn profile(
     let mut query_styles = BTreeMap::new();
     let mut raw_cookies = BTreeSet::new();
     let mut query_formats = crate::formats::Choices::new();
+    let mut whole_query = None;
     let mut whole_query_formats = crate::formats::Choices::new();
     let mut unavailable = BTreeMap::new();
     let mut shared_keys = BTreeMap::new();
@@ -2260,11 +2289,39 @@ fn profile(
         if location == "querystring" {
             let media = raw
                 .get("content")
-                .and_then(|c| c.members()?.next().map(|(_, v)| v));
-            let properties = media
-                .as_ref()
-                .and_then(|m| m.get("schema")?.get("properties"));
-            let encodings = media.and_then(|m| m.get("encoding"));
+                .and_then(|c| c.members()?.next().map(|(_, v)| v))
+                .ok_or(DECLARATION_UNUSABLE)?;
+            let media = resolved(document, &media, ReferenceKind::MediaType)
+                .map_err(|_| DECLARATION_UNUSABLE)?;
+            if media.get("itemSchema").is_some() {
+                return Err(ProfileFailure {
+                    rule: Some("OA32-026"),
+                    remedy: Some(Box::new(Remedy::description(media.location().pointer))),
+                    ..ProfileFailure::said("querystring-media-excluded",
+                        "A whole query with itemSchema has no single input value mapping (OA32-026).".into())
+                }.into());
+            }
+            let form = crate::form::WholeQuery {
+                schema: media.get("schema"),
+                encoding: media.get("encoding"),
+            };
+            if form.encoding.is_some()
+                && (media.get("prefixEncoding").is_some() || media.get("itemEncoding").is_some())
+            {
+                return Err(ProfileFailure::explained(DECLARATION_UNUSABLE,
+                    "The whole query declares both named and positional Encoding Objects (OA32-026).".into(),
+                    Remedy::description(media.location().pointer)));
+            }
+            if let Some((message, remedy)) = crate::form::malformed_content_type(form.view(), false)
+            {
+                return Err(ProfileFailure::explained(
+                    DECLARATION_UNUSABLE,
+                    message,
+                    remedy,
+                ));
+            }
+            let properties = form.schema.as_ref().and_then(|s| s.get("properties"));
+            let encodings = &form.encoding;
             for (name, schemes) in &param.form_keys {
                 shared_keys.insert(("querystring", name.clone()), schemes.clone());
                 if let Some(e) = encodings.as_ref().and_then(|map| map.get(name)) {
@@ -2282,7 +2339,7 @@ fn profile(
             }
             for (field, _) in properties
                 .iter()
-                .chain(&encodings)
+                .chain(encodings)
                 .filter_map(|m| m.members())
                 .flatten()
             {
@@ -2293,6 +2350,7 @@ fn profile(
                     whole_query_formats.insert(field.to_owned(), choice);
                 }
             }
+            whole_query = Some(form);
         } else if let Some(declared) = raw.get("content") {
             if kind == Kind::OpenApi32
                 && location == "header"
@@ -2509,6 +2567,7 @@ fn profile(
         fixed_keys,
         raw_cookies,
         query_formats,
+        whole_query,
         whole_query_formats,
     })
 }

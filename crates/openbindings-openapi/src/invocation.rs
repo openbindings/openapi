@@ -1241,7 +1241,7 @@ fn prepare_request<T>(
             &options.limits,
             control,
             input,
-            data.array_format,
+            Some(&data),
         )?;
         // The body becomes content under the media type chosen, by the content table's first
         // row that matches.
@@ -1290,46 +1290,22 @@ fn prepare_request<T>(
                 input = input.media(media).serialized_body(octets)
             }
             Some((media, Sent::Fields(fields), _)) => {
-                use dynamic_openapi_client::form::{FormField, Part};
-                let choices = |name: &str| data.part_media.and_then(|p| p.get(name)?.as_str());
-                let parts: Vec<_> = fields
-                    .iter()
-                    .map(|(name, value)| {
-                        choices(name).and_then(|media| {
-                            Some(
-                                value
-                                    .elements()?
-                                    .filter(|v| {
-                                        profile.kind == Kind::OpenApi32
-                                            || v.kind()
-                                                != dynamic_openapi_client::exact::ValueKind::Null
-                                    })
-                                    .map(|v| Part::value(v).media_type(media))
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                    })
-                    .collect();
-                let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
-                    let field = match (parts, choices(name)) {
-                        (Some(items), _) => FormField::parts(name.as_str(), items),
-                        (None, Some(media)) => FormField::part(
-                            name.as_str(),
-                            Part::value(value.clone()).media_type(media),
-                        ),
-                        _ => FormField::exact(name.as_str(), value.clone()),
-                    };
-                    let field = if profile.kind == Kind::OpenApi32 {
-                        field.named_properties()
-                    } else {
-                        field
-                    };
-                    match crate::formats::get(data.array_format, "body", name) {
-                        Some(format) => field.array_format(format),
-                        None => field,
-                    }
-                });
-                input = input.media(media).form_fields(fields);
+                input = crate::form::send_fields(
+                    input.media(media),
+                    None,
+                    &fields,
+                    |name| {
+                        let choice = data.part_media?.get(name)?.as_str()?;
+                        (profile.whole_query.is_none()
+                            || profile
+                                .body
+                                .as_ref()?
+                                .matches_part_media(data.media, name, choice))
+                        .then_some(choice)
+                    },
+                    data.array_format,
+                    profile.kind == Kind::OpenApi32,
+                );
             }
             Some((media, Sent::Multipart(fields), _)) => {
                 // Each media-branch field's parts, which the builder copies as it admits the
@@ -1568,25 +1544,21 @@ fn content<'p>(
         ));
     }
     if let Some(parts) = data.part_media {
-        for part in parts.members().into_iter().flatten() {
-            let name = part.name.as_str().expect("validated partMedia name");
-            let choice = part.value.as_str().expect("validated partMedia value");
-            crate::form::check_part_media(form, multipart, name, choice).map_err(|why| {
-                refused_because(
-                    "part-media-unmatched",
-                    why,
-                    crate::Remedy::binding_data(format!(
-                        "/partMedia/{}",
-                        request::pointer_token(name)
-                    )),
-                )
-            })?;
-        }
+        crate::form::check_choices(form, multipart, parts, |name, choice| {
+            profile
+                .whole_query
+                .as_ref()
+                .is_some_and(|q| q.matches(name, choice))
+        })?;
         form.part_media = Some(parts);
         // When the fallback writer is needed, it must frame the selected spelling.
-        form.adapter_framed |= parts
-            .members()
-            .is_some_and(|mut parts| parts.next().is_some());
+        form.adapter_framed |= parts.members().is_some_and(|mut parts| {
+            parts.any(|part| {
+                part.name
+                    .as_str()
+                    .is_some_and(|name| form.takes_choice(name, multipart))
+            })
+        });
     }
     // A form body whose member has a property schema of another dialect than OAS's own or
     // JSON Schema 2020-12 is unusable (OA31-079).

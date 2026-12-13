@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- OpenAPI 3.2 whole-query forms retain their schemas and encode fields
+  with the selected media types. Pull checks shared part media choices
+  against both query and body declarations when either one changes.
+
 - JSONata expressions preserve function argument identity and share the
   search position across aliases of a regex function. A transform checks
   the result of a custom copier before updating it. Concurrent uses of the
