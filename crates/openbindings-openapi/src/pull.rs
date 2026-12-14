@@ -2316,6 +2316,22 @@ impl<'a> Pull<'a> {
                         Some(fixed) => fixed.get("input").filter(|m| m.kind() == JsonKind::Object),
                         None => data.input,
                     };
+                    // A repair can remove the last authored slot, or introduce
+                    // a required slot under its generated name. Do not propose
+                    // a subset that the next pull would silently expand.
+                    if repaired.is_some()
+                        && let Some(map) = map
+                        && generated_map(map, projection, profile)
+                        && projection.data.get("input").is_none_or(|written| {
+                            map.to_owned().semantic_eq(&written.to_owned()) != Some(true)
+                        })
+                    {
+                        return Ok(Err(unassessed(
+                            "binding-repair-unavailable",
+                            "The next pull would take the repaired member map for its own and change its input members.",
+                            &Remedy::binding_data("/input"),
+                        )));
+                    }
                     let side = match map {
                         Some(map) => through::input(
                             map,
@@ -4751,19 +4767,19 @@ fn wire(
                 continue;
             }
             let mut slots = Vec::new();
-            let mut moved = false;
+            let mut removed = false;
             for slot in member.value.members().into_iter().flatten() {
                 let name = slot.name.as_str().unwrap_or_default();
                 if profile.declares(&location, name) {
                     slots.push((name.to_owned(), J::Raw(slot.value.text().to_owned())));
                 } else {
                     changed = true;
-                    moved |= LOCATIONS
-                        .iter()
-                        .any(|to| moves.contains_key(&(*to, slot_name(to, name))));
+                    removed = true;
                 }
             }
-            if !moved || !slots.is_empty() {
+            // A location emptied by a move or removal would itself be
+            // dropped by the next pull. Preserve explicit empty locations.
+            if !removed || !slots.is_empty() {
                 locations.push((location, J::Obj(slots)));
             }
         }

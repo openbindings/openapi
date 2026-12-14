@@ -16,6 +16,13 @@ product repository. The current immutable Git pins are SDK
 `1c0016ab9eb7d52d6a9a58e43ba6362942e0449b` and client
 `916842428ce18928e623054da64b7a8ed922c54d`, both from GitHub.
 
+**Change, 2026-12-14.** The ordinary guest is the `inline.wasm` output of
+`scripts/reproduce` in openbindings/jsonata at revision
+`71ac5a5c53a4b910b83d27aa7ccf483f202b7e3a`.
+Its SHA-256 is `94b04638b8923c21d620bdff14fbc94e112ec852d876243d9f379da3412cc78e`.
+Two clean offline Linux arm64 builds agreed on all 84 source files, 15 stage
+and profile hashes, the bill of materials and the unchanged notices.
+
 **Change, 2026-12-12.** The ordinary guest is the `inline.wasm` output of
 `scripts/reproduce` in openbindings/jsonata at revision
 `b2d51e2773a97856cc9bc5f555b0608205158f6d`.
