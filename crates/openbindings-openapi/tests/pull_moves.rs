@@ -1425,3 +1425,62 @@ async fn a_pattern_pull_leaves_out_holds_back_neither_the_schema_nor_the_move() 
         assert!(row.get("proposal").is_none());
     }
 }
+
+#[tokio::test]
+async fn a_query_rename_must_not_hand_an_authored_subset_back_to_pull() {
+    for (kind, version) in KINDS.into_iter().chain([(KIND_32, "3.2.0")]) {
+        for required in [false, true] {
+            let paths = |name: &str| {
+                let mut op = target("read", &[]);
+                op["parameters"] = json!([
+                    {"in":"query", "name":name, "required":required, "schema":{"type":"integer"}},
+                    {"in":"query", "name":"sort", "schema":{"type":"string"}}
+                ]);
+                json!({"/read":{"get":op}})
+            };
+            let (_, mut doc, _) = pull(&document(kind, version, paths("native")), None).await;
+            doc["bindings"]["read.api"]["data"]["input"] = json!({"query":{"native":"tray"}});
+            let input = &mut doc["operations"]["read"]["input"];
+            input["properties"] = json!({"tray":{"type":"integer"}});
+            if required {
+                input["required"] = json!(["tray"]);
+            }
+            let (current, _, _) = pull(&doc, None).await;
+            assert_eq!(existing(&current, "read.api")["status"], "current");
+            replace_paths(&mut doc, paths("shelf"));
+            let (result, _, _) = pull(&doc, None).await;
+            let row = existing(&result, "read.api");
+            assert_eq!(row["status"], "unassessed", "{result}");
+            assert_eq!(
+                row["reasonCode"],
+                "openbindings.openapi.binding-repair-unavailable"
+            );
+            assert_eq!(row["details"]["remedy"]["target"], "/input");
+            assert!(row.get("proposal").is_none());
+            assert_eq!(result["additions"], json!({}));
+            assert_eq!(result["report"]["omitted"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_last_authored_slot_when_pull_would_add_nothing() {
+    for (kind, version) in KINDS {
+        let paths = stockroom(&[("query", "warehouse")]);
+        let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
+        let binding = "browseLocation.api";
+        doc["bindings"][binding]["data"]["input"] = json!({"query":{"warehouse":"location"}});
+        doc["operations"]["browseLocation"]["input"]["properties"] =
+            json!({"location":{"type":"string"}});
+        replace_paths(&mut doc, stockroom(&[]));
+        let (result, _, _) = pull(&doc, None).await;
+        let row = existing(&result, binding);
+        assert_eq!(row["status"], "stale", "{row}");
+        assert_eq!(row["proposal"]["data"]["input"], json!({}));
+        apply(&mut doc, row);
+        assert_eq!(
+            existing(&pull(&doc, None).await.0, binding)["status"],
+            "current"
+        );
+    }
+}

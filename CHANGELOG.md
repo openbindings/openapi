@@ -2,6 +2,13 @@
 
 ## Working draft
 
+- Pull withholds repairs that would let a subsequent pull replace an
+  authored input map. A removed parameter can still leave a stable empty map.
+- Whole-query forms omit null members even with an explicit media choice.
+- The JSONata guest handles wrapped string split limits, replacement capture
+  references and hexadecimal date offsets and widths. Unsupported date width
+  maxima can now decline instead of returning an incorrect value.
+
 - OpenAPI 3.2 whole-query forms retain their schemas and encode fields
   with the selected media types. Pull checks shared part media choices
   against both query and body declarations when either one changes.

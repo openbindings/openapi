@@ -109,7 +109,7 @@ An output or failure expression can reach a limit after the request was sent.
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`5249b0f2292c5dc2a6ad8f161b2f93d798a5d95bea738e8ae3e0f01211be755a`, which a test checks. The
+`94b04638b8923c21d620bdff14fbc94e112ec852d876243d9f379da3412cc78e`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.

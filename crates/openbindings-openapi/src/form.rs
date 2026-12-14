@@ -2589,7 +2589,9 @@ pub(crate) fn send_fields<'a>(
     let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
         let field = match (parts, choices(name)) {
             (Some(items), _) => FormField::parts(name.as_str(), items),
-            (None, Some(media)) => {
+            // OA32-030 retains OA31-080's null omission even for an explicit
+            // media choice. Leave a null as a plain field for the encoder.
+            (None, Some(media)) if value.kind() != ValueKind::Null => {
                 FormField::part(name.as_str(), Part::value(value.clone()).media_type(media))
             }
             _ => FormField::exact(name.as_str(), value.clone()),

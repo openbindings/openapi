@@ -312,3 +312,79 @@ async fn a_kept_choice_must_match_both_forms_after_either_encoding_changes() {
         assert_eq!(got.body.as_deref(), Some("from=%22y%22"));
     }
 }
+
+#[tokio::test]
+async fn a_media_choice_does_not_turn_a_null_query_member_into_text() {
+    let mut api = document();
+    api["components"]["schemas"]["Filter"]["properties"]["from"] = json!({});
+    let source = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get","partMedia":{"from":"application/json"}});
+    for (value, query) in [
+        (json!("x"), "from=%22x%22"),
+        (Value::Null, ""),
+        (json!(["x", null]), "from=%22x%22"),
+        (json!([null]), ""),
+        (json!("null"), "from=%22null%22"),
+    ] {
+        let input = json!({"querystring":{"filter":{"from":value}}}).to_string();
+        wire::call_bound(&provider, &source, &data, &[&input], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow_mut().pop().unwrap().target,
+            format!("https://example.test/sales?{query}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_media_map_only_controls_forms_that_declare_the_choice() {
+    for shared in [false, true] {
+        let mut api = document();
+        let mut post = api["paths"]["/sales"]["get"].take();
+        post["parameters"][0]["required"] = json!(false);
+        post["parameters"][0]["content"][FORM]["encoding"]["from"]["contentType"] =
+            json!("application/json, text/csv");
+        post["requestBody"] = json!({"required":true,"content":{(FORM):{
+            "schema":{"type":"object","properties":{"from":{"type":"string"}}}
+        }}});
+        if shared {
+            post["requestBody"]["content"][FORM]["encoding"] =
+                json!({"from":{"contentType":"text/plain, application/json"}});
+        }
+        api["paths"]["/sales"] = json!({"post":post});
+        let source = wire::source(KIND_32, &api, None);
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let mut data =
+            json!({"path":"/sales","method":"post","partMedia":{"from":"application/json"}});
+        let both = r#"{"querystring":{"filter":{"from":"x"}},"body":{"from":"y"}}"#;
+        wire::call_bound(&provider, &source, &data, &[both], None)
+            .await
+            .unwrap();
+        let got = seen.borrow_mut().pop().unwrap();
+        assert_eq!(got.target, "https://example.test/sales?from=%22x%22");
+        assert_eq!(
+            got.body.as_deref(),
+            Some(if shared { "from=%22y%22" } else { "from=y" })
+        );
+        if shared {
+            data["partMedia"]["from"] = json!("text/plain");
+            assert!(
+                wire::call_bound(&provider, &source, &data, &[both], None)
+                    .await
+                    .is_err()
+            );
+            assert!(seen.borrow().is_empty());
+            let body = r#"{"body":{"from":"y"}}"#;
+            wire::call_bound(&provider, &source, &data, &[body], None)
+                .await
+                .unwrap();
+            let got = seen.borrow_mut().pop().unwrap();
+            assert_eq!(got.target, "https://example.test/sales");
+            assert_eq!(got.body.as_deref(), Some("from=y"));
+        }
+    }
+}

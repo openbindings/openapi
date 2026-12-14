@@ -19,7 +19,7 @@ fn the_module_is_the_recorded_one() {
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         hex,
-        "5249b0f2292c5dc2a6ad8f161b2f93d798a5d95bea738e8ae3e0f01211be755a"
+        "94b04638b8923c21d620bdff14fbc94e112ec852d876243d9f379da3412cc78e"
     );
 }
 
@@ -376,4 +376,40 @@ fn regex_offsets_distinguish_the_end_from_past_it() {
         alone("/a/('aaa',[1]).start"),
         Err(Error::Declined(_))
     ));
+}
+
+#[test]
+fn a_string_split_wraps_its_limit_but_a_regex_split_does_not() {
+    assert_eq!(
+        alone(r#"$split("a,b", ",", 4294967296)"#)
+            .unwrap()
+            .as_deref(),
+        Some("[]")
+    );
+    assert_eq!(
+        alone(r#"$split("a,b", /,/, 4294967296)"#)
+            .unwrap()
+            .as_deref(),
+        Some(r#"["a","b"]"#)
+    );
+}
+
+#[test]
+fn a_capture_uses_the_decimal_prefix_of_its_replacement_window() {
+    let expression = r#"$replace("ab", /(a)(b)()()()()()()()()/, "[$ 1]")"#;
+    assert_eq!(alone(expression).unwrap().as_deref(), Some(r#""[a1]""#));
+}
+
+#[test]
+fn date_offsets_and_picture_widths_follow_radix_inference() {
+    assert_eq!(
+        alone(r#"$fromMillis(0,"[H01]:[m01]","0x10")"#)
+            .unwrap()
+            .as_deref(),
+        Some(r#""00:16""#)
+    );
+    assert_eq!(
+        alone(r#"$fromMillis(0,"[H,0x4]")"#).unwrap().as_deref(),
+        Some(r#""0000""#)
+    );
 }
