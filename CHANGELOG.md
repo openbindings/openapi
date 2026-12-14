@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Align the SDK at `0ca70e3f` with native assessment in
+  `2f53fad8b3cb9907483afe3b88fd910a32d845ba`.
+  Exercise in-process native invocation and refuse unsupported transfers.
+  Preserve literal author keys on pull. The three OpenAPI fixture sets
+  are unchanged.
+
 - Align the SDK at `d3c44636` with the 513-case specification corpus.
   The three OpenAPI binding-kind fixture sets are byte-identical to the previous pin.
 

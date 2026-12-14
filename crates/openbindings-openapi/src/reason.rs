@@ -69,6 +69,8 @@ reasons! {
     // Source data and the pull request.
     "missing-source":
         "The pull request names a source absent from the interface.";
+    "native-reference-pull":
+        "Pull cannot assign changes to referenced entries.";
     "key-prefix-invalid";
     "operation-key-unresolved";
     "binding-key-occupied";

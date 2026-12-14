@@ -324,7 +324,7 @@ impl Pull<'_> {
         }
         let tokens = names
             .iter()
-            .map(|(k, v)| (k.clone(), crate::stop::quoted(&format!("#/schemas/{v}"))))
+            .map(|(k, v)| (k.clone(), crate::stop::quoted(&renames::fragment(v))))
             .collect();
         let rewrite = |schema: &mut String, refs: &mut BTreeSet<String>| -> Result<(), Error> {
             if refs.iter().any(|key| names.contains_key(key)) {

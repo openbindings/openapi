@@ -1683,11 +1683,14 @@ fn text_body_repair(
     declared: &crate::media::RequestMedia,
     reference_steps: usize,
 ) -> Option<(Message, Remedy)> {
-    let operation = binding.operation();
-    let input = operation.input()?;
-    let document = input.document().document().value();
-    let schema = input.json();
-    let input = local_body_schema(schema.view(), document, reference_steps);
+    // This optional repair can name only an authored consumer input. A
+    // referenced operation keeps its own schema scope and edit location.
+    let document = binding.document().document().value();
+    let schema = document
+        .get("operations")?
+        .get(binding.operation_key())?
+        .get("input")?;
+    let input = local_body_schema(schema, document, reference_steps);
     let member = match data.input {
         Some(map) => match crate::binding::Slot::read(map.get("body")?, true)? {
             crate::binding::Slot::Member(name) => name,
@@ -1729,7 +1732,7 @@ fn text_body_repair(
             " The operation's input schema excludes a string here.".into(),
             Remedy::obi_document(format!(
                 "/operations/{}/input",
-                request::pointer_token(operation.key())
+                request::pointer_token(binding.operation_key())
             )),
         ),
     })
