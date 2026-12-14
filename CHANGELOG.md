@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Align the SDK at `d3c44636` with the 513-case specification corpus.
+  The three OpenAPI binding-kind fixture sets are byte-identical to the previous pin.
+
 - Pull withholds repairs that would let a subsequent pull replace an
   authored input map. A removed parameter can still leave a stable empty map.
 - Whole-query forms omit null members even with an explicit media choice.
@@ -29,7 +32,7 @@
   it computes with, compares or writes it as text. Such a number is never rounded. The
   evaluator's README describes the limits and which expressions can be declined.
 - The conformance corpora are taken from specification commit
-  `684be18298ca5df3d634b02d2f2335562cfb6da4`.
+  `0a4a37e387b86b12966c1470b4345da2065ca414`.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output
