@@ -13,7 +13,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ca70e3fde3a8390dbff2557621c073997d6371e" }
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0565d2580c8ea5fe82ae866192723dfaabe23245" }
 wasmi = { version = "2.0.3", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }
 
 [dev-dependencies]
