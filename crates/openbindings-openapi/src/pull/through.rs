@@ -444,8 +444,8 @@ pub(super) fn annotation(name: &str) -> bool {
 }
 /// The schema a reference `#/schemas/<key>` names in the offered document.
 fn followed<'v>(offered: &'v JsonValue, reference: JsonRef<'_>) -> Option<JsonRef<'v>> {
-    let key = reference.as_str()?.strip_prefix("#/schemas/")?;
-    offered.at(&format!("/schemas/{key}"))
+    let key = super::renames::key(reference.as_str()?)?;
+    offered.get("schemas")?.get(key.as_ref())
 }
 
 /// Whether every value `schema` admits is an object: it, or the schema a chain of plain

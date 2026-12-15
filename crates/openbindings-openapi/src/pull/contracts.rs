@@ -54,7 +54,9 @@ impl Pull<'_> {
                 if value.is_none() && !removes(proposal, side) {
                     continue;
                 }
-                if !referred.contains_key(operation) && peers.len() > 1 {
+                if !referred.contains_key(crate::request::pointer_token(operation).as_str())
+                    && peers.len() > 1
+                {
                     let old = self
                         .original
                         .document()
@@ -74,7 +76,9 @@ impl Pull<'_> {
                 )) {
                     continue;
                 }
-                let place = referred.get(operation).map(|place| place.to_string());
+                let place = referred
+                    .get(crate::request::pointer_token(operation).as_str())
+                    .map(|place| place.to_string());
                 if place.is_some()
                     || matches!(inventory, ReferenceReport::Incomplete { .. })
                     || peers.len() > 1
@@ -131,7 +135,12 @@ impl Pull<'_> {
                     "may break {peer}, which shares it. Give the dependent bindings their own operations."
                 )
             };
-            let own = || format!("/operations/{}", binding.operation_key());
+            let own = || {
+                format!(
+                    "/operations/{}",
+                    crate::request::pointer_token(binding.operation_key())
+                )
+            };
             let mut guarded = unassessed(
                 "operation-contract-shared",
                 &format!(
@@ -260,9 +269,11 @@ impl Pull<'_> {
             let wider = reached.contains("")
                 || reached.contains("/schemas")
                 || reached.contains("/operations");
-            let used = reached
-                .into_iter()
-                .filter_map(|pointer| changes.get_key_value(pointer.strip_prefix("/schemas/")?));
+            let used = reached.into_iter().filter_map(|pointer| {
+                let token = pointer.strip_prefix("/schemas/")?;
+                let key = token.replace("~1", "/").replace("~0", "~");
+                changes.get_key_value(key.as_str())
+            });
             let (ordinary, wide) = if wider {
                 (None, Some(changes.iter()))
             } else {
@@ -330,7 +341,10 @@ impl Pull<'_> {
             .filter(|(_, _, row)| row["status"] == J::str("current"))
             .filter_map(|(from, to, _)| {
                 let offer = self.offer_at(&format!("/schemas/{from}"))?;
-                Some((format!("/schemas/{to}"), offer))
+                Some((
+                    format!("/schemas/{}", crate::request::pointer_token(to)),
+                    offer,
+                ))
             });
         let offered_context = &self.offered_context;
         let operation_sites = self.round.expected.iter().flat_map(|(key, sides)| {
@@ -427,7 +441,10 @@ impl Pull<'_> {
 
 pub(super) fn operation_slot(operation: &str, output: bool) -> String {
     let side = if output { "output" } else { "input" };
-    format!("/operations/{operation}/{side}")
+    format!(
+        "/operations/{}/{side}",
+        crate::request::pointer_token(operation)
+    )
 }
 
 fn operation_name(pointer: &str) -> Option<&str> {

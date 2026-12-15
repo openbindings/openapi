@@ -128,9 +128,11 @@ impl<T> OpenApi<T> {
             .map(|prefix| {
                 prefix
                     .as_str()
-                    .filter(|prefix| openbindings::is_valid_name(prefix))
+                    .filter(|prefix| crate::naming::portable(prefix))
                     .ok_or_else(|| Error {
-                        message: Some("keyPrefix must be an OpenBindings name (OBI-04).".into()),
+                        message: Some(
+                            "keyPrefix must follow the generator naming convention.".into(),
+                        ),
                         ..Error::new(
                             ErrorKind::InvalidInput,
                             "key-prefix-invalid",
@@ -141,6 +143,23 @@ impl<T> OpenApi<T> {
             .transpose()?
             .unwrap_or_default();
         let interface = request.interface();
+        // A direct handle_pull_source call bypasses the checked SDK boundary.
+        // This provider can propose changes only at authored entries. Check
+        // their physical slots, never $refs in schemas or OpenAPI source data.
+        for name in ["operations", "bindings", "sources"] {
+            if let Some(entries) = interface.value().get(name).and_then(|map| map.members()) {
+                for entry in entries {
+                    check(control)?;
+                    if entry.value.get("$ref").is_some() {
+                        return Err(Error::new(
+                            ErrorKind::Unsupported,
+                            "native-reference-pull",
+                            Remedy::implementation("pull with native references"),
+                        ));
+                    }
+                }
+            }
+        }
         let source = interface.source(request.source()).ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -984,12 +1003,10 @@ impl<'a> Pull<'a> {
             if reference.base().is_some() {
                 return false;
             }
-            if let Some(key) = reference
-                .spelling()
-                .strip_prefix("#/schemas/")
-                .filter(|key| relocated.contains_key(*key))
+            if let Some(key) = renames::key(reference.spelling())
+                .filter(|key| relocated.contains_key(key.as_ref()))
             {
-                leaves.borrow_mut().insert(key.to_owned());
+                leaves.borrow_mut().insert(key.into_owned());
                 return true;
             }
             !renamed.is_empty()
@@ -1613,8 +1630,12 @@ impl<'a> Pull<'a> {
         let input = operation.input().map(|input| input.json());
         let input = input.as_ref().map(JsonValue::view);
         let named = input.and_then(|input| {
-            let key = input.get("$ref")?.as_str()?.strip_prefix("#/schemas/")?;
-            self.original.document().view().get("schemas")?.get(key)
+            let key = renames::key(input.get("$ref")?.as_str()?)?;
+            self.original
+                .document()
+                .view()
+                .get("schemas")?
+                .get(key.as_ref())
         });
         let held = named.or(input).and_then(|schema| schema.get("properties"));
         let held = held.and_then(|held| held.members()).into_iter().flatten();
@@ -2627,10 +2648,7 @@ impl<'a> Pull<'a> {
                 && let Some(offered) = self.offer_at(&format!("/schemas/{from}"))
                 && offered.schema().semantic_eq(&held.json()) == Some(true)
             {
-                names.insert(
-                    from.clone(),
-                    crate::stop::quoted(&format!("#/schemas/{to}")),
-                );
+                names.insert(from.clone(), crate::stop::quoted(&renames::fragment(&to)));
             }
         }
         if let Some(named) = renames::named(value.view(), &names, &self.round.sides, self.control)?
@@ -3276,7 +3294,7 @@ impl<'a> Pull<'a> {
         let remedy = Remedy::obi_document(format!("/{kind}/{at}"));
         let mut entry = labelled("conflict", reason, message, &remedy, Row::new());
         entry.insert("item", J::Str(format!("operations/{key}")));
-        entry.insert("existing", J::Str(format!("{kind}/{held}")));
+        entry.insert("existing", J::Str(format!("{kind}/{at}")));
         entry.insert("offered", offered);
         self.omitted(entry)
     }
@@ -3393,7 +3411,10 @@ impl<'a> Pull<'a> {
         if let Some(key) = key {
             entry.insert("item", J::Str(format!("operations/{key}")));
             if let Some(existing) = self.interface.operation_identified_by(key) {
-                let existing = format!("operations/{}", existing.key());
+                let existing = format!(
+                    "operations/{}",
+                    crate::request::pointer_token(existing.key())
+                );
                 entry.insert("existing", J::Str(existing));
             }
         }
@@ -3648,7 +3669,7 @@ impl<'a> Pull<'a> {
                 continue;
             }
             work.extend(compared.leaves.iter().map(|key| (key.clone(), key.clone())));
-            let at = format!("/schemas/{to}");
+            let at = format!("/schemas/{}", crate::request::pointer_token(&to));
             compared.change_behind(self.changed_sites.contains(&at));
             let mut entry = match compared.verdict {
                 Verdict::Different if relocated.unread => unassessed(
@@ -5101,12 +5122,7 @@ impl renames::Proof for Pull<'_> {
         let targets = names.values().cloned().collect();
         let names = names
             .iter()
-            .map(|(from, to)| {
-                (
-                    from.clone(),
-                    crate::stop::quoted(&format!("#/schemas/{to}")),
-                )
-            })
+            .map(|(from, to)| (from.clone(), crate::stop::quoted(&renames::fragment(to))))
             .collect();
         let scratch = std::cell::Cell::new(work);
         let value = renames::named(left, &names, &scratch, self.control)?

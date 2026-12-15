@@ -248,7 +248,7 @@ impl Correspondences {
     pub fn names(&self) -> BTreeMap<String, String> {
         self.pairs()
             .filter(|(from, to)| from != to && !self.ambiguous(from, to))
-            .map(|(from, to)| (from, crate::stop::quoted(&format!("#/schemas/{to}"))))
+            .map(|(from, to)| (from, crate::stop::quoted(&fragment(&to))))
             .collect()
     }
     pub fn message(&self, source: &str, target: &str) -> String {
@@ -310,7 +310,7 @@ impl Alignment<'_> {
             let mut shown = names
                 .iter()
                 .take(3)
-                .map(|name| crate::stop::quoted(&format!("#/schemas/{name}")))
+                .map(|name| crate::stop::quoted(&fragment(name)))
                 .collect::<Vec<_>>()
                 .join(", ");
             if names.len() > 3 {
@@ -693,16 +693,50 @@ fn singleton(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {
     None
 }
 
+/// Escape the pointer token first, then encode it for a URI fragment.
+pub(super) fn fragment(key: &str) -> String {
+    let mut result = String::from("#/schemas/");
+    for byte in crate::request::pointer_token(key).bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            result.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(result, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    result
+}
+
 pub(super) fn key(spelling: &str) -> Option<Cow<'_, str>> {
-    if !spelling.contains('%') {
-        return spelling.strip_prefix("#/schemas/").map(Cow::Borrowed);
+    if !spelling.contains(['%', '~']) {
+        return spelling
+            .strip_prefix("#/schemas/")
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .map(Cow::Borrowed);
     }
     if !spelling.starts_with('#') {
         return None;
     }
     let uri = fluent_uri::UriRef::parse(spelling).ok()?;
     let pointer = uri.fragment()?.decode().to_string().ok()?;
-    Some(Cow::Owned(pointer.strip_prefix("/schemas/")?.to_owned()))
+    let token = pointer.strip_prefix("/schemas/")?;
+    if token.is_empty()
+        || token.contains('/')
+        || token.split('~').skip(1).any(|p| !p.starts_with(['0', '1']))
+    {
+        return None;
+    }
+    Some(Cow::Owned(token.replace("~1", "/").replace("~0", "~")))
+}
+
+#[test]
+fn opaque_schema_keys_round_trip() {
+    for name in ["a/b", "a~1b", "a%2Fb", "é", "e\u{301}", "\0", "# ?"] {
+        assert_eq!(key(&fragment(name)).as_deref(), Some(name));
+    }
+    for not_a_key in ["#/schemas/a/b", "#/schemas/a%2Fb", "#/schemas/a~2"] {
+        assert!(key(not_a_key).is_none());
+    }
 }
 
 /// The schema names `schemas` refer to that `accepts` takes.

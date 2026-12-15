@@ -33,7 +33,7 @@ impl Unused {
         let key = key.map_or_else(|| "none".to_owned(), crate::stop::quoted);
         match self {
             Self::Sanitized => format!(
-                "The operationId {id} is no valid operation key, so the operation's key is {key}."
+                "The operationId {id} falls outside the generator's naming convention, so the operation's key is {key}."
             ),
             Self::Duplicated => format!(
                 "Another operation declares the operationId {id} too, so the operation's key is {key}."
@@ -129,7 +129,12 @@ fn usable(id: Option<&str>) -> Option<&str> {
     id.filter(|id| !id.is_empty())
 }
 
-/// The OpenBindings key grammar's later characters: `[A-Za-z0-9_.-]`.
+/// Generation policy stays stable when the document alphabet expands.
+pub(crate) fn portable(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['.', '-']) && name.chars().all(key_character)
+}
+
+/// Later characters in a generated key: `[A-Za-z0-9_.-]`.
 fn key_character(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }
@@ -138,7 +143,7 @@ fn key_character(c: char) -> bool {
 /// result starts with `.` or `-`. A key already matching the grammar is unchanged.
 /// Case is never converted.
 pub(crate) fn sanitized(id: &str) -> String {
-    if id.chars().all(key_character) && !id.starts_with(['.', '-']) {
+    if portable(id) {
         return id.to_owned();
     }
     let mut key = String::with_capacity(id.len() + 1);

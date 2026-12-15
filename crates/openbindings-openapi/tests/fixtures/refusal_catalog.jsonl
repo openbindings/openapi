@@ -129,7 +129,7 @@
 [137,"input-not-mapped \u00b7 The binding passes its input value as the native request; this implementation writes a\u2026","input-not-mapped"]
 [138,"inventory-incomplete \u00b7 The source references files that were not supplied","inventory-incomplete"]
 [139,"inventory-incomplete \u00b7 The supplied resources and implemented interaction profile do not establish every\u2026","inventory-incomplete"]
-[140,"key-prefix-invalid \u00b7  keyPrefix must be an OpenBindings name (OBI 04). during admission","key-prefix-invalid"]
+[140,"key-prefix-invalid \u00b7  keyPrefix must follow the generator naming convention. during admission","key-prefix-invalid"]
 [141,"literal-unicode-path-unimplemented \u00b7 This implementation cannot faithfully represent the declared operation profile","literal-unicode-path-unimplemented"]
 [142,"literal-unicode-path-unimplemented \u00b7 This implementation cannot faithfully represent the declared operation profile (pull and omissions)","literal-unicode-path-unimplemented"]
 [143,"location-invalid \u00b7 location invalid during admission","location-invalid"]

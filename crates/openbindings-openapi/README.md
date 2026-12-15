@@ -300,7 +300,7 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 ## Kind contract
 
 The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at OpenBindings specification commit `0a4a37e3`.
+conformance corpora at OpenBindings specification commit `2f53fad8`.
 The coverage files below record the implementation's edition-specific results.
 
 Where the kinds allow something this implementation does not handle yet, it refuses before
@@ -1621,13 +1621,20 @@ represent is offered as a natural operation that runs with no evaluator: a close
 the parameters' own names and `payload`, a binding whose member map places those members in
 the request, an output from the success responses, and the schemas both refer to.
 
+With a draft-aware SDK, in-process invocation reads the selected binding and
+source from the supplied proof. Keep that proof to locate their authored data.
+The provider does not infer an OpenAPI retrieval URI from a native address.
+Pull cannot assign proposals to referenced operations, sources or bindings.
+A direct provider call returns `native-reference-pull` for those entries. The
+checked SDK can refuse earlier, before calling the provider.
+
 ### Keys and metadata
 
 Operation keys are computed over every operation the source enumerates, including
 implementation-unsupported ones, so a change in what this implementation supports
 moves no other operation's key, and no key depends on document order. A non-empty
 string `operationId` that no other enumerated operation shares (exact comparison)
-supplies the key. It is kept exactly when it matches the OpenBindings key grammar
+supplies the key. It is kept exactly when it matches the generator's portable key convention
 `^[A-Za-z0-9_][A-Za-z0-9_.-]*$`; otherwise every character outside `[A-Za-z0-9_.-]`
 becomes `_`, and `_` is prefixed when the result starts with `.` or `-`. Case never
 changes. Without a usable `operationId`, the key is derived: the lowercase method,
@@ -1658,10 +1665,14 @@ This kind's binding `data` names the HTTP target and request slots. A value writ
 a constant slot keeps its literal content.
 
 An omitted entry's `item` names the prefixed offer. Its `existing` label keeps the
-document's own key. Existing bindings are still matched by their HTTP target, and a
+document's own key as a JSON Pointer token. In draft input locations
+(`existing`, `through`, `references`, `alsoIdentifies`), encode `~` as `~0` and
+`/` as `~1`. Thus `operations/a/input` names a slot and `operations/a~1input`
+names an operation. Entry-only selectors use the literal key after the
+first slash. These spellings agree on all earlier draft keys. Existing bindings are still matched by their HTTP target, and a
 schema proposal follows the corresponding reference under the document's curated name.
 Supply the same prefix on later pulls of that source. The SDK rejects empty prefixes;
-the adapter refuses a supplied prefix outside the OpenBindings name grammar (OBI-04)
+the adapter refuses a supplied prefix outside the generator's portable key convention
 with `key-prefix-invalid` before reading the source.
 
 An offered operation carries metadata from the Operation Object's own fields, never the
