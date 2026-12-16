@@ -753,11 +753,25 @@ fn form_member_defined(value: JsonRef<'_>, style: Option<&QueryStyle>) -> bool {
     !empty(value) && value.elements().is_none_or(|mut items| items.any(written))
 }
 
-/// Credential groups already supplied by the request.
-pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security::SuppliedFields {
+/// Supplied fields and known query occupancy. Even before input, a required
+/// JSON query or a mapped constant occupies the query on every sendable call.
+/// An optional parameter without a known value is still open at preflight.
+pub(crate) fn emitted(
+    native: Option<&Native<'_>>,
+    profile: &Profile,
+    path: &str,
+) -> Result<crate::security::SuppliedFields, Stop> {
     let mut fields = profile.fixed_keys.clone();
-    for (location, name, value, _) in &native.parameters {
+    let mut occupied = profile
+        .required()
+        .find(|(location, _)| *location == "querystring" && profile.whole_query.is_none())
+        .map(|(_, name)| name);
+    for (location, name, value, _) in native.into_iter().flat_map(|n| &n.parameters) {
         if *location == "querystring" {
+            if profile.whole_query.is_none() {
+                occupied = Some(name);
+                continue;
+            }
             for member in value.members().into_iter().flatten() {
                 if let Some(name) = member.name.as_str()
                     && let Some(groups) = profile.shared_keys.get(&("querystring", name.to_owned()))
@@ -792,7 +806,22 @@ pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security
             fields.extend(groups.iter().cloned());
         }
     }
-    fields
+    if let Some(name) = occupied
+        && !dynamic_openapi_client::inspect::path_components(path)
+            .1
+            .is_empty()
+    {
+        return Err(value_problem(
+            "querystring",
+            name,
+            "the Paths key already supplies a query and a JSON text must occupy the entire query (OA32-014)".into(),
+            native.map_or_else(|| Remedy::description("/parameters"), |n| n.parameter_remedy("querystring", Some(name))),
+        ));
+    }
+    Ok(crate::security::SuppliedFields {
+        keys: fields,
+        json_query: occupied.is_some(),
+    })
 }
 
 /// Give the native request's parameters to the builder, after the checks that need no
@@ -822,7 +851,7 @@ pub(crate) fn parameters(
     let mut input = Some(input);
     let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
         input = input.take().map(|input| {
-            if location == ParameterLocation::QueryString {
+            if location == ParameterLocation::QueryString && profile.whole_query.is_some() {
                 let fields: Vec<_> = value
                     .members()
                     .into_iter()
@@ -1192,7 +1221,7 @@ fn checked<'n>(
         let declared = profile.declared_name(location, &slot.key().1);
         let parameter_location =
             ParameterLocation::parse(location).expect("a native parameter location");
-        let budget = if matches!(*location, "path" | "query") {
+        let budget = if matches!(*location, "path" | "query" | "querystring") {
             &mut target
         } else {
             &mut fields
@@ -1210,7 +1239,7 @@ fn checked<'n>(
         if !decodes(*value) {
             return Err(unsendable(SURROGATE.into()));
         }
-        let limit = if matches!(*location, "path" | "query") {
+        let limit = if matches!(*location, "path" | "query" | "querystring") {
             ("limits.target_bytes", limits.target_bytes)
         } else {
             ("limits.document_bytes", limits.document_bytes)
@@ -1708,6 +1737,10 @@ fn representation<'v>(
 ) -> Result<(Cow<'v, str>, bool), ValueProblem> {
     let chars = limits.number_conversion_chars;
     let (representation, json) = match content {
+        Representation::Linkset => (
+            Cow::Owned(crate::linkset::write(value, *budget, limit)?),
+            false,
+        ),
         Representation::Json => {
             let text =
                 crate::form::compact(value, chars, limits.depth, *budget).map_err(|stopped| {

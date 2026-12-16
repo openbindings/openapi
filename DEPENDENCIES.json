@@ -574,7 +574,7 @@
       "version": "0.0.0",
       "declared_license": "Apache-2.0",
       "repository": "https://github.com/openbindings/openapi-client",
-      "source": "git+https://github.com/openbindings/openapi-client?rev=4e69f8abdd0423a13c5aa58994947fb9efc4c01e#4e69f8abdd0423a13c5aa58994947fb9efc4c01e",
+      "source": "git+https://github.com/openbindings/openapi-client?rev=134e1da47dfb667def3f9a4d18045da55ebc3c43#134e1da47dfb667def3f9a4d18045da55ebc3c43",
       "notices": [
         {
           "path": "LICENSE",
@@ -587,7 +587,7 @@
       "version": "0.0.0",
       "declared_license": "Apache-2.0",
       "repository": "https://github.com/openbindings/openapi-client",
-      "source": "git+https://github.com/openbindings/openapi-client?rev=4e69f8abdd0423a13c5aa58994947fb9efc4c01e#4e69f8abdd0423a13c5aa58994947fb9efc4c01e",
+      "source": "git+https://github.com/openbindings/openapi-client?rev=134e1da47dfb667def3f9a4d18045da55ebc3c43#134e1da47dfb667def3f9a4d18045da55ebc3c43",
       "notices": [
         {
           "path": "repository/LICENSE",
@@ -1861,6 +1861,19 @@
         {
           "path": "LICENSE",
           "sha256": "a00511478c83ebb464ef19d840f061c7444adc4636bb561900e75c5808cfc6cc"
+        }
+      ]
+    },
+    {
+      "name": "oxilangtag",
+      "version": "0.1.6",
+      "declared_license": "MIT",
+      "repository": "https://github.com/oxigraph/oxilangtag",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "notices": [
+        {
+          "path": "LICENSE",
+          "sha256": "3fe41c99abc306c2cd34a9365b1810035ae93335ebf4736c0240b469b3f410eb"
         }
       ]
     },

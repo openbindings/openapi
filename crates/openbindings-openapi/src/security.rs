@@ -205,8 +205,21 @@ pub(crate) struct Alternative {
     pub certificate: bool,
 }
 
-/// The schemes whose API keys the request already supplies, without their values.
-pub(crate) type SuppliedFields = BTreeSet<String>;
+/// What the request already supplies, without retaining its values.
+pub(crate) struct SuppliedFields {
+    pub keys: BTreeSet<String>,
+    pub json_query: bool,
+}
+
+impl SuppliedFields {
+    fn excludes(&self, alternative: &Alternative) -> bool {
+        self.json_query
+            && alternative
+                .schemes
+                .values()
+                .any(|family| *family == Family::Key("query"))
+    }
+}
 /// What security is selected for: the target, the checked context, where the request goes,
 /// the server fields this attempt applied, which a challenge asks for again, the supplied
 /// credential fields, and what the client
@@ -261,6 +274,7 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
 fn usable(
     profile: &Profile,
     index: Option<usize>,
+    emitted: &SuppliedFields,
     destination: &Destination,
     options: &Options,
 ) -> bool {
@@ -274,6 +288,7 @@ fn usable(
     index.is_none_or(|i| {
         let alternative = &profile.security[i];
         !alternative.defective
+            && !emitted.excludes(alternative)
             && (bearer_allowed
                 || alternative
                     .schemes
@@ -282,9 +297,7 @@ fn usable(
     })
 }
 
-/// Why no alternative is usable at a destination, once analysis left some usable: a kind
-/// rule disables each alternative that has a defect, and each left needs a bearer token,
-/// which goes only to an `https` origin or a loopback host.
+const QUERY_OCCUPIED: &str = "The JSON value occupies the entire query. No usable security alternative remains without appending a query API key (OA32-014, OA31-100).";
 const UNUSABLE: &str = "Every usable security alternative needs a bearer token, which requires HTTPS or a direct loopback connection (OA31-098, OA31-102).";
 const UNMATCHED: &str = "The supplied security set names no usable security alternative for ";
 const MISSING: &str = "Supply the credentials of one security alternative for ";
@@ -342,7 +355,7 @@ pub(crate) fn select<'p>(
         })
         .collect();
     let groups = |i: usize| profile.security[i].groups.iter();
-    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.contains(n));
+    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
     let alternatives = alternatives(profile);
     // The client counts each credential's scheme name, its value and the origin it is
     // released to with the call's other values against `document_bytes`. The names and the
@@ -376,7 +389,9 @@ pub(crate) fn select<'p>(
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if !emitted.contains(name) && entry.get(name).is_some_and(|v| !family.in_form(v)) {
+                if !emitted.keys.contains(name)
+                    && entry.get(name).is_some_and(|v| !family.in_form(v))
+                {
                     return Err(refused_because(
                         "credential-form-invalid",
                         message!(
@@ -394,12 +409,22 @@ pub(crate) fn select<'p>(
     let offer = |message: &str, reason: Option<Message>| {
         let usable: Vec<_> = alternatives
             .iter()
-            .filter(|(_, index)| usable(profile, *index, destination, options))
+            .filter(|(_, index)| usable(profile, *index, emitted, destination, options))
             .collect();
         if usable.is_empty() {
             return refused_because(
                 "security-unusable",
-                reason.unwrap_or_else(|| UNUSABLE.into()),
+                reason.unwrap_or_else(|| {
+                    if profile
+                        .security
+                        .iter()
+                        .any(|a| !a.defective && emitted.excludes(a))
+                    {
+                        QUERY_OCCUPIED.into()
+                    } else {
+                        UNUSABLE.into()
+                    }
+                }),
                 crate::Remedy::description("/security"),
             );
         }
@@ -423,7 +448,7 @@ pub(crate) fn select<'p>(
         ))
     };
     let implicit = |i: Option<usize>| {
-        usable(profile, i, destination, options)
+        usable(profile, i, emitted, destination, options)
             && i.is_none_or(|i| !profile.security[i].deprecated)
     };
     let chosen = match &supplied.security {
@@ -433,12 +458,15 @@ pub(crate) fn select<'p>(
                 .iter()
                 .find(|(names, _)| names.iter().eq(set.iter()))
                 .ok_or_else(|| offer(UNMATCHED, None))?;
-            if !usable(profile, chosen.1, destination, options) {
+            if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
                 let reason = alternative.defects.first().map_or_else(
                     || {
-                        "its bearer token requires HTTPS or a direct loopback connection (OA31-102)"
-                            .into()
+                        if emitted.excludes(alternative) {
+                            "its query API key cannot be appended to a JSON query (OA32-014)".into()
+                        } else {
+                            "its bearer token requires HTTPS or a direct loopback connection (OA31-102)".into()
+                        }
                     },
                     crate::analysis::Defect::phrase,
                 );
@@ -455,7 +483,7 @@ pub(crate) fn select<'p>(
         }
         None if let Some(one) = alternatives.iter().find(|(names, i)| {
             !names.is_empty()
-                && usable(profile, *i, destination, options)
+                && usable(profile, *i, emitted, destination, options)
                 && i.is_some_and(|i| {
                     groups(i).all(|g| {
                         supplied_group(g) || g.iter().any(|n| required.contains(n.as_str()))
@@ -496,7 +524,7 @@ pub(crate) fn select<'p>(
         let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
             continue;
         };
-        if keys.iter().any(|k| emitted.contains(k)) {
+        if keys.iter().any(|k| emitted.keys.contains(k)) {
             continue;
         }
         if index.is_some_and(|i| {
@@ -575,7 +603,7 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
-        if emitted.contains(name) || credential(name).is_none() {
+        if emitted.keys.contains(name) || credential(name).is_none() {
             continue;
         }
         let value = selected_credential(*family, name, credential(name), destination)?;
@@ -648,11 +676,11 @@ pub(crate) fn reauthentication_options(
                             .map(String::as_str)
                             .eq(names.iter().copied())
                     }))
-                && usable(profile, Some(i), destination, options)
+                && usable(profile, Some(i), emitted, destination, options)
                 && alternative
                     .groups
                     .iter()
-                    .any(|g| g.iter().all(|k| !emitted.contains(k)))
+                    .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
         })
         .collect()
 }
@@ -742,7 +770,7 @@ fn challenge(
         }
         let schemes: Vec<_> = groups
             .iter()
-            .filter(|(g, _)| !g.iter().any(|n| emitted.contains(n)))
+            .filter(|(g, _)| !g.iter().any(|n| emitted.keys.contains(n)))
             .map(|(group, alt)| {
                 let name = group
                     .iter()

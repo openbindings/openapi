@@ -1,4 +1,4 @@
-//! A recording host that answers every request with an empty 204, and a call helper
+//! A recording host that defaults to an empty 204, and a call helper
 //! that drives one binding invocation to its terminal outcome. Needs the `sdk` support
 //! module beside it at the crate root.
 #![allow(dead_code)]
@@ -39,6 +39,12 @@ pub type Seen = Rc<RefCell<Vec<Wire>>>;
 pub fn host(
     seen: Seen,
 ) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
+    host_status(seen, 204)
+}
+pub fn host_status(
+    seen: Seen,
+    status: u16,
+) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
     move |request, cancellation| {
         let seen = seen.clone();
         Box::pin(async move {
@@ -63,7 +69,7 @@ pub fn host(
                             body: wire.body().map(|b| String::from_utf8(b.to_vec()).unwrap()),
                         });
                         let mut response = ResponseInput::new(
-                            204,
+                            status,
                             vec![],
                             Arc::from([]),
                             BodyState::Complete,

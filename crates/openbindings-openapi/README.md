@@ -301,7 +301,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 ## Kind contract
 
 The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at OpenBindings specification commit `2f53fad8`.
+conformance corpora at the revision recorded in the [3.0](tests/fixtures/conformance-30/PROVENANCE.md),
+[3.1](tests/fixtures/conformance/PROVENANCE.md) and
+[3.2](tests/fixtures/conformance-32/PROVENANCE.md) fixture inventories.
 The coverage files below record the implementation's edition-specific results.
 
 Where the kinds allow something this implementation does not handle yet, it refuses before
@@ -314,7 +316,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 187 vectors give 178 passes and 9 refusals,
+the 3.2 delta corpus's 190 vectors give 183 passes and 7 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1125,8 +1127,10 @@ How content becomes a value:
   `openbindings.openapi.response`.
 - **Typed zero-length representations** follow the same decoding rules as other
   representations. Empty text and empty binary data both yield `""`. Empty JSON
-  fails decoding. In 3.2 a complete empty JSON text sequence yields `[]`.
-  Other sequential representations in the exclusion remain unreadable.
+  fails decoding. In 3.2 complete JSON Lines, NDJSON and JSON
+  text sequences become one ordered array. Each empty sequence yields `[]`.
+  An incomplete item fails the whole representation. The decoder never emits a
+  partial array. Event streams and mixed multipart remain unreadable.
 - **Discarding a successful response.** Set `"output": false` on an operation
   whose contract admits no values. To discard a readable response, use
   `"output": "()"` in the binding data. The JSONata expression yields undefined.
@@ -1291,6 +1295,32 @@ The kinds require a request to name only the content codings that can be removed
 reqwest companion at the pinned revision sends `Accept-Encoding: identity` when the
 request carries none, removes no coding and reports `Provenance::Wire`, so a native host
 using it needs to add nothing; a response that is coded anyway completes unsuccessfully.
+
+## OpenAPI 3.2 request representations
+
+A JSON `querystring` parameter occupies the whole query. For a parameter
+named `filter`, the native input `{"querystring":{"filter":{"a":1}}}`
+gives `?%7B%22a%22%3A1%7D`. A supplied null gives `?null`. A literal
+query in the Paths key cannot share that query. Alternatives requiring
+a query API key are unavailable for that invocation, including after a
+401. An explicit election of such an alternative requires reselection
+if another is usable. Otherwise the call is refused. Omitting an optional
+parameter leaves a query API key available.
+
+For a Link header or body declared with `application/linkset`, supply
+the modeled link set. For example,
+`{"linkset":[{"next":[{"href":"/more"}]}]}` gives `</more>; rel="next"`.
+Language tags in `hreflang` and extended titles must have RFC 5646 syntax.
+The writer retains their spelling and performs no registry lookup.
+
+Within a named multipart request, a field may contain a URL-encoded
+object with named encoding rules or a positional `multipart/mixed` part.
+For mixed content an outer array supplies field occurrences. An inner
+array supplies the positions for one occurrence, so `[[1]]` can send
+one JSON number whereas `[1]` lacks a positional array. Each supplied
+position needs a concrete JSON, plain text or octet-stream media type.
+Further nesting, extra required part headers, top-level positional requests
+and decoding multipart responses are outside this profile.
 
 ## Invocation details
 
@@ -1703,7 +1733,8 @@ The input is a closed object (`additionalProperties: false`). Each effective par
 one member under its declared name, required as declared, its schema carried as the
 schemas below are, with the parameter's `description` and `deprecated: true` as
 annotations. A name two locations share is qualified by location for the later one only,
-in the native request's order path, query, header, cookie: a path `id` stays `id` and a
+in native request order (path, query, header, cookie, then querystring in 3.2).
+A path `id` stays `id` and a
 query `id` becomes `query_id` (then `query_id_2` should that be taken too); a parameter is
 never renamed because of another's qualified name. A declared request body is the member
 `payload`, required when the Request Body Object is, and a parameter named `payload` is
@@ -1811,11 +1842,14 @@ Other sets of ranges leave the selector absent.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
-media keys give what the kinds' response reading (OA31-121) yields for content of that
-type: a JSON type, `application/json`, `text/json` or any `+json` subtype, its schema
-(any value without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
-type included, `{"type": "string"}`; and any other type
-`{"type": "string", "contentEncoding": "base64"}`. Without a selection, a media range gives any value, since
+media keys give what the kinds' response reading (OA31-121) yields. In 3.2 a complete
+JSON sequence projects as an array. The projected `itemSchema` constrains its items
+and a projected `schema` constrains the entire array. Other representations follow
+the ordinary media rules. A JSON type (`application/json`, `text/json` or any
+`+json` subtype) uses its schema and admits any value without one. A `text/*`
+type or another type with a `charset` parameter, including a non-sequential
+form or multipart type, projects as `{"type": "string"}`. Other supported
+types project as `{"type": "string", "contentEncoding": "base64"}`. Without a selection, a media range gives any value, since
 the types it matches include a `+json` subtype and types with a `charset`, whose content
 is read differently. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
 whose successes carry no content has no output. One schema is the output; several distinct

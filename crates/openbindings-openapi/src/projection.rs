@@ -2116,7 +2116,19 @@ impl<'a> Projector<'a> {
                 .and_then(|at| declared.media.get(at))
                 .and_then(|m| m.schema.as_ref());
             let mut own = Emit::default();
-            let member = match (row, schema, projected) {
+            // The caller supplies the RFC 9264 JSON model, even though the
+            // request carries text. Resolve the actual medium for ranges too.
+            let input_row = if self.kind == Kind::OpenApi32
+                && requested
+                    .elect(written.as_deref())
+                    .and_then(|(sent, _)| crate::media::Media::parse(sent))
+                    .is_some_and(|m| m.is("application", "linkset"))
+            {
+                Row::Json
+            } else {
+                row
+            };
+            let member = match (input_row, schema, projected) {
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
                         if non_object_forms {
@@ -3103,7 +3115,7 @@ impl<'a> Projector<'a> {
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
                         }
-                        None if location == "querystring" => {
+                        None if location == "querystring" && profile.whole_query.is_some() => {
                             match profile.whole_query.as_ref().and_then(|q| q.schema.as_ref()) {
                                 Some(schema) => self.root(schema, Side::Request, &mut own)?,
                                 None => J::obj(vec![("type", J::str("object"))]),
@@ -3112,7 +3124,20 @@ impl<'a> Projector<'a> {
                         None => {
                             let schema = declaration
                                 .get("content")
-                                .and_then(|c| c.members()?.next()?.1.get("schema"));
+                                .and_then(|c| c.members()?.next().map(|(_, media)| media))
+                                .and_then(|media| {
+                                    if self.kind == Kind::OpenApi32 {
+                                        analysis::resolved(
+                                            &self.document,
+                                            &media,
+                                            ReferenceKind::MediaType,
+                                        )
+                                        .ok()
+                                    } else {
+                                        Some(media)
+                                    }
+                                })
+                                .and_then(|media| media.get("schema"));
                             match (schema, profile.content.get(&slot)) {
                                 (Some(schema), Some(Some(representation))) => {
                                     if matches!(
@@ -3400,7 +3425,8 @@ impl<'a> Projector<'a> {
                     continue;
                 }
                 if let OutputMedia::Common(first) = media
-                    && !Media::parse(key).is_some_and(|m| first.same_response_reading(&m))
+                    && !Media::parse(key)
+                        .is_some_and(|m| first.same_response_reading(&m, self.kind))
                 {
                     return Ok(None);
                 }
@@ -3409,13 +3435,7 @@ impl<'a> Projector<'a> {
                 } else {
                     declared_content = true;
                 }
-                let schema = self.response_media(
-                    key,
-                    object.get("schema").as_ref(),
-                    selected,
-                    emit,
-                    losses,
-                )?;
+                let schema = self.response_media(key, &object, selected, emit, losses)?;
                 if matches!(media, OutputMedia::Common(_)) {
                     let value =
                         JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
@@ -3455,11 +3475,13 @@ impl<'a> Projector<'a> {
     fn response_media(
         &mut self,
         key: &str,
-        schema: Option<&Value>,
+        object: &Value,
         selected: Option<&Media>,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<J, Error> {
+        let schema = object.get("schema");
+        let schema = schema.as_ref();
         let declared = Media::parse(key);
         let Some(parsed) = selected.or(declared.as_ref().filter(|m| m.concrete())) else {
             if schema.is_some()
@@ -3470,6 +3492,21 @@ impl<'a> Projector<'a> {
             }
             return Ok(J::any());
         };
+        if self.kind == Kind::OpenApi32 && crate::media::sequence_array(parsed) {
+            let mut array = vec![("type", J::str("array"))];
+            if let Some(item) = object.get("itemSchema") {
+                array.push(("items", self.root(&item, Side::Response, emit)?));
+            }
+            let shape = J::obj(array);
+            return Ok(if let Some(schema) = schema {
+                J::obj(vec![(
+                    "allOf",
+                    J::Arr(vec![shape, self.root(schema, Side::Response, emit)?]),
+                )])
+            } else {
+                shape
+            });
+        }
         if parsed.json() {
             return Ok(match schema {
                 Some(schema) => self.root(schema, Side::Response, emit)?,
@@ -3573,6 +3610,7 @@ impl<'a> Projector<'a> {
                     continue;
                 };
                 if self.kind == Kind::OpenApi32
+                    && !crate::media::sequence_array(&media)
                     && (media.sequential() || object.get("itemSchema").is_some())
                 {
                     excluded_success |= response.status != "default";
@@ -3618,10 +3656,12 @@ impl<'a> Projector<'a> {
                     0
                 } else if m.json() {
                     1
-                } else if m.kind() == "text" || m.parameter("charset").is_some() {
+                } else if self.kind == Kind::OpenApi32 && crate::media::sequence_array(m) {
                     2
-                } else {
+                } else if m.kind() == "text" || m.parameter("charset").is_some() {
                     3
+                } else {
+                    4
                 }
             });
         if let Some(chosen) = chosen
@@ -3630,7 +3670,9 @@ impl<'a> Projector<'a> {
             let mut common_emit = Emit::default();
             let mut common_losses = BTreeSet::new();
             if has_alternatives
-                && keys.values().all(|key| chosen.same_response_reading(key))
+                && keys
+                    .values()
+                    .all(|key| chosen.same_response_reading(key, self.kind))
                 && let Some(schema) = self.output(
                     d,
                     OutputMedia::Common(chosen),

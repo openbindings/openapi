@@ -86,7 +86,10 @@ impl Media {
         self.concrete() && self.is_json()
     }
     /// Whether content has the same OA31-121 reading under both declared media.
-    pub fn same_response_reading(&self, other: &Self) -> bool {
+    pub fn same_response_reading(&self, other: &Self, kind: crate::Kind) -> bool {
+        if kind == crate::Kind::OpenApi32 && (sequence_array(self) || sequence_array(other)) {
+            return sequence_array(self) && sequence_array(other);
+        }
         // A type/* range admits both JSON and non-JSON subtypes. A suffix
         // range constrains the reading just as a concrete subtype does.
         if [self, other]
@@ -225,6 +228,7 @@ pub(crate) struct ResponseMedia {
 impl ResponseMedia {
     pub fn read(
         d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+        kind: crate::Kind,
     ) -> Result<Self, Message> {
         let mut keys = std::collections::BTreeMap::new();
         let mut all = std::collections::BTreeSet::new();
@@ -235,7 +239,10 @@ impl ResponseMedia {
                 .iter()
                 .flat_map(|v| v.members().into_iter().flatten())
             {
-                if Media::parse(key).is_none() {
+                let Some(media) = Media::parse(key) else {
+                    continue;
+                };
+                if kind == crate::Kind::OpenApi32 && media.sequential() && !sequence_array(&media) {
                     continue;
                 }
                 let canonical = Self::key(key).ok_or_else(|| {
@@ -501,10 +508,6 @@ impl RequestMedia {
                     && (declared.prefix_encoding.is_some() || declared.item_encoding.is_some())
                 {
                     Some("positional form parts have no named input mapping (OA32-021)")
-                } else if key.media.is("application", "linkset") {
-                    Some(
-                        "a modeled application/linkset request needs RFC 9264 text conversion (OA32-032)",
-                    )
                 } else {
                     None
                 };
@@ -1404,12 +1407,15 @@ pub(crate) fn json_sequence(media: &MediaType) -> bool {
     media.essence() == "application/json-seq" || media.subtype().ends_with("+json-seq")
 }
 
-pub(crate) fn sequential(media: &MediaType) -> bool {
+pub(crate) fn sequence_array(media: &MediaType) -> bool {
     json_sequence(media)
         || matches!(
             media.essence(),
-            "application/jsonl" | "application/x-ndjson" | "text/event-stream" | "multipart/mixed"
+            "application/jsonl" | "application/x-ndjson"
         )
+}
+pub(crate) fn sequential(media: &MediaType) -> bool {
+    sequence_array(media) || matches!(media.essence(), "text/event-stream" | "multipart/mixed")
 }
 
 #[cfg(test)]

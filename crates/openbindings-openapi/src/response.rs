@@ -23,6 +23,8 @@ use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, Js
 use openbindings_invocation::InvocationError;
 use std::collections::BTreeSet;
 
+mod sequence;
+
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// The status of a complete final response, or how the exchange failed.
@@ -788,11 +790,8 @@ fn value(
         return Err(Unread::Content(reason, why, action));
     }
     if kind == crate::Kind::OpenApi32 && crate::media::sequential(&media) {
-        if content.is_empty() && crate::media::json_sequence(&media) {
-            // The synthesized brackets were not delivered by the transport.
-            let mut aggregate = limits.clone();
-            aggregate.body_bytes = limits.body_bytes.saturating_add(2);
-            return json(b"[]", &aggregate);
+        if crate::media::sequence_array(&media) {
+            return sequence::read(&media, content, limits);
         }
         return Err(Unread::Unreadable(
             "this sequential representation cannot be read (OA32-021)".into(),
@@ -876,6 +875,14 @@ fn text<'a>(media: &MediaType, content: &'a [u8]) -> Result<&'a str, &'static st
 /// Invalid JSON, including an escape denoting an unpaired surrogate, is unreadable; JSON
 /// beyond the client's byte, depth or value bounds exceeds a bound.
 fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
+    checked_json(content, limits, |_| Ok(()))
+}
+
+fn checked_json(
+    content: &[u8],
+    limits: &Limits,
+    verify: impl FnOnce(&JsonValue) -> Result<(), Unread>,
+) -> Result<JsonValue, Unread> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
     let values = limits.nodes;
     let sdk = JsonLimits::default();
@@ -919,6 +926,7 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     if !within_values(value.view(), values) {
         return Err(Unread::ValueLimit(values));
     }
+    verify(&value)?;
     if value.has_duplicate_names() {
         last_occurrences(&value, json_limits)
             .ok_or_else(|| InvocationError::execution_failed().into())
