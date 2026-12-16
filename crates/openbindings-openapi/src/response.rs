@@ -4,8 +4,8 @@
 //! A final response counts only with complete evidence: dispatched with no execution error
 //! and no cancellation, a complete body, and header delivery `Complete` with nothing
 //! omitted; anything less is an exchange failure. Its content then becomes at most one
-//! value: a 204, a 304, a response to HEAD and any other response whose content is zero
-//! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
+//! value. HEAD, 204, 304, an empty 205 and untyped zero octets have no body value.
+//! For a typed representation, even zero decoded octets go through the media decoder.
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
 use crate::{
@@ -103,6 +103,14 @@ pub(crate) fn status_guidance(
             "The service's response content may explain the status.",
             format!("the response with status {status} and its content"),
         )
+    } else if carries_content(status, head)
+        && outcome.raw().is_some_and(<[u8]>::is_empty)
+        && outcome.headers().is_some_and(has_content_type)
+    {
+        (
+            "The typed response body was zero bytes.",
+            format!("the response with status {status}"),
+        )
     } else {
         (
             "The service sent no response content.",
@@ -183,6 +191,12 @@ fn auth_param_matches(value: &[u8], expected: &[u8]) -> bool {
         }
     }
     bytes.next().is_none()
+}
+
+fn has_content_type(headers: &[Header]) -> bool {
+    headers
+        .iter()
+        .any(|h| h.name().eq_ignore_ascii_case("content-type"))
 }
 
 fn carries_content(status: u16, head: bool) -> bool {
@@ -495,11 +509,11 @@ fn unreadable(reason: impl Into<Message>, remedy: Remedy) -> Unread {
     Unread::Unreadable(reason.into(), remedy)
 }
 
-/// The value a complete final response of `status` carries, `Ok(None)` for none. `head`
+/// The value a complete final response carries, `Ok(None)` for none. `head`
 /// says whether the request was a HEAD request.
 pub(crate) fn content(
     outcome: &Outcome,
-    status: u16,
+    kind: crate::Kind,
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
@@ -509,14 +523,16 @@ pub(crate) fn content(
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
-    // Zero octets yield no value under OpenAPI 3.1 §10.2 (OA31-119). Even with
-    // Content-Encoding, there are no representation bytes to decode under OA31-120.
-    if content.is_empty() {
-        return Ok(None);
+    let status = outcome.status().ok_or_else(failed)?;
+    if !carries_content(status, head) {
+        return if content.is_empty() {
+            Ok(None)
+        } else {
+            Err(Unread::Framing)
+        };
     }
-    // HTTP framing ends a 204, a 304 and a response to HEAD at the header section.
-    if status == 204 || status == 304 || head {
-        return Err(Unread::Framing);
+    if status == 205 && content.is_empty() {
+        return Ok(None);
     }
     if needs_decoding(headers, outcome.provenance()) {
         if invalid_content_coding {
@@ -539,7 +555,12 @@ pub(crate) fn content(
             Remedy::service("the content of the 205 response"),
         ));
     }
+    // Only an untyped, empty representation retains the absence convention.
+    if content.is_empty() && !has_content_type(headers) {
+        return Ok(None);
+    }
     value(
+        kind,
         headers,
         content,
         selected.filter(|_| (200..300).contains(&status)),
@@ -695,7 +716,7 @@ pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, Str
     view
 }
 
-/// Whether nonempty content is still in a coding the host did not remove.
+/// Whether content is still in a coding the host did not remove.
 fn needs_decoding(headers: &[Header], provenance: Option<Provenance>) -> bool {
     if matches!(
         provenance,
@@ -711,8 +732,9 @@ fn needs_decoding(headers: &[Header], provenance: Option<Provenance>) -> bool {
         .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
 }
 
-/// The value of non-empty content, chosen by its one `Content-Type`.
+/// The value of a representation, chosen by its one `Content-Type`.
 fn value(
+    kind: crate::Kind,
     headers: &[Header],
     content: &[u8],
     selected: Option<&crate::media::Media>,
@@ -764,6 +786,18 @@ fn value(
         let (reason, sentence, action) = mismatch(selected, received);
         why.push(&sentence);
         return Err(Unread::Content(reason, why, action));
+    }
+    if kind == crate::Kind::OpenApi32 && crate::media::sequential(&media) {
+        if content.is_empty() && crate::media::json_sequence(&media) {
+            // The synthesized brackets were not delivered by the transport.
+            let mut aggregate = limits.clone();
+            aggregate.body_bytes = limits.body_bytes.saturating_add(2);
+            return json(b"[]", &aggregate);
+        }
+        return Err(Unread::Unreadable(
+            "this sequential representation cannot be read (OA32-021)".into(),
+            Remedy::service("the response Content-Type and content"),
+        ));
     }
     if media.is_json() {
         json(content, limits)
@@ -1194,10 +1228,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_sequence_charges_one_value_and_no_wire_bytes() {
+        let read = |body_bytes, nodes| {
+            let limits = Limits {
+                body_bytes,
+                nodes,
+                ..Limits::default()
+            };
+            super::value(
+                crate::Kind::OpenApi32,
+                &[Header::new("content-type", "application/json-seq")],
+                b"",
+                None,
+                &limits,
+                |_, _| unreachable!("no responseMedia"),
+            )
+        };
+        for bytes in [0, 1] {
+            assert_eq!(read(bytes, 1).ok().unwrap().text(), "[]");
+            assert!(matches!(read(bytes, 0), Err(Unread::ValueLimit(0))));
+        }
+    }
+
+    #[test]
     fn selected_response_parameters_match_the_received_octets() {
         let selected = crate::media::Media::parse("application/json; label=\"\u{fffd}\"").unwrap();
         let accepts = |header: &[u8]| {
             super::value(
+                crate::Kind::OpenApi31,
                 &[Header::new("content-type", header)],
                 b"{}",
                 Some(&selected),
@@ -1242,8 +1300,8 @@ mod tests {
             // Bytes HTTP framing cannot deliver are an exchange failure.
             (true, "[1]", None, Err("ERR_EXECUTION_FAILED")),
             (false, "[1]", None, Ok(Some("[1]"))),
-            (false, "", None, Ok(None)),
-            (false, "", Some("gzip"), Ok(None)),
+            (false, "", None, Err(crate::CODE_RESPONSE)),
+            (false, "", Some("gzip"), Err(crate::CODE_RESPONSE)),
             // A coding this implementation cannot remove leaves content it cannot read.
             (false, "[1]", Some("gzip"), Err(crate::CODE_RESPONSE)),
         ] {
@@ -1278,7 +1336,7 @@ mod tests {
                 .and_then(|status| {
                     content(
                         &outcome,
-                        status,
+                        crate::Kind::OpenApi31,
                         head,
                         None,
                         &Limits::default(),

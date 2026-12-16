@@ -326,25 +326,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
         let content = || {
-            if plan.prepared.kind == crate::Kind::OpenApi32
-                && outcome.raw().is_some_and(|b| !b.is_empty())
-                && outcome.headers().into_iter().flatten().any(|h| {
-                    h.name().eq_ignore_ascii_case("content-type")
-                        && std::str::from_utf8(h.value())
-                            .ok()
-                            .and_then(crate::media::Media::parse)
-                            .is_some_and(|m| m.sequential())
-                })
-            {
-                return Err(response::Unread::Unreadable(
-                    "a response in a sequential media type has no single output value (OA32-021)"
-                        .into(),
-                    Remedy::service("the response Content-Type and content"),
-                ));
-            }
             response::content(
                 outcome,
-                status,
+                plan.prepared.kind,
                 self.head,
                 plan.response_media.as_ref(),
                 &options.limits,
@@ -1346,11 +1330,9 @@ fn prepare_request<T>(
         totals.check(&options.limits)?;
         // The client compares concrete keys at each operation's declared servers. An
         // explicit base URL replaces those servers, including the alternatives.
-        let template_path = data
-            .path
-            .split(['?', '#'])
-            .next()
-            .is_some_and(|path| path.contains('{'));
+        let template_path = dynamic_openapi_client::inspect::path_components(data.path)
+            .0
+            .contains('{');
         let election = declared
             .filter(|_| template_path)
             .and_then(|(server, choice)| {
@@ -1560,15 +1542,16 @@ fn content<'p>(
             })
         });
     }
-    // A form body whose member has a property schema of another dialect than OAS's own or
-    // JSON Schema 2020-12 is unusable (OA31-079).
-    if let Some(issue) = form
-        .schema_issue
-        .filter(|issue| issue.reason == crate::pull::BODY_DIALECT)
-        && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
+    // Keep invalid declaration sites distinct from unsupported dialects (OA31-135).
+    if let Some(issue) = form.schema_issue.filter(|issue| {
+        matches!(
+            issue.reason,
+            crate::pull::BODY_DIALECT | crate::pull::UNSUPPORTED_DIALECT
+        )
+    }) && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
     {
         return Err(refused_because(
-            crate::pull::BODY_DIALECT,
+            issue.reason,
             issue.message.clone(),
             issue.remedy.clone(),
         ));
@@ -1958,20 +1941,25 @@ fn unbuildable(
             Unusable,
             declared(),
         ),
-        (
-            Some(At::FormField { .. }),
-            Some(Why::Schema(SchemaReason::InvalidDialectSite | SchemaReason::OpaqueDialect)),
-        ) => classified(
-            crate::pull::BODY_DIALECT,
-            crate::form_schema::dialect_message(
-                &diagnostic
-                    .location()
-                    .map(|at| at.pointer.clone())
-                    .unwrap_or_default(),
-            ),
-            Unusable,
-            declared(),
-        ),
+        (Some(At::FormField { .. }), Some(Why::Schema(SchemaReason::OpaqueDialect))) => {
+            refused_because(
+                crate::pull::UNSUPPORTED_DIALECT,
+                "This implementation cannot inspect the effective form schema dialect.".into(),
+                declared(),
+            )
+        }
+        (Some(At::FormField { .. }), Some(Why::Schema(SchemaReason::InvalidDialectSite))) => {
+            refused_because(
+                crate::pull::BODY_DIALECT,
+                crate::form_schema::dialect_message(
+                    &diagnostic
+                        .location()
+                        .map(|at| at.pointer.clone())
+                        .unwrap_or_default(),
+                ),
+                declared(),
+            )
+        }
         (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PartMediaRequired))) => {
             let (message, remedy) = crate::form::part_media_required(name);
             classified("body-unsendable", message, Excluded, remedy)

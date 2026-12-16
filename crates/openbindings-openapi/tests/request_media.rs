@@ -2200,7 +2200,7 @@ async fn misplaced_form_schema_dialect_is_a_document_defect() {
     );
     let message = refusal.message().unwrap();
     assert!(
-        message.contains("unsupported or misplaced dialect declaration"),
+        message.contains("misplaced dialect declaration"),
         "{message}"
     );
     assert!(

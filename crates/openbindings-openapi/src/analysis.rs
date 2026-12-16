@@ -415,7 +415,9 @@ fn parameter_defect(
             entries.push((list, entry, parameter, identity));
         }
     }
-    let templates = template_names(operation.path());
+    let (path, query) = dynamic_openapi_client::inspect::path_components(operation.path());
+    let mut templates = template_names(path);
+    templates.extend(template_names(query));
     let defect = |code, sentence| Ok(Some(ProfileFailure::said(code, sentence)));
     let unusable = |sentence| defect(DECLARATION_UNUSABLE, sentence);
     let (mut query, mut whole_queries) = (false, 0);
@@ -604,18 +606,19 @@ fn unmatched_template(
     path: &str,
     parameters: &[dynamic_openapi_client::inspect::Parameter],
 ) -> Option<Message> {
-    template_names(path.split('#').next().unwrap_or_default())
+    let (key, query) = dynamic_openapi_client::inspect::path_components(path);
+    template_names(key)
         .into_iter()
-        .find(|name| {
+        .map(|name| (name,false))
+        .chain(template_names(query).into_iter().map(|name| (name,true)))
+        .find(|(name,in_query)| {
             !parameters.iter().any(|p| {
                 (p.location() == ParameterLocation::Path
-                    || p.location() == ParameterLocation::Query
-                        && path
-                            .split_once('?')
-                            .is_some_and(|(_, query)| template_names(query).contains(name)))
+                    || *in_query && p.location() == ParameterLocation::Query)
                     && p.name() == *name
             })
         })
+        .map(|(name,_)|name)
         .map(|name| {
             message!("The template expression {:?} of the path {:?} corresponds to no declared path parameter (OA31-031).", format!("{{{name}}}"), path)
         })
@@ -1299,6 +1302,7 @@ pub(crate) fn admit(
     };
     // The client reads every YAML scalar key as its text (OA31-012, OA30-008).
     let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
+    builder.defer_duplicate_schema_anchors();
     let entry = builder
         .add_with_cancellation(input, cancellation)
         .map_err(|diagnostic| {
@@ -1959,11 +1963,7 @@ fn profile(
     budget: &mut usize,
     stop: Stop<'_>,
 ) -> Result<Profile, NoProfile> {
-    let key_path = operation
-        .path()
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default();
+    let (key_path, key_query) = dynamic_openapi_client::inspect::path_components(operation.path());
     // Fragments are discarded before expansion. Only the path and query need balanced
     // expressions (OA31-031, OA31-091).
     let mut expression = false;
@@ -1984,20 +1984,11 @@ fn profile(
             Some("an empty path segment".into())
         } else {
             let mut seen = BTreeSet::new();
-            template_names(operation.path())
+            template_names(key_path)
                 .into_iter()
-                .find_map(|name| {
-                    if name.contains(['?', '#']) {
-                        Some(message!(
-                            "an expression with a query or fragment delimiter {:?}",
-                            name
-                        ))
-                    } else if !seen.insert(name) {
-                        Some(message!("the repeated expression {:?}", name))
-                    } else {
-                        None
-                    }
-                })
+                .chain(template_names(key_query))
+                .find(|name| !seen.insert(*name))
+                .map(|name| message!("the repeated expression {:?}", name))
         };
         if let Some(cause) = cause {
             return Err(ProfileFailure {
@@ -2713,11 +2704,9 @@ fn alternatives(
 ) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
-    let key = d.path.split('#').next().unwrap_or(&d.path);
-    let fixed: BTreeSet<_> = key
-        .split_once('?')
-        .into_iter()
-        .flat_map(|(_, query)| query.split('&'))
+    let (_, query) = dynamic_openapi_client::inspect::path_components(&d.path);
+    let fixed: BTreeSet<_> = query
+        .split('&')
         .filter(|p| !p.contains(['{', '}']))
         .flat_map(|pair| url::form_urlencoded::parse(pair.as_bytes()).map(|(n, _)| n.into_owned()))
         .collect();

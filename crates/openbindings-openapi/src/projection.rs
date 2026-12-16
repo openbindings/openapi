@@ -3927,12 +3927,6 @@ fn required(member: &Value, removed: &BTreeSet<String>) -> Option<J> {
 /// of a keyword's value, or inside it, is judged where it is written.
 fn admitted(name: &str, value: &Value, thirty: bool) -> bool {
     let number = || value.kind() == ValueKind::Number;
-    let non_negative_integer = || {
-        value
-            .number()
-            .and_then(|n| n.token().parse::<f64>().ok())
-            .is_some_and(|n| n >= 0.0 && n.fract() == 0.0 && n.is_finite())
-    };
     let string = || value.kind() == ValueKind::String;
     let boolean = || value.kind() == ValueKind::Boolean;
     match name {
@@ -3947,13 +3941,26 @@ fn admitted(name: &str, value: &Value, thirty: bool) -> bool {
             .is_some_and(|mut items| items.next().is_some()),
         "nullable" | "exclusiveMaximum" | "exclusiveMinimum" if thirty => boolean(),
         "enum" | "examples" => value.kind() == ValueKind::Array,
-        "multipleOf" => value
-            .number()
-            .and_then(|n| n.token().parse::<f64>().ok())
-            .is_some_and(|n| n > 0.0 && n.is_finite()),
         "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" => number(),
-        "maxLength" | "minLength" | "maxItems" | "minItems" | "maxContains" | "minContains"
-        | "maxProperties" | "minProperties" => non_negative_integer(),
+        "multipleOf" | "maxLength" | "minLength" | "maxItems" | "minItems" | "maxContains"
+        | "minContains" | "maxProperties" | "minProperties" => {
+            // The client already admitted this JSON token. Compare its mathematical
+            // value without rounding or expanding the exponent into a wire numeral.
+            static ZERO: std::sync::LazyLock<JsonValue> =
+                std::sync::LazyLock::new(|| JsonValue::parse("0").expect("zero"));
+            let Some(token) = value.number() else {
+                return false;
+            };
+            let exact = JsonValue::parse_with_limits(token.token(), crate::admitted_json_limits())
+                .expect("client JSON number");
+            let n = exact.view().as_number().expect("number");
+            let zero = ZERO.view().as_number().expect("zero");
+            if name == "multipleOf" {
+                n > zero
+            } else {
+                n >= zero && n.is_integer()
+            }
+        }
         "pattern" | "format" | "contentEncoding" | "contentMediaType" | "title" | "description"
         | "$comment" => string(),
         "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => boolean(),

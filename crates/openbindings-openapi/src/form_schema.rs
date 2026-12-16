@@ -59,6 +59,18 @@ impl SchemaIssue {
         )
     }
 
+    fn unsupported_dialect(pointer: String) -> Issue {
+        Self::issue(
+            crate::pull::UNSUPPORTED_DIALECT,
+            RefusalClass::NotSupported,
+            message!(
+                "This implementation cannot inspect the effective form schema dialect at {:?} (OA31-079). Check the declared dialect.",
+                pointer
+            ),
+            crate::Remedy::implementation("the effective form schema dialect"),
+        )
+    }
+
     fn empty_types(value: &Value, openapi32: bool) -> Issue {
         let subject = if value.as_bool() == Some(false) {
             "The false form schema at "
@@ -107,7 +119,7 @@ impl SchemaIssue {
 
 pub(crate) fn dialect_message(pointer: &str) -> Message {
     message!(
-        "The form schema at {:?} has an unsupported or misplaced dialect declaration (OA31-079).",
+        "The form schema at {:?} has an misplaced dialect declaration (OA31-079). Declare $schema at a schema resource root.",
         pointer
     )
 }
@@ -163,15 +175,6 @@ pub(crate) struct Conflict {
     pub unresolved: Option<crate::form::FormProblem>,
 }
 
-const DIALECTS: [&str; 6] = [
-    "https://spec.openapis.org/oas/3.1/dialect/base",
-    "https://spec.openapis.org/oas/3.2/dialect/base",
-    "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
-    "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
-    "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
-    "https://json-schema.org/draft/2020-12/schema",
-];
-
 fn declares_property(schema: &Value) -> bool {
     schema
         .get("properties")
@@ -197,8 +200,10 @@ fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
             return Err(SchemaIssue::dialect(declaration.location().pointer));
         }
         let dialect = declaration.as_str().ok_or(DEFECT)?;
-        if !DIALECTS.contains(&dialect) {
-            return Err(SchemaIssue::dialect(declaration.location().pointer));
+        if !SchemaProfile::supports_json_schema_dialect(dialect) {
+            return Err(SchemaIssue::unsupported_dialect(
+                declaration.location().pointer,
+            ));
         }
     }
     Ok(())
@@ -249,11 +254,11 @@ impl Reader<'_> {
         match profile {
             SchemaProfile::OpenApi30 if self.openapi30 => Ok(()),
             SchemaProfile::JsonSchema { dialect_uri } if !self.openapi30 => {
-                if DIALECTS.contains(&dialect_uri.as_str()) {
+                if SchemaProfile::supports_json_schema_dialect(dialect_uri) {
                     Ok(())
                 } else if form && (position != Position::Body || declares_property(value)) {
                     let at = value.get("$schema").unwrap_or_else(|| value.clone());
-                    Err(SchemaIssue::dialect(at.location().pointer))
+                    Err(SchemaIssue::unsupported_dialect(at.location().pointer))
                 } else {
                     Err(UNSUPPORTED)
                 }

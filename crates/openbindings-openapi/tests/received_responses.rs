@@ -509,7 +509,7 @@ async fn invalid_json_and_unpaired_surrogate_escapes_fail() {
 }
 
 #[tokio::test]
-async fn empty_responses_emit_no_value_and_content_on_205_fails() {
+async fn typed_empty_representations_use_their_decoder_and_content_on_205_fails() {
     expect(
         "/undeclared",
         &[
@@ -519,11 +519,24 @@ async fn empty_responses_emit_no_value_and_content_on_205_fails() {
             (Reply::typed(205, "application/json", "null"), None),
             (Reply::typed(205, "text/plain", "reset"), None),
             (Reply::new(200, ""), Some("")),
-            (Reply::typed(201, "application/json", ""), Some("")),
-            (Reply::typed(202, "text/plain", ""), Some("")),
+            (Reply::typed(201, "application/json", ""), None),
+            (Reply::typed(202, "text/plain", ""), Some("\"\"")),
             (
-                Reply::typed(200, "application/json, text/plain", ""),
-                Some(""),
+                Reply::typed(200, "application/octet-stream", ""),
+                Some("\"\""),
+            ),
+            (Reply::typed(200, "application/json, text/plain", ""), None),
+            (Reply::typed(200, "application/problem+json", ""), None),
+            (
+                Reply::typed(200, "text/plain; charset=unsupported", ""),
+                None,
+            ),
+            (Reply::typed(205, "text/plain", ""), Some("")),
+            (
+                Reply::typed(200, "text/plain", "")
+                    .header("content-encoding", "gzip")
+                    .provenance(Provenance::Decoded),
+                Some("\"\""),
             ),
         ],
     )
@@ -538,11 +551,11 @@ async fn empty_responses_emit_no_value_and_content_on_205_fails() {
 }
 
 #[tokio::test]
-async fn an_empty_200_declared_as_json_emits_no_value() {
+async fn a_declaration_does_not_supply_a_missing_content_type() {
     expect(
         "/json",
         &[
-            (Reply::typed(200, "application/json", ""), Some("")),
+            (Reply::typed(200, "application/json", ""), None),
             (Reply::new(200, ""), Some("")),
         ],
     )
@@ -614,12 +627,12 @@ async fn codings_that_remain_on_the_body_fail() {
                 json("identity", provenance).header("content-encoding", "gzip"),
                 None,
             ),
-            // Zero octets leave nothing to decode.
+            // An empty wire payload is not a gzip stream.
             (
                 Reply::new(200, "")
                     .header("content-encoding", "gzip")
                     .provenance(provenance),
-                Some(""),
+                None,
             ),
             // A 204 has no content to carry one.
             (
@@ -750,6 +763,32 @@ async fn incomplete_evidence_never_succeeds_for_any_media() {
         for reply in &cases {
             let result = respond(&src, "/json", reply, &Seen::default()).await;
             assert_eq!(result, Err(FAILED.to_owned()), "{kind} {:?}", reply.state);
+        }
+    }
+}
+
+#[tokio::test]
+async fn complete_empty_json_text_sequences_are_one_array_in_32_only() {
+    for (kind, version) in [
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (openbindings_openapi::KIND_32, "3.2.1"),
+    ] {
+        let src = source(kind, version);
+        for media in ["application/json-seq", "application/geo+json-seq"] {
+            for status in [200, 204] {
+                let reply = Reply::typed(status, media, "");
+                let actual = respond(&src, "/undeclared", &reply, &Seen::default())
+                    .await
+                    .unwrap();
+                if status == 204 {
+                    assert!(actual.is_empty());
+                } else if kind == openbindings_openapi::KIND_32 {
+                    assert_eq!(actual, ["[]"]);
+                } else {
+                    assert_eq!(actual, [r#""""#]);
+                }
+            }
         }
     }
 }

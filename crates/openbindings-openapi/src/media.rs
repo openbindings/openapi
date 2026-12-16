@@ -1361,12 +1361,7 @@ pub(crate) enum Row {
 }
 impl Media {
     pub(crate) fn sequential(&self) -> bool {
-        self.is("application", "jsonl")
-            || self.is("application", "x-ndjson")
-            || self.is("application", "json-seq")
-            || self.subtype().ends_with("+json-seq")
-            || self.is("text", "event-stream")
-            || self.is("multipart", "mixed")
+        sequential(self)
     }
 
     fn excluded_multipart(&self) -> bool {
@@ -1403,6 +1398,18 @@ thread_local! {
     static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Declared keys compared with another key or with a media type.
     static KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn json_sequence(media: &MediaType) -> bool {
+    media.essence() == "application/json-seq" || media.subtype().ends_with("+json-seq")
+}
+
+pub(crate) fn sequential(media: &MediaType) -> bool {
+    json_sequence(media)
+        || matches!(
+            media.essence(),
+            "application/jsonl" | "application/x-ndjson" | "text/event-stream" | "multipart/mixed"
+        )
 }
 
 #[cfg(test)]

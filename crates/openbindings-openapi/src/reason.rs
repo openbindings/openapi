@@ -165,8 +165,10 @@ reasons! {
         "The required request body declares only text in a charset that cannot be sent (OA31-074).";
     "request-representation-excluded" "OA32-021":
         "The required body has no representation this kind sends.";
+    "request-body-dialect-unsupported" NotSupported:
+        "This implementation cannot inspect the effective form schema dialect.";
     "request-body-dialect-unusable" Unusable "OA31-079":
-        "A form schema has an unsupported or misplaced dialect declaration (OA31-079).";
+        "A form schema has a misplaced dialect declaration (OA31-079).";
     "form-body-unimplemented":
         "This implementation cannot send the required form body.";
     "form-body-non-object" "OA31-073":

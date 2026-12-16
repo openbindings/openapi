@@ -190,7 +190,8 @@ The table lists the refusal codes and the facts each message explains.
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
-| `request-body-dialect-unusable` | The form schema declaration and its unsupported dialect (OA31-079) |
+| `request-body-dialect-unsupported` | The adapter cannot inspect this form schema dialect |
+| `request-body-dialect-unusable` | A misplaced form schema dialect declaration (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
@@ -312,8 +313,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 568 vectors give 557 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 182 vectors give 173 passes and 9 refusals,
+the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
+the 3.2 delta corpus's 187 vectors give 178 passes and 9 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -913,18 +914,25 @@ in a part without a `charset`, including style-branch parts. Both conflicts are 
 what that charset can. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
-limits as it goes ([limits](#embedding)). In the 3.1 kind a member's property schema is
-read under its own dialect (OA31-079): one, or its `items`, that is an embedded resource
-(`$id`) whose `$schema` names a dialect other than OAS's own or JSON Schema 2020-12, and
-every property schema of a Media Type schema of such a dialect, makes the request body
-unusable, in either form, so no body is sent (`request-body-dialect-unusable`) and a pull
-offers none. The adapter follows static schema references in the Media Type schema,
+limits as it goes ([limits](#embedding)). For 3.1 and 3.2, read the dialect of each resource used for a form
+(OA31-079 and OA32-020). A resource root's `$schema` overrides the document default.
+This adapter inspects Draft 2020-12, OAS 3.1 base and 2024-11-10, and OAS 3.2
+2025-09-17 and 2026-02-26 in both kinds. The OAS 3.2 default is 2026-02-26.
+The entry document still determines the HTTP serialization rules. For example,
+an explicit 3.2 schema dialect does not turn a 3.1 request into a 3.2 request.
+
+A required form that needs an unsupported dialect is omitted as
+`request-body-dialect-unsupported`. The same request through a manual binding
+stops before dispatch with `notSupported`. For example, `/oas/3.2/dialect/base`
+is not a recognized identifier. Check the effective declaration with the API
+author before changing it. A misplaced declaration is a separate document defect
+(`request-body-dialect-unusable`). The adapter follows static schema references in the Media Type schema,
 its named properties and their items through the supplied resource graph. In 3.1 the
 property's dialect and the keywords beside its reference apply together (OA31-019,
 OA31-079). An unresolved reference, a dynamic reference, or conflicting wire facts can
 prevent the adapter from preparing the form. Pull omits an unsendable required body
 and still offers an operation with an optional body for calls without content
-(OA31-023). A Media Type schema of another dialect that declares no property is also refused.
+(OA31-023). A Media Type schema of an unsupported dialect that declares no property is also refused.
 A media-branch URL-encoded member with different representations in a `contentType` list uses the concrete type selected in `partMedia` (OA31-085, OA30-020). A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
@@ -1109,12 +1117,20 @@ most one value.
 
 How content becomes a value:
 
-- **No content emits no value:** a 204, a 304, a response to HEAD, and any other
-  response whose content is zero octets. HTTP framing gives a 204, a 304 and a response to
+- **No body value** for a 204, a 304, a response to HEAD, or zero decoded octets
+  without a `Content-Type`. HTTP framing gives a 204, a 304 and a response to
   HEAD no content, so bytes a host delivers with one are an exchange failure, and a 304 is
   read before its codings, whatever its `Content-Encoding` or `Content-Type` says. A 205 must have no content: an
   empty 205 emits no value, and a 205 with content completes with
   `openbindings.openapi.response`.
+- **Typed zero-length representations** follow the same decoding rules as other
+  representations. Empty text and empty binary data both yield `""`. Empty JSON
+  fails decoding. In 3.2 a complete empty JSON text sequence yields `[]`.
+  Other sequential representations in the exclusion remain unreadable.
+- **Discarding a successful response.** Set `"output": false` on an operation
+  whose contract admits no values. To discard a readable response, use
+  `"output": "()"` in the binding data. The JSONata expression yields undefined.
+  The response still has to pass decoding and media checks.
 - **Otherwise the one `Content-Type` decides the value:**
   - JSON media, `application/json`, `text/json` or any `+json` type with any
     parameters, become the JSON value;
@@ -1726,17 +1742,16 @@ the names, styles and form schema before offering the body. Another `multipart` 
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, or `request-media-unimplemented` when a key the client cannot read stands in
-the way, or `request-body-dialect-unusable`, naming OA31-079, when every key it declares
+the way, or `request-body-dialect-unsupported` when every key it declares
 that could carry the body, such as both `application/x-www-form-urlencoded` and
-`multipart/form-data`, is one a property schema of another dialect makes unusable: a range
+`multipart/form-data`, needs a dialect the adapter cannot inspect. For this check, a range
 a binding's `media` may apply counts, such as `multipart/*` or `image/*`, and a `multipart`
 type the kinds exclude does not. A binding naming a media type is still called; an
 optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. When the
 kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
-`form-body-unimplemented`, or as `request-body-dialect-unusable`, naming OA31-079, when a
-property schema of another dialect makes the body unusable, or under the form rule that
+`form-body-unimplemented`, as `request-body-dialect-unsupported` for an unsupported dialect, or under the form rule that
 makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
 objects, `form-content-type-unusable`, `form-header-unusable`,
 `form-part-unsendable`), and an optional one is left
