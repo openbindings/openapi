@@ -246,13 +246,14 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
     }
 }
 
-// Only a complete, well-formed 2xx succeeds; an empty 2xx succeeds with no value. An
+// Empty application/json fails before any operation output. An
 // answer that cannot become a value, an unmapped status and an incomplete exchange each
 // complete with their own code.
 #[tokio::test]
 async fn failed_or_incomplete_responses_never_emit_success() {
     for (status, body, state, expected) in [
-        (200, "", BodyState::Complete, Ok(0)),
+        (200, "", BodyState::Complete, Err(CODE_RESPONSE)),
+        (204, "", BodyState::Complete, Ok(0)),
         (200, "{", BodyState::Complete, Err(CODE_RESPONSE)),
         (
             200,

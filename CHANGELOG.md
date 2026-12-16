@@ -2,6 +2,17 @@
 
 ## Working draft
 
+- Inspect form schemas using their effective dialect, including recognized
+  cross-version declarations and both dated 3.2 dialects. A required
+  interpretation the adapter cannot establish stops the affected binding.
+  An ambiguous anchor no longer disables independent operations.
+- OpenAPI 3.2 path parameter names can contain `?` and `#`. Their text
+  cannot provide a query credential or split the request target.
+- Decode zero-length typed responses. Empty text and binary data yield
+  `""`, empty JSON fails, and an empty JSON text sequence in 3.2 yields
+  `[]`. A 204 still has no body value. A binding can use `"output": "()"`
+  to discard a readable success. Review mappings that test body presence.
+
 - Align the SDK at `0ca70e3f` with native assessment in
   `2f53fad8b3cb9907483afe3b88fd910a32d845ba`.
   Exercise in-process native invocation and refuse unsupported transfers.

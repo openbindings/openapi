@@ -2417,7 +2417,7 @@ async fn simple_headers_narrow_nested_values_and_forms_offer_an_array_choice() {
 }
 
 #[tokio::test]
-async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaustive() {
+async fn form_schema_diagnostics_distinguish_invalid_sites_from_unsupported_dialects() {
     use openbindings_openapi::RefusalClass;
     let cases = [
         (
@@ -2444,16 +2444,16 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
         (
             "misplaced",
             json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}),
-            "unsupported or misplaced dialect",
+            "misplaced dialect",
             "/properties/field/$schema",
             "OA31-079",
         ),
         (
             "dialect",
             json!({"$id":"https://forms.example.test/field","$schema":"https://example.test/other-dialect","type":"string"}),
-            "unsupported or misplaced dialect",
+            "cannot inspect the effective form schema dialect",
             "/properties/field/$schema",
-            "OA31-079",
+            "",
         ),
         (
             "type",
@@ -2503,9 +2503,17 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
         added(&wire["report"], "get_valid");
         let row = omitted(&wire["report"], &format!("/paths/~1{name}/post"));
         assert!(row["message"].as_str().unwrap().contains(cause), "{row}");
-        assert_eq!(refusal.class(), Some(RefusalClass::Unusable));
-        assert_eq!(row["rule"], rule);
-        assert!(result.report().is_complete(), "{row}");
+        if name == "dialect" {
+            assert_eq!(refusal.class(), Some(RefusalClass::NotSupported));
+            assert_eq!(row["status"], "implementation-unsupported");
+            assert!(row.get("rule").is_none());
+            assert!(!result.report().is_complete());
+            assert!(!message.contains("Correct the description"));
+        } else {
+            assert!(result.report().is_complete(), "{row}");
+            assert_eq!(refusal.class(), Some(RefusalClass::Unusable));
+            assert_eq!(row["rule"], rule);
+        }
     }
 }
 
@@ -2621,10 +2629,7 @@ async fn a_dialect_outside_a_resource_root_has_one_cause_in_every_composition() 
         );
         assert_eq!(row["details"]["remedy"], remedy("description", &pointer));
         let message = row["message"].as_str().unwrap();
-        assert!(
-            message.contains("unsupported or misplaced dialect"),
-            "{message}"
-        );
+        assert!(message.contains("misplaced dialect"), "{message}");
         assert!(!message.contains("does not read"), "{message}");
     }
 }

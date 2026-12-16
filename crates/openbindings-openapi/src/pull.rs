@@ -45,9 +45,8 @@ pub(crate) const FORM_NON_OBJECT: &str = "form-body-non-object";
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
 pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
-/// The reason a target is not offered when its required request body is a form whose
-/// member has a property schema of another dialect than OAS's own or JSON Schema 2020-12,
-/// which makes the body unusable (OA31-079).
+/// Unsupported dialects and invalid declaration sites require different remedies.
+pub(crate) const UNSUPPORTED_DIALECT: &str = "request-body-dialect-unsupported";
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 pub(crate) const FORM_SCHEMA: &str = "form-property-schema-unusable";
 pub(crate) const FORM_ENCODING: &str = "form-encoding-declaration-unusable";

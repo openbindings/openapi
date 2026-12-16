@@ -116,7 +116,11 @@ async fn each_value_is_written_by_its_own_json_type() {
 
 #[tokio::test]
 async fn a_numeral_longer_than_the_client_limit_is_refused_before_sending() {
-    for (kind, version) in EDITIONS {
+    use openbindings_openapi::KIND_32;
+    for (kind, version) in EDITIONS
+        .into_iter()
+        .chain([(KIND_32, "3.2.0"), (KIND_32, "3.2.1")])
+    {
         let src = source(kind, &document(version), None);
         // The default limit admits a 256-character numeral and nothing longer.
         let seen = Seen::default();
@@ -137,6 +141,8 @@ async fn a_numeral_longer_than_the_client_limit_is_refused_before_sending() {
         );
         for input in [
             r#"{"path":{"p":1e256}}"#,
+            r#"{"path":{"p":1e170141183460469231731687303715884105727}}"#,
+            r#"{"path":{"p":1},"query":{"n":1e-170141183460469231731687303715884105728}}"#,
             r#"{"path":{"p":1},"query":{"i":1e999999999999}}"#,
             r#"{"path":{"p":1},"query":{"n":1e-999999999999}}"#,
         ] {

@@ -510,3 +510,95 @@ async fn runtime_limits_and_declines_stop_at_the_transform_that_uses_them() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_false_output_schema_checks_values_and_a_transform_can_discard_them() {
+    for (kind, version) in KINDS {
+        let source: Value = serde_json_compat::from_str(&source(version)).unwrap();
+        for (reply, operation, transform, expected, error) in [
+            (
+                (200, vec![("Content-Type", "text/plain")], ""),
+                json!({}),
+                None,
+                Some(r#""""#),
+                None,
+            ),
+            (
+                (200, vec![("Content-Type", "text/plain")], ""),
+                json!({"output":false}),
+                None,
+                Some(r#"ERR_OPERATION_VALIDATION_FAILED """#),
+                None,
+            ),
+            (
+                (200, vec![("Content-Type", "text/plain")], ""),
+                json!({"output":false}),
+                Some("()"),
+                None,
+                None,
+            ),
+            (
+                json_reply(200, r#"{"discard":true}"#),
+                json!({"output":false}),
+                Some("()"),
+                None,
+                None,
+            ),
+            (
+                json_reply(200, "null"),
+                json!({"output":false}),
+                Some("()"),
+                None,
+                None,
+            ),
+            (
+                json_reply(204, ""),
+                json!({"output":false}),
+                None,
+                None,
+                None,
+            ),
+            (
+                json_reply(200, ""),
+                json!({"output":false}),
+                Some("()"),
+                None,
+                Some(CODE_RESPONSE),
+            ),
+            (
+                json_reply(500, "1"),
+                json!({"output":false}),
+                Some("()"),
+                None,
+                Some(CODE_STATUS),
+            ),
+        ] {
+            let sent = Sent::default();
+            let invoker = sdk::operations(answering(reply.clone(), &sent));
+            let mut data = json!({"path":"/orders","method":"get"});
+            if let Some(expression) = transform {
+                data["output"] = json!(expression);
+            }
+            let document = json!({
+                "openbindings":"0.2.0",
+                "operations":{"read":operation},
+                "sources":{"api":{"kind":kind,"data":source}},
+                "bindings":{"read.api":{"operation":"read","source":"api","data":data}}
+            });
+            let request =
+                OperationRequest::operation(sdk::conformant(&document.to_string()), "read");
+            let (values, outcome) = sdk::operate(&invoker, request, &[]).await;
+            assert_eq!(
+                outcome.as_ref().err().map(|e| e.code()),
+                error,
+                "{kind} {reply:?} {transform:?} {outcome:?}"
+            );
+            assert_eq!(
+                values,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{kind} {reply:?} {transform:?}"
+            );
+            assert_eq!(sent.borrow().len(), 1);
+        }
+    }
+}

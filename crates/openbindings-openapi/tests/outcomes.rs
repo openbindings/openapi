@@ -880,22 +880,30 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
             assert!(reason.contains(expected), "{case}: {reason}");
             assert!(!reason.contains("secret"), "{case}: {reason}");
         }
-        // An unmapped status says so.
-        let provider =
-            OpenApi::default().with_transport(host(vec![reply(503, "")], Seen::default()));
-        let data = json!({"document": document(version)}).to_string();
-        let request = sdk::request(
-            kind,
-            &data,
-            &json!({"path": "/open", "method": "get"}),
-            None,
-        );
-        let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
-        assert_eq!(result.unwrap_err().code(), CODE_STATUS);
-        assert_eq!(
-            diagnostic.unwrap().to_string(),
-            "The final status 503 is not a 2xx (OA31-117). The service sent no response content."
-        );
+        // A typed zero-length representation is distinct from an absent body.
+        for (typed, detail) in [
+            (false, "The service sent no response content."),
+            (true, "The typed response body was zero bytes."),
+        ] {
+            let mut response = reply(503, "");
+            if typed {
+                response.headers.push(("content-type", "text/plain".into()));
+            }
+            let provider = OpenApi::default().with_transport(host(vec![response], Seen::default()));
+            let data = json!({"document": document(version)}).to_string();
+            let request = sdk::request(
+                kind,
+                &data,
+                &json!({"path": "/open", "method": "get"}),
+                None,
+            );
+            let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
+            assert_eq!(result.unwrap_err().code(), CODE_STATUS);
+            assert_eq!(
+                diagnostic.unwrap().to_string(),
+                format!("The final status 503 is not a 2xx (OA31-117). {detail}")
+            );
+        }
     }
 }
 

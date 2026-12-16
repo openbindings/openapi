@@ -98,11 +98,13 @@ async fn crud_methods_and_empty_success_over_native_http() {
             .text(),
             r#"{"n":9007199254740993}"#
         );
-        assert!(
+        // This server labels the empty 202 as application/json.
+        assert_eq!(
             call(&invoker, &interface, "edit", r#"{"body":null}"#)
                 .await
-                .unwrap()
-                .is_none()
+                .unwrap_err()
+                .code(),
+            openbindings_openapi::CODE_RESPONSE
         );
         for _ in 0..2 {
             assert!(
@@ -175,7 +177,7 @@ async fn empty_gzip_labelled_responses_over_native_http() {
                     assert_eq!(response.content_length(), Some(0));
                 } else if body.is_empty() {
                     assert!(
-                        result.is_ok_and(|values| values.is_empty()),
+                        result.is_err_and(|error| error.code() == openbindings_openapi::CODE_RESPONSE),
                         "{path} {status} {encoding:?} decode_gzip={decode_gzip}: {diagnostic:?}"
                     );
                 } else if encoding.is_empty() {

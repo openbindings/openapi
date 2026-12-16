@@ -2072,17 +2072,7 @@ async fn multipart_framing_and_form_work_past_the_clients_limits_are_refused_fir
 }
 
 #[tokio::test]
-async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
-    // OA31-079 reads a member's property schema under its effective dialect, and a dialect
-    // other than OAS's own or JSON Schema 2020-12 makes the request body unusable. A
-    // property schema, or its `items`, that is an embedded resource (`$id`) declaring
-    // another dialect's `$schema` is one, and so is every property schema of a Media Type
-    // schema of another dialect, in either form media type: a body is refused before any
-    // challenge under a reason naming the rule, a pull does not offer a required body,
-    // reporting the rule, and offers an optional one without it. A Media Type schema of
-    // another dialect that declares no property is no case of the rule, and is this
-    // implementation's limit. One declaring JSON Schema 2020-12 is read as usual, and under
-    // the 3.0 kind `$id` and `$schema` carry no meaning (OA30-017).
+async fn unsupported_dialects_refuse_only_requests_that_need_the_form() {
     const DRAFT07: &str = "http://json-schema.org/draft-07/schema#";
     let draft07 = |schema: Value| {
         let mut schema = schema;
@@ -2093,7 +2083,7 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
     let string = json!({"type": "string"});
     let of =
         |property: Value| json!({"type": "object", "properties": {"p": property, "w": string}});
-    const RULE: Option<&str> = Some("request-body-dialect-unusable");
+    const RULE: Option<&str> = Some("request-body-dialect-unsupported");
     const LIMIT: Option<&str> = Some("form-body-unimplemented");
     let urlencoded = "application/x-www-form-urlencoded";
     let multipart = "multipart/form-data";
@@ -2179,13 +2169,7 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
                 assert!(offered_without_body(&target).await, "{name}");
                 target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(true);
                 let entry = omission(&target, "/paths/~1upload/post").await;
-                // OA31-079 leaves the target out; a form this implementation offers no
-                // body under is its own limit.
-                let status = if reason == "request-body-dialect-unusable" {
-                    "excluded"
-                } else {
-                    "implementation-unsupported"
-                };
+                let status = "implementation-unsupported";
                 assert_eq!(entry["status"], status, "{name}");
                 assert_eq!(
                     entry["reasonCode"],
@@ -2346,13 +2330,7 @@ async fn unresolved_or_conflicting_form_references_refuse_before_any_challenge()
 }
 
 #[tokio::test]
-async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_pull() {
-    // A required body declaring both form media types, neither of which the kinds choose
-    // without a binding's `media`, over a schema OA31-079 makes unusable under each: a pull
-    // can offer neither, and reports the rule, not that no media could be chosen. A binding
-    // naming either is refused under the same reason. When only one key is unusable by that
-    // rule and the other for this implementation's own reason, no one rule is the reason.
-    // Each key's embedded resource has its own `$id`, as two resources in one document must.
+async fn unsupported_dialects_are_reported_across_multiple_forms() {
     const DRAFT07: &str = "http://json-schema.org/draft-07/schema#";
     let string = json!({"type": "string"});
     let embedded = |id: &str| {
@@ -2370,9 +2348,13 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
         (
             embedded("a"),
             embedded("b"),
-            "request-body-dialect-unusable",
+            "request-body-dialect-unsupported",
         ),
-        (root.clone(), root.clone(), "request-body-dialect-unusable"),
+        (
+            root.clone(),
+            root.clone(),
+            "request-body-dialect-unsupported",
+        ),
         (embedded("a"), referenced.clone(), "request-media-unchosen"),
     ] {
         for ask in ASKS {
@@ -2392,11 +2374,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
             target["components"]["schemas"] = json!({"S": string});
             let name = format!("{ask:?} {form} {parts}");
             let entry = omission(&target, "/paths/~1upload/post").await;
-            let status = if reason == "request-body-dialect-unusable" {
-                "excluded"
-            } else {
-                "implementation-unsupported"
-            };
+            let status = "implementation-unsupported";
             assert_eq!(entry["status"], status, "{name}");
             assert_eq!(
                 entry["reasonCode"],
@@ -2405,7 +2383,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
             );
             assert_eq!(
                 entry["message"].as_str().unwrap().contains("(OA31-079)"),
-                reason == "request-body-dialect-unusable",
+                reason == "request-body-dialect-unsupported",
                 "{name}: {entry}"
             );
             let data = sdk::source_data(&target, None);
@@ -2424,7 +2402,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
             assert!(
                 matches!(
                     decided,
-                    Ok(Call::Refused(ref refusal)) if refusal.code() == "request-body-dialect-unusable"
+                    Ok(Call::Refused(ref refusal)) if refusal.code() == "request-body-dialect-unsupported"
                 ),
                 "{name}: {decided:?}"
             );
@@ -2433,16 +2411,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
 }
 
 #[tokio::test]
-async fn the_oa31_079_pull_reason_counts_every_key_that_could_carry_the_body() {
-    // A required body no media can be chosen for is omitted naming OA31-079 only when every
-    // declared key that could carry it, a range a binding's `media` may apply included, is
-    // one OA31-079 makes unusable. A `multipart/*` range over a schema of the form dialects
-    // carries a `multipart/form-data` body, and `image/*` an `image/png` one, so beside them
-    // no one rule is why nothing could be chosen (`request-media-unchosen`), and a binding
-    // naming such a media type meets the challenge. A range OA31-079 makes unusable too
-    // leaves the rule as the reason, and so does a `multipart` type the kinds exclude, which
-    // carries no body. An `application/*` range is chosen as `application/json`, so a pull
-    // offers the target and no reason arises.
+async fn unsupported_dialects_respect_alternate_media() {
     const DRAFT07: &str = "http://json-schema.org/draft-07/schema#";
     let string = json!({"type": "string"});
     let embedded = |id: &str| {
@@ -2469,13 +2438,13 @@ async fn the_oa31_079_pull_reason_counts_every_key_that_could_carry_the_body() {
         (
             "multipart/*",
             Some(embedded("b")),
-            Some("request-body-dialect-unusable"),
+            Some("request-body-dialect-unsupported"),
             None,
         ),
         (
             "multipart/mixed",
             Some(plain.clone()),
-            Some("request-body-dialect-unusable"),
+            Some("request-body-dialect-unsupported"),
             None,
         ),
         ("application/*", None, None, None),
@@ -2510,7 +2479,7 @@ async fn the_oa31_079_pull_reason_counts_every_key_that_could_carry_the_body() {
         );
         assert_eq!(
             entry["message"].as_str().unwrap().contains("(OA31-079)"),
-            reason == "request-body-dialect-unusable",
+            reason == "request-body-dialect-unsupported",
             "{name}: {entry}"
         );
         if let Some((media, input)) = carried {
@@ -3466,4 +3435,63 @@ async fn a_part_content_type_past_the_clients_metadata_limit_untrimmed_is_refuse
         )
         .await;
     assert!(matches!(decided, Ok(Call::Sent)), "{decided:?}");
+}
+
+#[tokio::test]
+async fn path_names_with_delimiters_do_not_change_request_components() {
+    for name in ["a?b", "a#b", "a?x&api_key=x&z", "a%3Fb"] {
+        for (suffix, query) in [("", ""), ("?v=1#ignored", "?v=1")] {
+            let path = format!("/items/{{{name}}}{suffix}");
+            let mut api = document(
+                Ask::Credential,
+                &path,
+                "get",
+                json!({
+                    "operationId":"read",
+                    "parameters":[{"name":name,"in":"path","required":true,"schema":{"type":"string"}}],
+                    "responses":{"204":{"description":"ok"}}
+                }),
+                None,
+            );
+            api["openapi"] = json!("3.2.1");
+            let binding = json!({"path":path,"method":"get"});
+            let input = json!({"path":{name:"x?y#z"}}).to_string();
+            let wire = recorded(&api, &binding, &input).await;
+            assert_eq!(wire.target, format!("{ORIGIN}/items/x%3Fy%23z{query}"));
+            assert_eq!(omitted(&api).await, []);
+        }
+    }
+}
+
+#[tokio::test]
+async fn path_expression_text_cannot_supply_a_fixed_query_key() {
+    let name = "a?x&api_key=ignored&z";
+    let path = format!("/items/{{{name}}}?v=1#ignored");
+    let mut api = document(
+        Ask::Credential,
+        &path,
+        "get",
+        json!({
+            "parameters":[{"name":name,"in":"path","required":true,"schema":{"type":"string"}}],
+            "responses":{"204":{"description":"empty"}}
+        }),
+        Some(json!([{"Key":[]}])),
+    );
+    api["openapi"] = json!("3.2.1");
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    wire::call_bound(
+        &provider,
+        &wire::source(kind_of(&api), &api, None),
+        &json!({"path":path,"method":"get"}),
+        &[&json!({"path":{name:"value"}}).to_string()],
+        Some(&json!({"credentials":{ORIGIN:{"Key":"held"}}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.borrow().len(), 1);
+    assert_eq!(
+        seen.borrow()[0].target,
+        format!("{ORIGIN}/items/value?v=1&api_key=held")
+    );
 }

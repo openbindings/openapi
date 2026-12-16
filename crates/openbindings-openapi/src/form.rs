@@ -51,10 +51,10 @@
 //! unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
-//! unusable, and so, under the 3.1 kind, does a property schema of another dialect than
-//! OAS's own or JSON Schema 2020-12 (OA31-079): one, or its `items`, that is an embedded
-//! resource of another, or any of a Media Type schema of another, which the declared key's
-//! [`Form`] reports as unreadable, for that rule. [`crate::form_schema`] resolves static
+//! unusable. Under the 3.1 and 3.2 kinds the form reader also checks the
+//! effective dialect of the resources needed for serialization. Both the reader
+//! and the multipart index use the client's dialect support (OA31-079, OA32-020).
+//! [`crate::form_schema`] resolves static
 //! references in the Media Type schema, its named properties and their items. Unreadable
 //! references and 3.1 dynamic references retain their pre-send refusal. A 3.0 member's
 //! unresolved reference affects that member alone (OA30-017). An Encoding header of
@@ -81,6 +81,7 @@ use dynamic_openapi_client::{
     Limits, PairEvent,
     exact::{Value, ValueKind},
     form::{FormField, Part, UrlEncoding},
+    schema::SchemaProfile,
 };
 use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -1493,24 +1494,13 @@ fn composed(schema: &Value) -> bool {
             .any(|keyword| schema.get(keyword).is_some())
 }
 
-/// The dialects the client reads a schema under: JSON Schema 2020-12, OAS 3.1's two and OAS
-/// 3.2's. It refuses a fact of a schema of any other.
-const CLIENT_DIALECTS: [&str; 6] = [
-    "https://json-schema.org/draft/2020-12/schema",
-    "https://spec.openapis.org/oas/3.1/dialect/base",
-    "https://spec.openapis.org/oas/3.2/dialect/base",
-    "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
-    "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
-    "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
-];
-
 /// Whether the client's schema index admits a schema it reads for a `multipart/form-data`
 /// part, the Media Type schema (`entry`) included, which it refuses after any challenge
 /// otherwise: under the 3.0 kind an object; under the 3.1 kind an object or a boolean, whose
 /// `$id`, when present, is a string naming a URI reference with no user information and no
 /// fragment, and whose `$anchor` and `$dynamicAnchor` are anchor names. `$schema` may stand
 /// only where a resource begins, at the Media Type schema or beside `$id`, and there names a
-/// dialect the client reads ([`CLIENT_DIALECTS`]). The client resolves relative identifiers.
+/// dialect the client reads ([`SchemaProfile::supports_json_schema_dialect`]). The client resolves relative identifiers.
 pub(super) fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
     match schema.kind() {
         ValueKind::Object => {}
@@ -1543,7 +1533,7 @@ pub(super) fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
         (entry || resource)
             && dialect
                 .as_str()
-                .is_some_and(|d| CLIENT_DIALECTS.contains(&d))
+                .is_some_and(SchemaProfile::supports_json_schema_dialect)
     });
     dialect
         && ["$anchor", "$dynamicAnchor"].into_iter().all(|keyword| {

@@ -136,14 +136,14 @@ async fn crud_methods_preserve_required_absent_and_null_bodies() {
                 (Err("ERR_REFUSED".into()), 0)
             );
         }
-        let src = source(v30, "delete", json!({"202":empty_response()}), true);
+        let src = source(v30, "delete", json!({"204":empty_response()}), true);
         // The upstream editions deliberately differ on DELETE requestBody.
         for body in [false, true] {
             let result = run(
                 &src,
                 "delete",
                 if body { r#"{"body":null}"# } else { "{}" },
-                202,
+                204,
                 "",
             )
             .await;
@@ -160,21 +160,20 @@ async fn crud_methods_preserve_required_absent_and_null_bodies() {
 }
 
 // The received response decides: exact, range and `default` declarations, and their
-// content or its absence, change nothing about how a 2xx is read. Empty content emits no
-// value and JSON content its value, whatever is declared; a 204 carries no content and
-// content on a 205 fails.
+// content or its absence, change nothing about how a 2xx is read. A typed empty JSON
+// representation fails to decode. A 204 carries no content and content on a 205 fails.
 #[tokio::test]
 async fn declarations_never_change_how_a_response_is_read() {
     for v30 in [true, false] {
         for (responses, status, bytes, expected) in [
-            (json!({"202":empty_response()}), 202, "", Ok(vec![])),
+            (json!({"202":empty_response()}), 202, "", Err(CODE_RESPONSE)),
             (
                 json!({"202":empty_response()}),
                 202,
                 "null",
                 Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 200, "", Ok(vec![])),
+            (json!({"200":json_response()}), 200, "", Err(CODE_RESPONSE)),
             (
                 json!({"200":json_response()}),
                 200,
@@ -186,13 +185,13 @@ async fn declarations_never_change_how_a_response_is_read() {
                 json!({"201":empty_response(),"2XX":json_response(),"default":empty_response()}),
                 201,
                 "",
-                Ok(vec![]),
+                Err(CODE_RESPONSE),
             ),
             (
                 json!({"201":empty_response(),"2XX":json_response(),"default":empty_response()}),
                 202,
                 "",
-                Ok(vec![]),
+                Err(CODE_RESPONSE),
             ),
             (
                 json!({"200":json_response(),"2XX":empty_response()}),
@@ -204,9 +203,14 @@ async fn declarations_never_change_how_a_response_is_read() {
                 json!({"200":json_response(),"2XX":empty_response()}),
                 202,
                 "",
-                Ok(vec![]),
+                Err(CODE_RESPONSE),
             ),
-            (json!({"default":empty_response()}), 202, "", Ok(vec![])),
+            (
+                json!({"default":empty_response()}),
+                202,
+                "",
+                Err(CODE_RESPONSE),
+            ),
             (
                 json!({"default":empty_response()}),
                 202,
@@ -217,7 +221,7 @@ async fn declarations_never_change_how_a_response_is_read() {
                 json!({"202":{"$ref":"#/components/responses/Empty"}}),
                 202,
                 "",
-                Ok(vec![]),
+                Err(CODE_RESPONSE),
             ),
             (
                 json!({"200":json_response()}),
@@ -225,7 +229,7 @@ async fn declarations_never_change_how_a_response_is_read() {
                 "null",
                 Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 201, "", Ok(vec![])),
+            (json!({"200":json_response()}), 201, "", Err(CODE_RESPONSE)),
             (json!({"204":empty_response()}), 204, "", Ok(vec![])),
             // HTTP framing gives a 204 no content: delivered bytes are no complete answer.
             (
@@ -319,7 +323,13 @@ async fn bodyless_methods_are_offered_and_response_media_do_not_exclude() {
             let src = source(v30, method, json!({"202":empty_response()}), false);
             let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
             assert_eq!(sdk::added(&result).len(), 1, "{method}");
-            assert_eq!(run(&src, method, "{}", 202, "").await, (Ok(vec![]), 1));
+            let expected = if method == "head" {
+                Ok(vec![])
+            } else {
+                Err(CODE_RESPONSE.to_owned())
+            };
+            assert_eq!(run(&src, method, "{}", 202, "").await, (expected, 1));
+            assert_eq!(run(&src, method, "{}", 204, "").await, (Ok(vec![]), 1));
         }
         // A declared non-JSON success media no longer excludes the operation: the
         // received response decides, and this one is JSON.

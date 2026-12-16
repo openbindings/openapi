@@ -13,8 +13,8 @@ dependency attribution files are new extraction plumbing. The consumer test bina
 serializes its own tests with a local lock because they count process-global owners.
 `NOTICE` describes this resolved graph. No SDK implementation is copied into this
 product repository. The current immutable Git pins are SDK
-`0565d2580c8ea5fe82ae866192723dfaabe23245` and client
-`916842428ce18928e623054da64b7a8ed922c54d`, both from GitHub.
+`9f71cb1981f6d0106f3d0b96daaeec0d64f27d00` and client
+`4e69f8abdd0423a13c5aa58994947fb9efc4c01e`, both from GitHub.
 
 **Change, 2026-12-14.** The ordinary guest is the `inline.wasm` output of
 `scripts/reproduce` in openbindings/jsonata at revision

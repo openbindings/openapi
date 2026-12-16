@@ -2691,9 +2691,7 @@ async fn a_sequential_response_is_refused_in_one_well_formed_sentence() {
     );
     let sentence = diagnostic.unwrap().to_string();
     assert!(
-        sentence.contains(
-            "because a response in a sequential media type has no single output value (OA32-021)"
-        ),
+        sentence.contains("because this sequential representation cannot be read (OA32-021)"),
         "{sentence}"
     );
 }
@@ -4976,4 +4974,185 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
             .unwrap()
             .starts_with("multipart/form-data; boundary=")
     );
+}
+
+#[tokio::test]
+async fn dated_openapi_32_form_offers_send_the_decoded_file() {
+    for (kind, version) in [(KIND_31, "3.1.0"), (KIND_32, "3.2.0"), (KIND_32, "3.2.1")] {
+        for suffix in ["2025-09-17", "2026-02-26", "unknown"] {
+            let dialect = format!("https://spec.openapis.org/oas/3.2/dialect/{suffix}");
+            let photo = if kind == KIND_31 {
+                json!({"type":"string","format":"binary"})
+            } else {
+                json!({"type":"string","contentEncoding":"binary"})
+            };
+            let mut child = photo.clone();
+            child["$id"] = json!("https://api.example.test/photo");
+            child["$schema"] = json!(dialect);
+            let fields = json!({"type":"object","properties":{"photo":photo},"required":["photo"]});
+            let mut direct = fields.clone();
+            direct["$schema"] = json!(dialect);
+            for (route, schema) in [
+                ("direct", direct.clone()),
+                ("inherited", fields.clone()),
+                ("composed", json!({"$schema":dialect,"allOf":[fields]})),
+                ("referenced", json!({"$ref":"#/components/schemas/Upload"})),
+                (
+                    "child",
+                    json!({"type":"object","properties":{"photo":child},"required":["photo"]}),
+                ),
+            ] {
+                let mut api = json!({
+                    "openapi":version, "info":{"title":"Upload","version":"1"},
+                    "servers":[{"url":"https://api.example.test"}],
+                    "paths":{"/x":{"post":{
+                        "operationId":"upload", "responses":{"204":{"description":"sent"}},
+                        "requestBody":{"required":true,"content":{"multipart/form-data":{"schema":schema}}}
+                    }}}
+                });
+                if route == "referenced" {
+                    api["components"] = json!({"schemas":{"Upload":direct}});
+                }
+                if route == "inherited" {
+                    api["jsonSchemaDialect"] = json!(dialect);
+                }
+                let pulled = pulled(kind, &api.to_string()).await;
+                let offer = Offer::new(&pulled);
+                let label = format!("{version} {suffix} {route}");
+                if suffix == "unknown" {
+                    assert!(pulled.document.operation("upload").is_none(), "{label}");
+                    assert_eq!(sdk::omissions(&pulled.result).len(), 1, "{label}");
+                    continue;
+                }
+                assert_eq!(
+                    offer.losses("upload"),
+                    ["openbindings.openapi.form-member-octets"],
+                    "{label}"
+                );
+                let payload = &offer.operation("upload")["input"]["properties"]["payload"];
+                let record = if route == "composed" {
+                    &payload["allOf"][0]
+                } else {
+                    payload
+                };
+                assert_eq!(record["properties"]["photo"]["type"], "string", "{label}");
+                assert_eq!(record["required"], json!(["photo"]), "{label}");
+                let (wire, _) = run(
+                    &pulled.document,
+                    "upload",
+                    r#"{"payload":{"photo":"AP8="}}"#,
+                    None,
+                    reply(204, None, ""),
+                )
+                .await;
+                let boundary = wire
+                    .header("content-type")
+                    .unwrap()
+                    .strip_prefix("multipart/form-data; boundary=")
+                    .unwrap();
+                let mut expected = format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .into_bytes();
+                expected.extend_from_slice(&[0, 255]);
+                expected.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                assert_eq!(wire.body.as_deref(), Some(expected.as_slice()), "{label}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_anchors_affect_only_dependent_uploads() {
+    for (kind, version, uri) in [
+        (
+            KIND_31,
+            "3.1.2",
+            "https://spec.openapis.org/oas/3.1/dialect/base",
+        ),
+        (
+            KIND_32,
+            "3.2.1",
+            "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
+        ),
+        (
+            KIND_32,
+            "3.2.1",
+            "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
+        ),
+    ] {
+        for (reference, should_send) in [
+            ("https://schema.example/test#binding", false),
+            ("#/components/schemas/Test/$defs/first", true),
+        ] {
+            let api=json!({"openapi":version, "info":{"title":"Test","version":"1"},
+                "servers":[{"url":"https://api.example.test"}],
+                "components":{"schemas":{"Test":{"$id":"https://schema.example/test","$schema":uri,"$defs":{
+                    "first":{"$anchor":"binding","type":"object","properties":{"name":{"type":"string"}}},
+                    "second":{"$dynamicAnchor":"binding","type":"boolean"}
+                }}}},
+                "paths":{
+                    "/health":{"get":{"operationId":"health","responses":{"204":{"description":"ok"}}}},
+                    "/upload":{"post":{"operationId":"upload","responses":{"204":{"description":"ok"}},
+                      "requestBody":{"required":true,"content":{"multipart/form-data":{"schema":{"$ref":reference}}}}
+                    }}
+                }
+            }).to_string();
+            let pull = pulled(kind, &api).await;
+            assert!(pull.document.operation("health").is_some());
+            assert_eq!(
+                pull.document.operation("upload").is_some(),
+                should_send,
+                "{version} {reference} {}",
+                Offer::new(&pull).result
+            );
+            for (path, method, body, success) in [
+                ("/health", "get", "{}", true),
+                ("/upload", "post", r#"{"body":{"name":"Ada"}}"#, should_send),
+            ] {
+                let seen = Seen::default();
+                let adapter =
+                    OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+                let request = sdk::request(
+                    kind,
+                    &data(&api),
+                    &json!({"path":path,"method":method}),
+                    None,
+                );
+                let out = sdk::values(&adapter, request, &[body]).await;
+                assert_eq!(
+                    seen.borrow().len(),
+                    usize::from(success),
+                    "{version} {path} {reference}"
+                );
+                assert_eq!(out.is_ok(), success);
+                if path == "/upload" && success {
+                    assert!(
+                        seen.borrow()[0]
+                            .body
+                            .as_ref()
+                            .unwrap()
+                            .windows(3)
+                            .any(|v| v == b"Ada")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pulled_paths_bind_parameter_names_containing_delimiters() {
+    for name in ["a?b", "a#b"] {
+        let path = format!("/items/{{{name}}}?v=1#ignored");
+        let api = json!({"openapi":"3.2.1","info":{"title":"Items","version":"1"},
+            "servers":[{"url":"https://api.example"}],
+            "paths":{path:{"get":{"operationId":"read","parameters":[
+                {"name":name,"in":"path","required":true,"schema":{"type":"string"}}
+            ],"responses":{"204":{"description":"empty"}}}}}});
+        let result = pulled(KIND_32, &api.to_string()).await;
+        let input = json!({name:"value"}).to_string();
+        let (wire, _) = run(&result.document, "read", &input, None, reply(204, None, "")).await;
+        assert_eq!(wire.target, "https://api.example/items/value?v=1");
+    }
 }
