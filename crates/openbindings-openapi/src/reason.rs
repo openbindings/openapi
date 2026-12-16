@@ -144,7 +144,7 @@ reasons! {
     "content-parameter-unusable" "OA31-063":
         "A required content parameter's media type cannot be sent (OA31-063, OA31-074).";
     "querystring-media-excluded" Excluded "OA32-014":
-        "A whole query takes an application/x-www-form-urlencoded form (OA32-014).";
+        "A whole query takes JSON or an application/x-www-form-urlencoded form (OA32-014).";
     "deep-object-shape-unusable" "OA31-059":
         "A required deepObject parameter admits no object (OA31-059).";
     "required-style-value-unsendable" "OA31-059":

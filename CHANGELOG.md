@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Read complete OpenAPI 3.2 JSON sequences as one ordered array. Pull
+  projects known item constraints and preserves whole-array constraints.
+- Send a JSON whole query, modeled Link values and selected first-level
+  nested request encodings in 3.2. A supplied JSON query prevents
+  selection of query API keys, including after an HTTP 401.
+
 - Inspect form schemas using their effective dialect, including recognized
   cross-version declarations and both dated 3.2 dialects. A required
   interpretation the adapter cannot establish stops the affected binding.

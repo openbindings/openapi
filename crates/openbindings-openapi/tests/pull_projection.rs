@@ -108,12 +108,14 @@ impl Wire {
 /// The response a scripted transport answers with.
 #[derive(Clone)]
 struct Reply {
+    state: BodyState,
     status: u16,
     media: Option<&'static str>,
     body: &'static [u8],
 }
 fn reply(status: u16, media: Option<&'static str>, body: &'static str) -> Reply {
     Reply {
+        state: BodyState::Complete,
         status,
         media,
         body: body.as_bytes(),
@@ -155,7 +157,7 @@ fn host(
                             answer.status,
                             headers,
                             Arc::from(answer.body),
-                            BodyState::Complete,
+                            answer.state,
                             Provenance::Wire,
                         );
                         response.header_delivery = HeaderDelivery::Complete;
@@ -614,6 +616,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         r#"{"exportId":"e-1"}"#,
         Some(global.clone()),
         Reply {
+            state: BodyState::Complete,
             status: 200,
             media: Some("application/octet-stream"),
             body: &[0, 1, 2],
@@ -2681,7 +2684,7 @@ async fn a_sequential_response_is_refused_in_one_well_formed_sentence() {
     let pulled = pulled(KIND_32, &api.to_string()).await;
     let provider = OpenApi::default().with_transport(host(
         Seen::default(),
-        reply(200, Some("application/jsonl"), "{}\n"),
+        reply(200, Some("text/event-stream"), "data: hello\n\n"),
     ));
     let request = BindingRequest::new(pulled.document.clone(), "items.api");
     let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
@@ -4874,7 +4877,7 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
         Some(json!({"content":{"text/event-stream":{}}})),
         Some(json!({"content":{"text/vendor+json-seq":{},"text/plain; charset=iso-8859-1":{}}})),
         Some(
-            json!({"content":{"application/linkset":{},"multipart/form-data":{"schema":{"type":"array"}}}}),
+            json!({"content":{"multipart/mixed":{},"multipart/form-data":{"schema":{"type":"array"}}}}),
         ),
         Some(json!({"required":true,"content":{"multipart/mixed":{}}})),
         Some(json!({"required":true,"content":{"multipart/*+json":{}}})),
@@ -5154,5 +5157,98 @@ async fn pulled_paths_bind_parameter_names_containing_delimiters() {
         let input = json!({name:"value"}).to_string();
         let (wire, _) = run(&result.document, "read", &input, None, reply(204, None, "")).await;
         assert_eq!(wire.target, "https://api.example/items/value?v=1");
+    }
+}
+
+#[tokio::test]
+async fn whole_sequence_pull_intersects_independent_item_and_container_schemas() {
+    for media in [
+        "application/jsonl",
+        "application/x-ndjson",
+        "application/json-seq",
+        "application/geo+json-seq",
+    ] {
+        let api = json!({"openapi":"3.2.1","info":{"title":"Media","version":"1"},
+            "servers":[{"url":"https://stream.example"}],"paths":{"/items":{"get":{"operationId":"items",
+                "responses":{"200":{"description":"ok","content":{(media):{
+                    "schema":{"type":"array","minItems":2},
+                    "itemSchema":{"$ref":"#/components/schemas/Number"}
+                }}}}}}},"components":{"schemas":{"Number":{"type":"integer"}}}});
+        let doc = pulled(KIND_32, &api.to_string()).await;
+        let offer = Offer::new(&doc);
+        assert_eq!(offer.data("items")["responseMedia"], media, "{media}");
+        for (text, expect) in [
+            ("[1,2]", true),
+            ("[1]", false),
+            ("[1,false]", false),
+            ("1", false),
+        ] {
+            assert_eq!(
+                satisfies(&doc.document, "items", true, text),
+                expect,
+                "{media} {text} {}",
+                offer.operation("items")
+            );
+        }
+        let body = if media.ends_with("-seq") {
+            "\x1e1\n\x1e2\n"
+        } else {
+            "1\n2\n"
+        };
+        let (wire, out) = run(
+            &doc.document,
+            "items",
+            "{}",
+            None,
+            reply(200, Some(media), body),
+        )
+        .await;
+        assert_eq!(wire.header("accept"), Some(media));
+        assert_eq!(out, ["[1,2]"]);
+    }
+}
+
+#[tokio::test]
+async fn a_complete_sequence_is_mapped_once_or_fails_without_a_prefix() {
+    let api = json!({"openapi":"3.2.1","info":{"title":"Items","version":"1"},"servers":[{"url":"https://stream.example"}],
+        "paths":{"/items":{"get":{"responses":{"200":{"description":"ok","content":{"application/x-ndjson":{}}}}}}}});
+    for (status, body, complete, expected) in [
+        (200, "1\n2\n", true, Ok("3")),
+        (200, "1\n2\n", false, Err("ERR_EXECUTION_FAILED")),
+        (
+            200,
+            "1\n{\n",
+            true,
+            Err(openbindings_openapi::CODE_RESPONSE),
+        ),
+        (422, "1\n2\n", true, Ok("2")),
+        (422, "1\n{\n", true, Ok("0")),
+    ] {
+        let mut answer = reply(status, Some("application/x-ndjson"), body);
+        if !complete {
+            answer.state = BodyState::Truncated;
+        }
+        let request = sdk::request(
+            KIND_32,
+            &sdk::source_data(&api, None),
+            &json!({
+                "path":"/items","method":"get","output":"$sum($)","failure":"$count($)"
+            }),
+            None,
+        );
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone(), answer));
+        let (out, end) = sdk::drive(&provider, request, &["{}"]).await;
+        match expected {
+            Ok(s) => {
+                end.unwrap();
+                assert_eq!(out, [s]);
+            }
+            Err(e) => {
+                assert_eq!(end.unwrap_err().code(), e);
+                assert!(out.is_empty());
+            }
+        }
+        assert_eq!(seen.borrow().len(), 1);
     }
 }

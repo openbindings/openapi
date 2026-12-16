@@ -119,7 +119,7 @@ impl SchemaIssue {
 
 pub(crate) fn dialect_message(pointer: &str) -> Message {
     message!(
-        "The form schema at {:?} has an misplaced dialect declaration (OA31-079). Declare $schema at a schema resource root.",
+        "The form schema at {:?} has a misplaced dialect declaration (OA31-079). Declare $schema at a schema resource root.",
         pointer
     )
 }

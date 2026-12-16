@@ -21,6 +21,7 @@ mod form;
 mod form_schema;
 mod formats;
 mod invocation;
+mod linkset;
 mod media;
 mod naming;
 use message::Message;

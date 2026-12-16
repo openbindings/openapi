@@ -193,6 +193,8 @@ pub(crate) enum Payload {
 
 /// How one member is written.
 enum Plan {
+    /// A URL form or ordered mixed content inside one named part. The 3.2 client writes it from the logical object.
+    NestedForm,
     /// The style branch, under its Encoding Object.
     Styled(Value),
     /// The media branch: the declared `contentType` as written with its kind, or else OAS's
@@ -337,6 +339,9 @@ pub(crate) fn urlencoded(
             Unsendable::member(name, out.budget.passed().unwrap_or(reason))
         };
         match plan {
+            Plan::NestedForm => {
+                return Err(Unsendable::member(name, ValueProblem::from(NESTED_FORM)));
+            }
             Plan::Styled(encoding) => {
                 styled_fields(name, value, &encoding, limits, &mut out)
                     .map_err(|why| failed(&out, why))?;
@@ -431,6 +436,9 @@ pub(crate) fn multipart(
                 style_octets,
                 ..
             } => (declared, kind, client, style_octets),
+            Plan::NestedForm => {
+                return Err(Unsendable::member(name, ValueProblem::from(NESTED_FORM)));
+            }
             Plan::Styled(encoding) => {
                 let styled = styled_parts(
                     name,
@@ -1681,6 +1689,39 @@ fn member(
                         .unwrap_or(declared)
                         .trim_matches([' ', '\t'])
                 });
+                if rules.openapi32
+                    && multipart
+                    && !coded_member
+                    && types.len() == 1
+                    && Media::parse(text).is_some_and(|m| {
+                        m.is("multipart", "mixed")
+                            && m.client_reads()
+                            && m.parameter("boundary").is_none()
+                    })
+                    && encoding.as_ref().is_some_and(|entry| {
+                        entry.get("encoding").is_none()
+                            && (entry.get("prefixEncoding").is_some()
+                                || entry.get("itemEncoding").is_some())
+                    })
+                {
+                    return Ok(Plan::NestedForm);
+                }
+                if rules.openapi32
+                    && multipart
+                    && !coded_member
+                    && types.len() == 1
+                    && Media::parse(text)
+                        .is_some_and(|m| m.row() == media::Row::Form && m.client_reads())
+                    && encoding.as_ref().is_some_and(|entry| {
+                        entry
+                            .get("encoding")
+                            .is_some_and(|e| e.kind() == ValueKind::Object)
+                            && entry.get("prefixEncoding").is_none()
+                            && entry.get("itemEncoding").is_none()
+                    })
+                {
+                    return Ok(Plan::NestedForm);
+                }
                 let kind = content_type(text)?;
                 // The client parses a part's declared media type more strictly than the
                 // kinds read it, and refuses the part after any challenge.
@@ -2152,6 +2193,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             Ok(_) if multipart && !part_name(name) => {
                 return Err(excluded(part_name_problem(name)));
             }
+            Ok(Plan::NestedForm) => Projected::AsDeclared,
             Ok(Plan::Styled(encoding)) => {
                 let required = requires_member(schema, name);
                 out.styled_members

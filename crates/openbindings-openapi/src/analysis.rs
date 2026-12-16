@@ -211,6 +211,8 @@ pub(crate) fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Representation {
     Json,
+    /// The RFC 9264 model serialized as a single field value (OA32-032).
+    Linkset,
     /// `text/plain`; `utf8` when it carries `charset=utf-8`, without which a non-ASCII
     /// string cannot be sent in a header or cookie. In a path or query, text with no
     /// `charset` is sent as UTF-8 (ruling R3-7).
@@ -476,13 +478,14 @@ fn parameter_defect(
             && let Some(content) = parameter.get("content")
             && let Some(mut entries) = content.members()
             && let (Some((key, _)), None) = (entries.next(), entries.next())
-            && crate::media::Media::parse(key)
-                .is_some_and(|m| m.concrete() && !m.is("application", "x-www-form-urlencoded"))
+            && crate::media::Media::parse(key).is_some_and(|m| {
+                m.concrete() && !m.json() && !m.is("application", "x-www-form-urlencoded")
+            })
         {
             return Ok(Some(ProfileFailure::with(
                 "querystring-media-excluded",
                 message!(
-                    "The querystring parameter {:?} declares {:?}, where the kind sends only application/x-www-form-urlencoded (OA32-014).",
+                    "The querystring parameter {:?} declares {:?}, where the kind sends JSON or application/x-www-form-urlencoded (OA32-014).",
                     name,
                     key
                 ),
@@ -2277,7 +2280,16 @@ fn profile(
         {
             query_formats.insert(name.clone(), choice);
         }
-        if location == "querystring" {
+        let json_query = location == "querystring"
+            && raw
+                .get("content")
+                .and_then(|c| {
+                    c.members()?
+                        .next()
+                        .and_then(|(key, _)| crate::media::Media::parse(key))
+                })
+                .is_some_and(|m| m.json());
+        if location == "querystring" && !json_query {
             let media = raw
                 .get("content")
                 .and_then(|c| c.members()?.next().map(|(_, v)| v))
@@ -2343,6 +2355,18 @@ fn profile(
             }
             whole_query = Some(form);
         } else if let Some(declared) = raw.get("content") {
+            if json_query {
+                let authored = declared
+                    .members()
+                    .and_then(|mut e| e.next())
+                    .ok_or(DECLARATION_UNUSABLE)?
+                    .1;
+                let media = resolved(document, &authored, ReferenceKind::MediaType)
+                    .map_err(|_| DECLARATION_UNUSABLE)?;
+                if media.get("itemSchema").is_some() {
+                    return Err(ProfileFailure::said("querystring-media-excluded","A whole query with itemSchema has no single input value mapping (OA32-026).".into()).into());
+                }
+            }
             if kind == Kind::OpenApi32
                 && location == "header"
                 && param.name().eq_ignore_ascii_case("link")
@@ -2358,7 +2382,7 @@ fn profile(
                     Remedy::description(raw.location().pointer),
                 ));
             }
-            let representation = representation(&declared).ok_or_else(|| {
+            let representation = representation(&declared, kind == Kind::OpenApi32 && location == "header").ok_or_else(|| {
                 let keys = declared.members().into_iter().flatten().map(|(key, _)| key);
                 ProfileFailure::explained(
                     "parameter-representation-unimplemented",
@@ -2366,6 +2390,26 @@ fn profile(
                     Remedy::implementation("the declared parameter media"),
                 )
             })?;
+            let representation = if matches!(representation, Ok(Representation::Linkset)) {
+                let authored = declared
+                    .members()
+                    .and_then(|mut entries| entries.next())
+                    .ok_or(DECLARATION_UNUSABLE)?
+                    .1;
+                let media = resolved(document, &authored, ReferenceKind::MediaType)
+                    .map_err(|_| DECLARATION_UNUSABLE)?;
+                if media.get("itemSchema").is_some() {
+                    Err(Unsent {
+                        class: crate::RefusalClass::Excluded,
+                        rule: "OA32-026",
+                        why: "its content declares itemSchema (OA32-026)",
+                    })
+                } else {
+                    representation
+                }
+            } else {
+                representation
+            };
             match representation {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));
@@ -2534,7 +2578,7 @@ fn profile(
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
-    let responses = crate::media::ResponseMedia::read(&d)
+    let responses = crate::media::ResponseMedia::read(&d, kind)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
     Ok(Profile {
         kind,
@@ -2570,6 +2614,7 @@ fn profile(
 /// the name with the value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
+    linkset_header: bool,
 ) -> Option<Result<Representation, Unsent>> {
     let mut keys = declared.members()?;
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
@@ -2583,6 +2628,10 @@ fn representation(
         return None;
     }
     let charset = media.parameter("charset");
+    if linkset_header && media.is("application", "linkset") && charset.is_none_or(|c| c == "utf-8")
+    {
+        return Some(Ok(Representation::Linkset));
+    }
     Some(match media.row() {
         crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
         crate::media::Row::Form | crate::media::Row::Multipart => Err(UNSENT_FORM_CONTENT),

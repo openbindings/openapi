@@ -1258,9 +1258,9 @@ fn prepare_request<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        let emitted = request::emitted(&native, profile);
+        let emitted = request::emitted(Some(&native), profile, data.path)?;
         // Every other parameter that is also an API key was refused with its own name.
-        if profile.trace && emitted.len() > profile.fixed_keys.len() {
+        if profile.trace && emitted.keys.len() > profile.fixed_keys.len() {
             return Err(refused_because(
                 analysis::TRACE_UNSENDABLE,
                 "TRACE cannot send a query form member that is also an API key (OA31-109).".into(),
@@ -1617,7 +1617,17 @@ fn content<'p>(
         }
         return Ok((Cow::Borrowed(sent), Sent::Fields(fields), totals));
     }
-    let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
+    let content = if profile.kind == Kind::OpenApi32 && parsed.is("application", "linkset") {
+        let text = crate::linkset::write(
+            body.view(),
+            limits.body_bytes,
+            ("limits.body_bytes", limits.body_bytes),
+        )
+        .map_err(|why| unsendable(crate::content::Unsendable::body(why)))?;
+        Content::Written(text.into_bytes())
+    } else {
+        crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?
+    };
     let sent = match &content {
         Content::Labelled(_) => Cow::Owned(format!("{sent}; charset=utf-8")),
         Content::FramedMultipart(_, boundary) => Cow::Owned(format!("{sent}; boundary={boundary}")),
@@ -1864,9 +1874,15 @@ pub(crate) fn constant_defects<'d>(
             if let Some(body) = &constants.body {
                 totals.add(content(body, None, profile, data, &options.limits, None)?.2);
             }
-            (request::emitted(&constants, profile), totals)
+            (
+                request::emitted(Some(&constants), profile, data.path)?,
+                totals,
+            )
         }
-        None => (profile.fixed_keys.clone(), request::Totals::default()),
+        None => (
+            request::emitted(None, profile, data.path)?,
+            request::Totals::default(),
+        ),
     };
     let accept = p
         .selected_unit(data.path, data.method, data.additional)

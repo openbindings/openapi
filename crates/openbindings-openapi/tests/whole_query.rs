@@ -388,3 +388,188 @@ async fn one_media_map_only_controls_forms_that_declare_the_choice() {
         }
     }
 }
+
+#[tokio::test]
+async fn json_whole_query_is_one_document_not_an_outer_pair() {
+    let mut api = document();
+    api["paths"]["/sales"]["get"]["parameters"][0]["content"] =
+        json!({"application/json":{"schema":{}}});
+    let src = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get"});
+    for (input, expected) in [
+        (
+            r#"{"querystring":{"filter":{"numbers":[1,2],"flag":null}}}"#,
+            "%7B%22flag%22%3Anull%2C%22numbers%22%3A%5B1%2C2%5D%7D",
+        ),
+        (
+            r#"{"querystring":{"filter":"a&b=+ ?#%2F"}}"#,
+            "%22a%26b%3D%2B%20%3F%23%252F%22",
+        ),
+        (
+            r#"{"querystring":{"filter":9007199254740993}}"#,
+            "9007199254740993",
+        ),
+        (r#"{"querystring":{"filter":null}}"#, "null"),
+        (r#"{"querystring":{"filter":[]}}"#, "%5B%5D"),
+    ] {
+        wire::call_bound(&provider, &src, &data, &[input], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow_mut().pop().unwrap().target,
+            format!("https://example.test/sales?{expected}")
+        );
+    }
+    assert!(
+        wire::call_bound(&provider, &src, &data, &["{}"], None)
+            .await
+            .is_err()
+    );
+    assert!(seen.borrow().is_empty());
+    let run = sdk::pull_new(&provider, KIND_32, &sdk::source_data(&api, None))
+        .await
+        .ok()
+        .unwrap();
+    let obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+    assert_eq!(
+        obi["operations"]["sales"]["input"]["required"],
+        json!(["filter"])
+    );
+    assert_eq!(
+        obi["operations"]["sales"]["input"]["properties"]["filter"],
+        json!({})
+    );
+    assert_eq!(
+        obi["bindings"]["sales.api"]["data"]["input"]["querystring"]["filter"],
+        "filter"
+    );
+}
+
+#[tokio::test]
+async fn a_supplied_json_query_cannot_be_mixed_with_a_query_key() {
+    let api = json_with_key();
+    let ctx = json!({"credentials":{"https://example.test":{"key":"example"}}});
+    let src = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get"});
+    let invalid = wire::call_bound(
+        &provider,
+        &src,
+        &data,
+        &[r#"{"querystring":{"filter":{"token":"other"}}}"#],
+        Some(&ctx),
+    )
+    .await;
+    assert!(invalid.is_err());
+    assert!(seen.borrow().is_empty());
+    wire::call_bound(&provider, &src, &data, &["{}"], Some(&ctx))
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.borrow_mut().pop().unwrap().target,
+        "https://example.test/sales?token=example"
+    );
+}
+
+fn json_with_key() -> Value {
+    let mut api = document();
+    let param = &mut api["paths"]["/sales"]["get"]["parameters"][0];
+    param["content"] = json!({"application/json":{}});
+    param["required"] = json!(false);
+    api["components"]["securitySchemes"] =
+        json!({"key":{"type":"apiKey","in":"query","name":"token"}});
+    api["security"] = json!([{"key":[]}]);
+    api
+}
+const JSON_NULL: &str = r#"{"querystring":{"filter":null}}"#;
+
+#[tokio::test]
+async fn occupied_query_refuses_impossible_challenges_and_distinguishes_preflight_facts() {
+    use openbindings_openapi::Preflight;
+    let mut api = json_with_key();
+    let src = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get"});
+    for text in [JSON_NULL, r#"{"querystring":{"filter":{"token":"other"}}}"#] {
+        let error = wire::call_bound(&provider, &src, &data, &[text], None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+    }
+    let error = wire::call_bound(&provider, &src, &data, &["{}"], None)
+        .await
+        .unwrap_err();
+    let choices = sdk::alternatives(&sdk::challenge(&error));
+    assert_eq!(sdk::credentials(&choices[0]), ["key"]);
+    let preflight = |source: &wire::Source, binding: &Value| {
+        sdk::checked_preflight(
+            &provider,
+            &sdk::request(KIND_32, &source.data, binding, None),
+        )
+        .unwrap()
+    };
+    assert!(matches!(preflight(&src, &data), Preflight::Challenge(_)));
+    api["paths"]["/sales"]["get"]["parameters"][0]["required"] = json!(true);
+    let required = wire::source(KIND_32, &api, None);
+    assert!(matches!(preflight(&required, &data), Preflight::Refused(_)));
+    let mut api = json_with_key();
+    api["paths"]["/sales?fixed=yes"] = api["paths"]
+        .as_object_mut()
+        .unwrap()
+        .remove("/sales")
+        .unwrap();
+    let fixed = wire::source(KIND_32, &api, None);
+    let binding = json!({"path":"/sales?fixed=yes","method":"get"});
+    let error = wire::call_bound(&provider, &fixed, &binding, &[JSON_NULL], None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ERR_REFUSED");
+    let error = wire::call_bound(&provider, &fixed, &binding, &["{}"], None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "CONTEXT_REQUIRED");
+    assert!(seen.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn occupied_query_only_offers_viable_alternatives_and_preserves_explicit_choice() {
+    let mut api = json_with_key();
+    api["components"]["securitySchemes"]["header"] =
+        json!({"type":"apiKey","in":"header","name":"X-Key"});
+    api["security"] = json!([{"key":[]},{"header":[]},{"key":[],"header":[]}]);
+    let src = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get"});
+    let check = |error: &openbindings_invocation::InvocationError| {
+        let choices = sdk::alternatives(&sdk::challenge(error));
+        assert_eq!(choices.len(), 1);
+        assert_eq!(sdk::selected(&choices[0]), ["header"]);
+        assert_eq!(sdk::credentials(&choices[0]), ["header"]);
+    };
+    let mut explicit = json!({"security":["key"],"credentials":{"https://example.test":{"key":"query-value","header":"header-value"}}});
+    for ctx in [None, Some(&explicit)] {
+        let error = wire::call_bound(&provider, &src, &data, &[JSON_NULL], ctx)
+            .await
+            .unwrap_err();
+        check(&error);
+        assert!(seen.borrow().is_empty());
+    }
+    explicit.as_object_mut().unwrap().remove("security");
+    wire::call_bound(&provider, &src, &data, &[JSON_NULL], Some(&explicit))
+        .await
+        .unwrap();
+    let sent = seen.borrow_mut().pop().unwrap();
+    assert_eq!(sent.target, "https://example.test/sales?null");
+    assert_eq!(sent.header("x-key"), Some("header-value"));
+    let rejected = OpenApi::default().with_transport(wire::host_status(seen.clone(), 401));
+    let error = wire::call_bound(&rejected, &src, &data, &[JSON_NULL], Some(&explicit))
+        .await
+        .unwrap_err();
+    check(&error);
+    assert_eq!(seen.borrow().len(), 1);
+}
