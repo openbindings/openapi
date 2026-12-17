@@ -2,7 +2,7 @@ The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invo
 
 The packages are unpublished. This repository depends on the SDK at
 `08e44633e2dcce7186a1825a873d131b4c1bddf5` and the independent client at
-`19a5afb22c69497bd313719e419fdf55abcb796d`. The SDK defines the traits.
+`fff5791f49ca587146281cfb9a589db1bc1089b1`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
