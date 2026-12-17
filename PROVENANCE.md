@@ -14,7 +14,7 @@ serializes its own tests with a local lock because they count process-global own
 `NOTICE` describes this resolved graph. No SDK implementation is copied into this
 product repository. The current immutable Git pins are SDK
 `08e44633e2dcce7186a1825a873d131b4c1bddf5` and client
-`19a5afb22c69497bd313719e419fdf55abcb796d`, both from GitHub.
+`fff5791f49ca587146281cfb9a589db1bc1089b1`, both from GitHub.
 
 **Change, 2026-12-14.** The ordinary guest is the `inline.wasm` output of
 `scripts/reproduce` in openbindings/jsonata at revision

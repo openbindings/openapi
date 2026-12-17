@@ -7,7 +7,7 @@ Imported path identities and extraction changes are recorded in PROVENANCE.md.
 
 This project depends on the OpenBindings SDK interface contracts and exact JSON/schema
 implementation at 08e44633e2dcce7186a1825a873d131b4c1bddf5 and on the independent
-Apache-2.0 openapi-client at 19a5afb22c69497bd313719e419fdf55abcb796d. It supplies no copy of the SDK itself.
+Apache-2.0 openapi-client at fff5791f49ca587146281cfb9a589db1bc1089b1. It supplies no copy of the SDK itself.
 The SDK's private packages carry their own license and notice files, and the
 schema copies its schema crate embeds retain their upstream license; these
 package-specific notices are reproduced with the other dependencies' notices in
