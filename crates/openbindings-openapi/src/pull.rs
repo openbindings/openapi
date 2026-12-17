@@ -191,8 +191,7 @@ impl<T> OpenApi<T> {
             self.options.result_bytes,
             &self.options.limits,
         )
-        .with_key_prefix(key_prefix)
-        .with_source_kind(source.kind());
+        .with_key_prefix(key_prefix);
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {
             check(control)?;

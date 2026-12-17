@@ -1370,15 +1370,10 @@ pub(crate) fn admit(
                 None => Message::from("The entry document declares a Swagger version at /swagger"),
             },
         };
-        // The 3.2 kind and its r4 preview read one edition, so the cause names the edition
-        // rather than a label the source may not carry.
-        let cause = match kind {
-            Kind::OpenApi32 => cause.fixed(", so a source kind for OpenAPI 3.2 cannot read it."),
-            _ => cause
-                .fixed(", so the source kind ")
-                .fixed(kind.label())
-                .fixed(" cannot read it."),
-        };
+        let cause = cause
+            .fixed(", so the source kind ")
+            .fixed(kind.label())
+            .fixed(" cannot read it.");
         let remedy = Remedy::description("");
         let (cause, remedy) = match declared_kind {
             Some(other) => (

@@ -768,7 +768,9 @@ async fn incomplete_evidence_never_succeeds_for_any_media() {
 }
 
 #[tokio::test]
-async fn complete_empty_json_text_sequences_are_one_array_in_32_only() {
+async fn complete_empty_json_text_sequences_emit_no_value_in_32_only() {
+    // A complete empty 2xx JSON text sequence is zero sequence values under 3.2, even though
+    // this transport delivers the body buffered; 3.0 and 3.1 still read it as one empty string.
     for (kind, version) in [
         (KIND_30, "3.0.4"),
         (KIND_31, "3.1.2"),
@@ -784,7 +786,7 @@ async fn complete_empty_json_text_sequences_are_one_array_in_32_only() {
                 if status == 204 {
                     assert!(actual.is_empty());
                 } else if kind == openbindings_openapi::KIND_32 {
-                    assert_eq!(actual, ["[]"]);
+                    assert!(actual.is_empty(), "{media}: {actual:?}");
                 } else {
                     assert_eq!(actual, [r#""""#]);
                 }

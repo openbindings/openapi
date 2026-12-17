@@ -5160,8 +5160,14 @@ async fn pulled_paths_bind_parameter_names_containing_delimiters() {
     }
 }
 
+/// The reason code a sequential response discloses for what its schema says of the whole
+/// sequence, which no one-record value carries.
+const SEQUENCE_LOSS: &str = "openbindings.openapi.sequence-constraints-not-projected";
+
 #[tokio::test]
-async fn whole_sequence_pull_intersects_independent_item_and_container_schemas() {
+async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_schema() {
+    // Each value is one record as a one-item array: `itemSchema` holds for its item, and the
+    // whole sequence's `minItems` constrains no value, so it is left out and disclosed.
     for media in [
         "application/jsonl",
         "application/x-ndjson",
@@ -5177,10 +5183,24 @@ async fn whole_sequence_pull_intersects_independent_item_and_container_schemas()
         let doc = pulled(KIND_32, &api.to_string()).await;
         let offer = Offer::new(&doc);
         assert_eq!(offer.data("items")["responseMedia"], media, "{media}");
+        assert_eq!(
+            offer.operation("items")["output"],
+            json!({"type":"array","minItems":1,"maxItems":1,"items":{"$ref":"#/schemas/Number"}}),
+            "{media} {}",
+            offer.result
+        );
+        assert!(
+            offer.losses("items").contains(&SEQUENCE_LOSS.to_owned()),
+            "{media} {}",
+            offer.result
+        );
         for (text, expect) in [
-            ("[1,2]", true),
-            ("[1]", false),
-            ("[1,false]", false),
+            ("[1]", true),
+            ("[2]", true),
+            ("[1,2]", false),
+            ("[]", false),
+            ("[false]", false),
+            ("[1.5]", false),
             ("1", false),
         ] {
             assert_eq!(
@@ -5204,26 +5224,94 @@ async fn whole_sequence_pull_intersects_independent_item_and_container_schemas()
         )
         .await;
         assert_eq!(wire.header("accept"), Some(media));
-        assert_eq!(out, ["[1,2]"]);
+        assert_eq!(out, ["[1]", "[2]"], "{media}");
+        for value in &out {
+            assert!(satisfies(&doc.document, "items", true, value), "{media}");
+        }
     }
+
+    // An ordinary JSON array is one whole value: its count and items stay constraints of the
+    // output, and nothing of it is disclosed as lost.
+    let api = json!({"openapi":"3.2.1","info":{"title":"Media","version":"1"},
+        "servers":[{"url":"https://stream.example"}],"paths":{"/items":{"get":{"operationId":"items",
+            "responses":{"200":{"description":"ok","content":{"application/json":{
+                "schema":{"type":"array","minItems":2,"items":{"$ref":"#/components/schemas/Number"}}
+            }}}}}}},"components":{"schemas":{"Number":{"type":"integer"}}}});
+    let doc = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&doc);
+    assert_eq!(offer.data("items")["responseMedia"], "application/json");
+    assert_eq!(
+        offer.operation("items")["output"],
+        json!({"type":"array","minItems":2,"items":{"$ref":"#/schemas/Number"}}),
+        "{}",
+        offer.result
+    );
+    assert!(
+        !offer.losses("items").contains(&SEQUENCE_LOSS.to_owned()),
+        "{}",
+        offer.result
+    );
+    for (text, expect) in [
+        ("[1,2]", true),
+        ("[1,2,3]", true),
+        ("[1]", false),
+        ("[1,false]", false),
+        ("1", false),
+    ] {
+        assert_eq!(
+            satisfies(&doc.document, "items", true, text),
+            expect,
+            "application/json {text}"
+        );
+    }
+    let (wire, out) = run(
+        &doc.document,
+        "items",
+        "{}",
+        None,
+        reply(200, Some("application/json"), "[1,2]"),
+    )
+    .await;
+    assert_eq!(wire.header("accept"), Some("application/json"));
+    assert_eq!(out, ["[1,2]"]);
 }
 
 #[tokio::test]
-async fn a_complete_sequence_is_mapped_once_or_fails_without_a_prefix() {
+async fn a_sequence_maps_each_record_once_and_a_late_failure_keeps_the_delivered_prefix() {
     let api = json!({"openapi":"3.2.1","info":{"title":"Items","version":"1"},"servers":[{"url":"https://stream.example"}],
         "paths":{"/items":{"get":{"responses":{"200":{"description":"ok","content":{"application/x-ndjson":{}}}}}}}});
-    for (status, body, complete, expected) in [
-        (200, "1\n2\n", true, Ok("3")),
-        (200, "1\n2\n", false, Err("ERR_EXECUTION_FAILED")),
-        (
-            200,
-            "1\n{\n",
-            true,
-            Err(openbindings_openapi::CODE_RESPONSE),
-        ),
-        (422, "1\n2\n", true, Ok("2")),
-        (422, "1\n{\n", true, Ok("0")),
-    ] {
+    let response = openbindings_openapi::CODE_RESPONSE;
+    let failed = "ERR_EXECUTION_FAILED";
+    let sum = "$sum($)";
+    let fails_on_two = "$sum($) = 2 ? $error('two') : $sum($)";
+    type Case<'a> = (
+        u16,
+        &'a str,
+        bool,
+        &'a str,
+        &'a [&'a str],
+        Result<(), &'a str>,
+    );
+    let cases: [Case<'_>; 9] = [
+        // Each record's one-item array is mapped alone: 1 then 2, never their sum.
+        (200, "1\n2\n", true, sum, &["1", "2"], Ok(())),
+        (200, "1\n2\n", true, "$count($)", &["1", "1"], Ok(())),
+        // An empty sequence gives no value and maps nothing.
+        (200, "", true, "$count($)", &[], Ok(())),
+        // Retained whole, an incomplete body delivers nothing.
+        (200, "1\n2\n", false, sum, &[], Err(failed)),
+        // A malformed record after a delivered one keeps that value, then fails.
+        (200, "1\n{\n", true, sum, &["1"], Err(response)),
+        // A record left incomplete at the end of a complete body is never delivered.
+        (200, "1\n[2", true, sum, &["1"], Err(response)),
+        // A mapping that fails on a later record keeps the earlier value and reads no further.
+        (200, "1\n2\n3\n", true, fails_on_two, &["1"], Err(response)),
+        // A failure response's sequence is read whole, as one array.
+        (422, "1\n2\n", true, sum, &["2"], Ok(())),
+        (422, "1\n{\n", true, sum, &["0"], Ok(())),
+    ];
+    for (status, body, complete, output, values, end) in cases {
+        let label = format!("{status} {body:?} {complete} {output}");
         let mut answer = reply(status, Some("application/x-ndjson"), body);
         if !complete {
             answer.state = BodyState::Truncated;
@@ -5232,24 +5320,19 @@ async fn a_complete_sequence_is_mapped_once_or_fails_without_a_prefix() {
             KIND_32,
             &sdk::source_data(&api, None),
             &json!({
-                "path":"/items","method":"get","output":"$sum($)","failure":"$count($)"
+                "path":"/items","method":"get","output":output,"failure":"$count($)"
             }),
             None,
         );
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone(), answer));
-        let (out, end) = sdk::drive(&provider, request, &["{}"]).await;
-        match expected {
-            Ok(s) => {
-                end.unwrap();
-                assert_eq!(out, [s]);
-            }
-            Err(e) => {
-                assert_eq!(end.unwrap_err().code(), e);
-                assert!(out.is_empty());
-            }
+        let (out, terminal) = sdk::drive(&provider, request, &["{}"]).await;
+        assert_eq!(out, values, "{label}");
+        match end {
+            Ok(()) => terminal.unwrap_or_else(|e| panic!("{label}: {}", e.code())),
+            Err(code) => assert_eq!(terminal.unwrap_err().code(), code, "{label}"),
         }
-        assert_eq!(seen.borrow().len(), 1);
+        assert_eq!(seen.borrow().len(), 1, "{label}");
     }
 }
 
@@ -5304,14 +5387,85 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
     "components":{"mediaTypes":{"List":{"$ref":"#/components/mediaTypes/Records"},"Records":{
         "schema":{"type":"array","minItems":2},"itemSchema":{"type":"integer"}
     }}}});
+    // The sequence key keeps the item and whole-sequence schemas its reference chain
+    // resolves to: each record is a one-item array of an integer, and the whole sequence's
+    // count is disclosed, never written as a constraint of one record.
     let doc = pulled(KIND_32, &api.to_string()).await;
-    for (text, expect) in [("[1,2]", true), ("[1]", false), ("[1,false]", false)] {
+    let offer = Offer::new(&doc);
+    assert_eq!(offer.data("items")["responseMedia"], "application/x-ndjson");
+    assert_eq!(
+        offer.operation("items")["output"],
+        json!({"type":"array","minItems":1,"maxItems":1,"items":{"type":"integer"}}),
+        "{}",
+        offer.result
+    );
+    assert!(
+        offer.losses("items").contains(&SEQUENCE_LOSS.to_owned()),
+        "{}",
+        offer.result
+    );
+    for (text, expect) in [
+        ("[1]", true),
+        ("[1,2]", false),
+        ("[]", false),
+        ("[false]", false),
+        ("[1,false]", false),
+    ] {
         assert_eq!(
             satisfies(&doc.document, "items", true, text),
             expect,
             "{text}"
         );
     }
+    let (wire, out) = run(
+        &doc.document,
+        "items",
+        "{}",
+        None,
+        reply(200, Some("application/x-ndjson"), "1\n2\n"),
+    )
+    .await;
+    assert_eq!(wire.header("accept"), Some("application/x-ndjson"));
+    assert_eq!(out, ["[1]", "[2]"]);
+
+    // The same chain under an ordinary JSON key gives one whole array, its count kept.
+    let mut json_api = api.clone();
+    json_api["paths"]["/items"]["get"]["responses"]["200"]["content"] = json!({
+        "bad":false,"application/json":{"$ref":"#/components/mediaTypes/List"}
+    });
+    json_api["components"]["mediaTypes"]["Records"] =
+        json!({"schema":{"type":"array","minItems":2,"items":{"type":"integer"}}});
+    let doc = pulled(KIND_32, &json_api.to_string()).await;
+    let offer = Offer::new(&doc);
+    assert_eq!(offer.data("items")["responseMedia"], "application/json");
+    assert_eq!(
+        offer.operation("items")["output"],
+        json!({"type":"array","minItems":2,"items":{"type":"integer"}}),
+        "{}",
+        offer.result
+    );
+    assert!(
+        !offer.losses("items").contains(&SEQUENCE_LOSS.to_owned()),
+        "{}",
+        offer.result
+    );
+    for (text, expect) in [("[1,2]", true), ("[1]", false), ("[1,false]", false)] {
+        assert_eq!(
+            satisfies(&doc.document, "items", true, text),
+            expect,
+            "application/json {text}"
+        );
+    }
+    let (_, out) = run(
+        &doc.document,
+        "items",
+        "{}",
+        None,
+        reply(200, Some("application/json"), "[1,2]"),
+    )
+    .await;
+    assert_eq!(out, ["[1,2]"]);
+
     api["paths"]["/items"]["get"]["responses"]["200"]["content"] = json!({
         "application/*":{"$ref":"#/components/mediaTypes/One"}
     });

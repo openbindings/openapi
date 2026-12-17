@@ -16,9 +16,10 @@ checks a source, reads what it offers through a pull and authors an OBI with its
 from either document carrier, including supplied-resource recovery, and the
 [minimal consumer](examples/openapi-invocation-only/) guards dependency isolation.
 
-The adapter provides the private `local.openapi-3.0.r3`, `local.openapi-3.1.r3` and `local.openapi-3.2.r3`
+The adapter provides the private `local.openapi-3.0.r3`, `local.openapi-3.1.r3` and `local.openapi-3.2.r4`
 kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
-`local.openapi-3.1.r2` and `local.openapi-3.0.r2` labels are retired and refused. Source
+`local.openapi-3.1.r2`, `local.openapi-3.0.r2` and unreleased `local.openapi-3.2.r3`
+labels are retired and refused. Source
 data carries the entry `document`, embedded as a JSON object or as JSON text, and an
 optional `location`; binding data carries `path`, lowercase `method` and, where the
 declarations do not decide it, the request `media`. When a binding names a request
@@ -57,7 +58,7 @@ the project's candidate `openbindings.openapi-3.1@1` text, and its conformance c
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 213 vectors give 211 passes and 2 refusals,
+the 3.2 delta corpus's 222 vectors give 220 passes and 2 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
@@ -70,7 +71,9 @@ tokens. No request schema is evaluated, and no security acquisition, implicit fe
 automatic retry or full OpenAPI coverage is claimed. The adapter reads JSON and YAML entry
 documents. Pull does not judge a binding that carries a JSONata expression. The client encodes literal Unicode
 path text. OpenAPI 3.2 also offers the HTTP tokens declared under `additionalOperations`.
-A binding selects the exact case with `additionalMethod`. These calls carry no safe or idempotent retry assumption. Streaming delivery remains outside the invocation profile. See the
+A binding selects the exact case with `additionalMethod`. These calls carry no safe or idempotent retry assumption. Under OpenAPI 3.2, a final 2xx
+JSON sequence delivers each record as its own output value, a one-element array; other
+streaming delivery remains outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports; its
 [embedding](crates/openbindings-openapi/README.md#embedding) section, first, says how a

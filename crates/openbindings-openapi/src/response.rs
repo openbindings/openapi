@@ -597,8 +597,8 @@ pub(crate) fn decoded(
     ))
 }
 
-/// The JSON sequence media of a 2xx whose records the 3.2 r4 preview delivers one at a
-/// time, judged from its header section alone: content the status and method allow, one
+/// The JSON sequence media of a 2xx whose records the 3.2 kind delivers one at a time,
+/// judged from its header section alone: content the status and method allow, one
 /// `Content-Type` naming a JSON sequence, and one the binding's `responseMedia` accepts
 /// when it names one. `None` leaves the response to [`content`], which reads it whole.
 pub(crate) fn incremental(
