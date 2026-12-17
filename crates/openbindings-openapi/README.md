@@ -196,6 +196,7 @@ The table lists the refusal codes and the facts each message explains.
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
 | `request-unbuildable` | What the client reports, and the setting that would admit the request |
+| `security-selection-required` | An unavailable scheme requires an explicit choice of a fully resolved, unambiguous alternative (OpenAPI 3.2) |
 | `security-unusable` | Why no alternative is usable at the destination (OA31-098, OA31-102) |
 | `second-input` | The call received a second input value (OA31-037) |
 | `server-needs-base-url` | That the server has no base a request can be sent from, and this host accepts no base URL (OA31-130) |
@@ -317,7 +318,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 190 vectors give 186 passes and 4 refusals,
+the 3.2 delta corpus's 213 vectors give 210 passes and 3 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -768,7 +769,21 @@ only at a loopback origin covered by the host's direct-route guarantee in
 qualify this adapter resolves `localhost` only to loopback addresses, which is one
 condition a host relies on when choosing `DirectLoopback::Every`.
 
-The adapter selects an alternative in this order.
+In OpenAPI 3.2, security keys first name entry-document components. Other
+keys are URI references resolved against the applicable description base.
+An unavailable external scheme resource leaves the choice to the host that
+supplies binding context. For instance, `{"security":["companyKey"]}` chooses
+the alternative requiring exactly that scheme. Credentials are supplied separately
+for the destination origin. The operation and its input carry no scheme names.
+
+With such a resource unavailable, every selected scheme must resolve and the
+choice must identify one scope or role set per scheme. Ordering and repeated
+scope names have no effect. Only an explicit `[]` can select a declared anonymous
+alternative. The adapter never borrows credentials from other alternatives to
+fill parameters or offers those alternatives after a 401. A pull cannot assume
+a host's election and reports the missing declaration.
+
+With all resources available, the adapter selects an alternative in this order.
 
 1. the usable alternative whose exact scheme set context `security` names, `[]` naming
    the anonymous one. A set naming no usable alternative is asked for again, offering
@@ -780,13 +795,13 @@ The adapter selects an alternative in this order.
 4. otherwise the caller chooses: the challenge offers each usable alternative, and when
    several are satisfied it asks which.
 
-All schemes of the chosen alternative apply together, and credentials of other
-alternatives are never sent. Alternatives with the same schemes count once, whatever scope
+All schemes of the chosen alternative apply together. With complete declarations,
+alternatives with the same schemes count once, whatever scope
 or role names they list, which never change the request. A defect disables only the
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
 ([fields the kinds set](#fields-the-kinds-set)), a name no
-security scheme of the entry document answers to (OA31-022), or a `mutualTLS` scheme, for
+security scheme of the entry document answers to in 3.0 or 3.1 (OA31-022), or a `mutualTLS` scheme, for
 which this implementation holds no client certificate. An alternative naming an undefined
 scheme is never the anonymous one, even when it names nothing else. When no
 alternative is usable at the destination, the
@@ -1070,7 +1085,7 @@ most one value.
 | --- | --- |
 | An unsolicited 101 (OA31-117), or any status below 200 delivered as final | `ERR_EXECUTION_FAILED` |
 | Any 2xx | Success with the value its content becomes, none without content, or the object an `output` member map makes of it |
-| A 401 answering the invocation's only transmission, with no redirect followed and either a safe method or a host that resends nothing, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
+| A 401 answering the invocation's only transmission, with no redirect followed and either a safe method or a host that resends nothing, on a target with a usable alternative that needs credentials at the destination (only the elected alternative for incomplete 3.2 declarations) | `CONTEXT_REQUIRED`, asking for that origin's credentials |
 | A 407 | `openbindings.openapi.status` |
 | Any other non-2xx that a `failure` key matches | Success with the value its content becomes, none without content |
 | Any other non-2xx, when a string `failure` expression gives a result | Success with that result, `null` and `false` included |
@@ -1098,9 +1113,11 @@ most one value.
   403, is an ordinary non-2xx that `failure` may map. A 407 comes from a proxy and is
   never mapped. A first-request 401 never reaches `failure`.
 - **The first-request 401** completes with a challenge for the destination's credentials,
-  offering each usable alternative that needs them. It carries nothing from the response:
-  no content, no `WWW-Authenticate` parameters, no realm, and no credential the request
-  carried. A challenge after credentials were supplied means they were rejected, so an
+  offering each usable alternative that needs them. For an incomplete 3.2 security
+  declaration, only the explicitly selected alternative is eligible. An anonymous
+  election leaves the 401 as an ordinary response. A challenge omits response details,
+  including content, `WWW-Authenticate` parameters and realm. It also omits any
+  credential the request carried. A challenge after credentials were supplied means they were rejected, so an
   application acquires new ones rather than sending the same again. With one
   transmission and no redirect, that request is the whole operation, which RFC 9110
   section 15.5.2 says has not been applied. A safe method (GET, HEAD, OPTIONS, TRACE)
@@ -1540,7 +1557,7 @@ This implementation holds no client certificate, so an alternative naming a `mut
 scheme is unusable (OA31-098) and disables only that alternative; an operation whose
 every alternative is unusable, one of them only for that reason, is reported
 implementation-unsupported (`openbindings.openapi.security-unimplemented`), since an
-implementation holding a certificate could call it. A name no security scheme of the entry
+implementation holding a certificate could call it. In 3.0 and 3.1, a name no security scheme of the entry
 document answers to (OA31-022), which the client lists as the alternative's undefined
 schemes, likewise makes only its alternative unusable (OA31-023, OA31-098). An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only

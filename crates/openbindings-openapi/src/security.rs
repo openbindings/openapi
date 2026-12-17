@@ -9,7 +9,8 @@
 //! set naming a usable alternative wins. Otherwise the request uses the sole usable
 //! alternative whose every scheme has a credential for the destination. When nothing is
 //! satisfied and an anonymous alternative exists, the request uses it. In other cases
-//! the caller chooses.
+//! the caller chooses. Incomplete 3.2 descriptions require an explicit, fully
+//! resolved choice. No unselected alternative can supply or renew credentials.
 use crate::Message;
 use crate::{
     DirectLoopback, Options,
@@ -205,6 +206,17 @@ pub(crate) struct Alternative {
     pub certificate: bool,
 }
 
+impl Alternative {
+    fn elected(&self, supplied: &Supplied<'_>) -> bool {
+        supplied.security.as_ref().is_some_and(|names| {
+            self.schemes
+                .keys()
+                .map(String::as_str)
+                .eq(names.iter().copied())
+        })
+    }
+}
+
 /// What the request already supplies, without retaining its values.
 pub(crate) struct SuppliedFields {
     pub keys: BTreeSet<String>,
@@ -269,6 +281,55 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
         })
         .collect()
 }
+/// With a missing resource the name set must identify one complete requirement,
+/// including scopes. Preserve original indices for request preparation and 401s.
+/// The same authored names at this operation resolve against the same bases.
+pub(crate) fn unambiguous(
+    d: &dynamic_openapi_client::inspect::NegotiationDescription,
+) -> Vec<usize> {
+    let mut seen = BTreeMap::new();
+    for (index, alternative) in d.security.iter().enumerate() {
+        if !alternative.undefined_schemes.is_empty() {
+            continue;
+        }
+        let requirement: BTreeMap<_, BTreeSet<_>> = alternative
+            .requirements
+            .iter()
+            .map(|r| (&r.name, r.scopes.iter().collect()))
+            .collect();
+        let names: Vec<_> = requirement.keys().copied().collect();
+        seen.entry(names)
+            .and_modify(|previous: &mut Option<(usize, BTreeMap<_, _>)>| {
+                if previous
+                    .as_ref()
+                    .is_some_and(|(_, first)| first != &requirement)
+                {
+                    *previous = None;
+                }
+            })
+            .or_insert(Some((index, requirement)));
+    }
+    let mut indices: Vec<_> = seen.into_values().flatten().map(|(i, _)| i).collect();
+    indices.sort_unstable();
+    indices
+}
+
+/// Called after context admission, before any destination or credential challenge.
+/// A context-free profile must never retain a caller's election.
+pub(crate) fn check_choice(profile: &Profile, supplied: &Supplied<'_>) -> Result<(), Stop> {
+    if profile.security_failure.is_some()
+        && !profile.distinct.iter().any(|&i| {
+            let alternative = &profile.security[i];
+            !alternative.defective && alternative.elected(supplied)
+        })
+    {
+        return Err(refused_because("security-selection-required",
+            "A security scheme needs an unavailable resource. Supply the resource or explicitly select a complete alternative with unambiguous scopes.".into(),
+            crate::Remedy::context("/security")));
+    }
+    Ok(())
+}
+
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
 /// one needing a bearer token only at an `https` or guaranteed direct loopback origin.
 fn usable(
@@ -342,7 +403,18 @@ pub(crate) fn select<'p>(
         totals,
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
-    let credential = |name: &str| entry.and_then(|e| e.get(name));
+    let partial = profile.security_failure.is_some();
+    let credential = |name: &str| {
+        if partial
+            && !supplied
+                .security
+                .as_ref()
+                .is_some_and(|names| names.contains(name))
+        {
+            return None;
+        }
+        entry.and_then(|e| e.get(name))
+    };
     let required: BTreeSet<&str> = profile
         .required()
         .flat_map(|(loc, name)| {
@@ -356,7 +428,10 @@ pub(crate) fn select<'p>(
         .collect();
     let groups = |i: usize| profile.security[i].groups.iter();
     let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
-    let alternatives = alternatives(profile);
+    let mut alternatives = alternatives(profile);
+    if partial {
+        alternatives.retain(|(_, i)| i.is_some_and(|i| profile.security[i].elected(supplied)));
+    }
     // The client counts each credential's scheme name, its value and the origin it is
     // released to with the call's other values against `document_bytes`. The names and the
     // origin are known before any credential is asked for, and so is each value context
@@ -518,9 +593,13 @@ pub(crate) fn select<'p>(
         index: *index,
         credentials: Vec::new(),
     };
-    // Required parameters keep their API-key source even under an anonymous or unrelated election.
+    // Only complete profiles can enlist a different alternative's API key.
+    // Otherwise the actual input must provide the required parameter.
     let mut extra = Vec::new();
-    for (location, name) in profile.required() {
+    for (location, name) in profile
+        .required()
+        .filter(|_| profile.security_failure.is_none())
+    {
         let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
             continue;
         };
@@ -668,14 +747,8 @@ pub(crate) fn reauthentication_options(
         .filter(|&i| {
             let alternative = &profile.security[i];
             !alternative.schemes.is_empty()
-                && (!alternative.deprecated
-                    || supplied.security.as_ref().is_some_and(|names| {
-                        alternative
-                            .schemes
-                            .keys()
-                            .map(String::as_str)
-                            .eq(names.iter().copied())
-                    }))
+                && ((!alternative.deprecated && profile.security_failure.is_none())
+                    || alternative.elected(supplied))
                 && usable(profile, Some(i), emitted, destination, options)
                 && alternative
                     .groups
@@ -753,7 +826,10 @@ fn challenge(
             let alt = &profile.security[*index];
             groups.extend(alt.groups.iter().map(|g| (g.as_slice(), alt)));
         }
-        for (location, name) in profile.required() {
+        for (location, name) in profile
+            .required()
+            .filter(|_| profile.security_failure.is_none())
+        {
             let Some(keys) = profile.shared_keys.get(&(location, name.into())) else {
                 continue;
             };

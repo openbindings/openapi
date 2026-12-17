@@ -2,7 +2,7 @@ The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invo
 
 The packages are unpublished. This repository depends on the SDK at
 `08e44633e2dcce7186a1825a873d131b4c1bddf5` and the independent client at
-`fff5791f49ca587146281cfb9a589db1bc1089b1`. The SDK defines the traits.
+`c08784677f9107f4706c8c4d763a9578252251e7`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
@@ -57,7 +57,7 @@ the project's candidate `openbindings.openapi-3.1@1` text, and its conformance c
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 190 vectors give 186 passes and 4 refusals,
+the 3.2 delta corpus's 213 vectors give 210 passes and 3 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0

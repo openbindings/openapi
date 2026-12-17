@@ -5,7 +5,6 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q32-037 profile operation-description-unavailable -- The unresolved security scheme stops operation analysis even though the empty security alternative allows an anonymous request.
 Q32-064 profile document-admission -- Admission rejects userinfo in the document’s identity. The vector uses that identity to find an already supplied document without retrieval.
 Q32-065 profile target-absent -- Lookup interprets the fragment as a location within the document. The vector registers the complete self URI, including its fragment, as the identity of the root Path Item.
 Q32-090 profile path-item-resource-missing -- The adapter accepts supplied resources by address. The test service redirects the external description, and the relative server requires that resource’s final retrieval URI.

@@ -1069,6 +1069,7 @@ fn destination<'s, 'c>(
     supplied: &Supplied<'c>,
     options: &crate::Options,
 ) -> Result<Elected<'s, 'c>, Stop> {
+    security::check_choice(profile, supplied)?;
     match &supplied.base_url {
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
