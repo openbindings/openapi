@@ -119,7 +119,11 @@ pub(crate) struct Unit {
 impl Unit {
     pub(crate) fn pull_profile(&self) -> Result<&Profile, &ProfileFailure> {
         let profile = self.profile.as_ref()?;
-        match &profile.server_failure {
+        match profile
+            .security_failure
+            .as_ref()
+            .or(profile.server_failure.as_ref())
+        {
             Some(failure) => Err(failure),
             None => Ok(profile),
         }
@@ -748,6 +752,8 @@ pub(crate) struct Profile {
     pub body_required: bool,
     /// Canonical response media by status, used for binding usability and `Accept`.
     pub responses: crate::media::ResponseMedia,
+    /// Pull cannot assume which alternative a future invocation will use.
+    pub security_failure: Option<ProfileFailure>,
     pub security: Vec<crate::security::Alternative>,
     /// Each distinct scheme set's first alternative in `security`, in document order, found once here so that a call reads each alternative once.
     pub distinct: Vec<usize>,
@@ -830,6 +836,10 @@ impl Profile {
         body.map_or(0, crate::media::RequestMedia::retained_bytes)
             + self.responses.retained_bytes()
             + security.sum::<usize>()
+            + self.security_failure.as_ref().map_or(0, |failure| {
+                failure.message.as_ref().map_or(0, |m| m.len())
+                    + failure.remedy.as_ref().map_or(0, |r| r.target().len())
+            })
             + kept(self.header_names.keys(), 64)
             + kept(self.header_names.values(), 0)
             + kept(self.parameter_repairs.keys().map(|(_, name)| name), 64)
@@ -1551,11 +1561,18 @@ pub(crate) fn prepare_operations(
             .saturating_add(match &profile {
                 Ok(profile) => profile.retained_bytes(),
                 // A message operations share is charged with the declaration it describes.
-                Err(failure) => failure
-                    .message
-                    .as_ref()
-                    .filter(|said| Arc::strong_count(said) == 1)
-                    .map_or(0, |said| said.len()),
+                Err(failure) => {
+                    failure
+                        .remedy
+                        .as_ref()
+                        .filter(|r| r.kind() == "resource")
+                        .map_or(0, |r| r.target().len())
+                        + failure
+                            .message
+                            .as_ref()
+                            .filter(|said| Arc::strong_count(said) == 1)
+                            .map_or(0, |said| said.len())
+                }
             })
             .saturating_add(metadata.retained_bytes())
             .saturating_add(512);
@@ -2057,7 +2074,14 @@ fn profile(
         }
         .into());
     }
-    let d = match operation.describe_for_negotiation(stop.cancellation) {
+    let description = if kind == Kind::OpenApi32 {
+        operation.describe_for_security_selection(stop.cancellation)
+    } else {
+        operation
+            .describe_for_negotiation(stop.cancellation)
+            .map(|d| (d, None))
+    };
+    let (d, missing_scheme) = match description {
         Ok(d) => d,
         Err(diagnostic) => {
             if let Some(error) = stopped(&diagnostic, "description-limit") {
@@ -2113,6 +2137,13 @@ fn profile(
     if let Some(said) = unmatched_template(operation.path(), &d.parameters) {
         return Err(ProfileFailure::said(TEMPLATE_UNMATCHED, said).into());
     }
+    let security_failure = missing_scheme.map(|diagnostic| ProfileFailure {
+        remedy: diagnostic.resource_need().and_then(|n| n.requested_uri())
+            .map(|uri| Box::new(Remedy::resource(uri))),
+        class: Some(crate::RefusalClass::Unusable),
+        ..ProfileFailure::said("operation-description-unavailable",
+            "A security scheme needs an unavailable resource. Supply the missing security declaration.".into())
+    });
     let security = alternatives(&d, document)?;
     let analyzed_servers = servers
         .effective(document, operation, path_item, budget, stop.control)
@@ -2504,6 +2535,9 @@ fn profile(
         declared.insert(name, required);
     }
     if let Some(code) = unusable(&security) {
+        if let Some(failure) = security_failure {
+            return Err(failure.into());
+        }
         // No alternative is usable at this destination, including when all need a
         // certificate this host lacks (OA31-100, Q121 and Q176).
         let (said, pointer) = unusable_security(&d, &security);
@@ -2580,10 +2614,20 @@ fn profile(
         .transpose()?;
     let responses = crate::media::ResponseMedia::read(&d, kind)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
+    let distinct = if let Some(failure) = &security_failure {
+        let indices = crate::security::unambiguous(&d);
+        if !indices.iter().any(|&i| !security[i].defective) {
+            return Err(failure.clone().into());
+        }
+        indices
+    } else {
+        crate::security::distinct(&security)
+    };
     Ok(Profile {
         kind,
         trace,
-        distinct: crate::security::distinct(&security),
+        distinct,
+        security_failure,
         security,
         body_required: query || request_body.is_some_and(|b| b.required),
         body,

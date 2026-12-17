@@ -3040,3 +3040,21 @@ async fn a_notice_states_a_step_only_where_a_declared_part_needs_one() {
         "{rows}"
     );
 }
+
+#[tokio::test]
+async fn a_pull_cannot_assume_an_election_when_an_external_scheme_is_missing() {
+    let doc = description(
+        "3.2.0",
+        json!({"/a":{"get":{
+            "security":[{"https://docs.example.test/auth.json#/components/securitySchemes/external":[]},{}],
+            "responses":empty()
+        }}}),
+        json!({}),
+    );
+    let rows = report(KIND_32, &doc).await;
+    let row = omitted(&rows, "/paths/~1a/get");
+    assert_eq!(
+        row["details"]["remedy"],
+        remedy("resource", "https://docs.example.test/auth.json")
+    );
+}
