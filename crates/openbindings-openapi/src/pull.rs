@@ -87,6 +87,22 @@ const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what pul
 const FAILURE: &str = "Pull cannot judge whether the operation's output accepts the values of the binding's failure map. Review them and record a keep for this binding.";
 const EXPRESSION: &str = "Pull leaves this binding unjudged, because it adapts with a JSONata expression and pull cannot tell what one takes or gives. Review it and record a keep for this binding.";
 const INVENTORY: &str = "The supplied resources do not establish every operation of the source";
+/// The reasons a binding that reads a sequence record by record keeps its authored output:
+/// a value it is known to give is one the output rejects, or pull cannot tell.
+const RECORDS_CONFLICT: &str = "sequence-record-output-conflict";
+const RECORDS_INDETERMINATE: &str = "sequence-record-output-indeterminate";
+const RECORDS_KEPT: &str = "Pull keeps the authored output and proposes none in its place.";
+
+/// How the values of a record sequence reach a binding's output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Via<'a> {
+    /// As they are, each a one-item array.
+    Direct,
+    /// Through an output member map, with the member its `body` names, if it names one.
+    Map(Option<&'a str>),
+    /// Through a JSONata output expression.
+    Expression,
+}
 
 impl<T> SourcePuller for OpenApi<T> {
     type Error = Error;
@@ -175,7 +191,8 @@ impl<T> OpenApi<T> {
             self.options.result_bytes,
             &self.options.limits,
         )
-        .with_key_prefix(key_prefix);
+        .with_key_prefix(key_prefix)
+        .with_source_kind(source.kind());
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {
             check(control)?;
@@ -661,6 +678,8 @@ struct Written {
     output: Result<Option<through::Side>, Unjudged>,
     /// Whether the binding adapts the output with a member map, and maps other responses.
     maps_output: bool,
+    /// The output member the output map's `body` names, if it names one.
+    output_member: Option<String>,
     failure: bool,
     /// Whether the binding's `responseMedia` goes, as every representation projects alike.
     remove_selector: bool,
@@ -1393,6 +1412,13 @@ impl<'a> Pull<'a> {
                     } else if needs.omitted_constraint {
                         notices.push(schema_loss_notice("code", &needs));
                     }
+                    if let Some(Ok(projection)) = &self.projections[index]
+                        && projection.losses.contains(&projection::SEQUENCE_LOSS)
+                    {
+                        let code = projection::SEQUENCE_LOSS;
+                        let message = projection::loss_message(code);
+                        notices.push(notice("code", code, message, None, Row::new()));
+                    }
                     if unit.deprecated() {
                         notices.push(deprecation_notice(unit, true));
                     }
@@ -2010,10 +2036,24 @@ impl<'a> Pull<'a> {
         };
         if let Some(row) = expression_unjudged(binding, data.expressions) {
             // A call refuses what no input can repair, so no expression is worth keeping there.
-            return Ok(Err(match data.unusable_because(profile) {
-                Some((code, said, remedy)) => unassessed(code, &said, &remedy),
-                None => row,
-            }));
+            if let Some((code, said, remedy)) = data.unusable_because(profile) {
+                return Ok(Err(unassessed(code, &said, &remedy)));
+            }
+            // The binding stays unjudged, with what is known of its records beside it.
+            if let Some(Ok(projection)) = &self.projections[index] {
+                let via = if data.expressions.output.is_some() {
+                    Via::Expression
+                } else if let Some(map) = &data.output {
+                    Via::Map(match &map.body {
+                        Some(Slot::Member(member)) => Some(*member),
+                        _ => None,
+                    })
+                } else {
+                    Via::Direct
+                };
+                self.record_conflict(&binding.operation(), projection, via, notices)?;
+            }
+            return Ok(Err(row));
         }
         let body_slot = data
             .input
@@ -2413,6 +2453,10 @@ impl<'a> Pull<'a> {
             input,
             output,
             maps_output: data.output.is_some(),
+            output_member: match data.output.as_ref().and_then(|map| map.body.as_ref()) {
+                Some(Slot::Member(member)) => Some((*member).to_owned()),
+                _ => None,
+            },
             failure: raw.get("failure").is_some(),
             remove_selector,
             proposal,
@@ -2450,6 +2494,7 @@ impl<'a> Pull<'a> {
             input,
             output,
             maps_output,
+            output_member,
             failure,
             remove_selector,
             mut proposal,
@@ -2461,6 +2506,11 @@ impl<'a> Pull<'a> {
             unreachable!("a written side has a projection");
         };
         let operation = binding.operation();
+        let via = if maps_output {
+            Via::Map(output_member.as_deref())
+        } else {
+            Via::Direct
+        };
         match input {
             Ok(Some(side)) => {
                 self.judge_side(&operation, false, &side, &mut proposal, projection)?
@@ -2470,12 +2520,22 @@ impl<'a> Pull<'a> {
         }
         let mut external = None;
         match output {
-            Err(why) => proposal.unassessed(why),
+            Err(why) => {
+                proposal.unassessed(why);
+                if maps_output
+                    && let Some(why) = self.record_conflict(&operation, projection, via, notices)?
+                {
+                    proposal.unassessed(why);
+                }
+            }
             // `failure` maps other responses to values pull does not project, so beside it
             // only an output equal to what the 2xx gives is judged.
             Ok(side) if failure => {
                 let (verdict, leaves) = self.judge_slot(&operation, true, side.as_ref());
                 if verdict != Verdict::Same {
+                    if let Some(why) = self.record_conflict(&operation, projection, via, notices)? {
+                        proposal.unassessed(why);
+                    }
                     let at = crate::request::pointer_token(binding.key());
                     let remedy = Remedy::obi_document(format!("/bindings/{at}")).stated();
                     proposal.unassessed(("output-adapted", FAILURE.into(), remedy));
@@ -2510,6 +2570,8 @@ impl<'a> Pull<'a> {
                     && schema.get("$ref").and_then(|r| r.as_str()) == Some(uri.as_str())
                 {
                     external = Some(uri);
+                } else if projection.records != projection::Records::None {
+                    self.judge_records(&operation, &side, &mut proposal, projection, via, notices)?;
                 } else {
                     self.judge_side(&operation, true, &side, &mut proposal, projection)?;
                 }
@@ -2854,6 +2916,211 @@ impl<'a> Pull<'a> {
         through::charge(&self.round.sides, offered.len() + held.len())?;
         let held = self.original.schema(through::parsed(held)?);
         Ok(Some((through::parsed(offered)?, held)))
+    }
+
+    /// What pull knows when a binding reads a sequence record by record and the operation's
+    /// output requires more items than one record gives. It is a conflict only when a
+    /// documented 2xx certainly gives one-item arrays and they reach the output as they are.
+    /// A map, an expression or another success reading leaves it open. Either way the
+    /// authored output is kept, and the notice says what is known.
+    ///
+    /// Only a constraint where the values land counts as evidence. Values as they are, and
+    /// what an expression gives, meet the output's root. A map whose `body` names a member
+    /// puts each record there, so the output's own property of that name counts. A map that
+    /// names none gives no evidence, and nothing elsewhere in the output is taken for any.
+    fn record_conflict(
+        &self,
+        operation: &openbindings::Operation,
+        projection: &Projection,
+        via: Via<'_>,
+        notices: &mut Vec<Row>,
+    ) -> Result<Option<Unjudged>, Error> {
+        if projection.records == projection::Records::None {
+            return Ok(None);
+        }
+        let Some(output) = operation.output().map(|schema| schema.json()) else {
+            return Ok(None);
+        };
+        let output = output.view();
+        let mut seen = BTreeSet::new();
+        let (required, member) = match via {
+            Via::Direct | Via::Expression => {
+                (self.required_items(output, &mut seen, 0, false)?, None)
+            }
+            Via::Map(Some(member)) => {
+                let Some(property) = output.get("properties").and_then(|p| p.get(member)) else {
+                    return Ok(None);
+                };
+                // The root's `$id`, if any, is the base the property's references resolve to.
+                let scoped = output.get("$id").is_some();
+                let required = self.required_items(property, &mut seen, 1, scoped)?;
+                (required, Some(member))
+            }
+            Via::Map(None) => return Ok(None),
+        };
+        if required < 2 {
+            return Ok(None);
+        }
+        let held = match member {
+            None => format!("The operation's output requires at least {required} items"),
+            Some(member) => format!(
+                "The operation's output requires its member {}, where present, to hold at least {required} items",
+                crate::stop::quoted(member)
+            ),
+        };
+        let certain = via == Via::Direct && projection.records == projection::Records::Certain;
+        let (reason, said) = if certain {
+            let said = format!(
+                "{held}, but the binding gives each record of a sequential 2xx response as its own one-item array, which that output rejects."
+            );
+            (RECORDS_CONFLICT, said)
+        } else {
+            let cause = match via {
+                Via::Map(_) => {
+                    "pull does not establish whether what the binding's output map puts in that member for each record satisfies it"
+                }
+                Via::Expression => {
+                    "pull cannot tell what the binding's JSONata expression gives for each record"
+                }
+                Via::Direct => {
+                    "the documented successes can also give values other than one-item arrays"
+                }
+            };
+            let said = format!(
+                "{held}. The binding reads a sequential response record by record, but {cause}."
+            );
+            (RECORDS_INDETERMINATE, said)
+        };
+        let message = format!("{said} {RECORDS_KEPT}");
+        let at = crate::request::pointer_token(operation.key());
+        let remedy = Remedy::obi_document(format!("/operations/{at}/output")).stated();
+        let mut details = Row::from([("requiredItems", J::Raw(required.to_string()))]);
+        if let Some(member) = member {
+            details.insert("member", J::str(member));
+        }
+        if certain {
+            details.insert("recordItems", J::Raw("1".into()));
+        }
+        notices.push(notice("code", reason, &message, &remedy, details));
+        Ok(Some((reason, message, remedy)))
+    }
+
+    /// Judge the output of a binding that reads a sequence record by record. An output the
+    /// one-item arrays conflict with is kept ([`Self::record_conflict`]). Otherwise the side
+    /// is judged as any other, except that pull withdraws a proposed output that admits values
+    /// the held one rejects: what it projects of a record may be wider than what arrives, so
+    /// the change is not shown to be safe, and an authored output is never widened.
+    fn judge_records(
+        &self,
+        operation: &openbindings::Operation,
+        side: &through::Side,
+        proposal: &mut Proposal,
+        projection: &Projection,
+        via: Via<'_>,
+        notices: &mut Vec<Row>,
+    ) -> Result<(), Error> {
+        if let Some(why) = self.record_conflict(operation, projection, via, notices)? {
+            proposal.unassessed(why);
+            return Ok(());
+        }
+        let (change, reached) = (proposal.change, proposal.reached.clone());
+        self.judge_side(operation, true, side, proposal, projection)?;
+        if proposal.sides[1].is_none() || operation.output().is_none() {
+            return Ok(());
+        }
+        // The key judge_side classified the side under, read back from its memo.
+        let members: Vec<String> = side.unjudged.keys().cloned().collect();
+        let key = (slot_key(operation, true, Some(side)), members);
+        let widened = matches!(
+            self.round.classified.borrow().get(&key),
+            Some(Ok(Change::Breaking))
+        );
+        if !widened {
+            return Ok(());
+        }
+        proposal.sides[1] = None;
+        proposal.expected[1] = None;
+        proposal.change = change;
+        proposal.reached = reached;
+        let message = format!(
+            "The binding reads a sequential response record by record, and the output pull would write admits values the operation's output rejects, so writing it would widen the authored output. {RECORDS_KEPT}"
+        );
+        let at = crate::request::pointer_token(operation.key());
+        let remedy = Remedy::obi_document(format!("/operations/{at}/output")).stated();
+        notices.push(notice(
+            "code",
+            RECORDS_INDETERMINATE,
+            &message,
+            &remedy,
+            Row::new(),
+        ));
+        proposal.unassessed((RECORDS_INDETERMINATE, message, remedy));
+        Ok(())
+    }
+
+    /// The fewest items every array a held schema accepts has, as far as its own `minItems`,
+    /// its `allOf`, `anyOf` and `oneOf` branches, and its references to the document's
+    /// `schemas` tell. Nothing else counts, so the bound is never more than the schema
+    /// requires: `not`, annotations and instances such as `default` say nothing of it. Each
+    /// named schema is entered once, which bounds the work and can only lower the bound.
+    /// `scoped` says an enclosing `$id` may have moved the base references resolve against.
+    /// From there on, as under a schema's own `$id`, `#/schemas/...` need not name the
+    /// document's schemas, so no reference is followed.
+    fn required_items(
+        &self,
+        schema: JsonRef<'_>,
+        seen: &mut BTreeSet<String>,
+        depth: usize,
+        scoped: bool,
+    ) -> Result<u64, Error> {
+        check(self.control)?;
+        if depth > 64 || schema.kind() != JsonKind::Object {
+            return Ok(0);
+        }
+        let scoped = scoped || schema.get("$id").is_some();
+        // The exact number's own u64, however JSON spells it. A `minItems` past u64 counts
+        // for nothing, so the bound stays one the schema requires and none is guessed.
+        let mut least = schema
+            .get("minItems")
+            .and_then(|n| n.as_number()?.to_u64())
+            .unwrap_or(0);
+        if !scoped
+            && let Some(key) = schema
+                .get("$ref")
+                .and_then(|r| r.as_str())
+                .and_then(renames::key)
+            && seen.insert(key.clone().into_owned())
+            && let Some(target) = self
+                .original
+                .document()
+                .view()
+                .get("schemas")
+                .and_then(|schemas| schemas.get(key.as_ref()))
+        {
+            least = least.max(self.required_items(target, seen, depth + 1, false)?);
+        }
+        for branch in schema
+            .get("allOf")
+            .and_then(|b| b.elements())
+            .into_iter()
+            .flatten()
+        {
+            least = least.max(self.required_items(branch, seen, depth + 1, scoped)?);
+        }
+        for name in ["anyOf", "oneOf"] {
+            let mut fewest: Option<u64> = None;
+            for branch in schema
+                .get(name)
+                .and_then(|b| b.elements())
+                .into_iter()
+                .flatten()
+            {
+                let n = self.required_items(branch, seen, depth + 1, scoped)?;
+                fewest = Some(fewest.map_or(n, |f| f.min(n)));
+            }
+            least = least.max(fewest.unwrap_or(0));
+        }
+        Ok(least)
     }
 
     /// What the change does to callers. `omits` says that `offered`, an output, leaves out a
@@ -3224,6 +3491,7 @@ impl<'a> Pull<'a> {
                         projection::DEFAULT_RESPONSE
                         | projection::DEFAULT_ONLY
                         | projection::MEDIA_LOSS
+                        | projection::SEQUENCE_LOSS
                         | projection::CALLBACKS_LOSS => None,
                         projection::SERVER_LOSS => Some(Remedy::context("/server/baseUrl")),
                         _ => unreachable!("every projection loss is disclosed"),

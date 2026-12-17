@@ -1,8 +1,9 @@
 //! OpenAPI kind description, source checking, source pull and finite invocation.
 //!
-//! This optional adapter implements two private kinds, [`KIND_31`] for OpenAPI 3.1
-//! descriptions and [`KIND_30`] for OpenAPI 3.0 descriptions. Their meaning is documented
-//! in the package README; they are not a published binding standard.
+//! This optional adapter implements three private kinds, [`KIND_32`], [`KIND_31`] and
+//! [`KIND_30`] for OpenAPI 3.2, 3.1 and 3.0 descriptions, and [`KIND_32_R4`], an opt-in
+//! preview of [`KIND_32`]. Their meaning is documented in the package README; they are not
+//! a published binding standard.
 //! The `openbindings` crate remains unaware of OpenAPI, transport and operation effects.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -76,6 +77,12 @@ pub const KIND_31: &str = "local.openapi-3.1.r3";
 pub const KIND_30: &str = "local.openapi-3.0.r3";
 /// The private kind for OpenAPI 3.2 descriptions.
 pub const KIND_32: &str = "local.openapi-3.2.r3";
+/// An opt-in private preview of [`KIND_32`]: the same OpenAPI 3.2 descriptions, bindings
+/// and responses, except that a successful response in a JSON sequence media type the
+/// binding accepts delivers each record as its own output, a one-element array, as it is
+/// received. Kind listing and description name it as its own kind, after [`KIND_32`];
+/// [`kind_for`] still names [`KIND_32`] only.
+pub const KIND_32_R4: &str = "local.openapi-3.2.r4";
 /// The code of a call that completes unsuccessfully because the final response is a
 /// non-2xx that the binding's `failure` does not map. It carries no data; the response's
 /// diagnostics go to the host alone, through [`OpenApiDiagnostic`].
@@ -94,10 +101,12 @@ enum Kind {
 }
 impl Kind {
     const ALL: [Self; 3] = [Self::OpenApi31, Self::OpenApi30, Self::OpenApi32];
-    /// Only the exact current labels; a retired label is as unknown as any other.
+    /// Only the exact current labels; a retired label is as unknown as any other. The
+    /// [`KIND_32_R4`] preview reads as the same edition; an invocation tells it apart by
+    /// its source's label.
     fn from_label(label: &str) -> Option<Self> {
         match label {
-            KIND_32 => Some(Self::OpenApi32),
+            KIND_32 | KIND_32_R4 => Some(Self::OpenApi32),
             KIND_31 => Some(Self::OpenApi31),
             KIND_30 => Some(Self::OpenApi30),
             _ => None,

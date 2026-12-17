@@ -408,6 +408,127 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
 }
 
 #[tokio::test]
+async fn a_32_rejection_names_the_edition_not_a_label_the_source_may_not_carry() {
+    use openbindings_openapi::{KIND_32, KIND_32_R4};
+    let provider = OpenApi::default();
+    // The 3.2 kind and its r4 preview read one edition: neither rejection names the other.
+    for kind in [KIND_32, KIND_32_R4] {
+        for (data, cause, action) in [
+            (
+                format!(r#"{{"document":{}}}"#, document("3.1.2")),
+                "The entry document declares \"3.1.2\" at /openapi",
+                format!(" Use the source kind {KIND_31}."),
+            ),
+            (
+                r#"{"document":"{}"}"#.to_owned(),
+                "The entry document lacks /openapi",
+                " Correct the description at the root value.".to_owned(),
+            ),
+        ] {
+            let (code, message) = sdk::rejected(&provider, kind, &data).await;
+            assert_eq!(code, "openbindings.openapi.unqualified-description");
+            assert_eq!(
+                message,
+                format!("{cause}, so a source kind for OpenAPI 3.2 cannot read it.{action}"),
+                "{kind} {data}"
+            );
+            assert!(
+                !message.contains(KIND_32) && !message.contains(KIND_32_R4),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_32_preview_is_described_as_its_own_kind_over_the_32_data() {
+    use openbindings_openapi::{KIND_32, KIND_32_R4};
+    let provider = OpenApi::default();
+    let current = describe(&provider, KIND_32).await;
+    let preview = describe(&provider, KIND_32_R4).await;
+    assert_eq!(current.kind().as_str(), Some(KIND_32));
+    assert_eq!(preview.kind().as_str(), Some(KIND_32_R4));
+    // The preview's overview is the 3.2 overview, then what the preview changes.
+    let base = current.description().as_str().unwrap().to_owned();
+    let text = preview.description().as_str().unwrap().to_owned();
+    let changes = text.strip_prefix(&base).unwrap_or_else(|| panic!("{text}"));
+    assert!(!base.contains("one-element array"), "{base}");
+    for phrase in [
+        KIND_32,
+        "A final 2xx response",
+        "application/json-seq or a +json-seq type, application/jsonl or application/x-ndjson",
+        "each record as its own output value, a one-element array holding that record",
+        "a binding's output applies to each such array once",
+        "An empty sequence delivers no output values.",
+        "may deliver the values of the records before the failure, and the call then fails",
+        "A complete application/json array remains one output value, unchanged.",
+        "Everything else is as under",
+    ] {
+        assert!(changes.contains(phrase), "{phrase}: {changes}");
+    }
+    // Everything else is the 3.2 kind's: data schemas, disclosures and operations.
+    assert_eq!(
+        preview.source_data().unwrap().text(),
+        current.source_data().unwrap().text()
+    );
+    assert_eq!(
+        preview.binding_data().unwrap().text(),
+        current.binding_data().unwrap().text()
+    );
+    assert_eq!(
+        preview.check().unwrap().description().as_str(),
+        current.check().unwrap().description().as_str()
+    );
+    assert_eq!(
+        preview.pull().unwrap().description().as_str(),
+        current.pull().unwrap().description().as_str()
+    );
+    let supports = |d: &KindDescription| -> Vec<String> {
+        d.supports()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(supports(&preview), supports(&current));
+    assert!(preview.invoke().is_none());
+    // Bound to a transport, both claim invocation with the same call disclosure.
+    let invoker = OpenApi::default().with_transport(
+        |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+            unreachable!("describing performs nothing") as dynamic_openapi_client::Outcome
+        },
+    );
+    let call = openbindings_invocation::INVOKE_BINDING;
+    let mut disclosures = vec![];
+    for kind in [KIND_32, KIND_32_R4] {
+        let described = invoker
+            .describe_kind(
+                DescribeKindRequest::new(kind).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(described.kind().as_str(), Some(kind));
+        assert!(described.supports().any(|s| s == call), "{kind}");
+        let invoke = described.invoke().unwrap();
+        disclosures.push(invoke.description().as_str().unwrap().to_owned());
+    }
+    assert_eq!(disclosures[0], disclosures[1]);
+    // A 3.2 source checks under either label, returned unchanged.
+    let data = json!({"document": document("3.2.0")}).to_string();
+    for kind in [KIND_32, KIND_32_R4] {
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), None).unwrap();
+        let checked = provider
+            .check_source(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .into_checked()
+            .unwrap();
+        assert_eq!(checked.data().unwrap().text(), data, "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn binding_data_schema_covers_the_selectors_and_members_of_each_edition() {
     use openbindings_openapi::KIND_32;
     for kind in [KIND_30, KIND_31, KIND_32] {
