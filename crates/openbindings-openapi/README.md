@@ -318,7 +318,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 213 vectors give 210 passes and 3 refusals,
+the 3.2 delta corpus's 213 vectors give 211 passes and 2 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -385,6 +385,19 @@ client's explicit `ResourceLayout` interpretation roots. That is a supplied-reso
 admission choice in this implementation, not a required mechanism of the kinds. The OBI
 does not embed the whole resource graph. A server a referenced resource declares is live
 input, as [servers](#servers) describes.
+
+A host that followed redirects to read a description resource supplies the final
+response's bytes at the URI it finally retrieved, with the URI it requested and any hops
+it observed as aliases: `ResourceInput::at(&final_uri, bytes)?.aliases([requested])?`,
+where `final_uri` and `requested` are `String`s and `bytes` is a `Vec<u8>`.
+References find the resource at the requested URI. Its relative server URLs resolve
+against the final URI (OA31-090), still under the live-input rule, and so do a relative
+`$self` and, when it declares no `$self`, its relative `$ref`. Aliases grant no
+authority. The adapter does not fetch a description resource or follow its redirects
+to admit it, so a host that does not supply the final bytes, or supplies them without
+the alias, leaves the reference unresolved. This covers only admission, and the adapter
+can still follow redirects when it invokes a service. The client refuses an alias another
+supplied resource or the entry's `location` already stands for (`resource-admission`).
 
 ### Binding data
 
