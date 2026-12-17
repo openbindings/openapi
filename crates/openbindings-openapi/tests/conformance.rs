@@ -51,7 +51,7 @@ use openbindings_invocation::{
 };
 use openbindings_openapi::{
     DirectLoopback, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
-    ResourceInput,
+    ResourceInput, ResourceLayout,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -471,6 +471,16 @@ fn followed(
 /// redirect that ends at the entry location adds no alias, and the entry keeps its bytes.
 /// This implementation never retrieves.
 fn options(vector: JsonRef<'_>) -> Options {
+    options_with(vector, &[])
+}
+
+/// The provider's options for a vector, with the layout a host that knows a resource's
+/// layout supplies with the copy it holds at that URI. The corpus supplies none.
+fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Options {
+    let layout = |uri: &str| {
+        let known = layouts.iter().find(|(at, _)| *at == uri);
+        known.map(|(_, layout)| layout.clone()).unwrap_or_default()
+    };
     let mut options = Options::default();
     if let Some(fixtures) = vector.get("host") {
         if let Some(limit) = fixtures.get("redirectLimit") {
@@ -540,6 +550,7 @@ fn options(vector: JsonRef<'_>) -> Options {
         options.resources.push(
             ResourceInput::at(last, body.clone())
                 .and_then(|input| input.aliases(aliases.clone()))
+                .map(|input| input.layout(layout(last)))
                 .expect("a redirected resource identity"),
         );
     }
@@ -561,9 +572,11 @@ fn options(vector: JsonRef<'_>) -> Options {
                     .location_documents
                     .insert(uri.to_owned(), reply.body.into());
             } else {
-                options
-                    .resources
-                    .push(ResourceInput::at(uri, reply.body).expect("a resource identity"));
+                options.resources.push(
+                    ResourceInput::at(uri, reply.body)
+                        .map(|input| input.layout(layout(uri)))
+                        .expect("a resource identity"),
+                );
             }
         }
     }
@@ -581,11 +594,16 @@ struct Run {
 }
 
 async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
-    invoke_with(vector, None).await
+    invoke_with(vector, None, &options).await
 }
 
-/// Invoke the vector, with `answer` in place of its context when one is given.
-async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<Run, String> {
+/// Invoke the vector, with `answer` in place of its context when one is given, under the
+/// provider's options `host` gives for it.
+async fn invoke_with(
+    vector: JsonRef<'_>,
+    answer: Option<&JsonValue>,
+    host: &impl Fn(JsonRef<'_>) -> Options,
+) -> Result<Run, String> {
     let obi = translated(vector)?;
     let document = openbindings::Document::parse(&obi)
         .map_err(|_| "the OBI does not parse".to_owned())?
@@ -616,7 +634,7 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
     let request = BindingRequest::new(document, BINDING).with_context(context);
 
     let fixtures = vector.get("host");
-    let options = options(vector);
+    let options = host(vector);
     let mut host = Host::default();
     if let Some(fixtures) = fixtures {
         host.may_resend = boolean(fixtures, "mayResendUnreported", false);
@@ -1373,12 +1391,16 @@ fn strict_answer(challenge: &serde_json_compat::Value) -> Option<(JsonValue, Opt
 /// `None`. The answer may meet a further challenge, for credentials after a server, which
 /// must then name the same destination; it may never be refused, and a request it sends goes
 /// to the destination it names, carrying the credentials it supplies.
-async fn retry_differs(vector: JsonRef<'_>, error: &InvocationError) -> Option<String> {
+async fn retry_differs(
+    vector: JsonRef<'_>,
+    error: &InvocationError,
+    host: &impl Fn(JsonRef<'_>) -> Options,
+) -> Option<String> {
     let challenge = sdk::challenge(error);
     let Some((answer, destination)) = strict_answer(&challenge) else {
         return Some("the challenge has no answer a strict caller can give".into());
     };
-    let retry = match invoke_with(vector, Some(&answer)).await {
+    let retry = match invoke_with(vector, Some(&answer), host).await {
         Ok(retry) => retry,
         Err(why) => return Some(format!("the strict answer {}: {why}", answer.text())),
     };
@@ -1537,13 +1559,15 @@ fn response_class(vector: JsonRef<'_>, run: &Run) -> Result<(), String> {
     compare_terminal(run, expected, vector).map_or(Ok(()), Err)
 }
 
-/// Classify one vector.
+/// Classify one vector under the provider's options `host` gives for it, the strict retry
+/// and the refusal's reason included.
 async fn classify(
     vector: JsonRef<'_>,
     requests: bool,
     classes: &mut BTreeSet<&'static str>,
+    host: &impl Fn(JsonRef<'_>) -> Options,
 ) -> Class {
-    let run = match invoke(vector).await {
+    let run = match invoke_with(vector, None, host).await {
         Ok(run) => run,
         Err(why) => return Class::Failed(why),
     };
@@ -1562,14 +1586,14 @@ async fn classify(
     // answer names.
     let checked = match (checked, &run.terminal) {
         (Ok(()), Err(error)) if error.code() == "CONTEXT_REQUIRED" => {
-            retry_differs(vector, error).await.map_or(Ok(()), Err)
+            retry_differs(vector, error, host).await.map_or(Ok(()), Err)
         }
         (checked, _) => checked,
     };
     match checked {
         Ok(()) => Class::Passed,
         Err(_) if refused_before_sending(&run) => {
-            let why = reason(vector).await;
+            let why = reason(vector, host).await;
             Class::Profile(if why == "call" {
                 run.call_refusal.unwrap_or(why)
             } else {
@@ -1583,7 +1607,7 @@ async fn classify(
 /// The adapter's own reason for refusing the vector's binding, where it states one: a source
 /// check's rejection code, or the code a pull reports for the binding or its target. A
 /// binding the adapter can act on was refused at call time, which carries no code.
-async fn reason(vector: JsonRef<'_>) -> String {
+async fn reason(vector: JsonRef<'_>, host: &impl Fn(JsonRef<'_>) -> Options) -> String {
     use openbindings_kind_description::{
         CheckFailure, CheckResult, CheckSourceRequest, KindError, SourceCheckerExt,
     };
@@ -1609,7 +1633,7 @@ async fn reason(vector: JsonRef<'_>) -> String {
     else {
         return "obi".into();
     };
-    let provider = OpenApi::new(options(vector)).unwrap();
+    let provider = OpenApi::new(host(vector)).unwrap();
     let data = vector
         .get("obi")
         .and_then(|o| o.at("/sources/api/data"))
@@ -1735,7 +1759,7 @@ async fn run(corpus: &Corpus) {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
             let id = string(vector, "id").unwrap().to_owned();
-            let class = classify(vector, requests, &mut classes).await;
+            let class = classify(vector, requests, &mut classes, &options).await;
             let old = recorded.get(&id);
             let line = match &class {
                 Class::Passed => {
@@ -1868,6 +1892,144 @@ async fn the_openapi_30_delta_corpus() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_32_delta_corpus() {
     run(&CORPUS_32).await;
+}
+
+/// Q100 and Q221 reference external Path Items and Q166 external Response objects, in
+/// resources that say nothing of their own layout. A host that knows each resource's layout
+/// supplies it with the bytes, and each vector then passes under its own assertions, the
+/// strict answer to Q221's challenge included. Without it, each is refused before any
+/// request, as the coverage file records; the corpus run itself supplies no layout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_host_supplied_layout_types_external_objects() {
+    use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+    let corpus = JsonValue::parse(CORPUS_31.requests).unwrap();
+    for (id, uri, kind, pointers) in [
+        (
+            "Q100",
+            "https://docs.example/spec/pieces/part.json",
+            ReferenceKind::PathItem,
+            &["/item"][..],
+        ),
+        (
+            "Q221",
+            "https://cdn.example/pieces/item.json",
+            ReferenceKind::PathItem,
+            &["/item"][..],
+        ),
+        (
+            "Q166",
+            "https://docs.example/spec/replies.json",
+            ReferenceKind::Response,
+            &["/a", "/b"][..],
+        ),
+    ] {
+        let vector = corpus
+            .view()
+            .elements()
+            .unwrap()
+            .find(|v| string(*v, "id") == Some(id))
+            .unwrap();
+        assert!(
+            vector.get("resources").and_then(|r| r.get(uri)).is_some(),
+            "{id} supplies {uri}"
+        );
+        let layout = pointers
+            .iter()
+            .fold(ResourceLayout::new(), |layout, pointer| {
+                layout.protocol(*pointer, kind, Edition::OpenApi31)
+            });
+        let layouts = [(uri, layout)];
+        let laid_out = |vector: JsonRef<'_>| options_with(vector, &layouts);
+        let mut classes = BTreeSet::new();
+        assert_eq!(
+            classify(vector, true, &mut classes, &laid_out).await,
+            Class::Passed,
+            "{id}"
+        );
+        let run = invoke(vector).await.unwrap();
+        assert!(refused_before_sending(&run), "{id}");
+        let mut recorded = CORPUS_31.coverage.lines().filter_map(Line::parse);
+        let recorded = recorded.find(|line| line.id == id).unwrap();
+        assert_eq!(
+            classify(vector, true, &mut classes, &options).await,
+            Class::Profile(recorded.reason),
+            "{id}"
+        );
+    }
+}
+
+/// Q186 computes a number whose numeral, written without an exponent, is longer than the
+/// default `limits.number_conversion_chars`, so the corpus records it as refused. A host whose
+/// limit is that numeral's length sends the vector's request exactly. One character less, a
+/// smaller limit, or the default refuses before any request.
+#[tokio::test(flavor = "current_thread")]
+async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
+    let corpus = JsonValue::parse(CORPUS_31.requests).unwrap();
+    let vector = corpus
+        .view()
+        .elements()
+        .unwrap()
+        .find(|v| string(*v, "id") == Some("Q186"))
+        .unwrap();
+    let expected: Vec<(&str, &str)> = vector
+        .get("expected")
+        .and_then(|e| e.get("operationRequests"))
+        .and_then(|r| r.elements())
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                string(r, "method").unwrap(),
+                string(r, "targetUri").unwrap(),
+            )
+        })
+        .collect();
+    let (_, target) = expected[0];
+    let (_, numeral) = target.split_once("?q=").unwrap();
+    let default = Options::default().limits.number_conversion_chars;
+    assert!(numeral.len() > default, "{numeral} fits the default limit");
+    let limited = |chars: usize| {
+        move |vector: JsonRef<'_>| {
+            let mut options = options(vector);
+            options.limits.number_conversion_chars = chars;
+            options
+        }
+    };
+    let run = invoke_with(vector, None, &limited(numeral.len()))
+        .await
+        .unwrap();
+    assert_eq!(request_class(vector, &run), Ok(()));
+    let sent: Vec<(&str, &str)> = run
+        .sent
+        .iter()
+        .map(|sent| (sent.method.as_str(), sent.target.as_str()))
+        .collect();
+    assert_eq!(sent, expected);
+    assert!(run.terminal.is_ok());
+    for (host, run) in [
+        (
+            "one character short",
+            invoke_with(vector, None, &limited(numeral.len() - 1)).await,
+        ),
+        (
+            "half the default",
+            invoke_with(vector, None, &limited(default / 2)).await,
+        ),
+        ("the default", invoke(vector).await),
+    ] {
+        let run = run.unwrap();
+        assert!(refused_before_sending(&run), "{host}");
+        assert_eq!(
+            run.call_refusal.as_deref(),
+            Some("parameter-value-unsendable"),
+            "{host}"
+        );
+        assert_eq!(
+            run.refusal_class,
+            Some(RefusalClass::NotSupported),
+            "{host}"
+        );
+    }
 }
 
 /// The scripted host supplies a redirected resource only with the final bytes it read, once
