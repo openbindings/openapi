@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Build OpenAPI 3.2 Accept headers from resolved Response Object keys even
+  when a response media reference is broken. Pull still needs the media
+  declarations to project the operation. It now retains schema constraints
+  reached through Media Type Object references.
+
 - Invocation examples now forward each value without assessing operation schemas.
   Use explicit assessment when required. Document checks, actual request construction
   and response adaptation still run.

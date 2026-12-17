@@ -2057,7 +2057,7 @@ fn profile(
         }
         .into());
     }
-    let d = match operation.describe_with_cancellation(stop.cancellation) {
+    let d = match operation.describe_for_negotiation(stop.cancellation) {
         Ok(d) => d,
         Err(diagnostic) => {
             if let Some(error) = stopped(&diagnostic, "description-limit") {
@@ -2748,7 +2748,7 @@ impl Defect {
 /// live input. `Err` for a scheme this implementation does not implement. A defect
 /// disables only the alternative that has it.
 fn alternatives(
-    d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+    d: &dynamic_openapi_client::inspect::NegotiationDescription,
     document: &Document,
 ) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
     use crate::security::{Alternative, Family};
@@ -3008,7 +3008,7 @@ fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<
 /// distinct alternative by its scheme names, and what makes it unusable, with the
 /// declaration to repair.
 fn unusable_security(
-    d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+    d: &dynamic_openapi_client::inspect::NegotiationDescription,
     security: &[(crate::security::Alternative, Vec<Defect>)],
 ) -> (Message, String) {
     let mut seen = BTreeSet::new();
@@ -3074,7 +3074,7 @@ fn unusable_security(
 }
 
 fn undefined_scheme_pointer(
-    description: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+    description: &dynamic_openapi_client::inspect::NegotiationDescription,
 ) -> Option<String> {
     description.security.iter().find_map(|alternative| {
         let name = alternative.undefined_schemes.first()?;

@@ -510,6 +510,41 @@ enum OutputMedia<'a> {
     Common(&'a Media),
 }
 
+struct ResponseFields {
+    schema: Option<Value>,
+    item_schema: Option<Value>,
+}
+
+// Full inspection already resolved response media references. Match its descriptors
+// in authored key order, skipping keys the client did not describe (as for request
+// media). Follow no second chain and never read a schema beside a 3.2 reference.
+fn response_fields<'a>(
+    kind: Kind,
+    response: &'a ResponseDescription,
+    entries: impl Iterator<Item = (&'a str, Value)> + 'a,
+) -> impl Iterator<Item = (&'a str, ResponseFields)> + 'a {
+    let mut described = response.media.iter().peekable();
+    entries.map(move |(key, raw)| {
+        let media = described.next_if(|m| m.media_type == key);
+        let fields = if kind == Kind::OpenApi32 && raw.get("$ref").is_some() {
+            ResponseFields {
+                schema: media
+                    .and_then(|m| m.schema.as_ref())
+                    .map(|s| s.value.clone()),
+                item_schema: media
+                    .and_then(|m| m.item_schema.as_ref())
+                    .map(|s| s.value.clone()),
+            }
+        } else {
+            ResponseFields {
+                schema: raw.get("schema"),
+                item_schema: raw.get("itemSchema"),
+            }
+        };
+        (key, fields)
+    })
+}
+
 struct SuccessView {
     content: bool,
     required_headers: BTreeSet<String>,
@@ -3416,7 +3451,7 @@ impl<'a> Projector<'a> {
                     .filter_map(|(key, _)| Media::parse(key)?.rank(choice))
                     .max()
             });
-            for (key, object) in entries() {
+            for (key, fields) in response_fields(self.kind, response, entries()) {
                 if let Some(choice) = selected
                     && !Media::parse(key)
                         .and_then(|m| m.response_rank(choice))
@@ -3435,7 +3470,7 @@ impl<'a> Projector<'a> {
                 } else {
                     declared_content = true;
                 }
-                let schema = self.response_media(key, &object, selected, emit, losses)?;
+                let schema = self.response_media(key, &fields, selected, emit, losses)?;
                 if matches!(media, OutputMedia::Common(_)) {
                     let value =
                         JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
@@ -3475,13 +3510,12 @@ impl<'a> Projector<'a> {
     fn response_media(
         &mut self,
         key: &str,
-        object: &Value,
+        fields: &ResponseFields,
         selected: Option<&Media>,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<J, Error> {
-        let schema = object.get("schema");
-        let schema = schema.as_ref();
+        let schema = fields.schema.as_ref();
         let declared = Media::parse(key);
         let Some(parsed) = selected.or(declared.as_ref().filter(|m| m.concrete())) else {
             if schema.is_some()
@@ -3494,8 +3528,8 @@ impl<'a> Projector<'a> {
         };
         if self.kind == Kind::OpenApi32 && crate::media::sequence_array(parsed) {
             let mut array = vec![("type", J::str("array"))];
-            if let Some(item) = object.get("itemSchema") {
-                array.push(("items", self.root(&item, Side::Response, emit)?));
+            if let Some(item) = &fields.item_schema {
+                array.push(("items", self.root(item, Side::Response, emit)?));
             }
             let shape = J::obj(array);
             return Ok(if let Some(schema) = schema {
@@ -3604,14 +3638,14 @@ impl<'a> Projector<'a> {
                 continue;
             };
             has_alternatives |= entries.len() > 1;
-            for (key, object) in entries {
+            for (key, fields) in response_fields(self.kind, response, entries) {
                 let Some(media) = Media::parse(key) else {
                     malformed_success |= response.status != "default";
                     continue;
                 };
                 if self.kind == Kind::OpenApi32
                     && !crate::media::sequence_array(&media)
-                    && (media.sequential() || object.get("itemSchema").is_some())
+                    && (media.sequential() || fields.item_schema.is_some())
                 {
                     excluded_success |= response.status != "default";
                     let message = format!(
@@ -3625,7 +3659,7 @@ impl<'a> Projector<'a> {
                 let key = media.canonical();
                 if typed_wildcard {
                     typed_wildcard = matches!(key.as_str(), "*/*" | "application/*")
-                        && match object.get("schema") {
+                        && match fields.schema {
                             Some(schema) => self.json_wildcard_schema(&schema)?,
                             None => false,
                         };
