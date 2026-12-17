@@ -285,9 +285,10 @@ request, and predicts the challenge or refusal they give ([challenges](#embeddin
 
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name
-selection and declared value contracts, use `DefaultOperationInvoker` with an explicit
-evaluator and `ExternalSchemas`; it needs `CanActOnKind`, which this provider
-implements. Requests own a `ConformantDocument`; a document saved and reloaded must pass
+selection, use `DefaultOperationInvoker::new(provider)`. This provider implements
+`CanActOnKind`. To check an operation value, prepare the operation's input or output
+schema with an evaluator and `ExternalSchemas`, then evaluate each value explicitly.
+A successful call alone establishes no schema verdict. Requests own a `ConformantDocument`; a document saved and reloaded must pass
 `Document::validate` again. The native error of description, checking and pull is
 `openbindings_openapi::Error`, whose `kind()` and `code()` name the refusal without
 repeating any source value. OpenBindings and the published interfaces do not depend on OpenAPI.

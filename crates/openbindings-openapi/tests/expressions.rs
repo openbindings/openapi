@@ -377,7 +377,7 @@ async fn the_words_of_an_expression_refusal_are_fixed() {
 }
 
 #[tokio::test]
-async fn an_output_that_fails_the_operation_schema_is_delivered_marked() {
+async fn an_output_that_fails_the_operation_schema_is_delivered_unchanged() {
     for (kind, version) in KINDS {
         let sent = Sent::default();
         let invoker = sdk::operations(answering(json_reply(200, r#"{"id":"o-1"}"#), &sent));
@@ -393,7 +393,7 @@ async fn an_output_that_fails_the_operation_schema_is_delivered_marked() {
         let request = OperationRequest::operation(sdk::conformant(&document.to_string()), "read");
         let (values, outcome) = sdk::operate(&invoker, request, &[]).await;
         outcome.unwrap();
-        assert_eq!(values, [r#"ERR_OPERATION_VALIDATION_FAILED "o-1""#]);
+        assert_eq!(values, [r#""o-1""#]);
     }
 }
 
@@ -512,7 +512,7 @@ async fn runtime_limits_and_declines_stop_at_the_transform_that_uses_them() {
 }
 
 #[tokio::test]
-async fn a_false_output_schema_checks_values_and_a_transform_can_discard_them() {
+async fn only_an_explicit_transform_discards_a_value_with_a_false_schema() {
     for (kind, version) in KINDS {
         let source: Value = serde_json_compat::from_str(&source(version)).unwrap();
         for (reply, operation, transform, expected, error) in [
@@ -527,7 +527,7 @@ async fn a_false_output_schema_checks_values_and_a_transform_can_discard_them() 
                 (200, vec![("Content-Type", "text/plain")], ""),
                 json!({"output":false}),
                 None,
-                Some(r#"ERR_OPERATION_VALIDATION_FAILED """#),
+                Some(r#""""#),
                 None,
             ),
             (

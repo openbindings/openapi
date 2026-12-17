@@ -5,13 +5,12 @@ use dynamic_openapi_client::{
         BodyState, HeaderDelivery, Provenance, ResponseInput, TransportResult, UploadState,
     },
 };
-use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
+use openbindings::{ConformantDocument, Document, JsonValue};
 use openbindings_invocation::{
     BindingInvoker, BindingRequest, CanActOnKind, CancellationToken, Context,
     DefaultOperationInvoker, Invocation, InvocationError, InvocationOutput, OperationRequest,
-    OutputEvent, ValidationFailure, WriteError,
+    OutputEvent, WriteError,
 };
-use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
 use openbindings_source_pull::{PullRequest, PullResult, SourcePullerExt};
 use std::{
@@ -124,10 +123,10 @@ pub async fn author(kind: &str, text: &str) -> String {
     document.value().text().to_owned()
 }
 
-/// The default operation invoker, with the default evaluator, over one saved document.
+/// The default operation invoker over one saved document.
 pub struct Invoker<P> {
     pub interface: ConformantDocument,
-    pub operations: DefaultOperationInvoker<P, DefaultEvaluator>,
+    pub operations: DefaultOperationInvoker<P>,
 }
 impl<P> Invoker<P> {
     /// A request for the operation `name` of this document.
@@ -138,11 +137,7 @@ impl<P> Invoker<P> {
 pub fn invoker<P: BindingInvoker>(saved: &str, provider: P) -> Invoker<P> {
     Invoker {
         interface: conformant(saved),
-        operations: DefaultOperationInvoker::new(
-            provider,
-            DefaultEvaluator::new(),
-            ExternalSchemas::default(),
-        ),
+        operations: DefaultOperationInvoker::new(provider),
     }
 }
 /// Caller policy for one call: send one input value, close input, and drain. A
@@ -162,12 +157,6 @@ pub async fn call<P: BindingInvoker + CanActOnKind>(
         .await
         .map(|value| value.map(|v| v.text().to_owned()))
 }
-/// The end of a call whose output did not pass its schema. This program takes only
-/// validated values; another could use the one it was given.
-fn unvalidated(failure: &ValidationFailure) -> InvocationError {
-    InvocationError::new(failure.code(), None).expect("a code without data")
-}
-
 /// One finite call: send one value, which fits the default input queue, close input and
 /// drain. At most one value succeeds. A value the call does not accept, such as one over
 /// its `max_value_bytes`, ends the call unsent and refuses: it never runs without it.
@@ -195,7 +184,6 @@ pub async fn finite<F: Future<Output = Result<(), InvocationError>>>(
                     return Err(InvocationError::execution_failed());
                 }
             }
-            Some(OutputEvent::Unvalidated { failure, .. }) => return Err(unvalidated(&failure)),
             Some(OutputEvent::Complete) => return Ok(result),
             Some(OutputEvent::Error(error)) => return Err(error),
             _ => return Err(InvocationError::transport_closed()),
@@ -244,11 +232,6 @@ pub async fn drive<F: Future<Output = Result<(), InvocationError>>>(
         loop {
             match event(&mut output).await {
                 Some(OutputEvent::Output(value)) => values.push(value),
-                // Cancel, so a waiting send ends too.
-                Some(OutputEvent::Unvalidated { failure, .. }) => {
-                    output.control().cancel();
-                    return (values, Err(unvalidated(&failure)));
-                }
                 Some(OutputEvent::Complete) => return (values, Ok(())),
                 Some(OutputEvent::Error(error)) => return (values, Err(error)),
                 _ => return (values, Err(InvocationError::transport_closed())),

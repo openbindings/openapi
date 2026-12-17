@@ -1,11 +1,10 @@
 //! Registered, interleaved CPU comparisons. Manufactured credentials only.
 use dynamic_openapi_client as client;
 use openapi_json_path_consumer::{finite, reply, source};
-use openbindings::{ExternalSchemas, JsonValue};
+use openbindings::JsonValue;
 use openbindings_invocation::{
     BindingInvokerExt, CancellationToken, DefaultOperationInvoker, OperationRequest,
 };
-use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
 use std::{
     cell::Cell,
@@ -383,11 +382,7 @@ fn main() {
                                 ));
                             } else {
                                 let interface = request.interface.clone();
-                                let facade = DefaultOperationInvoker::new(
-                                    p,
-                                    DefaultEvaluator::new(),
-                                    ExternalSchemas::default(),
-                                );
+                                let facade = DefaultOperationInvoker::new(p);
                                 functions.push((
                                     mode,
                                     Box::new(move || {

@@ -117,9 +117,6 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
                 OutputEvent::Output(value) => values.push(value.text().to_owned()),
                 OutputEvent::Complete => return (values, Ok(())),
                 OutputEvent::Error(error) => return (values, Err(error)),
-                OutputEvent::Unvalidated { value, failure } => {
-                    values.push(format!("{} {}", failure.code(), value.text()));
-                }
                 _ => {}
             }
         }
@@ -134,20 +131,14 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
     result
 }
 
-/// The default operation invoker over `provider`, with the default evaluator.
-pub fn operations<P: BindingInvoker>(
-    provider: P,
-) -> DefaultOperationInvoker<P, openbindings_json_schema_evaluator::DefaultEvaluator> {
-    DefaultOperationInvoker::new(
-        provider,
-        openbindings_json_schema_evaluator::DefaultEvaluator::new(),
-        openbindings::ExternalSchemas::default(),
-    )
+/// The default operation invoker over `provider`.
+pub fn operations<P: BindingInvoker>(provider: P) -> DefaultOperationInvoker<P> {
+    DefaultOperationInvoker::new(provider)
 }
 
 /// Invoke an operation of `document` by name, as [`drive`] does.
 pub async fn operate<P: BindingInvoker + CanActOnKind>(
-    invoker: &DefaultOperationInvoker<P, openbindings_json_schema_evaluator::DefaultEvaluator>,
+    invoker: &DefaultOperationInvoker<P>,
     request: OperationRequest,
     inputs: &[&str],
 ) -> (Vec<String>, Result<(), InvocationError>) {

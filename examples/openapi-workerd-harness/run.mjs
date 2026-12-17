@@ -368,11 +368,9 @@ async function pullLarge(worker) {
 const LANES = [
   ['binding', 'fetch'],
   ['operation', 'fetch'],
-  ['prepared', 'fetch'],
   ['plain', 'fetch'],
   ['binding', 'scripted'],
   ['operation', 'scripted'],
-  ['prepared', 'scripted'],
 ];
 async function measure(directory, large) {
   const A = origins.A.url;

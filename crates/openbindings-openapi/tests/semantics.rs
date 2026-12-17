@@ -1,6 +1,6 @@
 //! How the adapter composes with the checked binding and operation invokers: closure
 //! and cardinality before effects, terminal outcomes, cancellation, and the operation
-//! layer's own selection and contracts.
+//! layer's selection independent of value assessment.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -435,7 +435,7 @@ async fn pending_local_host_cancellation_and_drop_release_owners() {
 }
 
 #[tokio::test]
-async fn integer_contracts_are_the_operation_layers_and_the_binding_sends_the_value() {
+async fn exact_integer_assessment_is_independent_of_both_invokers() {
     let data = serde_json_compat::json!({"document":r#"{"openapi":"3.1.2","info":{"title":"Numbers","version":"1"},"servers":[{"url":"https://numbers.invalid"}],"paths":{"/n":{"get":{"parameters":[{"name":"n","in":"query","schema":{"type":"integer"}}],"responses":{"204":{"description":"empty"}}}}}}"#}).to_string();
     let calls = Rc::new(Cell::new(0));
     let provider =
@@ -449,9 +449,15 @@ async fn integer_contracts_are_the_operation_layers_and_the_binding_sends_the_va
     let name = binding.operation_key().to_owned();
     let key = binding.key().to_owned();
     let operations = sdk::operations(&provider);
-    // The pulled operation's input schema declares an integer, which the operation invoker
-    // checks. The binding evaluates no schema of the description: it sends the value as
-    // the canonical numeral of its exact JSON number.
+    let evaluator = openbindings_json_schema_evaluator::DefaultEvaluator::new();
+    let resources = openbindings::ExternalSchemas::default();
+    let prepared = document
+        .operation_identified_by(&name)
+        .unwrap()
+        .input()
+        .unwrap()
+        .prepare(&evaluator, &resources)
+        .unwrap();
     for (token, integer) in [
         ("10e-1", true),
         ("10.0e-1", true),
@@ -469,8 +475,13 @@ async fn integer_contracts_are_the_operation_layers_and_the_binding_sends_the_va
         assert!(outcome.is_ok(), "binding {token}");
         let request = OperationRequest::operation(document.clone(), &name);
         let (_, outcome) = sdk::operate(&operations, request, &[&input]).await;
-        assert_eq!(outcome.is_ok(), integer, "operation {token}");
-        assert_eq!(calls.get() - before, if integer { 2 } else { 1 });
+        assert!(outcome.is_ok(), "operation {token}");
+        assert_eq!(calls.get() - before, 2);
+        match prepared.evaluate(&json(&input)) {
+            openbindings::ValueOutcome::Satisfies => assert!(integer),
+            openbindings::ValueOutcome::Fails { .. } => assert!(!integer),
+            _ => panic!("no verdict for {token}"),
+        }
     }
 }
 
@@ -526,15 +537,9 @@ async fn incomplete_headers_and_pre_cancel_are_not_success() {
     assert_eq!(calls.get(), 0);
 }
 
-// An author contract whose reference the supplied resources cannot resolve establishes
-// no verdict, naming the schema that holds the reference. Plain invocation checks on the
-// first value, so an input is refused before the provider call. An output is delivered,
-// marked. (A same-document reference that identifies no schema makes no conformant
-// document under OpenBindings OBI-12.)
 #[tokio::test]
-async fn defective_author_references_refuse_an_input_and_mark_an_output() {
+async fn unresolved_author_references_affect_only_explicit_assessment() {
     use openbindings::{NoVerdictReason, ValueOutcome};
-    use openbindings_invocation::ValidationEvidence;
     for direction in ["input", "output"] {
         let calls = Rc::new(Cell::new(0));
         let provider = OpenApi::default().with_transport(host(
@@ -545,39 +550,28 @@ async fn defective_author_references_refuse_an_input_and_mark_an_output() {
         ));
         let schema = json(r#"{"$ref":"https://contracts.invalid/missing"}"#);
         let interface = edited(&["operations", "create", direction], schema);
+        let op = interface.operation_identified_by("create").unwrap();
+        let schema = if direction == "input" {
+            op.input()
+        } else {
+            op.output()
+        }
+        .unwrap();
         let facade = sdk::operations(provider);
-        let call = facade
-            .invoke(
-                OperationRequest::operation(interface, "create"),
-                CancellationToken::new(),
-            )
-            .unwrap();
-        let control = call.control();
-        let (mut sender, mut output) = call.split();
-        sender.send(json("{}")).await.unwrap();
-        sender.close();
-        let failure = match terminal(&mut output).await {
-            Some(OutputEvent::Unvalidated { value, failure }) => {
-                assert_eq!(value.text(), "null");
-                assert!(matches!(
-                    terminal(&mut output).await,
-                    Some(OutputEvent::Complete)
-                ));
-                failure
-            }
-            Some(OutputEvent::Error(error)) => {
-                assert_eq!(error.code(), "ERR_SCHEMA_UNRESOLVED");
-                control.validation_failure().unwrap()
-            }
-            _ => panic!("neither a marked output nor a refused input"),
+        let request = OperationRequest::operation(interface, "create");
+        let (values, outcome) = sdk::operate(&facade, request, &["{}"]).await;
+        assert!(outcome.is_ok());
+        assert_eq!(values, ["null"]);
+        assert_eq!(calls.get(), 1);
+        let evaluator = openbindings_json_schema_evaluator::DefaultEvaluator::new();
+        let resources = openbindings::ExternalSchemas::default();
+        let prepared = schema.prepare(&evaluator, &resources).unwrap();
+        let value = if direction == "input" {
+            "{}"
+        } else {
+            &values[0]
         };
-        assert_eq!(calls.get(), usize::from(direction == "output"));
-        assert_eq!(failure.code(), "ERR_SCHEMA_UNRESOLVED");
-        assert_eq!(failure.direction().as_str(), direction);
-        // The evaluator prepares lazily and reports the reference it could not resolve
-        // at the slot that holds it, with no value verdict.
-        let ValidationEvidence::Evaluation(ValueOutcome::NoVerdict { detail }) = failure.evidence()
-        else {
+        let ValueOutcome::NoVerdict { detail } = prepared.evaluate(&json(value)) else {
             panic!("unresolved-reference evidence lost");
         };
         assert_eq!(detail.reason, NoVerdictReason::ResourceUnavailable);
@@ -592,7 +586,7 @@ async fn defective_author_references_refuse_an_input_and_mark_an_output() {
 }
 
 #[tokio::test]
-async fn generic_selection_and_author_contracts_remain_in_the_operation_layer() {
+async fn generic_selection_remains_independent_of_author_contracts() {
     let calls = Rc::new(Cell::new(0));
     let provider =
         OpenApi::default().with_transport(host(calls.clone(), 200, "null", BodyState::Complete));
@@ -611,17 +605,12 @@ async fn generic_selection_and_author_contracts_remain_in_the_operation_layer() 
     let (_, outcome) = sdk::operate(&facade, request, &["{}"]).await;
     assert!(outcome.is_ok());
     assert_eq!(calls.get(), 1);
-    for (side, expected_calls) in [("input", 1), ("output", 2)] {
+    for (side, expected_calls) in [("input", 2), ("output", 3)] {
         let interface = edited(&["operations", "health", side], json("false"));
         let request = OperationRequest::operation(interface, "health");
         let (values, outcome) = sdk::operate(&facade, request, &["{}"]).await;
-        if side == "output" {
-            assert!(outcome.is_ok());
-            assert_eq!(values, ["ERR_OPERATION_VALIDATION_FAILED null"]);
-        } else {
-            assert!(outcome.is_err());
-            assert!(values.is_empty());
-        }
+        assert!(outcome.is_ok());
+        assert_eq!(values, ["null"]);
         assert_eq!(calls.get(), expected_calls);
     }
 }

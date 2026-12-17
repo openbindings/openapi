@@ -274,7 +274,7 @@ async fn a_value_the_call_does_not_accept_ends_the_call_unsent() {
     clippy::await_holding_lock,
     reason = "Each test owns its Tokio runtime."
 )]
-async fn an_output_that_fails_its_schema_ends_the_call_with_the_checks_code() {
+async fn an_output_that_fails_its_schema_is_delivered_unchanged() {
     let _guard = OWNER_COUNTER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -296,19 +296,18 @@ async fn an_output_that_fails_its_schema_ends_the_call_with_the_checks_code() {
     );
     let facade = invoker(&saved, provider);
     let name = facade.interface.operations().remove(0).key().to_owned();
-    let error = call(&facade, facade.operation(&name), INPUT)
+    let output = call(&facade, facade.operation(&name), INPUT)
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), "ERR_OPERATION_VALIDATION_FAILED");
+        .unwrap()
+        .unwrap();
+    assert_eq!(output, OUTPUT);
     let job = facade
         .operations
         .invoke(facade.operation(&name), CancellationToken::new())
         .unwrap();
     let input = openbindings::JsonValue::parse(INPUT).unwrap();
     let (values, terminal) = drive(job, vec![input]).await;
-    assert!(values.is_empty());
-    assert_eq!(
-        terminal.unwrap_err().code(),
-        "ERR_OPERATION_VALIDATION_FAILED"
-    );
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].text(), OUTPUT);
+    terminal.unwrap();
 }

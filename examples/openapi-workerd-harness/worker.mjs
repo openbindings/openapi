@@ -3,7 +3,7 @@
 import wasmModule from './openapi_workerd_harness_bg.wasm';
 import {
   initSync, invoke_binding, pull_source, load, call,
-  cs_setup, cs_parse, cs_validate, cs_source, cs_analyze, cs_prepare, cs_call, cs_reset,
+  cs_setup, cs_parse, cs_validate, cs_source, cs_analyze, cs_call, cs_reset,
 } from './openapi_workerd_harness.js';
 
 let exports;
@@ -63,11 +63,10 @@ async function warm(job) {
 // The steps of a first request, each timed alone, in this order. A round that is not
 // the isolate's first runs the same steps with fresh objects on compiled code. With
 // `marks`, each step boundary is logged, so a run with V8's compilation trace can charge
-// each compiled function to the step that compiled it. With `bindingOnly`, no operation
-// is prepared and only the binding invoker calls, so no value is validated.
+// each compiled function to the step that compiled it. With `bindingOnly`, only the binding invoker calls.
 const STEP_CALLS = [
-  ['prepared', 'scripted'],
-  ['prepared', 'fetch'],
+  ['operation', 'scripted'],
+  ['operation', 'fetch'],
   ['binding', 'scripted'],
   ['binding', 'fetch'],
 ];
@@ -94,10 +93,6 @@ async function steps(job, name, first) {
   lap('source');
   await cs_analyze();
   lap('analyze');
-  if (!job.bindingOnly) {
-    cs_prepare();
-    lap('prepare');
-  }
   for (const [path, lane] of stepCalls(job)) {
     const outcome = await cs_call(path, lane);
     if (outcome !== 'ok') throw new Error(`${name} ${path}/${lane}: ${outcome}`);
