@@ -422,9 +422,54 @@ fn reply(value: JsonRef<'_>) -> Reply {
     }
 }
 
+/// The redirect statuses a host follows (RFC 9110 section 15.4).
+const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
+
+/// Where a host following the `Location` of each scripted redirect from `start` ends: the
+/// URI it finally read and that response's octets. `None` when the host withholds or lacks
+/// the final octets: a hop its destination policy denies, an opaque redirect, a `Location`
+/// that is missing or names no scripted resource, more than `limit` hops, or a last
+/// response that is not a complete `200`. Each `Location` resolves against the URI that
+/// gave it.
+fn followed(
+    scripted: &BTreeMap<&str, Reply>,
+    start: &str,
+    denied: &[&str],
+    limit: usize,
+) -> Option<(String, Vec<u8>)> {
+    let mut at = start.to_owned();
+    for _ in 0..=limit {
+        if denied.contains(&at.as_str()) {
+            return None;
+        }
+        let reply = scripted.get(at.as_str())?;
+        if !reply.observable {
+            return None;
+        }
+        if !REDIRECTS.contains(&reply.status) {
+            return (reply.status == 200 && reply.complete).then(|| (at, reply.body.clone()));
+        }
+        let (_, location) = reply
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))?;
+        let mut next = url::Url::parse(&at)
+            .ok()?
+            .join(std::str::from_utf8(location).ok()?)
+            .ok()?;
+        next.set_fragment(None);
+        at = next.into();
+    }
+    None
+}
+
 /// The provider's options for a vector: the host's redirect ceiling and description size
 /// ceiling, and each resource the vector supplies with a complete `200` as a copy the host
-/// holds for its URI, which counts as a reading of it. This implementation never retrieves.
+/// holds for its URI, which counts as a reading of it. A resource other than the entry that
+/// the vector scripts as a redirect is the copy the host holds after following it: the URI
+/// finally read is supplied once, with every URI requested that led there as its aliases. A
+/// redirect that ends at the entry location adds no alias, and the entry keeps its bytes.
+/// This implementation never retrieves.
 fn options(vector: JsonRef<'_>) -> Options {
     let mut options = Options::default();
     if let Some(fixtures) = vector.get("host") {
@@ -468,6 +513,36 @@ fn options(vector: JsonRef<'_>) -> Options {
         .and_then(|obi| obi.at("/sources/api/data"))
         .filter(|data| data.get("document").is_none())
         .and_then(|data| string(data, "location"));
+    let scripted: BTreeMap<&str, Reply> = vector
+        .get("resources")
+        .and_then(|r| r.members())
+        .into_iter()
+        .flatten()
+        .map(|resource| (resource.name.as_str().unwrap(), reply(resource.value)))
+        .collect();
+    // Each URI finally read through redirects, with its bytes and every URI requested that
+    // led there. One that ends at the entry location gives no alias: those bytes are the
+    // entry's, and a resource at the entry's identity would collide with it.
+    let mut finals: BTreeMap<String, (Vec<u8>, Vec<String>)> = BTreeMap::new();
+    let limit = options.limits.redirects.min(20);
+    for (&uri, reply) in &scripted {
+        if entry_location == Some(uri) || !REDIRECTS.contains(&reply.status) {
+            continue;
+        }
+        if let Some((last, body)) = followed(&scripted, uri, &denied, limit)
+            && entry_location != Some(last.as_str())
+        {
+            let (_, aliases) = finals.entry(last).or_insert_with(|| (body, vec![]));
+            aliases.push(uri.to_owned());
+        }
+    }
+    for (last, (body, aliases)) in &finals {
+        options.resources.push(
+            ResourceInput::at(last, body.clone())
+                .and_then(|input| input.aliases(aliases.clone()))
+                .expect("a redirected resource identity"),
+        );
+    }
     for resource in vector
         .get("resources")
         .and_then(|r| r.members())
@@ -476,7 +551,11 @@ fn options(vector: JsonRef<'_>) -> Options {
     {
         let uri = resource.name.as_str().unwrap();
         let reply = reply(resource.value);
-        if reply.status == 200 && reply.complete && !denied.contains(&uri) {
+        if reply.status == 200
+            && reply.complete
+            && !denied.contains(&uri)
+            && !finals.contains_key(uri)
+        {
             if entry_location == Some(uri) {
                 options
                     .location_documents
@@ -1789,6 +1868,185 @@ async fn the_openapi_30_delta_corpus() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_32_delta_corpus() {
     run(&CORPUS_32).await;
+}
+
+/// The scripted host supplies a redirected resource only with the final bytes it read, once
+/// at the URI finally read with each URI requested that led there as an alias, and never
+/// the entry's redirect.
+#[test]
+fn the_host_supplies_a_redirected_resource_only_with_its_final_bytes() {
+    use dynamic_openapi_client::graph::DocumentBuilder;
+    use openbindings_openapi::{GraphLimits, Limits};
+    use serde_json_compat::{Value, json};
+    const REQUESTED: &str = "https://docs.example/old/part.json";
+    const FINAL: &str = "https://docs.example/new/part.json";
+    const ENTRY: &[u8] =
+        br#"{"openapi":"3.2.1","info":{"title":"Entry","version":"1"},"paths":{}}"#;
+    let read = || json!({"status": 200, "bodyHex": "7b7d"});
+    let moved = |to: &str| json!({"status": 302, "headers": [["Location", to]], "bodyHex": ""});
+    // Each resource the client admits from the options: its retrieval URI and its other
+    // aliases. The redirected resources are those with an alias. The entry is the location
+    // document the host supplies, at its location as the adapter adds it, or else its own.
+    let admitted = |options: Options| {
+        let mut builder = DocumentBuilder::new(Limits::default(), GraphLimits::default());
+        let (location, bytes) = options
+            .location_documents
+            .iter()
+            .next()
+            .map_or(("https://entry.example/api.json", ENTRY), |(uri, bytes)| {
+                (uri.as_str(), &bytes[..])
+            });
+        let entry = builder
+            .add(ResourceInput::at(location, bytes).unwrap())
+            .unwrap();
+        for resource in options.resources {
+            builder.add(resource).unwrap();
+        }
+        let document = builder.build(entry).unwrap();
+        let admitted: Vec<(String, Vec<String>)> = document
+            .resources()
+            .filter(|resource| resource.id() != entry)
+            .map(|resource| {
+                let retrieval = resource.retrieval_uri().unwrap().to_owned();
+                let aliases = resource
+                    .aliases()
+                    .filter(|alias| *alias != retrieval)
+                    .map(str::to_owned)
+                    .collect();
+                (retrieval, aliases)
+            })
+            .collect();
+        admitted
+    };
+    // The redirected resources as sorted (requested, final) pairs, and how many resources
+    // are held at their own URI alone.
+    let held = |vector: Value| {
+        let admitted = admitted(options(
+            JsonValue::parse(vector.to_string()).unwrap().view(),
+        ));
+        let mut redirected: Vec<(String, String)> = admitted
+            .iter()
+            .flat_map(|(retrieval, aliases)| {
+                aliases
+                    .iter()
+                    .map(move |alias| (alias.clone(), retrieval.clone()))
+            })
+            .collect();
+        redirected.sort();
+        let direct = admitted
+            .iter()
+            .filter(|(_, aliases)| aliases.is_empty())
+            .count();
+        (redirected, direct)
+    };
+    let followed = || vec![(REQUESTED.to_owned(), FINAL.to_owned())];
+    // Followed, with an absolute or a relative Location; the final bytes are supplied once.
+    for location in [FINAL, "../new/part.json"] {
+        let vector = json!({"resources": {REQUESTED: moved(location), FINAL: read()}});
+        assert_eq!(held(vector), (followed(), 0), "{location}");
+    }
+    // Withheld by the host's policy, incomplete, absent, past the host's redirect limit or
+    // in a loop: no redirected resource.
+    for (resources, host, direct) in [
+        (
+            json!({REQUESTED: moved(FINAL), FINAL: read()}),
+            json!({"deniedResolvedUrls": [FINAL]}),
+            0,
+        ),
+        (
+            json!({REQUESTED: moved(FINAL), FINAL: {"status": 200, "complete": false, "bodyHex": "7b"}}),
+            json!({}),
+            0,
+        ),
+        (json!({REQUESTED: moved(FINAL)}), json!({}), 0),
+        (
+            json!({REQUESTED: moved(FINAL), FINAL: read()}),
+            json!({"redirectLimit": 0}),
+            1,
+        ),
+        (
+            json!({REQUESTED: moved(FINAL), FINAL: moved(REQUESTED)}),
+            json!({}),
+            0,
+        ),
+    ] {
+        let vector = json!({"resources": resources, "host": host});
+        assert_eq!(held(vector.clone()), (vec![], direct), "{vector}");
+    }
+    // A redirected entry location is out of scope: the final copy is held at its own URI.
+    let vector = json!({
+        "obi": {"sources": {"api": {"data": {"location": REQUESTED}}}},
+        "resources": {REQUESTED: moved(FINAL), FINAL: read()}
+    });
+    assert_eq!(held(vector), (vec![], 1));
+    // Several requested URIs reaching one final URI, through a chain or each directly: its
+    // bytes are supplied once, with every requested URI as an alias. A second resource at
+    // the final URI would fail admission above.
+    const OTHER: &str = "https://docs.example/other/part.json";
+    let pairs = |requested: &[&str]| {
+        let mut pairs: Vec<_> = requested
+            .iter()
+            .map(|uri| ((*uri).to_owned(), FINAL.to_owned()))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    for resources in [
+        json!({REQUESTED: moved(OTHER), OTHER: moved("../new/part.json"), FINAL: read()}),
+        json!({REQUESTED: moved(FINAL), OTHER: moved(FINAL), FINAL: read()}),
+    ] {
+        let vector = json!({"resources": resources});
+        let supplied = options(JsonValue::parse(vector.to_string()).unwrap().view());
+        assert_eq!(supplied.resources.len(), 1, "{vector}");
+        assert_eq!(held(vector), (pairs(&[REQUESTED, OTHER]), 0));
+    }
+    // A chain keeps the host's refusals: a denied hop withholds every URI that passes
+    // through it, and a URI past the redirect limit is no alias though a later one is.
+    for (host, redirected, direct) in [
+        (json!({"deniedResolvedUrls": [OTHER]}), vec![], 1),
+        (json!({"redirectLimit": 1}), pairs(&[OTHER]), 0),
+    ] {
+        let vector = json!({
+            "resources": {REQUESTED: moved(OTHER), OTHER: moved(FINAL), FINAL: read()},
+            "host": host
+        });
+        assert_eq!(held(vector.clone()), (redirected, direct), "{vector}");
+    }
+    // A redirect to the entry location adds no alias and leaves the entry its own bytes,
+    // while another redirect is still followed.
+    const LOCATION: &str = "https://docs.example/api.json";
+    let entry: String = ENTRY.iter().map(|b| format!("{b:02x}")).collect();
+    let entry = json!({"status": 200, "bodyHex": entry});
+    let vector = json!({
+        "obi": {"sources": {"api": {"data": {"location": LOCATION}}}},
+        "resources": {
+            LOCATION: entry,
+            OTHER: moved(LOCATION),
+            REQUESTED: moved(FINAL),
+            FINAL: read()
+        }
+    });
+    let supplied = options(JsonValue::parse(vector.to_string()).unwrap().view());
+    assert_eq!(
+        supplied.location_documents.get(LOCATION).map(|b| &b[..]),
+        Some(ENTRY)
+    );
+    assert_eq!(held(vector), (pairs(&[REQUESTED]), 0));
+    // Q32-090 itself.
+    let corpus = JsonValue::parse(CORPUS_32.requests).unwrap();
+    let vector = corpus
+        .view()
+        .elements()
+        .unwrap()
+        .find(|v| string(*v, "id") == Some("Q32-090"))
+        .unwrap();
+    assert_eq!(
+        admitted(options(vector)),
+        [(
+            "https://api.example/new/part.json".to_owned(),
+            vec!["https://api.example/old/part.json".to_owned()]
+        )]
+    );
 }
 
 #[test]
