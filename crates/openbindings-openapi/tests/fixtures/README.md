@@ -20,6 +20,12 @@ expected results, provenance and SHA-256 digests as a historical record; its wor
 that record's and does not describe current behavior. Of the seeds, the maintained tests
 read only `minimal-31.yaml`, as a YAML document this implementation refuses.
 
+The kinds' conformance corpora, run by `tests/conformance.rs`, are under `conformance/`
+for 3.1, `conformance-30/` for 3.0 and `conformance-32/` for 3.2; each folder's
+`PROVENANCE.md` names the specification commit it comes from. The 3.2 corpus is one
+corpus of 183 request vectors and 39 response vectors, all read under the one 3.2 kind.
+Its coverage file records request vectors alone: every response vector must pass.
+
 The other small files (duplicate IDs, malformed-only operations, subordinate defects,
 empty and future-version sources, invalid paths and known client Path Item limitations)
 are authored inputs that no maintained test reads. Inline variants in the tests cover

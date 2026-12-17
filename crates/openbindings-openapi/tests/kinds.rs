@@ -1,4 +1,4 @@
-//! The two private kinds' labels and the retired labels, which every role refuses exactly
+//! The three private kinds' labels and the retired labels, which every role refuses exactly
 //! as it refuses any other unknown kind, before reading input.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -16,16 +16,19 @@ use openbindings_kind_description::{
     CHECK_SOURCE, CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
     KindError, SourceCheckerExt,
 };
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
+/// The 3.2 label that never shipped, retired for [`KIND_32`].
+const RETIRED_32: &str = "local.openapi-3.2.r3";
 /// The earlier private labels, which no role supports any longer.
-const RETIRED: [&str; 4] = [
+const RETIRED: [&str; 5] = [
     "local.openapi-json-probe.r1",
     "local.openapi30-json-probe.r1",
     "local.openapi-3.1.r2",
     "local.openapi-3.0.r2",
+    RETIRED_32,
 ];
 
 fn description(version: &str, servers: &[&str]) -> String {
@@ -84,7 +87,8 @@ async fn invoke<P: BindingInvoker>(
 }
 
 #[tokio::test]
-async fn the_labels_name_the_third_revision() {
+async fn the_labels_name_their_current_revisions() {
+    assert_eq!(KIND_32, "local.openapi-3.2.r4");
     assert_eq!(KIND_31, "local.openapi-3.1.r3");
     assert_eq!(KIND_30, "local.openapi-3.0.r3");
     let provider = OpenApi::default();
@@ -103,15 +107,7 @@ async fn the_labels_name_the_third_revision() {
         ),
     ] {
         let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
-        assert_eq!(
-            kinds,
-            [
-                KIND_31,
-                KIND_30,
-                openbindings_openapi::KIND_32,
-                openbindings_openapi::KIND_32_R4
-            ]
-        );
+        assert_eq!(kinds, [KIND_31, KIND_30, KIND_32]);
         for summary in &listed {
             let supports: Vec<_> = summary.supports().map(|s| s.as_str().unwrap()).collect();
             let mut expected = vec![pull, CHECK_SOURCE];
@@ -121,7 +117,7 @@ async fn the_labels_name_the_third_revision() {
             assert_eq!(supports, expected);
         }
     }
-    for kind in [KIND_31, KIND_30] {
+    for kind in [KIND_31, KIND_30, KIND_32] {
         assert!(!provider.can_act_on(kind));
         assert!(invoker.can_act_on(kind));
     }
@@ -142,8 +138,7 @@ async fn routing_agrees_with_published_invocation_support() {
     let known: Vec<String> = invoker_listing
         .iter()
         .map(|summary| summary.kind().as_str().unwrap().to_owned())
-        .chain([KIND_31, KIND_30].map(str::to_owned))
-        .chain([openbindings_openapi::KIND_32_R4.to_owned()])
+        .chain([KIND_31, KIND_30, KIND_32].map(str::to_owned))
         .chain(RETIRED.map(str::to_owned))
         .chain(["unknown.kind".to_owned()])
         .collect();
@@ -172,7 +167,7 @@ async fn routing_agrees_with_published_invocation_support() {
         assert_eq!(invoker.can_act_on(kind), described, "{kind}");
     }
     // Without a transport the description makes no invocation claim and no disclosure.
-    for kind in [KIND_31, KIND_30] {
+    for kind in [KIND_31, KIND_30, KIND_32] {
         let description = provider
             .describe_kind(
                 DescribeKindRequest::new(kind).unwrap(),
@@ -187,7 +182,7 @@ async fn routing_agrees_with_published_invocation_support() {
 
 #[tokio::test]
 async fn retired_labels_are_refused_as_unknown_kinds_before_any_work() {
-    for (version, current) in [("3.1.2", KIND_31), ("3.0.4", KIND_30)] {
+    for (version, current) in [("3.2.1", KIND_32), ("3.1.2", KIND_31), ("3.0.4", KIND_30)] {
         let text = description(version, &["https://kinds.example.test"]);
         // Both the earlier carrier and the current one; neither is read under a retired label.
         let carriers = [
@@ -236,6 +231,73 @@ async fn retired_labels_are_refused_as_unknown_kinds_before_any_work() {
         }
         assert_eq!(calls.get(), 1, "a refused kind never reaches the host");
     }
+}
+
+#[tokio::test]
+async fn the_unreleased_32_r3_label_is_not_recognized() {
+    // A 3.2 description names the current 3.2 kind, never the retired label.
+    let text = description("3.2.1", &["https://kinds.example.test"]);
+    assert_eq!(openbindings_openapi::kind_for(&text), Some(KIND_32));
+    let provider = OpenApi::default();
+    let calls = Rc::new(Cell::new(0));
+    let invoker = OpenApi::default().with_transport(counting_host(calls.clone()));
+    for listing in [
+        provider.list_kinds(CancellationToken::new()).await.unwrap(),
+        invoker.list_kinds(CancellationToken::new()).await.unwrap(),
+    ] {
+        assert!(
+            listing
+                .iter()
+                .all(|summary| summary.kind().as_str() != Some(RETIRED_32))
+        );
+    }
+    // Neither the label nor a near spelling of either 3.2 label stands for the 3.2 kind.
+    for kind in [
+        RETIRED_32,
+        "local.openapi-3.2.R3",
+        "local.openapi-3.2.R4",
+        "local.openapi-3.2",
+        "local.openapi-3.2.r3 ",
+    ] {
+        assert!(!provider.can_act_on(kind), "{kind}");
+        assert!(!invoker.can_act_on(kind), "{kind}");
+    }
+    // A 3.2 source that the current label reads is refused under the retired one by every
+    // role, as an unknown kind.
+    let data = json!({"document": text});
+    let description = provider
+        .describe_kind(
+            DescribeKindRequest::new(RETIRED_32).unwrap(),
+            CancellationToken::new(),
+        )
+        .await;
+    let Err(KindError::Provider(error)) = description else {
+        panic!("{RETIRED_32} is described");
+    };
+    assert_eq!(error.code(), "unsupported-kind");
+    let check = CheckSourceRequest::new(RETIRED_32, Some(sdk::value(&data)), None).unwrap();
+    match provider.check_source(check, CancellationToken::new()).await {
+        Ok(CheckResult::Rejected(rejection)) => assert_eq!(
+            rejection.code().as_str(),
+            Some("openbindings.openapi.unsupported-kind")
+        ),
+        _ => panic!("{RETIRED_32} is checked"),
+    }
+    let error = sdk::pull(
+        &provider,
+        sdk::empty(RETIRED_32, &data.to_string()),
+        sdk::SOURCE,
+    )
+    .await
+    .err()
+    .map(sdk::operational)
+    .unwrap();
+    assert_eq!(error.code(), "unsupported-kind");
+    let refused = invoke(&invoker, RETIRED_32, &data, None).await.unwrap_err();
+    assert_eq!(refused.code(), "ERR_REFUSED");
+    assert_eq!(calls.get(), 0);
+    invoke(&invoker, KIND_32, &data, None).await.unwrap();
+    assert_eq!(calls.get(), 1);
 }
 
 #[tokio::test]

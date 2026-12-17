@@ -1,31 +1,30 @@
 # OpenAPI adapter
 
 The OpenAPI kind adapter implements kind description, source pull and binding invocation
-for three private kinds, and an opt-in preview label of the 3.2 kind. Its `OpenApi<T>`
-provider also implements the kind descriptor's `checkSource` operation.
+for three private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
+`checkSource` operation.
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
-| `local.openapi-3.2.r3` | `openapi` 3.2.x, read under OpenAPI 3.2.1 | `KIND_32` | 3.2.1 |
-| `local.openapi-3.2.r4` | As `local.openapi-3.2.r3`; a preview, [below](#the-32-r4-preview) | `KIND_32_R4` | 3.2.1 |
+| `local.openapi-3.2.r4` | `openapi` 3.2.x, read under OpenAPI 3.2.1; [sequence records](#32-sequence-records) | `KIND_32` | 3.2.1 |
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
 
-### The 3.2 r4 preview
+The unreleased `local.openapi-3.2.r3` label is retired: every role refuses it as an
+unknown kind ([roles and kinds](#roles-and-kinds)).
 
-`local.openapi-3.2.r4` is a private label that a source uses only when its author names it.
-`kind_for` never returns it, and nothing moves a `local.openapi-3.2.r3` source to it. It
-reads the same 3.2 descriptions, bindings and source data as `local.openapi-3.2.r3`, and
-differs in one way only:
+### 3.2 sequence records
+
+Under `local.openapi-3.2.r4`, a final 2xx JSON sequence is read record by record:
 
 - A final 2xx response whose content is a JSON sequence the binding accepts
   (`application/json-seq` or a `+json-seq` type, `application/jsonl` or
   `application/x-ndjson`) delivers each record as its own output value, a one-element
   array holding that record. The binding's `output` applies to each array once. It is not
   applied again at the end of the sequence.
-- An empty sequence delivers no output values. Under r3 the same response is one value, `[]`.
-- A complete `application/json` array is still one output value, unchanged. Non-2xx
-  responses complete or fail as under r3, `failure` mapping included.
+- An empty sequence delivers no output values.
+- A complete `application/json` array is still one output value, unchanged. A non-2xx
+  JSON sequence is read whole, as one array, for `failure` mapping and diagnostics.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
   `ERR_EXECUTION_FAILED` for a failed body). A body that the host retains whole and that
@@ -34,7 +33,8 @@ differs in one way only:
 Records are delivered as they arrive only when the transport offers the content through
 its `TransportReport` while receiving it. Otherwise they are read from the retained
 content once the response completes. Either way, the configured limits still apply. The
-preview promises no unbounded streaming, and no streaming on every host.
+kind promises no unbounded streaming, and no streaming on every host. The 3.1 and 3.0
+kinds read every response whole.
 
 ## Embedding
 
@@ -57,8 +57,8 @@ one source, `prepare_source(source, &cancellation)` reads it once, and the retur
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. So is each
 [JSONata expression](#jsonata-expressions) a binding carries. `kind_for(text)` picks
-`KIND_32`, `KIND_31` or `KIND_30` from a JSON document's `openapi` version, never the
-preview. A host importing YAML
+`KIND_32`, `KIND_31` or `KIND_30` from a JSON document's `openapi` version. A host
+importing YAML
 calls `check_description_yaml` on the original bytes before converting it to JSON. It
 can also pass through the original JSON or YAML text as `document`.
 
@@ -289,8 +289,8 @@ standard, and this package does not implement a published OpenAPI binding specif
 Their meaning follows the project's candidate `openbindings.openapi-3.1@1` kind as
 decided so far; until that is published, they keep private labels. The earlier private
 labels `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
-`local.openapi-3.1.r2` and `local.openapi-3.0.r2` are retired: their meaning stays
-frozen, they are never reused, and every role refuses them before any work, exactly as it
+`local.openapi-3.1.r2`, `local.openapi-3.0.r2` and the unreleased `local.openapi-3.2.r3`
+are retired: their meaning stays frozen, they are never reused, and every role refuses them before any work, exactly as it
 refuses any other unknown kind: a call refuses with `ERR_REFUSED` before reading its
 input, a check rejects with `openbindings.openapi.unsupported-kind`, and a description
 or a pull fails with the native code `unsupported-kind`.
@@ -323,10 +323,8 @@ repeating any source value. OpenBindings and the published interfaces do not dep
 
 The three kinds use the edition selected by the source. The source kind must match the
 description's edition, including when reusing a prepared source. A mismatch is rejected
-with `unqualified-description`. Under 3.0 or 3.1 the rejection names the source's label.
-Under 3.2 it names the edition ("a source kind for OpenAPI 3.2"), because both 3.2 labels
-read it. Either way, when the document declares another supported edition, the rejection
-names that edition's kind. Nothing is migrated automatically. Patch-family admission
+with `unqualified-description`, which names the source's label and, when the document
+declares another supported edition, that edition's kind. Nothing is migrated automatically. Patch-family admission
 is not a claim of testing every patch or every capability. Shared-subset 3.0.0/3.0.3
 smoke cases complement the main 3.0.4 fixtures. Local non-`Send` hosts work on Wasm;
 native hosts retain `Send` when their futures and captured state are `Send`.
@@ -345,11 +343,11 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
-it. A profile refusal is one before any request where the kinds send one or reach another
+SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
+beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 213 vectors give 211 passes and 2 refusals,
+the 3.2 delta corpus's 222 vectors give 220 passes and 2 refusals,
 and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1219,10 +1217,11 @@ How content becomes a value:
   `openbindings.openapi.response`.
 - **Typed zero-length representations** follow the same decoding rules as other
   representations. Empty text and empty binary data both yield `""`. Empty JSON
-  fails decoding. In 3.2 complete JSON Lines, NDJSON and JSON
-  text sequences become one ordered array. Each empty sequence yields `[]`.
-  An incomplete item fails the whole representation. The decoder never emits a
-  partial array. Event streams and mixed multipart remain unreadable.
+  fails decoding. In 3.2 a final 2xx JSON Lines, NDJSON or JSON text sequence the
+  binding accepts gives one value per record ([sequence records](#32-sequence-records)).
+  Any other complete sequence, such as a non-2xx one, becomes one ordered array, and an
+  empty one yields `[]`. There an incomplete item fails the whole representation, and the
+  decoder never emits a partial array. Event streams and mixed multipart remain unreadable.
 - **Discarding a successful response.** Set `"output": false` on an operation
   whose contract admits no values. To discard a readable response, use
   `"output": "()"` in the binding data. The JSONata expression yields undefined.
@@ -1934,9 +1933,11 @@ Other sets of ranges leave the selector absent.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
-media keys give what the kinds' response reading (OA31-121) yields. In 3.2 a complete
-JSON sequence projects as an array. The projected `itemSchema` constrains its items
-and a projected `schema` constrains the entire array. Other representations follow
+media keys give what the kinds' response reading (OA31-121) yields. In 3.2 a JSON
+sequence projects one output value per record: a one-item array whose item the projected
+`itemSchema`, and the plain `items` of a whole-sequence `schema`, constrain. What that
+`schema` says of the whole sequence, such as `minItems`, constrains no single value, so it
+is left out and reported as `sequence-constraints-not-projected`. Other representations follow
 the ordinary media rules. A JSON type (`application/json`, `text/json` or any
 `+json` subtype) uses its schema and admits any value without one. A `text/*`
 type or another type with a `charset` parameter, including a non-sequential

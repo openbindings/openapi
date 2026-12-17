@@ -1,14 +1,14 @@
-//! Pull under the 3.2 kind's r4 label, which reads a sequential success response record by
-//! record: each value is a one-item array. A new operation's output says that of every value,
-//! keeping what `itemSchema` says of each record and disclosing what the response schema says
-//! of the whole sequence. An existing output that a one-item array breaks is kept and reported,
-//! never proposed away, and what pull cannot prove stays apart from what it knows. The r3
-//! label keeps the whole sequence as one value.
+//! Pull under the 3.2 kind, which reads a sequential success response record by record: each
+//! value is a one-item array. A new operation's output says that of every value, keeping what
+//! `itemSchema` says of each record and disclosing what the response schema says of the whole
+//! sequence. An existing output that a one-item array breaks is kept and reported, never
+//! proposed away, and what pull cannot prove stays apart from what it knows. An ordinary JSON
+//! array stays one whole value, which the response schema's count constrains.
 #[path = "support/sdk.rs"]
 mod sdk;
 use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
 use openbindings_json_schema_evaluator::DefaultEvaluator;
-use openbindings_openapi::{KIND_32, KIND_32_R4, OpenApi};
+use openbindings_openapi::{KIND_32, OpenApi};
 use serde_json_compat::{Value, json};
 
 const SEQUENCE_LOSS: &str = "openbindings.openapi.sequence-constraints-not-projected";
@@ -36,9 +36,17 @@ fn batches(media: &str) -> Value {
         "itemSchema":{"$ref":"#/components/schemas/Number"}
     }}))
 }
-async fn pulled(kind: &str, api: &Value) -> sdk::Pulled {
+/// An authored output holding [`batches`] as one whole value: the shape of every item beside
+/// the count of them all.
+fn whole_sequence() -> Value {
+    json!({"allOf":[
+        {"type":"array","items":{"$ref":"#/schemas/Number"}},
+        {"type":"array","minItems":2}
+    ]})
+}
+async fn pulled(api: &Value) -> sdk::Pulled {
     let data = json!({"document": api.to_string()}).to_string();
-    sdk::pull_new(&OpenApi::default(), kind, &data)
+    sdk::pull_new(&OpenApi::default(), KIND_32, &data)
         .await
         .ok()
         .unwrap()
@@ -71,13 +79,13 @@ fn edited(document: &ConformantDocument, edits: &[Edit]) -> Option<ConformantDoc
         .unwrap()
         .conformant()
 }
-/// The document with its source under another kind label, as an author moving to it would.
-fn labelled(document: &ConformantDocument, kind: &str) -> ConformantDocument {
+/// The document with `authored` as the operation's output.
+fn authoring(document: &ConformantDocument, authored: &Value) -> ConformantDocument {
     edit(
         document,
         &[Edit::set(
-            &["sources", sdk::SOURCE, "kind"],
-            value(&json!(kind)),
+            &["operations", "items", "output"],
+            value(authored),
         )],
     )
 }
@@ -151,9 +159,9 @@ fn claims_no_count(entry: &Value) {
 }
 
 #[tokio::test]
-async fn r4_offers_each_record_as_a_one_item_array_without_whole_sequence_constraints() {
+async fn offers_each_record_as_a_one_item_array_without_whole_sequence_constraints() {
     for media in MEDIA {
-        let pulled = pulled(KIND_32_R4, &batches(media)).await;
+        let pulled = pulled(&batches(media)).await;
         let result = sdk::result_json(&pulled.result);
         let data = &result["additions"]["bindings"]["items.api"]["data"];
         assert_eq!(data["responseMedia"], media, "{result}");
@@ -184,13 +192,13 @@ async fn r4_offers_each_record_as_a_one_item_array_without_whole_sequence_constr
 }
 
 #[tokio::test]
-async fn r4_carries_a_plain_whole_sequence_items_to_each_record() {
+async fn carries_a_plain_whole_sequence_items_to_each_record() {
     // Plain items apply to every element alike, so each record keeps them, and nothing of
     // the whole sequence is lost.
     let plain = api(json!({"application/jsonl":{
         "schema":{"type":"array","description":"All of them","items":{"$ref":"#/components/schemas/Number"}}
     }}));
-    let result = sdk::result_json(&pulled(KIND_32_R4, &plain).await.result);
+    let result = sdk::result_json(&pulled(&plain).await.result);
     assert_eq!(
         result["additions"]["operations"]["items"]["output"],
         json!({"type":"array","minItems":1,"maxItems":1,"items":{"$ref":"#/schemas/Number"}}),
@@ -203,7 +211,7 @@ async fn r4_carries_a_plain_whole_sequence_items_to_each_record() {
         "schema":{"type":"array","items":{"minimum":0}},
         "itemSchema":{"type":"integer"}
     }}));
-    let document = pulled(KIND_32_R4, &both).await.document;
+    let document = pulled(&both).await.document;
     for (text, expect) in [("[0]", true), ("[-1]", false), ("[0.5]", false)] {
         assert_eq!(satisfies(&document, "items", text), expect, "{text}");
     }
@@ -212,7 +220,7 @@ async fn r4_carries_a_plain_whole_sequence_items_to_each_record() {
     let positional = api(json!({"application/jsonl":{
         "schema":{"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}
     }}));
-    let result = sdk::result_json(&pulled(KIND_32_R4, &positional).await.result);
+    let result = sdk::result_json(&pulled(&positional).await.result);
     assert_eq!(
         result["additions"]["operations"]["items"]["output"],
         json!({"type":"array","minItems":1,"maxItems":1}),
@@ -222,36 +230,45 @@ async fn r4_carries_a_plain_whole_sequence_items_to_each_record() {
 }
 
 #[tokio::test]
-async fn a_json_array_response_stays_one_whole_output_under_either_label() {
+async fn a_json_array_response_stays_one_whole_output_its_count_constrains() {
     let array = api(json!({"application/json":{
         "schema":{"type":"array","minItems":2,"items":{"$ref":"#/components/schemas/Number"}}
     }}));
-    for kind in [KIND_32, KIND_32_R4] {
-        let pulled = pulled(kind, &array).await;
-        let result = sdk::result_json(&pulled.result);
-        assert_eq!(
-            result["additions"]["operations"]["items"]["output"],
-            json!({"type":"array","minItems":2,"items":{"$ref":"#/schemas/Number"}}),
-            "{kind} {result}"
-        );
-        assert!(satisfies(&pulled.document, "items", "[1,2]"), "{kind}");
-        assert!(!losses(&result, "items").contains(&SEQUENCE_LOSS.to_owned()));
-    }
-}
-
-#[tokio::test]
-async fn r3_keeps_the_whole_sequence_and_its_output_stays_current() {
-    let pulled = pulled(KIND_32, &batches("application/x-ndjson")).await;
+    let pulled = pulled(&array).await;
     let result = sdk::result_json(&pulled.result);
     assert_eq!(
         result["additions"]["operations"]["items"]["output"],
-        json!({"allOf":[
-            {"type":"array","items":{"$ref":"#/schemas/Number"}},
-            {"type":"array","minItems":2}
-        ]}),
+        json!({"type":"array","minItems":2,"items":{"$ref":"#/schemas/Number"}}),
         "{result}"
     );
+    // The count holds of the one whole value, unlike any record of a sequence.
+    for (text, expect) in [
+        ("[1,2]", true),
+        ("[1,2,3]", true),
+        ("[1]", false),
+        ("[]", false),
+        ("[1,false]", false),
+    ] {
+        assert_eq!(satisfies(&pulled.document, "items", text), expect, "{text}");
+    }
     assert!(!losses(&result, "items").contains(&SEQUENCE_LOSS.to_owned()));
+
+    // The authored output a record of the sequence breaks raises nothing against one whole
+    // value, and its count still holds of it.
+    let authored = authoring(&pulled.document, &whole_sequence());
+    let (result, after) = repulled(authored).await;
+    let items = entry(&result, "items.api");
+    claims_no_count(items);
+    assert!(notice(items, INDETERMINATE).is_none(), "{items}");
+    assert!(notice(items, SEQUENCE_LOSS).is_none(), "{items}");
+    for (text, expect) in [("[1,2]", true), ("[1]", false)] {
+        assert_eq!(
+            satisfies(&after.document, "items", text),
+            expect,
+            "{text} {result}"
+        );
+    }
+
     let (result, _) = repulled(pulled.document).await;
     let items = entry(&result, "items.api");
     assert_eq!(items["status"], "current", "{result}");
@@ -259,13 +276,11 @@ async fn r3_keeps_the_whole_sequence_and_its_output_stays_current() {
 }
 
 #[tokio::test]
-async fn r4_reports_an_authored_output_one_record_breaks_and_keeps_it() {
-    // An r3 pull wrote the whole sequence's minItems beside the item shape, in allOf.
-    let r3 = pulled(KIND_32, &batches("application/x-ndjson"))
-        .await
-        .document;
-    let held = output(&r3);
-    let document = labelled(&r3, KIND_32_R4);
+async fn reports_an_authored_output_one_record_breaks_and_keeps_it() {
+    // An author held the whole sequence's minItems beside the item shape, in allOf.
+    let first = pulled(&batches("application/x-ndjson")).await.document;
+    let held = whole_sequence();
+    let document = authoring(&first, &held);
     let (result, after) = repulled(document).await;
     let items = entry(&result, "items.api");
     assert_eq!(items["status"], "unassessed", "{result}");
@@ -285,13 +300,11 @@ async fn r4_reports_an_authored_output_one_record_breaks_and_keeps_it() {
 }
 
 #[tokio::test]
-async fn r4_follows_named_and_composed_authored_outputs_to_their_item_count() {
-    let r3 = pulled(KIND_32, &batches("application/jsonl"))
-        .await
-        .document;
+async fn follows_named_and_composed_authored_outputs_to_their_item_count() {
+    let first = pulled(&batches("application/jsonl")).await.document;
     let authored = json!({"allOf":[{"$ref":"#/schemas/Batch"},{"description":"A batch"}]});
     let document = edit(
-        &labelled(&r3, KIND_32_R4),
+        &first,
         &[
             Edit::set(
                 &["schemas", "Batch"],
@@ -314,13 +327,13 @@ async fn r4_follows_named_and_composed_authored_outputs_to_their_item_count() {
 }
 
 #[tokio::test]
-async fn r4_leaves_an_output_open_when_another_representation_can_answer() {
+async fn leaves_an_output_open_when_another_representation_can_answer() {
     // The binding asks for records, but the 200 also offers a JSON array.
     let api = api(json!({
         "application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Number"}}},
         "application/x-ndjson":{"itemSchema":{"$ref":"#/components/schemas/Number"}}
     }));
-    let first = pulled(KIND_32_R4, &api).await.document;
+    let first = pulled(&api).await.document;
     let authored = json!({"type":"array","minItems":2});
     let document = edit(
         &first,
@@ -343,10 +356,8 @@ async fn r4_leaves_an_output_open_when_another_representation_can_answer() {
 }
 
 #[tokio::test]
-async fn r4_leaves_a_mapped_or_expressed_output_open() {
-    let first = pulled(KIND_32_R4, &batches("application/jsonl"))
-        .await
-        .document;
+async fn leaves_a_mapped_or_expressed_output_open() {
+    let first = pulled(&batches("application/jsonl")).await.document;
     // An output map puts each record under a member: its arrays prove nothing either way.
     let mapped = json!({"type":"object","properties":{
         "records":{"type":"array","minItems":2}
@@ -395,18 +406,15 @@ async fn r4_leaves_a_mapped_or_expressed_output_open() {
 }
 
 #[tokio::test]
-async fn r4_proposes_the_narrower_record_output_for_a_whole_sequence_without_a_count() {
-    // An r3 output of any number of records admits every one-item array, so narrowing it
-    // weakens nothing.
+async fn proposes_the_narrower_record_output_for_a_whole_sequence_without_a_count() {
+    // An authored output of any number of records admits every one-item array, so narrowing
+    // it weakens nothing.
     let api = api(json!({"application/jsonl":{
         "itemSchema":{"$ref":"#/components/schemas/Number"}
     }}));
-    let r3 = pulled(KIND_32, &api).await.document;
-    assert_eq!(
-        output(&r3),
-        json!({"type":"array","items":{"$ref":"#/schemas/Number"}})
-    );
-    let (result, _) = repulled(labelled(&r3, KIND_32_R4)).await;
+    let first = pulled(&api).await.document;
+    let any_count = json!({"type":"array","items":{"$ref":"#/schemas/Number"}});
+    let (result, _) = repulled(authoring(&first, &any_count)).await;
     let items = entry(&result, "items.api");
     assert_eq!(items["status"], "stale", "{result}");
     assert_eq!(
@@ -418,11 +426,8 @@ async fn r4_proposes_the_narrower_record_output_for_a_whole_sequence_without_a_c
 }
 
 #[tokio::test]
-async fn r4_reads_an_item_count_however_json_spells_the_integer() {
-    let r3 = pulled(KIND_32, &batches("application/jsonl"))
-        .await
-        .document;
-    let r4 = labelled(&r3, KIND_32_R4);
+async fn reads_an_item_count_however_json_spells_the_integer() {
+    let first = pulled(&batches("application/jsonl")).await.document;
     for (count, required) in [
         ("2.0", Some(2)),
         ("2e0", Some(2)),
@@ -439,7 +444,7 @@ async fn r4_reads_an_item_count_however_json_spells_the_integer() {
         let authored = format!(r#"{{"type":"array","minItems":{count}}}"#);
         let authored = JsonValue::parse(authored).unwrap();
         let document = edit(
-            &r4,
+            &first,
             &[Edit::set(&["operations", "items", "output"], authored)],
         );
         let (result, after) = repulled(document).await;
@@ -461,10 +466,8 @@ async fn r4_reads_an_item_count_however_json_spells_the_integer() {
 }
 
 #[tokio::test]
-async fn r4_names_the_member_a_map_puts_each_record_in_and_what_it_requires() {
-    let first = pulled(KIND_32_R4, &batches("application/jsonl"))
-        .await
-        .document;
+async fn names_the_member_a_map_puts_each_record_in_and_what_it_requires() {
+    let first = pulled(&batches("application/jsonl")).await.document;
     let mapped = json!({"type":"object","properties":{
         "records":{"allOf":[{"$ref":"#/schemas/Batch"}]}
     }});
@@ -496,10 +499,8 @@ async fn r4_names_the_member_a_map_puts_each_record_in_and_what_it_requires() {
 }
 
 #[tokio::test]
-async fn r4_takes_no_item_count_from_annotations_negations_or_elsewhere_in_the_output() {
-    let first = pulled(KIND_32_R4, &batches("application/jsonl"))
-        .await
-        .document;
+async fn takes_no_item_count_from_annotations_negations_or_elsewhere_in_the_output() {
+    let first = pulled(&batches("application/jsonl")).await.document;
     // Each count is data, an annotation, a negation, another member, or a branch the mapped
     // value need not take: none is required where the records go.
     let mapped = json!({"type":"object",
@@ -535,24 +536,15 @@ async fn r4_takes_no_item_count_from_annotations_negations_or_elsewhere_in_the_o
         "not":{"minItems":5},
         "anyOf":[{"type":"array"},{"minItems":6}]
     });
-    let document = edit(
-        &first,
-        &[Edit::set(
-            &["operations", "items", "output"],
-            value(&direct),
-        )],
-    );
-    let (result, _) = repulled(document).await;
+    let (result, _) = repulled(authoring(&first, &direct)).await;
     claims_no_count(entry(&result, "items.api"));
 }
 
 #[tokio::test]
-async fn r4_follows_no_reference_an_id_may_have_moved() {
-    let r3 = pulled(KIND_32, &batches("application/jsonl"))
-        .await
-        .document;
-    let r4 = edit(
-        &labelled(&r3, KIND_32_R4),
+async fn follows_no_reference_an_id_may_have_moved() {
+    let first = pulled(&batches("application/jsonl")).await.document;
+    let batched = edit(
+        &first,
         &[Edit::set(
             &["schemas", "Batch"],
             value(&json!({"type":"array","minItems":3})),
@@ -564,10 +556,10 @@ async fn r4_follows_no_reference_an_id_may_have_moved() {
             map.as_ref()
                 .map(|map| Edit::set(&["bindings", "items.api", "data", "output"], value(map))),
         );
-        edited(&r4, &edits).unwrap_or_else(|| {
+        edited(&batched, &edits).unwrap_or_else(|| {
             panic!(
                 "output {output} with map {map:?} is not conformant in {}",
-                r4.value().text()
+                batched.value().text()
             )
         })
     };
@@ -589,9 +581,9 @@ async fn r4_follows_no_reference_an_id_may_have_moved() {
         value(&misplaced),
     )];
     assert!(
-        edited(&r4, &misplacing).is_none(),
+        edited(&batched, &misplacing).is_none(),
         "output {misplaced} is conformant in {}",
-        r4.value().text()
+        batched.value().text()
     );
 
     // Under an `$id`, `#/$defs/Batch` names the embedded resource's own Batch, which has no

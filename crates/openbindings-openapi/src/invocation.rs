@@ -134,10 +134,10 @@ pub struct TransportReport {
 type Admitted = (MediaType, u16, Vec<Header>);
 
 /// What a host's response observation and the invocation share for one request of a
-/// [`crate::KIND_32_R4`] call. Neither side holds the lock across a wait or a wake.
+/// [`crate::KIND_32`] call. Neither side holds the lock across a wait or a wake.
 #[derive(Default)]
 struct Relay {
-    /// Set before the request is sent, for a call whose source names the preview.
+    /// Set before the request is sent, for a call whose source is of the 3.2 kind.
     armed: Option<Armed>,
     /// Whether the host has asked [`TransportReport::retain_prefix`].
     asked: bool,
@@ -179,7 +179,7 @@ impl TransportReport {
     /// to retain at most `n` octets as the outcome's diagnostic prefix, reporting them as
     /// stream evidence. `None` leaves the response buffered, as without observation.
     ///
-    /// Only a [`crate::KIND_32_R4`] call answers `Some`, for a 2xx in a JSON sequence media
+    /// Only a [`crate::KIND_32`] call answers `Some`, for a 2xx in a JSON sequence media
     /// type the binding accepts. Each record, as it completes, is then mapped by the binding's
     /// `output` and sent as an output, unless the mapping leaves it undefined.
     /// `n` is [`crate::Options::diagnostic_content_bytes`].
@@ -367,7 +367,7 @@ fn forward(mut output: ProviderOutput, value: JsonValue) -> Forward {
 /// Octets a sequence reads before it yields, when no record completes among them.
 const SCAN: usize = 8192;
 
-/// A [`crate::KIND_32_R4`] response read record by record.
+/// A [`crate::KIND_32`] response read record by record.
 struct Sequence {
     records: response::sequence::Records,
     status: u16,
@@ -476,13 +476,15 @@ struct Plan {
     /// What a final 401 to the first request asks for, when the target has a usable
     /// alternative that needs credentials at the destination.
     reauthentication: Option<Reauthentication>,
-    /// Whether the source names [`crate::KIND_32_R4`], which reads a 2xx JSON sequence
-    /// record by record and sends each record's output as it completes.
-    incremental: bool,
 }
 impl Plan {
     fn maps(&self, status: u16) -> bool {
         self.failure.iter().any(|key| key.matches(status))
+    }
+    /// Whether the source's edition is OpenAPI 3.2, whose kind reads a 2xx JSON sequence
+    /// record by record and sends each record's output as it completes.
+    fn incremental(&self) -> bool {
+        self.prepared.kind == Kind::OpenApi32
     }
 }
 /// Enough to write a first-request 401's challenge, which is built only when one arrives.
@@ -523,7 +525,7 @@ pub struct InvocationFuture<'a, T: Transport> {
     /// Number of credential schemes applied to the initial request.
     initial_credentials: usize,
     emitting: Option<Emit>,
-    /// A [`crate::KIND_32_R4`] response being read, and the send of one record's output
+    /// A [`crate::KIND_32`] response being read, and the send of one record's output
     /// while it is in flight.
     sequence: Option<Sequence>,
     forwarding: Option<Forward>,
@@ -556,7 +558,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         );
         self.sent = Some(request.clone());
         self.transport_report = TransportReport::default();
-        if let Some(plan) = self.plan.as_ref().filter(|plan| plan.incremental) {
+        if let Some(plan) = self.plan.as_ref().filter(|plan| plan.incremental()) {
             self.transport_report.arm(Armed {
                 selected: plan.response_media.clone(),
                 head: self.head,
@@ -635,10 +637,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
         error
     }
 
-    /// Take what the transport offered of a [`crate::KIND_32_R4`] response since the
-    /// last poll, its admission and then its octets. Whether there is anything new to read.
+    /// Take what the transport offered of a [`crate::KIND_32`] response since the last
+    /// poll, its admission and then its octets. Whether there is anything new to read.
     fn offered(&mut self, cx: &Context<'_>) -> bool {
-        if !self.plan.as_ref().is_some_and(|plan| plan.incremental) {
+        if !self.plan.as_ref().is_some_and(Plan::incremental) {
             return false;
         }
         let (admitted, chunk) = self.transport_report.offered(cx.waker());
@@ -747,10 +749,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
     }
 
-    /// Under [`crate::KIND_32_R4`], read a final 2xx in a JSON sequence media type record by
+    /// Under [`crate::KIND_32`], read a final 2xx in a JSON sequence media type record by
     /// record: after the octets the host offered while receiving it, or from the content
-    /// the outcome retains when it offered none. `None` reads the response whole, as
-    /// [`crate::KIND_32`] does.
+    /// the outcome retains when it offered none. `None` reads the response whole, as every
+    /// other response and every earlier edition's kind is read.
     fn incremental(
         &mut self,
         sent: &PreparedRequest,
@@ -758,7 +760,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         status: u16,
     ) -> Option<Result<(), response::Unread>> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
-        if !plan.incremental {
+        if !plan.incremental() {
             return None;
         }
         let observed = self.sequence.take().or_else(|| {
@@ -1991,7 +1993,6 @@ fn prepare_request<T>(
             output_expression: data.expressions.output.map(str::to_owned),
             failure_expression: data.expressions.failure.map(str::to_owned),
             reauthentication,
-            incremental: binding.source().kind() == crate::KIND_32_R4,
         },
     ))
 }

@@ -1,7 +1,7 @@
-//! The `local.openapi-3.2.r4` preview: a final 2xx in a JSON sequence media type delivers
-//! each record as its own output, a one-element array, with the binding's `output` applied
-//! once to each, whether the host offers the content while receiving it or retains it
-//! whole. `local.openapi-3.2.r3` still reads the same response as one array.
+//! The 3.2 kind: a final 2xx in a JSON sequence media type delivers each record as its own
+//! output, a one-element array, with the binding's `output` applied once to each, whether the
+//! host offers the content while receiving it or retains it whole. An ordinary
+//! `application/json` array stays one output.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -13,9 +13,7 @@ use dynamic_openapi_client::{
 };
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken, OutputEvent};
-use openbindings_openapi::{
-    CODE_RESPONSE, KIND_32, KIND_32_R4, OpenApi, Outcome, Transport, TransportReport,
-};
+use openbindings_openapi::{CODE_RESPONSE, KIND_32, OpenApi, Outcome, Transport, TransportReport};
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -27,6 +25,7 @@ use std::{
 
 const FAILED: &str = "ERR_EXECUTION_FAILED";
 const JSONL: &str = "application/jsonl";
+const JSON: &str = "application/json";
 
 /// A host answering 200 with `chunks` in `media`. When `observe` is set it asks the report
 /// whether to offer them, and offers each in turn as the CLI's forwarder does; otherwise it
@@ -115,30 +114,36 @@ impl Transport for Host {
     }
 }
 
-/// A GET of `/records` from a source of `kind`, with the binding's `output` when given.
-fn request(kind: &str, output: Option<Value>) -> BindingRequest {
+/// A GET of `/records`, with the binding's `output` when given. Its 200 is one array of
+/// objects for [`JSON`], and otherwise records of objects in either sequence media type.
+fn request(media: &str, output: Option<Value>) -> BindingRequest {
+    let content = if media == JSON {
+        json!({"application/json": {"schema": {"type": "array", "items": {"type": "object"}}}})
+    } else {
+        json!({
+            "application/jsonl": {"itemSchema": {"type": "object"}},
+            "application/json-seq": {"itemSchema": {"type": "object"}}
+        })
+    };
     let document = json!({
         "openapi": "3.2.1",
         "info": {"title": "Records", "version": "1"},
         "servers": [{"url": "https://records.example.test"}],
         "paths": {"/records": {"get": {"responses": {"200": {"description": "records",
-            "content": {
-                "application/jsonl": {"itemSchema": {"type": "object"}},
-                "application/json-seq": {"itemSchema": {"type": "object"}}
-            }}}}}}
+            "content": content}}}}}
     });
     let data = json!({"document": document.to_string()}).to_string();
     let mut binding = json!({"path": "/records", "method": "get"});
     if let Some(output) = output {
         binding["output"] = output;
     }
-    sdk::request(kind, &data, &binding, None)
+    sdk::request(KIND_32, &data, &binding, None)
 }
 
-/// The outputs of [`request`] through `host`, and the terminal's code.
-async fn call(kind: &str, host: &Host, output: Option<Value>) -> (Vec<String>, Result<(), String>) {
+/// The outputs of [`request`] for the host's media through `host`, and the terminal's code.
+async fn call(host: &Host, output: Option<Value>) -> (Vec<String>, Result<(), String>) {
     let provider = OpenApi::default().with_transport(host.clone());
-    let (values, terminal) = sdk::drive(&provider, request(kind, output), &["{}"]).await;
+    let (values, terminal) = sdk::drive(&provider, request(host.media, output), &["{}"]).await;
     (values, terminal.map_err(|error| error.code().to_owned()))
 }
 
@@ -160,28 +165,31 @@ async fn each_record_becomes_one_output_mapped_once() {
     for (media, chunks) in media {
         for observe in [false, true] {
             let host = Host::new(media, chunks, observe);
-            let sums = call(KIND_32_R4, &host, Some(json!("$sum(n)"))).await;
+            let sums = call(&host, Some(json!("$sum(n)"))).await;
             assert_eq!(sums, (texts(&["2", "5"]), Ok(())), "{media} {observe}");
-            assert_eq!(call(KIND_32_R4, &host, None).await, singletons);
-            assert_eq!(call(KIND_32_R4, &host, Some(json!("$"))).await, singletons);
+            assert_eq!(call(&host, None).await, singletons);
+            assert_eq!(call(&host, Some(json!("$"))).await, singletons);
             assert_eq!(host.offers.get() > 0, observe, "{media}");
-            // A member map shapes each record as r3 shapes a response of that record alone.
+            // A member map shapes each record as it shapes a JSON array of that record alone.
             let map = json!({"body": "items"});
             let mut expected = vec![];
-            for record in [r#"{"n":2}"#, r#"{"n":5}"#] {
-                let alone = Host::new(JSONL, &[record], false);
-                let (values, terminal) = call(KIND_32, &alone, Some(map.clone())).await;
+            for record in [r#"[{"n":2}]"#, r#"[{"n":5}]"#] {
+                let alone = Host::new(JSON, &[record], false);
+                let (values, terminal) = call(&alone, Some(map.clone())).await;
                 assert_eq!(terminal, Ok(()));
                 expected.extend(values);
             }
             assert_eq!(expected[0], r#"{"items":[{"n":2}]}"#);
-            assert_eq!(call(KIND_32_R4, &host, Some(map)).await, (expected, Ok(())));
+            assert_eq!(call(&host, Some(map)).await, (expected, Ok(())));
         }
     }
-    // r3 reads the same response as one array, and its report admits nothing.
-    let host = Host::new(JSONL, &[r#"{"n":2}"#, "\n{\"n\":5}\n"], true);
-    let sum = call(KIND_32, &host, Some(json!("$sum(n)"))).await;
+    // An ordinary JSON array of the same records is one whole output, and its report admits
+    // nothing.
+    let host = Host::new(JSON, &[r#"[{"n":2},"#, r#"{"n":5}]"#], true);
+    let sum = call(&host, Some(json!("$sum(n)"))).await;
     assert_eq!(sum, (texts(&["7"]), Ok(())));
+    let whole = call(&host, None).await;
+    assert_eq!(whole, (texts(&[r#"[{"n":2},{"n":5}]"#]), Ok(())));
     assert_eq!(host.offers.get(), 0);
 }
 
@@ -190,12 +198,14 @@ async fn an_empty_sequence_delivers_no_output() {
     for observe in [false, true] {
         let host = Host::new(JSONL, &[], observe);
         for output in [None, Some(json!("$sum(n)")), Some(json!({"body": "items"}))] {
-            let result = call(KIND_32_R4, &host, output).await;
+            let result = call(&host, output).await;
             assert_eq!(result, (vec![], Ok(())), "{observe}");
         }
     }
-    let host = Host::new(JSONL, &[], true);
-    assert_eq!(call(KIND_32, &host, None).await, (texts(&["[]"]), Ok(())));
+    // An empty JSON array is still one whole output.
+    let host = Host::new(JSON, &["[]"], true);
+    assert_eq!(call(&host, None).await, (texts(&["[]"]), Ok(())));
+    assert_eq!(host.offers.get(), 0);
 }
 
 #[tokio::test]
@@ -204,7 +214,7 @@ async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
     for observe in [false, true] {
         // A malformed record after a delivered one.
         let host = Host::new(JSONL, &["{\"n\":2}\n", "nope\n", "{\"n\":3}\n"], observe);
-        let result = call(KIND_32_R4, &host, None).await;
+        let result = call(&host, None).await;
         assert_eq!(
             result,
             (first.clone(), Err(CODE_RESPONSE.into())),
@@ -217,7 +227,7 @@ async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
         // A mapping that fails on the second record.
         let host = Host::new(JSONL, &["{\"n\":2}\n", "{\"n\":5}\n"], observe);
         let failing = json!("n = 5 ? $error('five') : n");
-        let result = call(KIND_32_R4, &host, Some(failing)).await;
+        let result = call(&host, Some(failing)).await;
         assert_eq!(
             result,
             (texts(&["2"]), Err(CODE_RESPONSE.into())),
@@ -226,7 +236,7 @@ async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
 
         // A record left incomplete at the end of a complete body.
         let host = Host::new(JSONL, &["{\"n\":2}\n{\"n\":"], observe);
-        let result = call(KIND_32_R4, &host, None).await;
+        let result = call(&host, None).await;
         assert_eq!(
             result,
             (first.clone(), Err(CODE_RESPONSE.into())),
@@ -236,14 +246,11 @@ async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
     // A body that fails after its first record was offered: that record stays delivered,
     // the incomplete one never becomes an output, and nothing is read again.
     let host = Host::new(JSONL, &["{\"n\":2}\n{\"n\":"], true).ending(BodyState::Failed);
-    let result = call(KIND_32_R4, &host, Some(json!("$sum(n)"))).await;
+    let result = call(&host, Some(json!("$sum(n)"))).await;
     assert_eq!(result, (texts(&["2"]), Err(FAILED.into())));
     // Retained whole, an incomplete body delivers nothing.
     let host = Host::new(JSONL, &["{\"n\":2}\n"], false).ending(BodyState::Truncated);
-    assert_eq!(
-        call(KIND_32_R4, &host, None).await,
-        (vec![], Err(FAILED.into()))
-    );
+    assert_eq!(call(&host, None).await, (vec![], Err(FAILED.into())));
 }
 
 /// Three records the [`Deadline`] host offers as one chunk.
@@ -334,7 +341,7 @@ async fn a_host_deadline_while_records_wait_for_the_caller_ends_the_sequence() {
     let host = Deadline::default();
     let provider = OpenApi::default().with_transport(host.clone());
     let call = provider
-        .invoke(request(KIND_32_R4, None), CancellationToken::new())
+        .invoke(request(JSONL, None), CancellationToken::new())
         .unwrap();
     let control = call.control();
     let (mut input, mut output) = call.split();

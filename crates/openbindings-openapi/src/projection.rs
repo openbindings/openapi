@@ -15,8 +15,8 @@
 //!   by exact code, then `2XX`, then `default` when no 2xx is declared: one schema, or an
 //!   `anyOf` of the distinct ones. A media range, whose content may be read in more than
 //!   one way, gives any value unless pull selects a concrete representation. Under the 3.2
-//!   kind's r4 label a sequential response gives one value per record, a one-item array of
-//!   what `itemSchema` says; what its `schema` says of the whole sequence is disclosed.
+//!   kind a sequential response gives one value per record, a one-item array of what
+//!   `itemSchema` says; what its `schema` says of the whole sequence is disclosed.
 //! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
 //!   each reference rewritten to `#/schemas/<key>`. Requests keep `readOnly` properties
 //!   as optional under 3.1 and omit them under 3.0. Responses omit `writeOnly` properties. A schema
@@ -25,7 +25,7 @@
 //!   2020-12. No `$id`, anchor or network reference is ever written: what cannot be carried
 //!   is left out and disclosed.
 use crate::{
-    Error, KIND_32_R4, Kind,
+    Error, Kind,
     analysis::{self, Profile, Unit},
     check,
     media::{Media, Row},
@@ -47,11 +47,11 @@ use std::{
 /// The input member pull writes for request content.
 pub(crate) const PAYLOAD_MEMBER: &str = "payload";
 
-/// How a projection's output values come from record sequences under [`KIND_32_R4`], which
-/// gives one value for each record, a one-item array, least certain first.
+/// How a projection's output values come from record sequences under [`crate::KIND_32`],
+/// which gives one value for each record, a one-item array, least certain first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Records {
-    /// No success reading is a record sequence, or the kind delivers sequences whole.
+    /// No success reading is a record sequence.
     #[default]
     None,
     /// A reading can be a record sequence, but none is certain: the response offers other
@@ -757,8 +757,6 @@ pub(crate) struct Projector<'a> {
     /// and charged once however many bindings carry it.
     constants: BTreeMap<Identity, Rc<str>>,
     cookie_api_key: Option<bool>,
-    /// Whether the source's kind is [`KIND_32_R4`], which reads sequences record by record.
-    records: bool,
     /// What the last output read of record sequences.
     read_records: Records,
     /// Steps taken by the loops whose work grows with the schemas: key claims and side
@@ -801,7 +799,6 @@ impl<'a> Projector<'a> {
             relocated: BTreeMap::new(),
             constants: BTreeMap::new(),
             cookie_api_key: None,
-            records: false,
             read_records: Records::None,
             #[cfg(test)]
             steps: 0,
@@ -885,13 +882,6 @@ impl<'a> Projector<'a> {
 
     pub fn with_key_prefix(mut self, key_prefix: &'a str) -> Self {
         self.key_prefix = key_prefix;
-        self
-    }
-
-    /// Project for the source's exact kind label. Only [`KIND_32_R4`] reads a sequence
-    /// record by record; every other label of the 3.2 kind keeps the whole sequence.
-    pub fn with_source_kind(mut self, label: &str) -> Self {
-        self.records = self.kind == Kind::OpenApi32 && label == KIND_32_R4;
         self
     }
 
@@ -3492,7 +3482,7 @@ impl<'a> Projector<'a> {
             // Whatever representation the service sends, a documented 2xx declaring only
             // concrete record sequences gives one-item arrays. Another key, a range or the
             // default response leaves that open.
-            let only_records = self.records
+            let only_records = self.kind == Kind::OpenApi32
                 && response.status != "default"
                 && entries().all(|(key, _)| {
                     Media::parse(key)
@@ -3524,7 +3514,7 @@ impl<'a> Projector<'a> {
                 } else {
                     declared_content = true;
                 }
-                if self.records
+                if self.kind == Kind::OpenApi32
                     && selected
                         .or(Media::parse(key).as_ref().filter(|m| m.concrete()))
                         .is_some_and(|m| crate::media::sequence_array(m))
@@ -3592,23 +3582,8 @@ impl<'a> Projector<'a> {
             }
             return Ok(J::any());
         };
-        if self.records && crate::media::sequence_array(parsed) {
-            return self.record(fields, emit, losses);
-        }
         if self.kind == Kind::OpenApi32 && crate::media::sequence_array(parsed) {
-            let mut array = vec![("type", J::str("array"))];
-            if let Some(item) = &fields.item_schema {
-                array.push(("items", self.root(item, Side::Response, emit)?));
-            }
-            let shape = J::obj(array);
-            return Ok(if let Some(schema) = schema {
-                J::obj(vec![(
-                    "allOf",
-                    J::Arr(vec![shape, self.root(schema, Side::Response, emit)?]),
-                )])
-            } else {
-                shape
-            });
+            return self.record(fields, emit, losses);
         }
         if parsed.json() {
             return Ok(match schema {
@@ -3630,7 +3605,7 @@ impl<'a> Projector<'a> {
                 .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
     }
-    /// One value of a record sequence under [`KIND_32_R4`]: a one-item array whose item is
+    /// One value of a record sequence under [`crate::KIND_32`]: a one-item array whose item is
     /// what `itemSchema`, and a whole-sequence schema's plain `items`, say of every record.
     /// The rest of the whole-sequence schema, such as `minItems`, constrains no single value,
     /// so it is left out and disclosed, never written as a constraint of the output.
