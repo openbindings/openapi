@@ -386,6 +386,25 @@ admission choice in this implementation, not a required mechanism of the kinds. 
 does not embed the whole resource graph. A server a referenced resource declares is live
 input, as [servers](#servers) describes.
 
+A host that knows such a resource's layout supplies it with the bytes. For example, a 3.1
+entry document can mount a Path Item with `{"$ref": "pieces/part.json#/item"}`, where
+`part.json` is a bare JSON file that holds the Path Item under its member `item` and says
+nothing of its own layout. The host supplies that file as
+`ResourceInput::at(uri, bytes)?.layout(ResourceLayout::new().protocol("/item", ReferenceKind::PathItem, Edition::OpenApi31))`.
+The reference's fragment `#/item` is a JSON Pointer fragment, so the root is that pointer
+without the `#`, `/item`, with the kind and edition the reference gives the object. A
+pointer fragment is in URI form (RFC 6901 section 6), so percent-encoding in it counts. A
+reference ending `#/Shared%20Item` would identify the member `Shared Item`, whose root is
+`/Shared Item`. Payload in `part.json` that no root lists stays inert. `ReferenceKind`
+and `Edition` come from the pinned client's `graph` and `inspect` modules, and this crate
+re-exports only `ResourceLayout`.
+
+The adapter's own inference is narrower. When a resource's local references name an
+object outside the usual places, the adapter gives that object the kind those references
+give it (OA31-020). Only the entry document's reference names `item`, so `part.json`
+carries no such evidence. Without the
+layout above, a call through that reference is refused before any request.
+
 A host that followed redirects to read a description resource supplies the final
 response's bytes at the URI it finally retrieved, with the URI it requested and any hops
 it observed as aliases: `ResourceInput::at(&final_uri, bytes)?.aliases([requested])?`,
@@ -554,9 +573,20 @@ What the request carries:
   trailing zeros and no exponent. `1e2` and `100.0` are written `100`, `1.50` is `1.5`,
   `1E-2` is `0.01` and `-0` is `0`. The text comes from the exact JSON token, never a
   binary float. A numeral longer than the client's `Limits::number_conversion_chars`
-  (256 by default), sign and point included, refuses before any request. A JSON body
-  still carries its JSON text exactly. An operation's declared input contract, such as
-  one a pull proposes, is checked by the operation invoker, not here.
+  (256 by default) refuses before any request. The limit counts the characters of the
+  expanded decimal numeral, not those of the JSON token. That count includes the
+  numeral's `-` sign, its leading `0` when it has one, and its decimal point. A JSON body
+  still carries its JSON text exactly.
+
+  A host that must send a longer numeral sets the limit to that numeral's length.
+  Conformance vector Q186 computes `5e-324`, whose numeral is 326 characters long, so the
+  corpus records it as refused at the default. The conformance test sends its exact request
+  with the limit at 326 and refuses it before any request at 325, at 128 and at the default.
+
+  Neither the binding invoker nor the operation invoker evaluates an operation's input or
+  output schema, such as one a pull proposes. That schema remains the author's contract
+  for each value. A caller can assess input before sending it and output after receiving
+  it, and the rules here for representing and dispatching a value still apply.
 - A path value that would be an empty segment cannot be sent: an empty segment names
   another resource. Nor can a templated path whose expansion, as the URL Standard
   serializes it, equals a concrete Paths key, since a request matches a concrete key

@@ -151,9 +151,11 @@ the workerd process's CPU time from `ps` over the same Fetch batches, all thread
 | Prepared operation | 0.115 (0.115 to 0.12) | 0.34 (0.33 to 0.38) | 0.3 (0.25 to 0.35) |
 | The same request by a plain JavaScript fetch | | 0.075 (0.07 to 0.09) | 0.05 (0.05 to 0.05) |
 
-The operation invoker's per-call cost rose from 1.24 ms at `05cd6d6` because a pulled
-operation now declares a natural input and an output schema, which it prepares on every
-call; a prepared operation is unchanged. Wasm linear memory was 9.4 MiB after the cold
+In these measurements the operation invoker's per-call cost rose from 1.24 ms at
+`05cd6d6` because a pulled operation had gained a natural input and an output schema,
+which the operation invoker then prepared on every call. A prepared operation was
+unchanged. The current operation invoker evaluates no operation value against these
+schemas. Wasm linear memory was 9.4 MiB after the cold
 path and 15.4 MiB after every warm batch, in each process. The release module is
 11,858,395 bytes, 3,093,757 gzipped at level 9; without its name section, 10,132,178 and
 2,913,979. The recommended build below is 5,895,019 bytes, 1,948,743 gzipped.
