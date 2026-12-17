@@ -113,6 +113,13 @@ override to the client crate and set `OPENAPI_CLIENT_CHECKOUT_REV` to its full
 commit hash. The verifier checks that the checkout is clean and descends from the
 pinned revision. The normal check uses the pinned Git source.
 
+For a supplemental check of Q140 and S037, run
+`python3 tools/verify-openapi-host-limits.py`. It runs the ordinary conformance
+tests before and after, retaining their two known differences. A temporary copy runs
+just those two vectors with the guest evaluation step budget set to zero. The
+check verifies guest exhaustion and the distinct input and response outcomes.
+This checks the fixture host condition independently of the shipped limits.
+
 Network tests can bind within an assigned range of loopback ports when
 `OPENAPI_TEST_PORT_RANGE` is set, for example `19940-19949`.
 
