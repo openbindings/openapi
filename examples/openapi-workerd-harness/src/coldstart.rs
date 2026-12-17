@@ -1,6 +1,6 @@
 //! The steps of a first request, each its own export so the Worker can time it: copy
 //! the saved document in, parse it, validate it, find the binding's source, analyze the
-//! source, prepare the operation's schemas, and call. A reset drops every object, so the
+//! source, and call. A reset drops every object, so the
 //! same steps can run again on code that is already compiled.
 use crate::{Mode, Scripted, context, finite, harness, mode};
 use dynamic_openapi_client::{
@@ -8,12 +8,11 @@ use dynamic_openapi_client::{
     transport::{HostCapabilities, PreparedRequest, ReplayPolicy},
 };
 use dynamic_openapi_client_fetch::{Client, Profile, advanced};
-use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
+use openbindings::{ConformantDocument, Document, JsonValue};
 use openbindings_invocation::{
-    BindingChoice, BindingInvokerExt, BindingRequest, CancellationToken, Context,
-    DefaultOperationInvoker, PreparedOperation,
+    BindingInvokerExt, BindingRequest, CancellationToken, Context, DefaultOperationInvoker,
+    OperationRequest,
 };
-use openbindings_json_schema_evaluator::{DefaultEvaluator, DefaultValidator};
 use openbindings_kind_description::{CheckSourceRequest, SourceChecker};
 use openbindings_openapi::{OpenApi, Transport};
 use std::{cell::Cell, cell::RefCell, future::Future, pin::Pin, rc::Rc};
@@ -67,7 +66,6 @@ struct Steps {
     parsed: Option<Document>,
     document: Option<ConformantDocument>,
     check: Option<CheckSourceRequest>,
-    prepared: Option<PreparedOperation<DefaultValidator>>,
 }
 thread_local! {
     static STEPS: RefCell<Steps> = RefCell::new(Steps::default());
@@ -197,39 +195,10 @@ pub async fn cs_analyze() -> Result<(), JsValue> {
         .ok_or_else(|| harness("source check did not accept the entry"))
 }
 
-/// The SDK's operation invoker prepares the operation's input and output schemas with
-/// the default evaluator.
-#[wasm_bindgen]
-pub fn cs_prepare() -> Result<(), JsValue> {
-    with(|steps| {
-        let provider = steps
-            .provider
-            .clone()
-            .ok_or_else(|| harness("no provider"))?;
-        let document = steps
-            .document
-            .clone()
-            .ok_or_else(|| harness("nothing validated"))?;
-        let invoker = DefaultOperationInvoker::new(
-            provider,
-            DefaultEvaluator::new(),
-            ExternalSchemas::default(),
-        );
-        steps.prepared = Some(
-            invoker
-                .prepare(document, &steps.operation, &CancellationToken::new())
-                .map_err(|_| harness("operation preparation"))?,
-        );
-        Ok(())
-    })
-}
-
-/// One call on `lane` ("scripted" or "fetch") by `path`: "prepared" through the prepared
-/// operation, which validates input and output values, or "binding" through the checked
-/// binding invoker. Returns "ok" for a success with one value, else the code.
+/// Invoke by operation or binding using the same provider.
 #[wasm_bindgen]
 pub async fn cs_call(path: String, lane: String) -> Result<String, JsValue> {
-    let (provider, document, prepared, binding, context, input) = with(|steps| {
+    let (provider, document, operation, binding, context, input) = with(|steps| {
         steps.use_fetch.set(match lane.as_str() {
             "fetch" => true,
             "scripted" => false,
@@ -244,7 +213,7 @@ pub async fn cs_call(path: String, lane: String) -> Result<String, JsValue> {
                 .document
                 .clone()
                 .ok_or_else(|| harness("nothing validated"))?,
-            steps.prepared.clone(),
+            steps.operation.clone(),
             steps.binding.clone(),
             steps.context.clone(),
             steps.input.clone(),
@@ -252,10 +221,14 @@ pub async fn cs_call(path: String, lane: String) -> Result<String, JsValue> {
     })?;
     let token = CancellationToken::new();
     let (values, result) = match path.as_str() {
-        "prepared" => {
-            let prepared = prepared.ok_or_else(|| harness("nothing prepared"))?;
-            let call = prepared
-                .invoke(provider.as_ref(), BindingChoice::Sole, context, token)
+        "operation" => {
+            let mut request = OperationRequest::operation(document, operation);
+            if let Some(context) = context {
+                request = request.with_context(context);
+            }
+            let invoker = DefaultOperationInvoker::new(provider.as_ref());
+            let call = invoker
+                .invoke(request, token)
                 .map_err(|_| harness("request admission"))?;
             finite(call, input).await
         }

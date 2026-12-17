@@ -14,12 +14,12 @@ workspace = true
 
 [dependencies]
 openbindings-jsonata = { version = "=0.2.0-alpha.1", path = "../openbindings-jsonata" }
-openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "9f71cb1981f6d0106f3d0b96daaeec0d64f27d00" }
-openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "9f71cb1981f6d0106f3d0b96daaeec0d64f27d00" }
-openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "9f71cb1981f6d0106f3d0b96daaeec0d64f27d00" }
-openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "9f71cb1981f6d0106f3d0b96daaeec0d64f27d00" }
-openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "9f71cb1981f6d0106f3d0b96daaeec0d64f27d00" }
-dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "134e1da47dfb667def3f9a4d18045da55ebc3c43", version = "=0.0.0" }
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "08e44633e2dcce7186a1825a873d131b4c1bddf5" }
+openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "08e44633e2dcce7186a1825a873d131b4c1bddf5" }
+openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "08e44633e2dcce7186a1825a873d131b4c1bddf5" }
+openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "08e44633e2dcce7186a1825a873d131b4c1bddf5" }
+openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "08e44633e2dcce7186a1825a873d131b4c1bddf5" }
+dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "19a5afb22c69497bd313719e419fdf55abcb796d", version = "=0.0.0" }
 jsonschema-regex = "=0.58.6"
 granit-parser = { version = "1.3.0", default-features = false }
 serde_json_compat = { package = "serde_json", version = "1.0.151", features = ["arbitrary_precision", "raw_value"] }
@@ -34,5 +34,5 @@ futures-core = "0.3.32"
 [dev-dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1.53.2", features = ["rt", "macros", "time", "net", "io-util"] }
-dynamic-openapi-client-reqwest = { git = "https://github.com/openbindings/openapi-client", rev = "134e1da47dfb667def3f9a4d18045da55ebc3c43", version = "=0.0.0" }
-openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "9f71cb1981f6d0106f3d0b96daaeec0d64f27d00" }
+dynamic-openapi-client-reqwest = { git = "https://github.com/openbindings/openapi-client", rev = "19a5afb22c69497bd313719e419fdf55abcb796d", version = "=0.0.0" }
+openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "08e44633e2dcce7186a1825a873d131b4c1bddf5" }

@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Invocation examples now forward each value without assessing operation schemas.
+  Use explicit assessment when required. Document checks, actual request construction
+  and response adaptation still run.
+
 - Read complete OpenAPI 3.2 JSON sequences as one ordered array. Pull
   projects known item constraints and preserves whole-array constraints.
 - Send a JSON whole query, modeled Link values and selected first-level
@@ -58,8 +62,8 @@
   `0a4a37e387b86b12966c1470b4345da2065ca414`.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
-- Pin the SDK to `1c0016ab`. A reply that does not pass its operation's output
-  schema reaches the caller marked unvalidated. It used to end the call (sdk#144).
+- Pin the SDK to `1c0016ab`. At that revision an output mismatch was marked
+  on the response instead of ending the call (sdk#144).
 - A header parameter or a header API key named `Cookie` is sent as supplied. Its value
   goes first in the one `Cookie` field, before any cookie pairs, and messages mask it
   whole. A required one used to exclude the operation.

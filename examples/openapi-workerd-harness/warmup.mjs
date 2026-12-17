@@ -116,15 +116,14 @@ async function warmUp() {
     await step('analyze', () => warm.cs_analyze());
     await step('validate', () => warm.cs_validate());
     await step('source', () => warm.cs_source());
-    await step('prepare', () => warm.cs_prepare());
-    for (const path of ['prepared', 'binding']) {
+    for (const path of ['operation', 'binding']) {
       await step(`${path}-scripted`, async () => {
         const outcome = await warm.cs_call(path, 'scripted');
         if (outcome !== 'ok') throw new Error(outcome);
       });
     }
   } catch (error) {
-    report.failed = ['instantiate', 'setup', 'parse', 'source-unchecked', 'analyze', 'validate', 'source', 'prepare', 'prepared-scripted', 'binding-scripted'][report.ran.length];
+    report.failed = ['instantiate', 'setup', 'parse', 'source-unchecked', 'analyze', 'validate', 'source', 'operation-scripted', 'binding-scripted'][report.ran.length];
     report.error = String(error);
   }
 }

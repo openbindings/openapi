@@ -12,13 +12,11 @@ use dynamic_openapi_client::{
     },
 };
 use dynamic_openapi_client_fetch::{Client, Profile, advanced};
-use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
+use openbindings::{ConformantDocument, Document, JsonValue};
 use openbindings_invocation::{
-    BindingChoice, BindingInvokerExt, BindingRequest, CancellationToken, Context,
-    DefaultOperationInvoker, Invocation, InvocationError, OperationRequest, OutputEvent,
-    PreparedOperation, ValidationFailure, WriteError,
+    BindingInvokerExt, BindingRequest, CancellationToken, Context, DefaultOperationInvoker,
+    Invocation, InvocationError, OperationRequest, OutputEvent, WriteError,
 };
-use openbindings_json_schema_evaluator::{DefaultEvaluator, DefaultValidator};
 use openbindings_openapi::{DirectLoopback, OpenApi, Options, Transport};
 use openbindings_source_pull::{PullRequest, SourcePullerExt};
 use serde_json::{Value, json};
@@ -177,12 +175,6 @@ fn context(text: &str) -> Result<Context, JsValue> {
     Context::try_from(value).map_err(|_| harness("context admission"))
 }
 
-/// The end of a call whose output did not pass its schema. This program takes only
-/// validated values; another could use the one it was given.
-fn unvalidated(failure: &ValidationFailure) -> InvocationError {
-    InvocationError::new(failure.code(), None).expect("a code without data")
-}
-
 /// One finite call: send the one input value, if any, close input and drain every value
 /// and the terminal. A value the call does not accept ends it unsent.
 async fn finite<F: Future<Output = Result<(), InvocationError>>>(
@@ -206,9 +198,6 @@ async fn finite<F: Future<Output = Result<(), InvocationError>>>(
         match output.next().await {
             Some(OutputEvent::InputClosed) => continue,
             Some(OutputEvent::Output(value)) => values.push(value),
-            Some(OutputEvent::Unvalidated { failure, .. }) => {
-                return (values, Err(unvalidated(&failure)));
-            }
             Some(OutputEvent::Complete) => return (values, Ok(())),
             Some(OutputEvent::Error(error)) => return (values, Err(error)),
             _ => return (values, Err(InvocationError::transport_closed())),
@@ -291,12 +280,10 @@ pub async fn pull_source(kind: String, description: String) -> Result<String, Js
     .to_string())
 }
 
-/// One host's providers: the binding path and the prepared operation share `provider`,
-/// and the operation invoker owns another, so each keeps its own source analysis.
+/// Each path keeps its own source analysis.
 struct Lane {
     provider: OpenApi<Host>,
-    operations: DefaultOperationInvoker<OpenApi<Host>, DefaultEvaluator>,
-    prepared: RefCell<Option<PreparedOperation<DefaultValidator>>>,
+    operations: DefaultOperationInvoker<OpenApi<Host>>,
 }
 impl Lane {
     fn new(make: impl Fn() -> Result<Mode, JsValue>) -> Result<Self, JsValue> {
@@ -308,12 +295,7 @@ impl Lane {
         };
         Ok(Self {
             provider: OpenApi::default().with_transport(host()?),
-            operations: DefaultOperationInvoker::new(
-                OpenApi::default().with_transport(host()?),
-                DefaultEvaluator::new(),
-                ExternalSchemas::default(),
-            ),
-            prepared: RefCell::new(None),
+            operations: DefaultOperationInvoker::new(OpenApi::default().with_transport(host()?)),
         })
     }
 }
@@ -359,8 +341,7 @@ pub fn load(
 
 /// One call of the loaded operation on `lane` ("fetch" or "scripted") by `path`:
 /// "binding" through the checked binding invoker, "operation" through the operation
-/// invoker, which prepares schemas per call, or "prepared" through an operation whose
-/// schemas were prepared once. Returns "ok" for a success with one value, else the code.
+/// invoker. Both return `ok` for one value and a successful terminal.
 #[wasm_bindgen]
 pub async fn call(path: String, lane: String) -> Result<String, JsValue> {
     let loaded = LOADED
@@ -389,28 +370,6 @@ pub async fn call(path: String, lane: String) -> Result<String, JsValue> {
             let call = lane
                 .operations
                 .invoke(request, token)
-                .map_err(|_| harness("request admission"))?;
-            finite(call, input).await
-        }
-        "prepared" => {
-            let prepared = {
-                let mut slot = lane.prepared.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(
-                        lane.operations
-                            .prepare(loaded.document.clone(), &loaded.operation, &token)
-                            .map_err(|_| harness("operation preparation"))?,
-                    );
-                }
-                slot.clone().expect("a prepared operation")
-            };
-            let call = prepared
-                .invoke(
-                    &lane.provider,
-                    BindingChoice::Sole,
-                    Some(loaded.context.clone()),
-                    token,
-                )
                 .map_err(|_| harness("request admission"))?;
             finite(call, input).await
         }

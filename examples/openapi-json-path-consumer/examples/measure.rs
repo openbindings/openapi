@@ -3,8 +3,8 @@ use dynamic_openapi_client as client;
 use openapi_json_path_consumer::{Source, conformant, finite, reply, source};
 use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
 use openbindings_invocation::{
-    BindingChoice, BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken,
-    ContextChallenge, DefaultOperationInvoker, InvocationError, OperationRequest, ProviderIo,
+    BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, ContextChallenge,
+    DefaultOperationInvoker, InvocationError, OperationRequest, ProviderIo,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
@@ -280,11 +280,7 @@ fn main() {
             });
             rows.push(serde_json::json!({"workload":"stage","stage":"checked-binding-lifecycle","method":method,"bytes":bytes,"samples_ns":samples}));
             let interface = request.interface.clone();
-            let operations = DefaultOperationInvoker::new(
-                &provider,
-                DefaultEvaluator::new(),
-                ExternalSchemas::default(),
-            );
+            let operations = DefaultOperationInvoker::new(&provider);
             for layer in ["binding", "operation"] {
                 let samples = sample(|| {
                     if candidate {
@@ -351,25 +347,18 @@ fn main() {
                 .expect("declared input")
                 .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
                 .unwrap();
-            // Retain compiled contracts for the warm workload; each attempt consumes a clone.
-            let prepared_operation = operations
-                .prepare(doc, "call", &CancellationToken::new())
-                .ok()
-                .unwrap();
+            // Both lanes opt into the same explicit, retained input check.
             let samples = sample(|| {
+                assert!(matches!(contract.evaluate(&value), ValueOutcome::Satisfies));
                 if candidate {
-                    let job = prepared_operation
-                        .clone()
+                    let job = operations
                         .invoke(
-                            &provider,
-                            BindingChoice::Sole,
-                            None,
+                            OperationRequest::operation(doc.clone(), "call"),
                             CancellationToken::new(),
                         )
                         .unwrap();
                     black_box(once(job, &value));
                 } else {
-                    assert!(matches!(contract.evaluate(&value), ValueOutcome::Satisfies));
                     let prepared = prepare(&op);
                     black_box(
                         ready(host(prepared, client::Cancellation::default()))

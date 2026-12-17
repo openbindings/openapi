@@ -8,7 +8,6 @@ use openbindings_invocation::{
     BindingInvoker, CanActOnKind, CancellationToken, DefaultOperationInvoker, InvocationError,
     OperationRequest, OutputEvent,
 };
-use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
 use std::{
     io::{Read, Write},
@@ -276,7 +275,7 @@ fn text(origin: &str) -> String {
 fn document(origin: &str) -> ConformantDocument {
     sdk::conformant(&text(origin))
 }
-type Invoker<P> = DefaultOperationInvoker<P, DefaultEvaluator>;
+type Invoker<P> = DefaultOperationInvoker<P>;
 async fn call<P: BindingInvoker + CanActOnKind>(
     invoker: &Invoker<P>,
     interface: &ConformantDocument,

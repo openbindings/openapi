@@ -55,13 +55,13 @@ const WARMUP = options.warmup && (options['warmup-fill-random'] ? 'fill' : true)
 const KEY = 'fake-key-0000';
 const ITEM = '{"id":"item-17","n":9007199254740993,"tags":["a","b"]}';
 const STEPS = [
-  'instantiate', 'setup', 'parse', 'validate', 'source', 'analyze', 'prepare',
-  'prepared-scripted', 'prepared-fetch', 'binding-scripted', 'binding-fetch',
+  'instantiate', 'setup', 'parse', 'validate', 'source', 'analyze',
+  'operation-scripted', 'operation-fetch', 'binding-scripted', 'binding-fetch',
 ];
 // Steps by the component whose code they run.
 const OWNERS = {
   instantiate: 'host', setup: 'harness', parse: 'sdk', validate: 'sdk', source: 'sdk',
-  analyze: 'adapter', prepare: 'sdk-evaluator', 'prepared-scripted': 'call', 'prepared-fetch': 'call',
+  analyze: 'adapter', 'operation-scripted': 'call', 'operation-fetch': 'call',
   'binding-scripted': 'call', 'binding-fetch': 'call',
 };
 
@@ -205,11 +205,11 @@ async function main() {
       present.filter((step) => step !== 'instantiate').map((step) => [step, stats(runs.map((r) => stats(r.warm.rounds.map((w) => w[step])).median))]),
     );
     const sum = (row, steps) => steps.reduce((total, step) => total + (row[step] ?? 0), 0);
-    // Through the first call that reaches the origin: the operation path's prepared call,
+    // Through the first call that reaches the origin: the operation call,
     // or with --binding-only the binding invoker's.
     const firstRequest = options['binding-only']
       ? ['instantiate', 'setup', 'parse', 'validate', 'source', 'analyze', 'binding-scripted', 'binding-fetch']
-      : STEPS.slice(0, STEPS.indexOf('prepared-fetch') + 1);
+      : STEPS.slice(0, STEPS.indexOf('operation-fetch') + 1);
     const byOwner = (row) => {
       const out = {};
       for (const step of firstRequest) out[OWNERS[step]] = (out[OWNERS[step]] ?? 0) + (row[step] ?? 0);

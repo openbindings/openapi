@@ -47,7 +47,7 @@ VARIANTS = {
     "release-lazy-validation": ("release", [], None, ["--wasm-lazy-validation"]),
     # A warm-up at module evaluation, before any request (warmup.mjs).
     "release-warmup": ("release", [], None, [], ["--warmup"]),
-    # The binding invoker alone: no operation schemas prepared, no values validated.
+    # Use only the binding invoker for the first request.
     "release-binding": ("release", [], None, [], ["--binding-only"]),
     "fat-s-nonames-warmup": ("cs-fat-s", ["--remove-name-section"], None, [], ["--warmup"]),
     # Measurement only: the warm-up instance gets fixed bytes for random values.

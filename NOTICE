@@ -6,8 +6,8 @@ openbindings/sdk at bd3938e47e7cdc5f0c209949cff8c16618c813a6.
 Imported path identities and extraction changes are recorded in PROVENANCE.md.
 
 This project depends on the OpenBindings SDK interface contracts and exact JSON/schema
-implementation at 9f71cb1981f6d0106f3d0b96daaeec0d64f27d00 and on the independent
-Apache-2.0 openapi-client at 134e1da47dfb667def3f9a4d18045da55ebc3c43. It supplies no copy of the SDK itself.
+implementation at 08e44633e2dcce7186a1825a873d131b4c1bddf5 and on the independent
+Apache-2.0 openapi-client at 19a5afb22c69497bd313719e419fdf55abcb796d. It supplies no copy of the SDK itself.
 The SDK's private packages carry their own license and notice files, and the
 schema copies its schema crate embeds retain their upstream license; these
 package-specific notices are reproduced with the other dependencies' notices in

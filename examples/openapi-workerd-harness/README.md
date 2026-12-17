@@ -35,10 +35,9 @@ lockfile and keeps every version the two share.
 - `src/lib.rs` exports `invoke_binding`, one binding through `BindingInvokerExt` that
   records each transport entry (target, header names, dispatch, replay assurance and
   status); `pull_source`; and `load` and `call`, which keep a saved document for the
-  isolate's life and call it by the binding invoker, the operation invoker or a prepared
-  operation, on the Fetch lane or on a scripted lane that answers without a network.
+  isolate's life and call it by the binding invoker or the operation invoker, on the Fetch lane or on a scripted lane that answers without a network.
 - `src/coldstart.rs` exports the steps of a first request one by one (`cs_setup`,
-  `cs_parse`, `cs_validate`, `cs_source`, `cs_analyze`, `cs_prepare`, `cs_call`) and
+  `cs_parse`, `cs_validate`, `cs_source`, `cs_analyze`, `cs_call`) and
   `cs_reset`, for the cold-start measurement below.
 - `worker.mjs` routes jobs. JSON payloads cross as strings, so no number passes through a
   JavaScript Number.
@@ -46,6 +45,8 @@ lockfile and keeps every version the two share.
   measures in fresh workerd processes.
 - `coldstart.mjs`, `trace.mjs` and `warmup.mjs` measure the cold start; `workerd.mjs`
   holds what the runners share.
+
+**Historical measurements.** The figures below predate removal of mandatory value assessment. The current harness measures binding and operation calls without implicit checks. Rebaseline before using these numbers to size a deployment.
 
 The configuration uses compatibility date 2026-04-10 with `enable_request_signal` and
 `no_nodejs_compat`. The other flags of the client's Worker profile, `url_standard`,
@@ -167,12 +168,7 @@ path and 15.4 MiB after every warm batch, in each process. The release module is
   locations from servers, and each hop the adapter follows enters the transport as a new
   request, so a transport that wraps the companion can check every target before
   executing it.
-- Keep the conformant document, the providers and prepared operations for the isolate's
-  life. Preparing schemas on every call costs about 1.1 ms of the 1.24 ms above; a
-  prepared operation costs 0.115 ms.
-- Budget the first request in an isolate: here about 152 ms for a 300-operation document
-  (instantiation, load and the first call), against 0.34 ms for a warm prepared call.
-  The recommended build below cut it from 156 to 123 ms in the cold-start study.
+- Reuse conformant documents and providers. Prepare any required schema checks separately.
 - Mind the module size against the platform's compressed script limit: the release build
   is now 3.09 MB gzipped, over a 3 MB limit, and the recommended build 1.95 MB.
 
@@ -214,19 +210,18 @@ options; the script lists them. Each variant's results land in
 `coldstart.mjs` pulls the 300-operation description in a workerd process of its own, then
 starts a fresh process per run. Its first request runs the steps once from an
 uninstantiated module, timing each inside the isolate: instantiate; setup, which copies
-the 267 KB saved document into Wasm memory and builds the provider; the SDK's parse and
-validation; finding the binding's source; the adapter's source analysis, through
-`SourceChecker`, which caches the analysis in the provider as an invocation's preparation
-does; the operation invoker's schema preparation with the default evaluator; then calls
-through the prepared operation and the binding invoker, scripted and over Fetch. A second
+the 267 KB saved document into Wasm memory and builds the provider; SDK document parsing and
+validation, source lookup and the adapter's source analysis through
+`SourceChecker`. The provider caches that analysis for invocation. The harness then calls
+through the operation and binding invokers, scripted and over Fetch. A second
 request repeats the steps five times with fresh objects on compiled code, then times
 batches of calls. Cold minus warm is what the isolate pays once.
 
 - `--trace` adds a process with V8's `--trace-wasm-compilation-times`; the Worker logs
   each step boundary, and `trace.mjs` charges each compiled function to its step and, by
   the module's name section, to its crate.
-- `--binding-only` makes the first request call through the binding invoker alone: no
-  operation schemas are prepared and no values validated.
+- `--binding-only` makes the first request call through the binding invoker alone.
+  Neither path checks operation values against schemas.
 - `--warmup` serves `warmup.mjs`, which runs the steps on a small document of its own at
   module evaluation, before any request, in a second instance of the same compiled module.
   Code compiled for it stays with the module; its state stays with that instance, which
