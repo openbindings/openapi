@@ -1,10 +1,11 @@
-//! Kind description and source checking for the three kinds.
+//! Kind description and source checking for the three kinds and the 3.2 preview.
 //!
-//! A provider lists all three kinds. It claims pull and source checking for each, and
-//! invocation only once a transport is bound, exactly as [`CanActOnKind`] answers.
+//! A provider lists all three kinds, then the [`KIND_32_R4`] preview. It claims pull and
+//! source checking for each, and invocation only once a transport is bound, exactly as
+//! [`CanActOnKind`] answers.
 //!
 //! [`CanActOnKind`]: openbindings_invocation::CanActOnKind
-use crate::{Error, ErrorKind, Kind, OpenApi, check, sealed::Slot};
+use crate::{Error, ErrorKind, KIND_32, KIND_32_R4, Kind, OpenApi, check, sealed::Slot};
 use openbindings_kind_description::{
     CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection, CheckResult,
     CheckSourceRequest, DescribeKindRequest, InvokeDescription, KindDescription, KindDescriptor,
@@ -22,6 +23,42 @@ fn supports<T: Slot>() -> Vec<&'static str> {
     supports.push(openbindings_source_pull::PULL_SOURCE);
     supports.push(CHECK_SOURCE);
     supports
+}
+
+/// Each label this provider lists and describes, with the kind it reads: the current
+/// labels, then the [`KIND_32_R4`] preview, which reads as [`KIND_32`] does.
+fn labels() -> impl Iterator<Item = (&'static str, Kind)> {
+    Kind::ALL
+        .into_iter()
+        .map(|kind| (kind.label(), kind))
+        .chain([(KIND_32_R4, Kind::OpenApi32)])
+}
+
+/// A label's one-line summary in the listing.
+fn summary(label: &str, kind: Kind) -> String {
+    let (minor, _) = kind.versions();
+    if label == KIND_32_R4 {
+        format!(
+            "OpenAPI {minor} descriptions, each JSON sequence record its own output; a preview \
+             of {KIND_32}."
+        )
+    } else {
+        format!("OpenAPI {minor} descriptions.")
+    }
+}
+
+/// What the [`KIND_32_R4`] preview changes from [`KIND_32`]'s overview, which it follows.
+fn preview() -> String {
+    format!(
+        " This label is a preview of {KIND_32}. A final 2xx response whose content is a JSON \
+         sequence the binding accepts, application/json-seq or a +json-seq type, \
+         application/jsonl or application/x-ndjson, delivers each record as its own output \
+         value, a one-element array holding that record, as the record is received; a \
+         binding's output applies to each such array once. An empty sequence delivers no \
+         output values. A sequence that fails partway may deliver the values of the records \
+         before the failure, and the call then fails. A complete application/json array \
+         remains one output value, unchanged. Everything else is as under {KIND_32}."
+    )
 }
 
 impl Kind {
@@ -233,9 +270,17 @@ fn binding_data(kind: Kind) -> Value {
     data
 }
 
-fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
+fn describe<T: Slot>(
+    label: &'static str,
+    kind: Kind,
+    caller_base_url: bool,
+) -> Result<KindDescription, Error> {
     let limit = |_| Error::over_results("result-limit");
-    let mut builder = KindDescription::builder(kind.label(), kind.description(caller_base_url))
+    let mut overview = kind.description(caller_base_url);
+    if label == KIND_32_R4 {
+        overview.push_str(&preview());
+    }
+    let mut builder = KindDescription::builder(label, overview)
         .supports(supports::<T>())
         .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
         .pull(PullDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and proposes one operation and binding for each operation it can represent. It fetches nothing.", false).map_err(limit)?)
@@ -265,11 +310,10 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
     fn handle_list_kinds(&self, control: CancellationToken) -> Self::List<'_> {
         let list = || {
             check(&control)?;
-            Kind::ALL
-                .into_iter()
-                .map(|kind| {
-                    KindSummary::builder(kind.label())
-                        .description(format!("OpenAPI {} descriptions.", kind.versions().0))
+            labels()
+                .map(|(label, kind)| {
+                    KindSummary::builder(label)
+                        .description(summary(label, kind))
                         .supports(supports::<T>())
                         .build()
                         .map_err(|_| Error::over_results("result-limit"))
@@ -285,10 +329,10 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
     ) -> Self::Describe<'_> {
         let described = || {
             check(&control)?;
-            let kind = request
+            let (label, kind) = request
                 .kind()
                 .as_str()
-                .and_then(Kind::from_label)
+                .and_then(|requested| labels().find(|(label, _)| *label == requested))
                 .ok_or_else(|| {
                     Error::new(
                         ErrorKind::Unsupported,
@@ -296,7 +340,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                         crate::Remedy::implementation("the requested kind"),
                     )
                 })?;
-            describe::<T>(kind, self.options.caller_base_url)
+            describe::<T>(label, kind, self.options.caller_base_url)
         };
         ready(described())
     }

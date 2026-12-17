@@ -15,7 +15,7 @@ use crate::{Message, Remedy};
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     exact::Value,
-    inspect::Method,
+    inspect::{MediaType, Method},
     transport::{DispatchEvidence, PreparedRequest, ReplayAssurance},
 };
 use futures_core::Stream;
@@ -29,10 +29,10 @@ use std::{
     future::{Future, Ready, ready},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 /// Application-owned execution of one finite prepared request.
@@ -127,6 +127,41 @@ pub trait Transport {
 #[derive(Clone, Default)]
 pub struct TransportReport {
     invalid_content_coding: Arc<AtomicBool>,
+    relay: Arc<Mutex<Relay>>,
+}
+
+/// An admitted response's media, status, and header section, as the invocation takes them.
+type Admitted = (MediaType, u16, Vec<Header>);
+
+/// What a host's response observation and the invocation share for one request of a
+/// [`crate::KIND_32_R4`] call. Neither side holds the lock across a wait or a wake.
+#[derive(Default)]
+struct Relay {
+    /// Set before the request is sent, for a call whose source names the preview.
+    armed: Option<Armed>,
+    /// Whether the host has asked [`TransportReport::retain_prefix`].
+    asked: bool,
+    /// The status of the admitted response, whose offered bytes the invocation reads.
+    status: Option<u16>,
+    /// The admitted response's media and header section, until the invocation takes them.
+    admitted: Option<(MediaType, Vec<Header>)>,
+    /// Offered bytes the invocation has not taken yet.
+    inbox: Option<Vec<u8>>,
+    /// Whether offered bytes await acknowledgement: reading through them, and sending or
+    /// suppressing the output of each record they complete.
+    owed: bool,
+    /// Offered bytes acknowledged, including those of a record still unfinished.
+    consumed: usize,
+    /// Whether the invocation takes no more bytes.
+    stopped: bool,
+    invocation: Option<Waker>,
+    host: Option<Waker>,
+}
+/// What decides, from a header section alone, that a response is read record by record.
+struct Armed {
+    selected: Option<crate::media::Media>,
+    head: bool,
+    retain: usize,
 }
 
 impl TransportReport {
@@ -138,9 +173,167 @@ impl TransportReport {
         self.invalid_content_coding.store(true, Ordering::Relaxed);
     }
 
+    /// Whether the host offers this response's content while receiving it, asked once
+    /// after its complete header section and before any content is read. `Some(n)` asks
+    /// the host to offer every admitted octet to [`Self::chunk`], with codings removed, and
+    /// to retain at most `n` octets as the outcome's diagnostic prefix, reporting them as
+    /// stream evidence. `None` leaves the response buffered, as without observation.
+    ///
+    /// Only a [`crate::KIND_32_R4`] call answers `Some`, for a 2xx in a JSON sequence media
+    /// type the binding accepts. Each record, as it completes, is then mapped by the binding's
+    /// `output` and sent as an output, unless the mapping leaves it undefined.
+    /// `n` is [`crate::Options::diagnostic_content_bytes`].
+    pub fn retain_prefix(&mut self, status: u16, headers: &[Header]) -> Option<usize> {
+        let mut relay = lock(&self.relay);
+        let armed = relay.armed.as_ref()?;
+        let media = response::incremental(status, armed.head, headers, armed.selected.as_ref());
+        let retain = armed.retain;
+        if std::mem::replace(&mut relay.asked, true) {
+            // One response per report: a second answer could mix two bodies.
+            relay.stopped = true;
+            return None;
+        }
+        relay.admitted = Some((media?, headers.to_vec()));
+        relay.status = Some(status);
+        Some(retain)
+    }
+
+    /// Offer admitted content octets, in order, and wait for the invocation to acknowledge
+    /// them. Boundaries are arbitrary, and a chunk may end inside a record. `true`
+    /// acknowledges the chunk and asks for more: every octet of it has been read, and each
+    /// record it completed, including one begun in an earlier chunk, either had its output
+    /// committed to the SDK's output queue by [`ProviderOutput::send`], or produced none
+    /// because the binding's `output` left it undefined. The octets of a record the chunk
+    /// leaves unfinished are held by the invocation and acknowledged with the chunk; that
+    /// record's output waits for the octets that finish it, or for the outcome when the
+    /// content ends there. So `true` may come with no output at all.
+    ///
+    /// The acknowledgement is backpressure only as far as the output queue applies it: it
+    /// shows that the queue took each output, not that the caller has read any of them, nor
+    /// that anything downstream received or processed them. The adapter cannot observe
+    /// either.
+    ///
+    /// `false` asks the host to end the exchange with a failed body, since the invocation will
+    /// read no more: a record could not be read or mapped, the chunk was offered before an
+    /// earlier one was acknowledged or under another status, or the report was asked about a
+    /// second response. Octets of a response [`Self::retain_prefix`] did not admit are
+    /// ignored and acknowledged at once, as is an empty chunk. Offer one chunk at a time.
+    ///
+    /// The invocation keeps polling the host's future while it waits, so a deadline or
+    /// failure of the host's own can end the exchange before the chunk is acknowledged: the
+    /// host may stop waiting and complete with its outcome. The invocation then reads no
+    /// more of the offered octets and does not count them as acknowledged, and no further
+    /// record of them produces an output, even one already complete. A send already started
+    /// when the host completes is not abandoned: the invocation waits for it before reading
+    /// the outcome, so its output, once committed, precedes the terminal, and a failed send
+    /// is the terminal instead. Until that send completes, which a full output queue can
+    /// delay indefinitely, the invocation does not complete, whatever the host's deadline;
+    /// only cancelling or dropping the invocation ends it sooner. A failed exchange is
+    /// reported with the response's status. An outcome that reports the content complete
+    /// does not match the unacknowledged octets and fails.
+    ///
+    /// The host's future is polled only when the invocation is polled. The invocation yields
+    /// after each record and after each bounded run of octets that completes none, and is
+    /// otherwise polled when woken. Nothing is observed between two polls. A caller that
+    /// stops polling the invocation stops the host's future too, so a deadline that relies on
+    /// being polled takes effect at the next poll, not before.
+    pub async fn chunk(&mut self, status: u16, _headers: &[Header], bytes: &[u8]) -> bool {
+        let waker = {
+            let mut relay = lock(&self.relay);
+            if relay.status.is_none() {
+                return true;
+            }
+            if relay.stopped || relay.owed || relay.status != Some(status) {
+                relay.stopped = true;
+                return false;
+            }
+            if bytes.is_empty() {
+                return true;
+            }
+            relay.inbox = Some(bytes.to_vec());
+            relay.owed = true;
+            relay.invocation.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        std::future::poll_fn(|cx| {
+            let mut relay = lock(&self.relay);
+            if relay.stopped {
+                Poll::Ready(false)
+            } else if !relay.owed {
+                Poll::Ready(true)
+            } else {
+                relay.host = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     fn has_invalid_content_coding(&self) -> bool {
         self.invalid_content_coding.load(Ordering::Relaxed)
     }
+    fn arm(&self, armed: Armed) {
+        lock(&self.relay).armed = Some(armed);
+    }
+    /// The admission, with its status, and the octets offered since the last call, waking
+    /// the invocation when more are offered.
+    fn offered(&self, waker: &Waker) -> (Option<Admitted>, Option<Vec<u8>>) {
+        let mut relay = lock(&self.relay);
+        if !relay
+            .invocation
+            .as_ref()
+            .is_some_and(|w| w.will_wake(waker))
+        {
+            relay.invocation = Some(waker.clone());
+        }
+        (admission(&mut relay), relay.inbox.take())
+    }
+    /// The admission the invocation has not taken yet, for an exchange that completed
+    /// before it looked.
+    fn admission(&self) -> Option<Admitted> {
+        admission(&mut lock(&self.relay))
+    }
+    /// All `length` offered octets are read, and each record they completed had its output
+    /// sent or suppressed: acknowledge them and wake the host.
+    fn drained(&self, length: usize) {
+        let waker = {
+            let mut relay = lock(&self.relay);
+            relay.owed = false;
+            relay.consumed = relay.consumed.saturating_add(length);
+            relay.host.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+    /// Octets acknowledged, and whether any offered octets are not.
+    fn delivery(&self) -> (usize, bool) {
+        let relay = lock(&self.relay);
+        (relay.consumed, relay.owed || relay.inbox.is_some())
+    }
+    fn stop(&self) {
+        let waker = {
+            let mut relay = lock(&self.relay);
+            relay.stopped = true;
+            relay.host.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+fn admission(relay: &mut Relay) -> Option<Admitted> {
+    let status = relay.status?;
+    relay
+        .admitted
+        .take()
+        .map(|(media, headers)| (media, status, headers))
+}
+fn lock(relay: &Mutex<Relay>) -> MutexGuard<'_, Relay> {
+    // No code panics while holding it; the state stays consistent either way.
+    relay.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl<F, Fut> Transport for F
 where
@@ -159,6 +352,91 @@ where
 type Emit = Pin<Box<dyn Future<Output = Result<(), InvocationError>> + Send>>;
 fn emit(mut output: ProviderOutput, value: JsonValue) -> Emit {
     Box::pin(async move { output.send(value).await })
+}
+/// One of several outputs, which hands the output owner back once [`ProviderOutput::send`]
+/// completes: the SDK's output queue took the value, or the send failed. Neither shows that
+/// the caller has read it.
+type Forward = Pin<Box<dyn Future<Output = (ProviderOutput, Result<(), InvocationError>)> + Send>>;
+fn forward(mut output: ProviderOutput, value: JsonValue) -> Forward {
+    Box::pin(async move {
+        let sent = output.send(value).await;
+        (output, sent)
+    })
+}
+
+/// Octets a sequence reads before it yields, when no record completes among them.
+const SCAN: usize = 8192;
+
+/// A [`crate::KIND_32_R4`] response read record by record.
+struct Sequence {
+    records: response::sequence::Records,
+    status: u16,
+    headers: Vec<Header>,
+    /// Offered octets, read from `at`.
+    chunk: Vec<u8>,
+    at: usize,
+    /// The final response, once received: its content follows, and ends the records.
+    received: Option<Received>,
+    finished: bool,
+}
+struct Received {
+    sent: PreparedRequest,
+    outcome: Outcome,
+    /// Whether the outcome retains the whole content, none of which was offered.
+    whole: bool,
+}
+impl Sequence {
+    fn new(media: &MediaType, status: u16, headers: Vec<Header>) -> Self {
+        Self {
+            records: response::sequence::Records::new(media),
+            status,
+            headers,
+            chunk: Vec::new(),
+            at: 0,
+            received: None,
+            finished: false,
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        match &self.received {
+            Some(Received {
+                outcome,
+                whole: true,
+                ..
+            }) => outcome.raw().unwrap_or_default(),
+            _ => &self.chunk,
+        }
+    }
+}
+/// The next step of a sequence.
+enum Advance {
+    /// A record's output, to send before reading on.
+    Output(JsonValue),
+    /// A record the binding's `output` left undefined, or a full scan: yield.
+    Yield,
+    /// The offered octets are read; the transport offers more or completes.
+    Idle,
+    /// Every record is read, and each one's output sent or suppressed.
+    Ended,
+    Failed(response::Unread),
+}
+
+/// What a 2xx's value becomes under the binding's `output`: its expression's value, its
+/// member map's object, or the value itself.
+fn output(
+    plan: &Plan,
+    work: &CancellationToken,
+    status: u16,
+    headers: &[Header],
+    value: Option<JsonValue>,
+) -> Result<Option<JsonValue>, response::Unread> {
+    if let Some(text) = &plan.output_expression {
+        return expression::response(("/output", text), value.as_ref(), status, headers, work);
+    }
+    match &plan.output {
+        Some(output) => output.shape(headers, value).map(Some),
+        None => Ok(value),
+    }
 }
 
 /// The unsuccessful completion of a final non-2xx that the binding's `failure` does not map.
@@ -198,6 +476,9 @@ struct Plan {
     /// What a final 401 to the first request asks for, when the target has a usable
     /// alternative that needs credentials at the destination.
     reauthentication: Option<Reauthentication>,
+    /// Whether the source names [`crate::KIND_32_R4`], which reads a 2xx JSON sequence
+    /// record by record and sends each record's output as it completes.
+    incremental: bool,
 }
 impl Plan {
     fn maps(&self, status: u16) -> bool {
@@ -242,6 +523,16 @@ pub struct InvocationFuture<'a, T: Transport> {
     /// Number of credential schemes applied to the initial request.
     initial_credentials: usize,
     emitting: Option<Emit>,
+    /// A [`crate::KIND_32_R4`] response being read, and the send of one record's output
+    /// while it is in flight.
+    sequence: Option<Sequence>,
+    forwarding: Option<Forward>,
+    /// Why an observed sequence stopped, reported with the outcome that follows.
+    late: Option<(u16, response::Unread)>,
+    /// The outcome of an observed exchange the host ended before the octets it offered were
+    /// acknowledged. Read once the send in flight, if any, completes, instead of any further
+    /// record; if that send fails, its error ends the invocation and this is not read.
+    ended: Option<Outcome>,
     control: openbindings_invocation::Cancellation,
     cancellation: Cancellation,
     work: CancellationToken,
@@ -265,6 +556,13 @@ impl<T: Transport> InvocationFuture<'_, T> {
         );
         self.sent = Some(request.clone());
         self.transport_report = TransportReport::default();
+        if let Some(plan) = self.plan.as_ref().filter(|plan| plan.incremental) {
+            self.transport_report.arm(Armed {
+                selected: plan.response_media.clone(),
+                head: self.head,
+                retain: self.provider.options.diagnostic_content_bytes,
+            });
+        }
         self.execution = Some(Box::pin(self.provider.transport.execute_with_report(
             request,
             self.cancellation.clone(),
@@ -316,6 +614,209 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
     }
 
+    /// Report why a final response of `status` cannot become outputs, and its terminal.
+    fn fail(
+        &self,
+        unread: response::Unread,
+        status: u16,
+        sent: &PreparedRequest,
+        outcome: &Outcome,
+    ) -> InvocationError {
+        let (error, why) = unread.completion(status, None);
+        if let Some(mut why) = why {
+            why.response = response::ResponseDiagnostics::of(
+                sent,
+                outcome,
+                self.head,
+                self.provider.options.diagnostic_content_bytes,
+            );
+            self.report(why);
+        }
+        error
+    }
+
+    /// Take what the transport offered of a [`crate::KIND_32_R4`] response since the
+    /// last poll, its admission and then its octets. Whether there is anything new to read.
+    fn offered(&mut self, cx: &Context<'_>) -> bool {
+        if !self.plan.as_ref().is_some_and(|plan| plan.incremental) {
+            return false;
+        }
+        let (admitted, chunk) = self.transport_report.offered(cx.waker());
+        if self.late.is_some() {
+            return false;
+        }
+        let mut new = false;
+        if let Some((media, status, headers)) = admitted {
+            self.sequence = Some(Sequence::new(&media, status, headers));
+            new = true;
+        }
+        if let Some(chunk) = chunk
+            && let Some(sequence) = &mut self.sequence
+        {
+            sequence.chunk = chunk;
+            sequence.at = 0;
+            new = true;
+        }
+        new
+    }
+    /// Read the sequence up to its next record and apply the binding's `output` to it,
+    /// once for each record and never at its end.
+    fn advance(&mut self) -> Advance {
+        let limits = &self.provider.options.limits;
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        let Some(sequence) = self.sequence.as_mut() else {
+            return Advance::Idle;
+        };
+        let mut scanned = 0;
+        let record = loop {
+            if let Some(&byte) = sequence.bytes().get(sequence.at) {
+                if scanned == SCAN {
+                    return Advance::Yield;
+                }
+                sequence.at += 1;
+                scanned += 1;
+                match sequence.records.push(byte, limits) {
+                    Ok(None) => continue,
+                    Ok(Some(record)) => break Ok(record),
+                    Err(unread) => break Err(unread),
+                }
+            }
+            if sequence.received.is_none() {
+                // Every offered octet is read, and each record they completed was sent or
+                // suppressed; an unfinished record's octets stay with the parser. Acknowledge
+                // the chunk: the host may offer more.
+                if !sequence.chunk.is_empty() {
+                    self.transport_report.drained(sequence.chunk.len());
+                    sequence.chunk = Vec::new();
+                    sequence.at = 0;
+                }
+                return Advance::Idle;
+            }
+            if std::mem::replace(&mut sequence.finished, true) {
+                return Advance::Ended;
+            }
+            match sequence.records.finish(limits) {
+                Ok(Some(record)) => break Ok(record),
+                Ok(None) => return Advance::Ended,
+                Err(unread) => break Err(unread),
+            }
+        };
+        let (status, headers) = (sequence.status, &sequence.headers);
+        match record.and_then(|record| output(plan, &self.work, status, headers, Some(record))) {
+            Ok(Some(value)) => Advance::Output(value),
+            Ok(None) => Advance::Yield,
+            Err(unread) => Advance::Failed(unread),
+        }
+    }
+
+    /// The terminal of a sequence that stopped, or `None` while an observed one waits for
+    /// the host to end the exchange it will read no more of.
+    fn fail_late(&mut self, unread: response::Unread) -> Option<InvocationError> {
+        let Some(sequence) = self.sequence.take() else {
+            return Some(InvocationError::execution_failed());
+        };
+        match &sequence.received {
+            Some(received) => {
+                Some(self.fail(unread, sequence.status, &received.sent, &received.outcome))
+            }
+            None => {
+                self.late = Some((sequence.status, unread));
+                self.transport_report.stop();
+                None
+            }
+        }
+    }
+
+    /// Poll the host's future while octets it offered are unacknowledged, which it waits on
+    /// in [`TransportReport::chunk`], so that a deadline or failure the host keeps can end
+    /// the exchange without waiting for every record's output to be sent. Its outcome waits
+    /// in `ended`, behind any send already in flight.
+    fn watch(&mut self, cx: &mut Context<'_>) {
+        let reading = self
+            .sequence
+            .as_ref()
+            .is_some_and(|sequence| sequence.received.is_none() && !sequence.chunk.is_empty());
+        if !reading {
+            return;
+        }
+        if let Some(execution) = &mut self.execution
+            && let Poll::Ready(outcome) = execution.as_mut().poll(cx)
+        {
+            self.execution = None;
+            self.ended = Some(outcome);
+        }
+    }
+
+    /// Under [`crate::KIND_32_R4`], read a final 2xx in a JSON sequence media type record by
+    /// record: after the octets the host offered while receiving it, or from the content
+    /// the outcome retains when it offered none. `None` reads the response whole, as
+    /// [`crate::KIND_32`] does.
+    fn incremental(
+        &mut self,
+        sent: &PreparedRequest,
+        outcome: &Outcome,
+        status: u16,
+    ) -> Option<Result<(), response::Unread>> {
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        if !plan.incremental {
+            return None;
+        }
+        let observed = self.sequence.take().or_else(|| {
+            let (media, status, headers) = self.transport_report.admission()?;
+            Some(Sequence::new(&media, status, headers))
+        });
+        let (consumed, owed) = self.transport_report.delivery();
+        let headers = outcome.headers().unwrap_or_default();
+        let media = response::incremental(status, self.head, headers, plan.response_media.as_ref());
+        let invalid = self.transport_report.has_invalid_content_coding();
+        let received = |whole| Received {
+            sent: sent.clone(),
+            outcome: outcome.clone(),
+            whole,
+        };
+        let sequence = match (media, outcome.streamed_bytes(), observed) {
+            (None, _, None) if consumed == 0 && !owed => return None,
+            (Some(_), Some(offered), Some(mut sequence))
+                if offered == consumed
+                    && !owed
+                    && sequence.status == status
+                    && sequence.headers == headers =>
+            {
+                // Every offered octet was acknowledged; the outcome must still show their
+                // codings removed.
+                if let Err(unread) = response::decoded(headers, outcome.provenance(), invalid) {
+                    return Some(Err(unread));
+                }
+                sequence.received = Some(received(false));
+                sequence
+            }
+            (Some(media), None, _) if consumed == 0 && !owed => {
+                if let Err(unread) = response::representation(outcome, self.head, invalid) {
+                    return Some(Err(unread));
+                }
+                let mut sequence = Sequence::new(&media, status, headers.to_vec());
+                sequence.received = Some(received(true));
+                sequence
+            }
+            _ => {
+                let mut why = OpenApiDiagnostic::failure(
+                    "The transport's outcome does not match the response content it offered while receiving it.".into(),
+                    Remedy::implementation("response observation"),
+                );
+                why.response = response::ResponseDiagnostics::of(
+                    sent,
+                    outcome,
+                    self.head,
+                    self.provider.options.diagnostic_content_bytes,
+                );
+                self.report(why);
+                return Some(Err(InvocationError::execution_failed().into()));
+            }
+        };
+        self.sequence = Some(sequence);
+        Some(Ok(()))
+    }
+
     /// The outcome of a complete final response of `status`.
     fn conclude(
         &self,
@@ -344,18 +845,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
         };
         if (200..300).contains(&status) {
             let value = content()?;
-            if let Some(text) = &plan.output_expression {
-                return evaluate("/output", text, value.as_ref());
-            }
-            return match &plan.output {
-                Some(output) => {
-                    let headers = outcome
-                        .headers()
-                        .ok_or_else(InvocationError::execution_failed)?;
-                    output.shape(headers, value).map(Some)
-                }
-                None => Ok(value),
-            };
+            let headers = outcome
+                .headers()
+                .ok_or_else(InvocationError::execution_failed)?;
+            return output(plan, &self.work, status, headers, value);
         }
         // A 401 that answers the invocation's only transmission asks for credentials for the
         // destination when the target can use some there; it never reaches `failure`. Only
@@ -439,6 +932,7 @@ impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
 impl<T: Transport> Drop for InvocationFuture<'_, T> {
     fn drop(&mut self) {
         self.cancellation.cancel();
+        self.transport_report.stop();
     }
 }
 impl<T: Transport> Future for InvocationFuture<'_, T> {
@@ -496,10 +990,56 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 this.plan = Some(plan);
                 this.send(prepared);
             }
-            if let Some(execution) = &mut this.execution {
-                let outcome = match execution.as_mut().poll(cx) {
+            this.watch(cx);
+            if let Some(forwarding) = &mut this.forwarding {
+                let (output, sent) = match forwarding.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(outcome) => outcome,
+                    Poll::Ready(forwarded) => forwarded,
+                };
+                this.forwarding = None;
+                this.output = Some(output);
+                if let Err(error) = sent {
+                    this.transport_report.stop();
+                    break Poll::Ready(Err(error));
+                }
+                // Yield after each record, as after one the binding's `output` suppresses,
+                // unless the exchange already ended.
+                if this.ended.is_none() {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+            }
+            // Once the host ended the exchange, no further record is read.
+            if this.sequence.is_some() && this.ended.is_none() {
+                match this.advance() {
+                    Advance::Output(value) => {
+                        let output = this.output.take().expect("one output owner");
+                        this.forwarding = Some(forward(output, value));
+                        continue;
+                    }
+                    Advance::Yield => {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    Advance::Ended => break Poll::Ready(Ok(())),
+                    Advance::Failed(unread) => {
+                        if let Some(error) = this.fail_late(unread) {
+                            break Poll::Ready(Err(error));
+                        }
+                    }
+                    Advance::Idle => {}
+                }
+            }
+            if this.execution.is_some() || this.ended.is_some() {
+                let outcome = if let Some(outcome) = this.ended.take() {
+                    outcome
+                } else {
+                    let execution = this.execution.as_mut().expect("a pending execution");
+                    match execution.as_mut().poll(cx) {
+                        Poll::Pending if this.offered(cx) => continue,
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(outcome) => outcome,
+                    }
                 };
                 this.execution = None;
                 let sent = this
@@ -508,6 +1048,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     .expect("the request that produced the outcome");
                 if outcome.cancelled() {
                     break Poll::Ready(Err(InvocationError::cancelled()));
+                }
+                // An observed sequence that stopped ends with its own reason, whatever
+                // the host made of the exchange it asked to end.
+                if let Some((status, unread)) = this.late.take() {
+                    break Poll::Ready(Err(this.fail(unread, status, &sent, &outcome)));
                 }
                 // A request the host or the client's admission shows was never dispatched was
                 // not sent: before the first request is sent the invocation is refused; after
@@ -527,12 +1072,14 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     }));
                 }
                 this.unsafe_dispatched |= !this.safe;
+                let head = this.head;
+                let diagnostic_content_bytes = this.provider.options.diagnostic_content_bytes;
                 let facts = || {
                     response::ResponseDiagnostics::of(
                         &sent,
                         &outcome,
-                        this.head,
-                        this.provider.options.diagnostic_content_bytes,
+                        head,
+                        diagnostic_content_bytes,
                     )
                 };
                 let redirect_stop = match redirect::step(&sent, &outcome, &mut this.left_origin) {
@@ -586,9 +1133,14 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                     Err(redirect::End::Failed(cause)) => {
-                        if let Some(why) =
+                        if let Some(mut why) =
                             OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched)
                         {
+                            // Outputs of an observed sequence may already be queued under this
+                            // response: its status stays with the failure that ended it.
+                            if this.sequence.is_some() {
+                                why.response = facts();
+                            }
                             this.report(why);
                         }
                         break Poll::Ready(Err(InvocationError::execution_failed()));
@@ -603,7 +1155,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                 };
-                match this.conclude(&sent, &outcome, status) {
+                let concluded = match this.incremental(&sent, &outcome, status) {
+                    Some(Ok(())) => continue,
+                    Some(Err(unread)) => Err(unread),
+                    None => this.conclude(&sent, &outcome, status),
+                };
+                match concluded {
                     Ok(Some(value)) => {
                         this.emitting =
                             Some(emit(this.output.take().expect("one output owner"), value));
@@ -672,6 +1229,10 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             unsafe_dispatched: false,
             initial_credentials: 0,
             emitting: None,
+            sequence: None,
+            forwarding: None,
+            late: None,
+            ended: None,
             control: work.cancelled(),
             cancellation: Cancellation::default(),
             work,
@@ -1430,6 +1991,7 @@ fn prepare_request<T>(
             output_expression: data.expressions.output.map(str::to_owned),
             failure_expression: data.expressions.failure.map(str::to_owned),
             reauthentication,
+            incremental: binding.source().kind() == crate::KIND_32_R4,
         },
     ))
 }

@@ -1,0 +1,379 @@
+//! The `local.openapi-3.2.r4` preview: a final 2xx in a JSON sequence media type delivers
+//! each record as its own output, a one-element array, with the binding's `output` applied
+//! once to each, whether the host offers the content while receiving it or retains it
+//! whole. `local.openapi-3.2.r3` still reads the same response as one array.
+#[path = "support/sdk.rs"]
+mod sdk;
+use dynamic_openapi_client::{
+    Cancellation, Header,
+    transport::{
+        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
+        StreamEvidence, TransportResult, UploadState,
+    },
+};
+use openbindings::JsonValue;
+use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken, OutputEvent};
+use openbindings_openapi::{
+    CODE_RESPONSE, KIND_32, KIND_32_R4, OpenApi, Outcome, Transport, TransportReport,
+};
+use serde_json_compat::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
+    rc::Rc,
+    task::{Poll, Waker},
+};
+
+const FAILED: &str = "ERR_EXECUTION_FAILED";
+const JSONL: &str = "application/jsonl";
+
+/// A host answering 200 with `chunks` in `media`. When `observe` is set it asks the report
+/// whether to offer them, and offers each in turn as the CLI's forwarder does; otherwise it
+/// retains the content whole.
+#[derive(Clone)]
+struct Host {
+    media: &'static str,
+    chunks: Vec<&'static str>,
+    observe: bool,
+    end: BodyState,
+    /// Chunks offered, and whether the report asked to end the exchange.
+    offers: Rc<Cell<usize>>,
+    refused: Rc<Cell<bool>>,
+}
+impl Host {
+    fn new(media: &'static str, chunks: &[&'static str], observe: bool) -> Self {
+        Self {
+            media,
+            chunks: chunks.to_vec(),
+            observe,
+            end: BodyState::Complete,
+            offers: Rc::default(),
+            refused: Rc::default(),
+        }
+    }
+    fn ending(mut self, end: BodyState) -> Self {
+        self.end = end;
+        self
+    }
+}
+impl Transport for Host {
+    type Execution<'a> = Pin<Box<dyn Future<Output = Outcome> + 'a>>;
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.execute_with_report(request, cancellation, TransportReport::default())
+    }
+    fn execute_with_report(
+        &self,
+        request: PreparedRequest,
+        cancellation: Cancellation,
+        mut report: TransportReport,
+    ) -> Self::Execution<'_> {
+        Box::pin(async move {
+            request
+                .invoke(
+                    cancellation,
+                    &HostCapabilities::programmable(),
+                    move |_, _| async move {
+                        let headers = vec![Header::new("content-type", self.media)];
+                        let mut bytes = self.chunks.concat().into_bytes();
+                        let mut state = self.end;
+                        let retained = self
+                            .observe
+                            .then(|| report.retain_prefix(200, &headers))
+                            .flatten();
+                        let mut stream = None;
+                        if let Some(prefix) = retained {
+                            let mut offered = 0;
+                            for chunk in &self.chunks {
+                                offered += chunk.len();
+                                self.offers.set(self.offers.get() + 1);
+                                if !report.chunk(200, &headers, chunk.as_bytes()).await {
+                                    self.refused.set(true);
+                                    state = BodyState::Failed;
+                                    break;
+                                }
+                            }
+                            bytes.truncate(prefix.min(offered));
+                            stream = Some(StreamEvidence {
+                                offered,
+                                limit: None,
+                            });
+                        }
+                        let mut response =
+                            ResponseInput::new(200, headers, bytes.into(), state, Provenance::Wire);
+                        response.stream = stream;
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            response: Some(response),
+                            upload: UploadState::Complete,
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await
+        })
+    }
+}
+
+/// A GET of `/records` from a source of `kind`, with the binding's `output` when given.
+fn request(kind: &str, output: Option<Value>) -> BindingRequest {
+    let document = json!({
+        "openapi": "3.2.1",
+        "info": {"title": "Records", "version": "1"},
+        "servers": [{"url": "https://records.example.test"}],
+        "paths": {"/records": {"get": {"responses": {"200": {"description": "records",
+            "content": {
+                "application/jsonl": {"itemSchema": {"type": "object"}},
+                "application/json-seq": {"itemSchema": {"type": "object"}}
+            }}}}}}
+    });
+    let data = json!({"document": document.to_string()}).to_string();
+    let mut binding = json!({"path": "/records", "method": "get"});
+    if let Some(output) = output {
+        binding["output"] = output;
+    }
+    sdk::request(kind, &data, &binding, None)
+}
+
+/// The outputs of [`request`] through `host`, and the terminal's code.
+async fn call(kind: &str, host: &Host, output: Option<Value>) -> (Vec<String>, Result<(), String>) {
+    let provider = OpenApi::default().with_transport(host.clone());
+    let (values, terminal) = sdk::drive(&provider, request(kind, output), &["{}"]).await;
+    (values, terminal.map_err(|error| error.code().to_owned()))
+}
+
+fn texts(values: &[&str]) -> Vec<String> {
+    values.iter().map(|&v| v.to_owned()).collect()
+}
+
+#[tokio::test]
+async fn each_record_becomes_one_output_mapped_once() {
+    // Chunk boundaries split records and separators alike.
+    let media: [(&'static str, &[&'static str]); 2] = [
+        (JSONL, &[r#"{"n":2}"#, "\n{\"n\"", ":5}\n"]),
+        (
+            "application/json-seq",
+            &["\x1e{\"n\":2}\n\x1e", "{\"n\":5}", "\n"],
+        ),
+    ];
+    let singletons = (texts(&[r#"[{"n":2}]"#, r#"[{"n":5}]"#]), Ok(()));
+    for (media, chunks) in media {
+        for observe in [false, true] {
+            let host = Host::new(media, chunks, observe);
+            let sums = call(KIND_32_R4, &host, Some(json!("$sum(n)"))).await;
+            assert_eq!(sums, (texts(&["2", "5"]), Ok(())), "{media} {observe}");
+            assert_eq!(call(KIND_32_R4, &host, None).await, singletons);
+            assert_eq!(call(KIND_32_R4, &host, Some(json!("$"))).await, singletons);
+            assert_eq!(host.offers.get() > 0, observe, "{media}");
+            // A member map shapes each record as r3 shapes a response of that record alone.
+            let map = json!({"body": "items"});
+            let mut expected = vec![];
+            for record in [r#"{"n":2}"#, r#"{"n":5}"#] {
+                let alone = Host::new(JSONL, &[record], false);
+                let (values, terminal) = call(KIND_32, &alone, Some(map.clone())).await;
+                assert_eq!(terminal, Ok(()));
+                expected.extend(values);
+            }
+            assert_eq!(expected[0], r#"{"items":[{"n":2}]}"#);
+            assert_eq!(call(KIND_32_R4, &host, Some(map)).await, (expected, Ok(())));
+        }
+    }
+    // r3 reads the same response as one array, and its report admits nothing.
+    let host = Host::new(JSONL, &[r#"{"n":2}"#, "\n{\"n\":5}\n"], true);
+    let sum = call(KIND_32, &host, Some(json!("$sum(n)"))).await;
+    assert_eq!(sum, (texts(&["7"]), Ok(())));
+    assert_eq!(host.offers.get(), 0);
+}
+
+#[tokio::test]
+async fn an_empty_sequence_delivers_no_output() {
+    for observe in [false, true] {
+        let host = Host::new(JSONL, &[], observe);
+        for output in [None, Some(json!("$sum(n)")), Some(json!({"body": "items"}))] {
+            let result = call(KIND_32_R4, &host, output).await;
+            assert_eq!(result, (vec![], Ok(())), "{observe}");
+        }
+    }
+    let host = Host::new(JSONL, &[], true);
+    assert_eq!(call(KIND_32, &host, None).await, (texts(&["[]"]), Ok(())));
+}
+
+#[tokio::test]
+async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
+    let first = texts(&[r#"[{"n":2}]"#]);
+    for observe in [false, true] {
+        // A malformed record after a delivered one.
+        let host = Host::new(JSONL, &["{\"n\":2}\n", "nope\n", "{\"n\":3}\n"], observe);
+        let result = call(KIND_32_R4, &host, None).await;
+        assert_eq!(
+            result,
+            (first.clone(), Err(CODE_RESPONSE.into())),
+            "{observe}"
+        );
+        // The report asks an observing host to stop, and is offered nothing after.
+        assert_eq!(host.refused.get(), observe);
+        assert_eq!(host.offers.get(), if observe { 2 } else { 0 });
+
+        // A mapping that fails on the second record.
+        let host = Host::new(JSONL, &["{\"n\":2}\n", "{\"n\":5}\n"], observe);
+        let failing = json!("n = 5 ? $error('five') : n");
+        let result = call(KIND_32_R4, &host, Some(failing)).await;
+        assert_eq!(
+            result,
+            (texts(&["2"]), Err(CODE_RESPONSE.into())),
+            "{observe}"
+        );
+
+        // A record left incomplete at the end of a complete body.
+        let host = Host::new(JSONL, &["{\"n\":2}\n{\"n\":"], observe);
+        let result = call(KIND_32_R4, &host, None).await;
+        assert_eq!(
+            result,
+            (first.clone(), Err(CODE_RESPONSE.into())),
+            "{observe}"
+        );
+    }
+    // A body that fails after its first record was offered: that record stays delivered,
+    // the incomplete one never becomes an output, and nothing is read again.
+    let host = Host::new(JSONL, &["{\"n\":2}\n{\"n\":"], true).ending(BodyState::Failed);
+    let result = call(KIND_32_R4, &host, Some(json!("$sum(n)"))).await;
+    assert_eq!(result, (texts(&["2"]), Err(FAILED.into())));
+    // Retained whole, an incomplete body delivers nothing.
+    let host = Host::new(JSONL, &["{\"n\":2}\n"], false).ending(BodyState::Truncated);
+    assert_eq!(
+        call(KIND_32_R4, &host, None).await,
+        (vec![], Err(FAILED.into()))
+    );
+}
+
+/// Three records the [`Deadline`] host offers as one chunk.
+const RECORDS: &str = "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n";
+
+/// A host with a response deadline that only polling observes. It offers [`RECORDS`] as one
+/// chunk and waits for their delivery until [`Self::expire`], which wakes it as a timer
+/// would. Its next poll then stops waiting and ends the exchange with a failed body.
+#[derive(Clone, Default)]
+struct Deadline {
+    expired: Rc<Cell<bool>>,
+    waker: Rc<RefCell<Option<Waker>>>,
+    /// Whether every record of the chunk was delivered before the host saw its deadline.
+    drained: Rc<Cell<bool>>,
+}
+impl Deadline {
+    fn expire(&self) {
+        self.expired.set(true);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+}
+impl Transport for Deadline {
+    type Execution<'a> = Pin<Box<dyn Future<Output = Outcome> + 'a>>;
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.execute_with_report(request, cancellation, TransportReport::default())
+    }
+    fn execute_with_report(
+        &self,
+        request: PreparedRequest,
+        cancellation: Cancellation,
+        mut report: TransportReport,
+    ) -> Self::Execution<'_> {
+        Box::pin(async move {
+            request
+                .invoke(
+                    cancellation,
+                    &HostCapabilities::programmable(),
+                    move |_, _| async move {
+                        let headers = vec![Header::new("content-type", JSONL)];
+                        let prefix = report.retain_prefix(200, &headers).expect("observed");
+                        {
+                            let chunk = report.chunk(200, &headers, RECORDS.as_bytes());
+                            let mut offered = pin!(chunk);
+                            let mut drained = false;
+                            poll_fn(|cx| {
+                                if !drained && offered.as_mut().poll(cx).is_ready() {
+                                    drained = true;
+                                    self.drained.set(true);
+                                }
+                                if self.expired.get() {
+                                    return Poll::Ready(());
+                                }
+                                *self.waker.borrow_mut() = Some(cx.waker().clone());
+                                Poll::Pending
+                            })
+                            .await;
+                        }
+                        let mut bytes = RECORDS.as_bytes().to_vec();
+                        bytes.truncate(prefix);
+                        let mut response = ResponseInput::new(
+                            200,
+                            headers,
+                            bytes.into(),
+                            BodyState::Failed,
+                            Provenance::Wire,
+                        );
+                        response.stream = Some(StreamEvidence {
+                            offered: RECORDS.len(),
+                            limit: None,
+                        });
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            response: Some(response),
+                            upload: UploadState::Complete,
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_host_deadline_while_records_wait_for_the_caller_ends_the_sequence() {
+    let host = Deadline::default();
+    let provider = OpenApi::default().with_transport(host.clone());
+    let call = provider
+        .invoke(request(KIND_32_R4, None), CancellationToken::new())
+        .unwrap();
+    let control = call.control();
+    let (mut input, mut output) = call.split();
+    input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+    input.close();
+    let mut values = vec![];
+    let terminal = loop {
+        match output.next().await {
+            Some(OutputEvent::Output(value)) => {
+                values.push(value.text().to_owned());
+                // The deadline passes while the caller holds the first record, with two
+                // more of the offered chunk still owed to it.
+                if values.len() == 1 {
+                    host.expire();
+                }
+            }
+            Some(OutputEvent::Complete) => break Ok(()),
+            Some(OutputEvent::Error(error)) => break Err(error.code().to_owned()),
+            Some(_) => continue,
+            None => panic!("no terminal"),
+        }
+    };
+    // The host saw its deadline before the chunk was drained, and its failure ends the call:
+    // the record already delivered stays, and no record of the chunk follows it.
+    assert!(
+        !host.drained.get(),
+        "the host was not polled until the chunk drained"
+    );
+    assert_eq!(
+        (values, terminal),
+        (texts(&[r#"[{"n":1}]"#]), Err(FAILED.into()))
+    );
+    // The failure is the host's own, reported with the status the records came under, not an
+    // outcome that disagrees with what was offered.
+    let why = control.diagnostic().expect("the late failure's diagnostic");
+    assert!(
+        !why.to_string()
+            .contains("does not match the response content"),
+        "{why}"
+    );
+    assert_eq!(sdk::openapi(&why).response().unwrap().status(), 200);
+}

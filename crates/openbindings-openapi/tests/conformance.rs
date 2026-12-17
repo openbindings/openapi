@@ -34,6 +34,9 @@
 //! changes. A different outcome or a fix for that vector requires updating the record.
 //! Run with `CONFORMANCE_BLESS=1` to rewrite the files; notes after ` -- ` on an unchanged
 //! line are kept.
+//!
+//! The 3.2 kind's r4 preview corpus (`conformance-32-r4/`) is replayed apart: only its
+//! response vectors, each read under the r4 kind, with no coverage file and nothing blessed.
 #[path = "support/sdk.rs"]
 mod sdk;
 
@@ -50,8 +53,8 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    DirectLoopback, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
-    ResourceInput, ResourceLayout,
+    DirectLoopback, KIND_30, KIND_31, KIND_32, KIND_32_R4, OpenApi, OpenApiDiagnostic, Options,
+    RefusalClass, ResourceInput, ResourceLayout,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -179,6 +182,10 @@ const CORPUS_32: Corpus = Corpus {
     ),
     label: "the 3.2 delta corpus's",
 };
+/// The response vectors of the OpenAPI 3.2 kind's r4 preview corpus, which has no coverage
+/// file, and its `format.json`, which counts them.
+const RESPONSES_32_R4: &str = include_str!("fixtures/conformance-32-r4/responses.json");
+const FORMAT_32_R4: &str = include_str!("fixtures/conformance-32-r4/format.json");
 /// Each candidate identifier, as a JSON string, with this adapter's kind for the same
 /// OpenAPI line.
 const CANDIDATES: [(&str, &str); 3] = [
@@ -186,23 +193,30 @@ const CANDIDATES: [(&str, &str); 3] = [
     ("\"openbindings.openapi-3.1@1\"", KIND_31),
     ("\"openbindings.openapi-3.0@1\"", KIND_30),
 ];
+/// The one candidate identifier the 3.2 r4 preview corpus names, with the r4 kind in place
+/// of the r3 kind [`CANDIDATES`] gives it.
+const CANDIDATES_32_R4: [(&str, &str); 1] = [("\"openbindings.openapi-3.2@1\"", KIND_32_R4)];
 /// The vector's OBI with each candidate identifier replaced by this adapter's kind for its
 /// OpenAPI line, or why it cannot be: a candidate identifier anywhere but a source's kind.
 fn translated(vector: JsonRef<'_>) -> Result<String, String> {
+    translated_under(vector, &CANDIDATES)
+}
+/// [`translated`], with `candidates` in place of [`CANDIDATES`].
+fn translated_under(vector: JsonRef<'_>, candidates: &[(&str, &str)]) -> Result<String, String> {
     let obi = vector.get("obi").unwrap();
     let sources = obi
         .get("sources")
         .and_then(|s| s.members())
         .map_or(0, Iterator::count);
     let mut text = obi.text().to_owned();
-    let named: usize = CANDIDATES
+    let named: usize = candidates
         .iter()
         .map(|(candidate, _)| text.matches(candidate).count())
         .sum();
     if named != sources {
         return Err("the OBI names a candidate identifier outside a source kind".into());
     }
-    for (candidate, kind) in CANDIDATES {
+    for &(candidate, kind) in candidates {
         text = text.replace(candidate, &serde_json_compat::to_string(kind).unwrap());
     }
     Ok(text)
@@ -604,7 +618,17 @@ async fn invoke_with(
     answer: Option<&JsonValue>,
     host: &impl Fn(JsonRef<'_>) -> Options,
 ) -> Result<Run, String> {
-    let obi = translated(vector)?;
+    invoke_under(vector, answer, host, &CANDIDATES).await
+}
+
+/// [`invoke_with`], reading each candidate identifier as `candidates` gives it.
+async fn invoke_under(
+    vector: JsonRef<'_>,
+    answer: Option<&JsonValue>,
+    host: &impl Fn(JsonRef<'_>) -> Options,
+    candidates: &[(&str, &str)],
+) -> Result<Run, String> {
+    let obi = translated_under(vector, candidates)?;
     let document = openbindings::Document::parse(&obi)
         .map_err(|_| "the OBI does not parse".to_owned())?
         .validate()
@@ -1250,6 +1274,12 @@ fn requirement_differs(
 
 /// The values a successful vector expects, or the expected outcome's difference.
 fn compare_terminal(run: &Run, expected: JsonRef<'_>, vector: JsonRef<'_>) -> Option<String> {
+    outcome_differs(run, expected, vector).or_else(|| values_differ(run, expected))
+}
+
+/// Why the run's terminal outcome is not the one `expected` states, a challenge's
+/// requirements included, or `None`.
+fn outcome_differs(run: &Run, expected: JsonRef<'_>, vector: JsonRef<'_>) -> Option<String> {
     let want = expected_code(expected);
     let have = run.terminal.as_ref().err().map(|e| e.code().to_owned());
     if want != have {
@@ -1265,6 +1295,12 @@ fn compare_terminal(run: &Run, expected: JsonRef<'_>, vector: JsonRef<'_>) -> Op
     {
         return Some(why);
     }
+    None
+}
+
+/// Why the values the run produced, whatever its outcome, are not those `expected` lists in
+/// order, or `None`.
+fn values_differ(run: &Run, expected: JsonRef<'_>) -> Option<String> {
     let values: Vec<JsonValue> = expected
         .get("valuesJson")
         .and_then(|v| v.elements())
@@ -1395,12 +1431,13 @@ async fn retry_differs(
     vector: JsonRef<'_>,
     error: &InvocationError,
     host: &impl Fn(JsonRef<'_>) -> Options,
+    candidates: &[(&str, &str)],
 ) -> Option<String> {
     let challenge = sdk::challenge(error);
     let Some((answer, destination)) = strict_answer(&challenge) else {
         return Some("the challenge has no answer a strict caller can give".into());
     };
-    let retry = match invoke_with(vector, Some(&answer), host).await {
+    let retry = match invoke_under(vector, Some(&answer), host, candidates).await {
         Ok(retry) => retry,
         Err(why) => return Some(format!("the strict answer {}: {why}", answer.text())),
     };
@@ -1586,7 +1623,9 @@ async fn classify(
     // answer names.
     let checked = match (checked, &run.terminal) {
         (Ok(()), Err(error)) if error.code() == "CONTEXT_REQUIRED" => {
-            retry_differs(vector, error, host).await.map_or(Ok(()), Err)
+            retry_differs(vector, error, host, &CANDIDATES)
+                .await
+                .map_or(Ok(()), Err)
         }
         (checked, _) => checked,
     };
@@ -1892,6 +1931,257 @@ async fn the_openapi_30_delta_corpus() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_32_delta_corpus() {
     run(&CORPUS_32).await;
+}
+
+/// The members of a response vector this runner does not read, each as a pointer. `case`
+/// and `rules` only describe the vector. `resourceReads` traces retrievals, and this host
+/// never retrieves: it holds the copies the vector supplies, so there is no trace to
+/// compare. `host.exactNumberUnavailable` is not read: only the recorded corpora honor it.
+fn unread_32_r4(vector: JsonRef<'_>) -> Vec<String> {
+    const VECTOR: &[&str] = &[
+        "id",
+        "case",
+        "rules",
+        "obi",
+        "inputEvents",
+        "context",
+        "responses",
+        "resources",
+        "resourceReads",
+        "expected",
+        "expectedRequestsSent",
+        "host",
+    ];
+    const HOST: &[&str] = &[
+        "mayResendUnreported",
+        "deniedResolvedUrls",
+        "contentDecoders",
+        "redirectLimit",
+        "maxDescriptionBytes",
+        "proxiedOrigins",
+    ];
+    const EXPECTED: &[&str] = &["outcome", "code", "valuesJson", "requires"];
+    const REQUIRES: &[&str] = &[
+        "server",
+        "credentialOrigin",
+        "securityChoices",
+        "credentialGroups",
+        "credentialSchemes",
+        "retainSecurity",
+        "responseDerivedData",
+        "credentialDerivedData",
+    ];
+    const REPLY: &[&str] = &[
+        "status",
+        "headers",
+        "bodyHex",
+        "complete",
+        "observable",
+        "end",
+    ];
+    const EVENT: &[&str] = &["valueJson", "close"];
+    let mut objects = vec![
+        (String::new(), Some(vector), VECTOR),
+        ("/host".to_owned(), vector.get("host"), HOST),
+        ("/expected".to_owned(), vector.get("expected"), EXPECTED),
+        (
+            "/expected/requires".to_owned(),
+            vector.at("/expected/requires"),
+            REQUIRES,
+        ),
+    ];
+    let responses = vector.get("responses").and_then(|r| r.elements());
+    for (index, reply) in responses.into_iter().flatten().enumerate() {
+        objects.push((format!("/responses/{index}"), Some(reply), REPLY));
+    }
+    let events: Vec<JsonRef<'_>> = vector
+        .get("inputEvents")
+        .and_then(|e| e.elements())
+        .into_iter()
+        .flatten()
+        .collect();
+    for (index, event) in events.iter().enumerate() {
+        objects.push((format!("/inputEvents/{index}"), Some(*event), EVENT));
+    }
+    for resource in vector
+        .get("resources")
+        .and_then(|r| r.members())
+        .into_iter()
+        .flatten()
+    {
+        let uri = resource.name.as_str().unwrap();
+        objects.push((format!("/resources/{uri}"), Some(resource.value), REPLY));
+    }
+    let mut unread = vec![];
+    for (at, object, read) in objects {
+        for member in object.and_then(|o| o.members()).into_iter().flatten() {
+            let name = member.name.as_str().unwrap();
+            if !read.contains(&name) {
+                unread.push(format!("{at}/{name}"));
+            }
+        }
+    }
+    // The runner sends every value, then closes input once.
+    if let Some((_, before)) = events.split_last()
+        && before.iter().any(|event| event.get("close").is_some())
+    {
+        unread.push("/inputEvents, which closes before its last event".into());
+    }
+    unread
+}
+
+/// Why a response vector's expectation cannot be compared exactly, or `None`: an outcome the
+/// format does not name, a code that disagrees with its outcome, or values that are missing
+/// or not JSON texts.
+fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
+    const OUTCOMES: [&str; 6] = [
+        "success",
+        "refused",
+        "contextRequired",
+        "exchangeFailure",
+        "cancelled",
+        "unsuccessful",
+    ];
+    let Some(outcome) = string(expected, "outcome") else {
+        return Some("the expectation states no outcome".into());
+    };
+    if !OUTCOMES.contains(&outcome) {
+        return Some(format!("the outcome {outcome} is not one the format names"));
+    }
+    let Some(code) = expected.get("code") else {
+        return Some("the expectation states no code".into());
+    };
+    match (outcome == "success", code.as_str()) {
+        (true, None) if code.text() == "null" => {}
+        (true, _) | (false, None) => {
+            return Some(format!("{outcome} with the code {}", code.text()));
+        }
+        (false, Some(stated)) => {
+            let realized = expected_code(expected);
+            if realized.as_deref() != Some(stated) {
+                return Some(format!(
+                    "{outcome} with the code {stated} where it is realized as {}",
+                    realized.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    let Some(values) = expected.get("valuesJson").and_then(|v| v.elements()) else {
+        return Some("the expectation lists no valuesJson".into());
+    };
+    for value in values {
+        if !value
+            .as_str()
+            .is_some_and(|text| JsonValue::parse(text).is_ok())
+        {
+            return Some(format!("the value {} is not a JSON text", value.text()));
+        }
+    }
+    None
+}
+
+/// The 3.2 r4 preview corpus's response vectors, each candidate identifier read under
+/// [`KIND_32_R4`]. Unlike the recorded corpora there is no coverage file: nothing counts as
+/// profile or known, and nothing is rewritten. Each vector's request count, terminal outcome
+/// and values are compared on their own, so a failure that keeps a prefix of values
+/// (OA32-034) shows every difference, and a challenge's strict answer must proceed. The
+/// corpus must hold exactly the vectors its `format.json` counts, `S32-001` onward, with
+/// only members this runner reads.
+#[tokio::test(flavor = "current_thread")]
+async fn the_openapi_32_r4_preview_responses() {
+    assert_eq!(KIND_32_R4, "local.openapi-3.2.r4");
+    assert_ne!(
+        KIND_32_R4, KIND_32,
+        "the r4 corpus would run under the r3 kind"
+    );
+    let format = JsonValue::parse(FORMAT_32_R4).unwrap();
+    let counted: usize = format
+        .view()
+        .at("/files/responses.json")
+        .expect("format.json counts responses.json")
+        .text()
+        .parse()
+        .unwrap();
+    let corpus = JsonValue::parse(RESPONSES_32_R4).unwrap();
+    let vectors: Vec<JsonRef<'_>> = corpus.view().elements().unwrap().collect();
+    let mut problems = Vec::new();
+    let ids: Vec<&str> = vectors
+        .iter()
+        .map(|v| string(*v, "id").unwrap_or(""))
+        .collect();
+    let numbered: Vec<String> = (1..=counted).map(|n| format!("S32-{n:03}")).collect();
+    if ids != numbered {
+        let missing: Vec<&String> = numbered
+            .iter()
+            .filter(|n| !ids.contains(&n.as_str()))
+            .collect();
+        let unexpected: Vec<&&str> = ids
+            .iter()
+            .filter(|id| !numbered.iter().any(|n| n == *id))
+            .collect();
+        problems.push(format!(
+            "format.json counts {counted} vectors from S32-001 where {} are present, \
+             missing {missing:?}, unexpected {unexpected:?}",
+            ids.len()
+        ));
+    }
+    let mut passed = 0;
+    for vector in vectors {
+        let id = string(vector, "id").unwrap_or("?");
+        let mut differences: Vec<String> = unread_32_r4(vector)
+            .into_iter()
+            .map(|at| format!("the runner does not read {at}"))
+            .collect();
+        let Some(expected) = vector.get("expected") else {
+            problems.push(format!("{id}: the vector states no expectation"));
+            continue;
+        };
+        differences.extend(expectation_unreadable(expected));
+        if !differences.is_empty() {
+            problems.extend(differences.into_iter().map(|d| format!("{id}: {d}")));
+            continue;
+        }
+        let run = match invoke_under(vector, None, &options, &CANDIDATES_32_R4).await {
+            Ok(run) => run,
+            Err(why) => {
+                problems.push(format!("{id}: {why}"));
+                continue;
+            }
+        };
+        if run.sent.iter().any(|s| !s.after_close) {
+            differences.push("a request was sent before input closed".into());
+        }
+        if let Some(count) = vector.get("expectedRequestsSent") {
+            let count: usize = count.text().parse().unwrap();
+            if run.sent.len() != count {
+                differences.push(format!(
+                    "{} requests sent where {count} are expected",
+                    run.sent.len()
+                ));
+            }
+        }
+        let outcome = outcome_differs(&run, expected, vector);
+        let matched = outcome.is_none();
+        differences.extend(outcome);
+        differences.extend(values_differ(&run, expected));
+        if matched
+            && let Err(error) = &run.terminal
+            && error.code() == "CONTEXT_REQUIRED"
+        {
+            differences.extend(retry_differs(vector, error, &options, &CANDIDATES_32_R4).await);
+        }
+        if differences.is_empty() {
+            passed += 1;
+        }
+        problems.extend(differences.into_iter().map(|d| format!("{id}: {d}")));
+    }
+    println!("OpenAPI 3.2 r4 preview responses: {passed} of {counted} passed");
+    assert!(
+        problems.is_empty(),
+        "{} differences in the 3.2 r4 preview responses:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
 }
 
 /// Q100 and Q221 reference external Path Items and Q166 external Response objects, in

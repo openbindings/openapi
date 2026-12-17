@@ -103,7 +103,15 @@ async fn the_labels_name_the_third_revision() {
         ),
     ] {
         let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
-        assert_eq!(kinds, [KIND_31, KIND_30, openbindings_openapi::KIND_32]);
+        assert_eq!(
+            kinds,
+            [
+                KIND_31,
+                KIND_30,
+                openbindings_openapi::KIND_32,
+                openbindings_openapi::KIND_32_R4
+            ]
+        );
         for summary in &listed {
             let supports: Vec<_> = summary.supports().map(|s| s.as_str().unwrap()).collect();
             let mut expected = vec![pull, CHECK_SOURCE];
@@ -135,6 +143,7 @@ async fn routing_agrees_with_published_invocation_support() {
         .iter()
         .map(|summary| summary.kind().as_str().unwrap().to_owned())
         .chain([KIND_31, KIND_30].map(str::to_owned))
+        .chain([openbindings_openapi::KIND_32_R4.to_owned()])
         .chain(RETIRED.map(str::to_owned))
         .chain(["unknown.kind".to_owned()])
         .collect();

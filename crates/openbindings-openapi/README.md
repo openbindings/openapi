@@ -1,14 +1,40 @@
 # OpenAPI adapter
 
 The OpenAPI kind adapter implements kind description, source pull and binding invocation
-for three private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
-`checkSource` operation.
+for three private kinds, and an opt-in preview label of the 3.2 kind. Its `OpenApi<T>`
+provider also implements the kind descriptor's `checkSource` operation.
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
 | `local.openapi-3.2.r3` | `openapi` 3.2.x, read under OpenAPI 3.2.1 | `KIND_32` | 3.2.1 |
+| `local.openapi-3.2.r4` | As `local.openapi-3.2.r3`; a preview, [below](#the-32-r4-preview) | `KIND_32_R4` | 3.2.1 |
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
+
+### The 3.2 r4 preview
+
+`local.openapi-3.2.r4` is a private label that a source uses only when its author names it.
+`kind_for` never returns it, and nothing moves a `local.openapi-3.2.r3` source to it. It
+reads the same 3.2 descriptions, bindings and source data as `local.openapi-3.2.r3`, and
+differs in one way only:
+
+- A final 2xx response whose content is a JSON sequence the binding accepts
+  (`application/json-seq` or a `+json-seq` type, `application/jsonl` or
+  `application/x-ndjson`) delivers each record as its own output value, a one-element
+  array holding that record. The binding's `output` applies to each array once. It is not
+  applied again at the end of the sequence.
+- An empty sequence delivers no output values. Under r3 the same response is one value, `[]`.
+- A complete `application/json` array is still one output value, unchanged. Non-2xx
+  responses complete or fail as under r3, `failure` mapping included.
+- When a record is malformed, a mapping fails or the body fails, the values already
+  delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
+  `ERR_EXECUTION_FAILED` for a failed body). A body that the host retains whole and that
+  is incomplete delivers nothing.
+
+Records are delivered as they arrive only when the transport offers the content through
+its `TransportReport` while receiving it. Otherwise they are read from the retained
+content once the response completes. Either way, the configured limits still apply. The
+preview promises no unbounded streaming, and no streaming on every host.
 
 ## Embedding
 
@@ -31,7 +57,8 @@ one source, `prepare_source(source, &cancellation)` reads it once, and the retur
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. So is each
 [JSONata expression](#jsonata-expressions) a binding carries. `kind_for(text)` picks
-`KIND_31` or `KIND_30` from a JSON document's `openapi` version. A host importing YAML
+`KIND_32`, `KIND_31` or `KIND_30` from a JSON document's `openapi` version, never the
+preview. A host importing YAML
 calls `check_description_yaml` on the original bytes before converting it to JSON. It
 can also pass through the original JSON or YAML text as `document`.
 
@@ -295,7 +322,11 @@ A successful call alone establishes no schema verdict. Requests own a `Conforman
 repeating any source value. OpenBindings and the published interfaces do not depend on OpenAPI.
 
 The three kinds use the edition selected by the source. The source kind must match the
-description's edition, including when reusing a prepared source. Patch-family admission
+description's edition, including when reusing a prepared source. A mismatch is rejected
+with `unqualified-description`. Under 3.0 or 3.1 the rejection names the source's label.
+Under 3.2 it names the edition ("a source kind for OpenAPI 3.2"), because both 3.2 labels
+read it. Either way, when the document declares another supported edition, the rejection
+names that edition's kind. Nothing is migrated automatically. Patch-family admission
 is not a claim of testing every patch or every capability. Shared-subset 3.0.0/3.0.3
 smoke cases complement the main 3.0.4 fixtures. Local non-`Send` hosts work on Wasm;
 native hosts retain `Send` when their futures and captured state are `Send`.

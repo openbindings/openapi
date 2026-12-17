@@ -23,7 +23,7 @@ use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, Js
 use openbindings_invocation::InvocationError;
 use std::collections::BTreeSet;
 
-mod sequence;
+pub(crate) mod sequence;
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
@@ -523,6 +523,30 @@ pub(crate) fn content(
     mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
+    let Some(content) = representation(outcome, head, invalid_content_coding)? else {
+        return Ok(None);
+    };
+    let headers = outcome.headers().ok_or_else(failed)?;
+    let status = outcome.status().ok_or_else(failed)?;
+    value(
+        kind,
+        headers,
+        content,
+        selected.filter(|_| (200..300).contains(&status)),
+        limits,
+        mismatch,
+    )
+    .map(Some)
+}
+
+/// The octets a complete final response's representation holds, `Ok(None)` for no body
+/// value: what [`content`] reads, once framing, the 205 rule and content codings allow it.
+pub(crate) fn representation(
+    outcome: &Outcome,
+    head: bool,
+    invalid_content_coding: bool,
+) -> Result<Option<&[u8]>, Unread> {
+    let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
     let status = outcome.status().ok_or_else(failed)?;
@@ -536,20 +560,7 @@ pub(crate) fn content(
     if status == 205 && content.is_empty() {
         return Ok(None);
     }
-    if needs_decoding(headers, outcome.provenance()) {
-        if invalid_content_coding {
-            return Err(Unread::Content(
-                ResponseReason::InvalidContentCoding,
-                "the response body does not decode under its declared content coding (OA31-120)"
-                    .into(),
-                Remedy::service("the response's encoded content"),
-            ));
-        }
-        return Err(unreadable(
-            "the host did not remove the content coding (OA31-120)",
-            Remedy::implementation("decoding the Content-Encoding response field"),
-        ));
-    }
+    decoded(headers, outcome.provenance(), invalid_content_coding)?;
     // A server must not generate content on a 205, and HTTP framing does not prevent it.
     if status == 205 {
         return Err(unreadable(
@@ -561,15 +572,62 @@ pub(crate) fn content(
     if content.is_empty() && !has_content_type(headers) {
         return Ok(None);
     }
-    value(
-        kind,
-        headers,
-        content,
-        selected.filter(|_| (200..300).contains(&status)),
-        limits,
-        mismatch,
-    )
-    .map(Some)
+    Ok(Some(content))
+}
+
+/// Why delivered content is still in a coding the host did not remove, if it is.
+pub(crate) fn decoded(
+    headers: &[Header],
+    provenance: Option<Provenance>,
+    invalid_content_coding: bool,
+) -> Result<(), Unread> {
+    if !needs_decoding(headers, provenance) {
+        return Ok(());
+    }
+    if invalid_content_coding {
+        return Err(Unread::Content(
+            ResponseReason::InvalidContentCoding,
+            "the response body does not decode under its declared content coding (OA31-120)".into(),
+            Remedy::service("the response's encoded content"),
+        ));
+    }
+    Err(unreadable(
+        "the host did not remove the content coding (OA31-120)",
+        Remedy::implementation("decoding the Content-Encoding response field"),
+    ))
+}
+
+/// The JSON sequence media of a 2xx whose records the 3.2 r4 preview delivers one at a
+/// time, judged from its header section alone: content the status and method allow, one
+/// `Content-Type` naming a JSON sequence, and one the binding's `responseMedia` accepts
+/// when it names one. `None` leaves the response to [`content`], which reads it whole.
+pub(crate) fn incremental(
+    status: u16,
+    head: bool,
+    headers: &[Header],
+    selected: Option<&crate::media::Media>,
+) -> Option<MediaType> {
+    if !(200..300).contains(&status) || status == 205 || !carries_content(status, head) {
+        return None;
+    }
+    let mut fields = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("content-type"));
+    let field = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let (media, carried) = received_media(field.value())?;
+    if !crate::media::sequence_array(&media) {
+        return None;
+    }
+    if let Some(selected) = selected
+        && (selected.essence() != media.essence()
+            || !(selected.parameters()).all(|(name, value)| carried(name, value)))
+    {
+        return None;
+    }
+    Some(media)
 }
 
 /// An output member map, owned: the member holding the value content becomes, or `None`
@@ -875,13 +933,15 @@ fn text<'a>(media: &MediaType, content: &'a [u8]) -> Result<&'a str, &'static st
 /// Invalid JSON, including an escape denoting an unpaired surrogate, is unreadable; JSON
 /// beyond the client's byte, depth or value bounds exceeds a bound.
 fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
-    checked_json(content, limits, |_| Ok(()))
+    checked_json(content, limits, |_, _| Ok(()))
 }
 
+/// [`json`], with `verify` given the parsed value and the JSON values it holds, both
+/// before duplicate member names are removed.
 fn checked_json(
     content: &[u8],
     limits: &Limits,
-    verify: impl FnOnce(&JsonValue) -> Result<(), Unread>,
+    verify: impl FnOnce(&JsonValue, usize) -> Result<(), Unread>,
 ) -> Result<JsonValue, Unread> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
     let values = limits.nodes;
@@ -923,10 +983,8 @@ fn checked_json(
             None,
         ));
     }
-    if !within_values(value.view(), values) {
-        return Err(Unread::ValueLimit(values));
-    }
-    verify(&value)?;
+    let count = value_count(value.view(), values).ok_or(Unread::ValueLimit(values))?;
+    verify(&value, count)?;
     if value.has_duplicate_names() {
         last_occurrences(&value, json_limits)
             .ok_or_else(|| InvocationError::execution_failed().into())
@@ -935,10 +993,11 @@ fn checked_json(
     }
 }
 
-/// Whether `value` holds at most `maximum` JSON values, counting every element and member
-/// value at every depth but no member name. Containers are visited with one iterator per
-/// open level, so the work is bounded by the parse and the memory by its depth.
-fn within_values(value: JsonRef<'_>, maximum: usize) -> bool {
+/// The JSON values `value` holds, itself included, or `None` beyond `maximum`: every
+/// element and member value at every depth but no member name. Containers are visited
+/// with one iterator per open level, so the work is bounded by the parse and the memory
+/// by its depth, and the count stops once it passes `maximum`.
+fn value_count(value: JsonRef<'_>, maximum: usize) -> Option<usize> {
     fn children<'a>(value: JsonRef<'a>) -> Option<Box<dyn Iterator<Item = JsonRef<'a>> + 'a>> {
         match value.kind() {
             JsonKind::Array => Some(Box::new(value.elements()?)),
@@ -955,11 +1014,11 @@ fn within_values(value: JsonRef<'_>, maximum: usize) -> bool {
         };
         count += 1;
         if count > maximum {
-            return false;
+            return None;
         }
         open.extend(children(child));
     }
-    count <= maximum
+    (count <= maximum).then_some(count)
 }
 
 /// Whether valid JSON text holds a `\u` escape denoting an unpaired UTF-16 surrogate: a
