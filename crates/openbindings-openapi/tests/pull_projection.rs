@@ -5252,3 +5252,72 @@ async fn a_complete_sequence_is_mapped_once_or_fails_without_a_prefix() {
         assert_eq!(seen.borrow().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn negotiation_keys_alone_do_not_establish_a_response_projection() {
+    let mut api = json!({"openapi":"3.2.1","info":{"title":"Media","version":"1"},
+        "servers":[{"url":"https://items.example"}],"paths":{"/items":{"get":{"operationId":"items",
+        "responses":{"200":{"$ref":"#/components/responses/Body"}}}}},
+        "components":{"responses":{"Body":{"content":{"application/json":{"$ref":"#/components/mediaTypes/Item"}}}}}});
+    let result = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&result);
+    assert!(offer.operation("items").is_null(), "{}", offer.result);
+    assert_eq!(
+        offer.result["report"]["omitted"][0]["reasonCode"],
+        "openbindings.openapi.operation-description-unavailable",
+        "{}",
+        offer.result
+    );
+    api["components"]["mediaTypes"]["Item"] = json!({"schema":{"type":"string"}});
+    let result = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&result);
+    assert_eq!(
+        offer.operation("items")["output"]["type"],
+        "string",
+        "{}",
+        offer.result
+    );
+
+    let saved = parse(result.document.value().text());
+    api["components"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mediaTypes");
+    let (changed, after) = report(described(&result.document, &api)).await;
+    let row = entry(&changed, "items.api");
+    assert_eq!(row["status"], "unassessed", "{row}");
+    assert_eq!(
+        row["reasonCode"], "openbindings.openapi.operation-description-unavailable",
+        "{row}"
+    );
+    let updated = parse(after.document.value().text());
+    for key in ["bindings", "operations", "schemas"] {
+        assert_eq!(updated[key], saved[key], "{key}");
+    }
+}
+
+#[tokio::test]
+async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
+    let mut api = json!({"openapi":"3.2.1","info":{"title":"Media","version":"1"},
+    "servers":[{"url":"https://items.example"}],"paths":{"/items":{"get":{"operationId":"items",
+    "responses":{"200":{"content":{"bad":false,"application/x-ndjson":{"$ref":"#/components/mediaTypes/List"}}}}}}},
+    "components":{"mediaTypes":{"List":{"$ref":"#/components/mediaTypes/Records"},"Records":{
+        "schema":{"type":"array","minItems":2},"itemSchema":{"type":"integer"}
+    }}}});
+    let doc = pulled(KIND_32, &api.to_string()).await;
+    for (text, expect) in [("[1,2]", true), ("[1]", false), ("[1,false]", false)] {
+        assert_eq!(
+            satisfies(&doc.document, "items", true, text),
+            expect,
+            "{text}"
+        );
+    }
+    api["paths"]["/items"]["get"]["responses"]["200"]["content"] = json!({
+        "application/*":{"$ref":"#/components/mediaTypes/One"}
+    });
+    api["components"]["mediaTypes"]["One"] = json!({"schema":{"type":"object"}});
+    let doc = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&doc);
+    assert_eq!(offer.data("items")["responseMedia"], "application/json");
+    assert_eq!(offer.operation("items")["output"]["type"], "object");
+}

@@ -227,14 +227,14 @@ pub(crate) struct ResponseMedia {
 }
 impl ResponseMedia {
     pub fn read(
-        d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+        d: &dynamic_openapi_client::inspect::NegotiationDescription,
         kind: crate::Kind,
     ) -> Result<Self, Message> {
         let mut keys = std::collections::BTreeMap::new();
         let mut all = std::collections::BTreeSet::new();
-        for response in &d.responses {
+        for (status, declaration) in &d.responses {
             let mut ranges = Vec::new();
-            let content = response.declaration.target.get("content");
+            let content = declaration.target.get("content");
             for (key, _) in content
                 .iter()
                 .flat_map(|v| v.members().into_iter().flatten())
@@ -248,14 +248,14 @@ impl ResponseMedia {
                 let canonical = Self::key(key).ok_or_else(|| {
                     message!(
                         "Response {} declares the unusable media key {:?} (OA31-105).",
-                        &response.status,
+                        status,
                         key
                     )
                 })?;
                 all.insert(canonical.clone());
                 ranges.push(canonical);
             }
-            keys.insert(response.status.clone(), ranges);
+            keys.insert(status.clone(), ranges);
         }
         let all = accept_field(all);
         Ok(Self { all, keys })
