@@ -1576,7 +1576,9 @@ fn response_class(vector: JsonRef<'_>, run: &Run) -> Result<(), String> {
             .map(reply)
             .unwrap()
             .body;
-        let exact = JsonValue::parse(&body[..]).unwrap();
+        let Ok(exact) = JsonValue::parse(&body[..]) else {
+            return Err("the response holding the exact number is not one JSON text".into());
+        };
         return match (&run.terminal, run.values.as_slice()) {
             (Ok(()), [value]) if value.semantic_eq(&exact) == Some(true) => Ok(()),
             _ => Err("the exact number is not kept".into()),
@@ -1997,8 +1999,8 @@ fn format_differs(corpus: &Corpus, format: &str) -> Vec<String> {
 /// The members of a response vector this runner does not read, each as a pointer. `case`
 /// and `rules` only describe the vector. `resourceReads` traces retrievals, and this host
 /// never retrieves: it holds the copies the vector supplies, so there is no trace to
-/// compare. `host.exactNumberUnavailable` is not read: only recorded response vectors
-/// honor it.
+/// compare. `host.exactNumberUnavailable` names numbers a host cannot hold, which this host
+/// can: [`exact_numbers_differ`] reads it.
 fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
     const VECTOR: &[&str] = &[
         "id",
@@ -2021,6 +2023,7 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
         "redirectLimit",
         "maxDescriptionBytes",
         "proxiedOrigins",
+        "exactNumberUnavailable",
     ];
     const EXPECTED: &[&str] = &["outcome", "code", "valuesJson", "requires"];
     const REQUIRES: &[&str] = &[
@@ -2146,7 +2149,8 @@ fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
 /// as profile or known. Its request count, terminal outcome and values are compared on their
 /// own, so a failure that keeps a prefix of values (OA32-034) shows every difference, and a
 /// challenge's strict answer must proceed. The vector may hold only members this runner
-/// reads, and an expectation it can compare exactly.
+/// reads, and an expectation it can compare exactly. A vector whose host cannot hold a
+/// number exactly is compared under [`exact_numbers_differ`] instead.
 async fn response_differences(vector: JsonRef<'_>) -> Vec<String> {
     let mut differences: Vec<String> = unread_response_members(vector)
         .into_iter()
@@ -2176,6 +2180,12 @@ async fn response_differences(vector: JsonRef<'_>) -> Vec<String> {
             ));
         }
     }
+    // A host that cannot hold a number exactly is not this one, which can: the primary rule
+    // applies in place of the outcome the vector states for that host.
+    if let Some(numerals) = vector.at("/host/exactNumberUnavailable") {
+        differences.extend(exact_numbers_differ(&run, expected, numerals));
+        return differences;
+    }
     let outcome = outcome_differs(&run, expected, vector);
     let matched = outcome.is_none();
     differences.extend(outcome);
@@ -2187,6 +2197,170 @@ async fn response_differences(vector: JsonRef<'_>) -> Vec<String> {
         differences.extend(retry_differs(vector, error, &options).await);
     }
     differences
+}
+
+/// Why a run on this host, which holds every number exactly, does not keep the `numerals` a
+/// vector's host cannot hold, each a difference. The primary rule applies in place of the
+/// outcome `expected` states for that host: success, the values it lists, which that host
+/// keeps before it fails, as a prefix, and each number's exact value, not its binary64
+/// rounding, in a value after that prefix. What else the later values hold is not compared
+/// here: a test states them for each such vector.
+fn exact_numbers_differ(run: &Run, expected: JsonRef<'_>, numerals: JsonRef<'_>) -> Vec<String> {
+    let mut differences = vec![];
+    if let Err(error) = &run.terminal {
+        differences.push(format!(
+            "outcome {} where a host that holds every number succeeds",
+            error.code()
+        ));
+    }
+    let prefix: Vec<JsonValue> = expected
+        .get("valuesJson")
+        .and_then(|v| v.elements())
+        .into_iter()
+        .flatten()
+        .map(|v| JsonValue::parse(v.as_str().unwrap()).unwrap())
+        .collect();
+    if prefix.len() > run.values.len()
+        || prefix
+            .iter()
+            .zip(&run.values)
+            .any(|(a, b)| a.semantic_eq(b) != Some(true))
+    {
+        differences.push(format!(
+            "values {:?} do not begin with {:?}",
+            run.values.iter().map(|v| v.text()).collect::<Vec<_>>(),
+            prefix.iter().map(|v| v.text()).collect::<Vec<_>>()
+        ));
+    }
+    let later = run.values.get(prefix.len()..).unwrap_or_default();
+    for numeral in numerals.elements().into_iter().flatten() {
+        let numeral = numeral.as_str().unwrap_or_default();
+        let exact = JsonValue::parse(numeral).ok();
+        let rounded = numeral
+            .parse::<f64>()
+            .ok()
+            .and_then(|n| JsonValue::parse(n.to_string()).ok());
+        match (exact, rounded) {
+            (Some(exact), Some(rounded)) if exact.semantic_eq(&rounded) == Some(false) => {
+                if !later.iter().any(|value| holds(value.view(), &exact)) {
+                    differences.push(format!(
+                        "no value after the kept prefix holds {numeral} exactly"
+                    ));
+                }
+            }
+            _ => differences.push(format!(
+                "{numeral:?} is not a number binary64 cannot hold exactly"
+            )),
+        }
+    }
+    differences
+}
+
+/// Whether `value` holds a number equal to `number`, at any depth.
+fn holds(value: JsonRef<'_>, number: &JsonValue) -> bool {
+    if let Some(mut elements) = value.elements() {
+        return elements.any(|element| holds(element, number));
+    }
+    if let Some(mut members) = value.members() {
+        return members.any(|member| holds(member.value, number));
+    }
+    value.to_owned().semantic_eq(number) == Some(true)
+}
+
+/// S32-060 scripts a host that cannot hold an event's exact retry: it keeps the earlier
+/// event's value, then fails. This implementation holds the retry, so the event stream's
+/// primary rule applies: each dispatched block gives an event object of its own members,
+/// the second with the exact retry, and the exchange succeeds after its one request. Those
+/// values are stated here from the vector's octets under the format's event stream rules,
+/// read by no parser, and the octets are checked so a changed vector cannot keep them. It
+/// is the only 3.2 response vector with such a host; another needs its values stated too.
+#[tokio::test(flavor = "current_thread")]
+async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
+    const STREAM: &[u8] = b"data: a\n\nretry: 9007199254740993\ndata: b\n\n";
+    const RETRY: &str = "9007199254740993";
+    // The binary64 value nearest the retry, 2^53.
+    const ROUNDED: &str = "9007199254740992";
+    const CAPABLE: &str = r#"{"outcome":"success","code":null,"valuesJson":["[{\"data\":\"a\"}]","[{\"retry\":9007199254740993,\"data\":\"b\"}]"]}"#;
+    let corpus = JsonValue::parse(CORPUS_32.responses).unwrap();
+    let limited: Vec<&str> = corpus
+        .view()
+        .elements()
+        .unwrap()
+        .filter(|v| v.at("/host/exactNumberUnavailable").is_some())
+        .filter_map(|v| string(v, "id"))
+        .collect();
+    assert_eq!(limited, ["S32-060"]);
+    let vector = corpus
+        .view()
+        .elements()
+        .unwrap()
+        .find(|v| string(*v, "id") == Some("S32-060"))
+        .unwrap();
+    let numerals: Vec<&str> = vector
+        .at("/host/exactNumberUnavailable")
+        .and_then(|n| n.elements())
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .collect();
+    assert_eq!(numerals, [RETRY]);
+    let responses: Vec<Reply> = vector
+        .get("responses")
+        .and_then(|r| r.elements())
+        .into_iter()
+        .flatten()
+        .map(reply)
+        .collect();
+    let [response] = &responses[..] else {
+        panic!(
+            "S32-060 scripts {} responses where one is stated",
+            responses.len()
+        );
+    };
+    assert_eq!(
+        (
+            response.status,
+            response.complete,
+            response.observable,
+            response.abandon
+        ),
+        (200, true, true, false)
+    );
+    assert_eq!(
+        response.headers,
+        [("Content-Type".to_owned(), b"text/event-stream".to_vec())]
+    );
+    assert_eq!(response.body, STREAM);
+
+    let run = invoke(vector).await.unwrap();
+    assert_eq!(run.sent.len(), 1, "an event stream is never reconnected");
+    assert!(
+        run.terminal.is_ok(),
+        "{:?}",
+        run.terminal.as_ref().err().map(InvocationError::code)
+    );
+    let capable = JsonValue::parse(CAPABLE).unwrap();
+    assert_eq!(compare_terminal(&run, capable.view(), vector), None);
+
+    // The exact retry, not its binary64 rounding, which the comparison tells apart.
+    assert_eq!(
+        RETRY.parse::<f64>().unwrap(),
+        ROUNDED.parse::<f64>().unwrap()
+    );
+    let exact = JsonValue::parse(RETRY).unwrap();
+    let rounded = JsonValue::parse(ROUNDED).unwrap();
+    assert_eq!(exact.semantic_eq(&rounded), Some(false));
+    let retry = run
+        .values
+        .get(1)
+        .and_then(|value| value.view().at("/0/retry"))
+        .map(|retry| retry.to_owned())
+        .expect("the second event holds its retry");
+    assert_eq!(retry.semantic_eq(&exact), Some(true));
+    assert_eq!(retry.semantic_eq(&rounded), Some(false));
+
+    // The corpus run's check for such a host agrees.
+    assert_eq!(response_differences(vector).await, Vec::<String>::new());
 }
 
 /// Q100 and Q221 reference external Path Items and Q166 external Response objects, in

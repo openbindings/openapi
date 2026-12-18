@@ -29,7 +29,9 @@ impl Kind {
     fn summary(self) -> String {
         let (minor, _) = self.versions();
         if self == Self::OpenApi32 {
-            format!("OpenAPI {minor} descriptions, each JSON sequence record its own output.")
+            format!(
+                "OpenAPI {minor} descriptions, each JSON sequence record or dispatched event its own output."
+            )
         } else {
             format!("OpenAPI {minor} descriptions.")
         }
@@ -63,7 +65,10 @@ impl Kind {
                  one-element array holding that record, as the record is received; a \
                  binding's output applies to each such array once. An empty sequence delivers \
                  no output values. A sequence that fails partway may deliver the values of the \
-                 records before the failure, and the call then fails. A complete \
+                 records before the failure, and the call then fails. A final 2xx \
+                 text/event-stream response with content that the binding accepts delivers each \
+                 event it dispatches the same way, a one-element array holding the event object; \
+                 events dispatched before the content ends early stay delivered. A complete \
                  application/json array remains one output value, unchanged.",
             )
         } else {
