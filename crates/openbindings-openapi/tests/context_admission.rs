@@ -12,7 +12,7 @@ mod sdk;
 mod wire;
 use openbindings::JsonValue;
 use openbindings_invocation::{CarrierErrorKind, Context, InvocationError};
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, Preflight};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, host, source};
 
@@ -142,6 +142,60 @@ async fn a_repeated_security_or_credential_member_refuses() {
             wires[0].header("authorization"),
             Some("Bearer fixture-token")
         );
+    }
+}
+
+/// `username` with its `n` escaped, as JSON text spells it.
+const ESCAPED_USERNAME: &str = concat!("user", "\\", "u006eame");
+
+#[tokio::test]
+async fn basic_credential_member_names_compare_decoded() {
+    assert_eq!(ESCAPED_USERNAME.as_bytes(), b"user\x5Cu006eame");
+    for (kind, version) in KINDS {
+        let mut api = document(version);
+        api["components"]["securitySchemes"]["Login"] = json!({"type": "http", "scheme": "basic"});
+        api["paths"]["/basic"] = json!({"get": {"security": [{"Login": []}],
+            "responses": {"204": {"description": "empty"}}}});
+        let src = source(kind, &api, None);
+        let provider = OpenApi::new(Options::default()).unwrap();
+        let binding = json!({"path": "/basic", "method": "get"});
+        let context = |login: &str| {
+            let text = format!(
+                r#"{{"server":{{"url":"{A}"}},"credentials":{{"{A}":{{"Login":{login}}}}}}}"#
+            );
+            Context::try_from(JsonValue::parse(text).unwrap())
+        };
+        // An escaped spelling of a member name is that name.
+        for (case, login) in [
+            r#"{"username":"u","password":"p"}"#.to_owned(),
+            format!(r#"{{"{ESCAPED_USERNAME}":"u","password":"p"}}"#),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let request = sdk::request(&src.kind, &src.data, &binding, None)
+                .with_context(context(login).unwrap());
+            let preflight = sdk::checked_preflight(&provider, &request);
+            assert!(
+                matches!(preflight, Ok(Preflight::Ready)),
+                "{version} case {case}"
+            );
+        }
+        // Repeated under an escaped and a plain spelling, a member is repeated, and the SDK
+        // admits no context that repeats one.
+        for (case, login) in [
+            format!(r#"{{"username":"u","{ESCAPED_USERNAME}":"v"}}"#),
+            format!(r#"{{"username":"u","{ESCAPED_USERNAME}":"v","password":"p"}}"#),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                context(login).err().map(|error| error.kind()),
+                Some(CarrierErrorKind::DuplicateMember),
+                "{version} case {case}"
+            );
+        }
     }
 }
 
