@@ -2807,8 +2807,9 @@ impl Defect {
 /// request; an OAuth or OpenID Connect scheme's facts go to the challenge's `oauth2`
 /// annotation, unless the scheme was declared outside the entry document, `entry`: its URLs
 /// would choose where an application sends the user to sign in, and such a resource is
-/// live input. `Err` for a scheme this implementation does not implement. A defect
-/// disables only the alternative that has it.
+/// live input. Several such schemes one credential satisfies share facts ([`acquisition`]),
+/// which carry none of an external scheme's URLs. `Err` for a scheme this implementation
+/// does not implement. A defect disables only the alternative that has it.
 fn alternatives(
     d: &dynamic_openapi_client::inspect::NegotiationDescription,
     document: &Document,
@@ -2838,6 +2839,10 @@ fn alternatives(
             .enumerate()
             .flat_map(|(i, group)| group.iter().map(move |s| (s.clone(), i)))
             .collect();
+        // Each credential's OAuth and OpenID Connect schemes, by group. Only they list scopes;
+        // another scheme's are roles, never requested.
+        let mut grants: Vec<Vec<Grant<'_>>> =
+            alternative.groups.iter().map(|_| Vec::new()).collect();
         let mut occupied = BTreeMap::new();
         let mut defects = Vec::new();
         // A name no declared scheme answers to makes only its alternative unusable
@@ -2858,39 +2863,31 @@ fn alternatives(
                     .and_then(|v| v.as_bool())
                     == Some(true);
             let declared_here = r.declaration.target.source_context().id == source_id;
-            let (family, location, name) = match &r.scheme {
-                SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
-                SecurityScheme::OAuth2 { flows } => {
-                    if declared_here {
-                        alternative.oauth2.insert(
-                            r.name.clone(),
-                            oauth2(
-                                flows,
-                                None,
-                                &a.requirements
-                                    .iter()
-                                    // Only OAuth and OpenID Connect requirements list
-                                    // scopes; another scheme's are roles, never requested.
-                                    .filter(|other| {
-                                        matches!(
-                                            other.scheme,
-                                            SecurityScheme::OAuth2 { .. }
-                                                | SecurityScheme::OpenIdConnect { .. }
-                                        ) && group_for.get(&other.name) == group_for.get(&r.name)
-                                    })
-                                    .flat_map(|other| other.scopes.iter().cloned())
-                                    .collect::<Vec<_>>(),
-                            ),
-                        );
-                    }
-                    (Family::Bearer, "header", "authorization")
+            let grant = match &r.scheme {
+                SecurityScheme::OAuth2 { flows } => Some(Grant {
+                    name: &r.name,
+                    flows: declared_here.then_some(&flows[..]),
+                    metadata: None,
+                    scopes: &r.scopes,
+                }),
+                SecurityScheme::OpenIdConnect { url } => Some(Grant {
+                    name: &r.name,
+                    flows: declared_here.then_some(&[][..]),
+                    metadata: Some(url),
+                    scopes: &r.scopes,
+                }),
+                _ => None,
+            };
+            if let Some(grant) = grant {
+                match group_for.get(&r.name) {
+                    Some(&group) => grants[group].push(grant),
+                    None => grants.push(vec![grant]),
                 }
-                SecurityScheme::OpenIdConnect { url } => {
-                    if declared_here {
-                        alternative
-                            .oauth2
-                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
-                    }
+            }
+            let (family, location, name) = match &r.scheme {
+                SecurityScheme::Bearer { .. }
+                | SecurityScheme::OAuth2 { .. }
+                | SecurityScheme::OpenIdConnect { .. } => {
                     (Family::Bearer, "header", "authorization")
                 }
                 SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
@@ -3045,6 +3042,22 @@ fn alternatives(
             }
             alternative.schemes.insert(r.name.clone(), family);
         }
+        // A credential one OAuth or OpenID Connect scheme describes takes its facts; several
+        // such schemes share them ([`acquisition`]).
+        for grants in &grants {
+            match &grants[..] {
+                [] => {}
+                [grant] => {
+                    if let Some(flows) = grant.flows {
+                        alternative.oauth2.insert(
+                            grant.name.to_owned(),
+                            oauth2(flows, grant.metadata, grant.scopes),
+                        );
+                    }
+                }
+                grants => acquisition(&mut alternative.oauth2, grants),
+            }
+        }
         // A `mutualTLS` scheme alone leaves `certificate` to say so.
         alternative.defective |= defects
             .iter()
@@ -3187,51 +3200,185 @@ fn owned_header(name: &str) -> bool {
     NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 /// Read the entry document's OAuth facts once. Endpoint references retain their
-/// spelling until a credential challenge knows which API server was elected.
+/// spelling until a credential challenge knows which API server was elected. They are one
+/// flow's own: the first authorization code, implicit, client credentials or password flow
+/// giving an authorization or token URL, under the keys its kind declares. One flow's
+/// authorization URL beside another's token URL is never one sign-in.
 fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
 ) -> crate::security::OAuth2 {
-    let flow = |name: &str| flows.iter().find(|f| f.flow == name);
-    let authorization = ["authorizationCode", "implicit"]
-        .into_iter()
-        .find_map(|name| flow(name)?.authorization_url.as_deref());
-    let token = ["authorizationCode", "clientCredentials", "password"]
-        .into_iter()
-        .find_map(|name| flow(name)?.token_url.as_deref());
-    let refresh = [
+    let own = [
         "authorizationCode",
+        "implicit",
         "clientCredentials",
         "password",
-        "implicit",
     ]
     .into_iter()
-    .find_map(|name| flow(name)?.refresh_url.as_deref());
-    let endpoints = [
-        ("authorizationUrl", authorization),
-        ("tokenUrl", token),
-        ("refreshUrl", refresh),
-        ("metadataUrl", metadata),
-    ]
-    .into_iter()
-    .filter_map(|(key, url)| Some((key, url?.to_owned())))
-    .collect();
-    let scopes = (!scopes.is_empty()).then(|| {
-        let described: serde_json_compat::Map<_, _> = scopes
-            .iter()
-            .map(|scope| {
-                let description = flows
-                    .iter()
-                    .find_map(|f| f.scopes.get(scope))
-                    .cloned()
-                    .unwrap_or_default();
-                (scope.clone(), description.into())
-            })
-            .collect();
-        serde_json_compat::Value::Object(described).to_string()
-    });
+    .filter_map(|name| flows.iter().find(|f| f.flow == name))
+    .map(|f| {
+        let signs_in = f.flow == "authorizationCode" || f.flow == "implicit";
+        let issues = f.flow != "implicit";
+        [
+            (
+                "authorizationUrl",
+                f.authorization_url.as_deref().filter(|_| signs_in),
+            ),
+            ("tokenUrl", f.token_url.as_deref().filter(|_| issues)),
+            ("refreshUrl", f.refresh_url.as_deref()),
+        ]
+    })
+    .find(|[authorization, token, _]| authorization.1.is_some() || token.1.is_some());
+    let endpoints = (own.into_iter().flatten())
+        .chain([("metadataUrl", metadata)])
+        .filter_map(|(key, url)| Some((key, url?.to_owned())))
+        .collect();
+    let mut unique = BTreeSet::new();
+    let requested: Vec<&String> = scopes.iter().filter(|s| unique.insert(*s)).collect();
+    let scopes = described(&requested, flows.iter());
     crate::security::OAuth2 { endpoints, scopes }
+}
+/// One OAuth or OpenID Connect scheme a credential satisfies.
+struct Grant<'a> {
+    name: &'a str,
+    /// Its flows, none for OpenID Connect, and `None` for a scheme declared outside the
+    /// entry document, whose URLs are never taken.
+    flows: Option<&'a [dynamic_openapi_client::inspect::OAuthFlowDescription]>,
+    /// An OpenID Connect scheme's discovery URL.
+    metadata: Option<&'a str>,
+    scopes: &'a [String],
+}
+/// The facts of several OAuth or OpenID Connect schemes one credential satisfies. One
+/// token must carry every scope they require, so new sign-in is offered only from one
+/// scheme's authorization code flow listing them all, with both endpoints, and only when
+/// every scheme gives authorization or token URLs. Every such reference of every flow, the
+/// elected flow's sibling flows included, follows the flow's own under the same key, for
+/// the challenge to resolve against the elected server ([`crate::challenge::established`]).
+/// An OpenID Connect or external scheme's authority is unknown, so it establishes none,
+/// and an implicit flow and another flow's token URL are never one. Every other scheme
+/// keeps no endpoint, and all share the combined scopes.
+fn acquisition(oauth2: &mut BTreeMap<String, crate::security::OAuth2>, grants: &[Grant<'_>]) {
+    let mut unique = BTreeSet::new();
+    let required: Vec<&String> = (grants.iter().flat_map(|g| g.scopes))
+        .filter(|s| unique.insert(*s))
+        .collect();
+    let covers = |f: &&dynamic_openapi_client::inspect::OAuthFlowDescription| {
+        f.flow == "authorizationCode"
+            && f.authorization_url.is_some()
+            && f.token_url.is_some()
+            && f.scopes.len() >= required.len()
+            && required.iter().all(|s| f.scopes.contains_key(*s))
+    };
+    let candidate = grants
+        .iter()
+        .enumerate()
+        .find_map(|(i, g)| Some((i, g.flows?.iter().find(covers)?)));
+    let settled = candidate.and_then(|(_, flow)| {
+        let sign_in = flow.authorization_url.as_deref()?;
+        let token = flow.token_url.as_deref()?;
+        let mut endpoints = vec![
+            ("authorizationUrl", sign_in.to_owned()),
+            ("tokenUrl", token.to_owned()),
+        ];
+        endpoints.extend(
+            flow.refresh_url
+                .as_deref()
+                .map(|url| ("refreshUrl", url.to_owned())),
+        );
+        let mut seen = BTreeSet::new();
+        for grant in grants {
+            let mut evidence = false;
+            for f in grant.flows? {
+                for (key, url, own) in [
+                    ("authorizationUrl", &f.authorization_url, sign_in),
+                    ("tokenUrl", &f.token_url, token),
+                ] {
+                    let Some(url) = url.as_deref() else {
+                        continue;
+                    };
+                    evidence = true;
+                    if url != own && seen.insert((key, url)) {
+                        endpoints.push((key, url.to_owned()));
+                    }
+                }
+            }
+            if !evidence {
+                return None;
+            }
+        }
+        Some(endpoints)
+    });
+    // Each scope is described by the candidate's flows first, then by any other entry flow.
+    let first = candidate.map(|(i, _)| i);
+    let flows = (first.map(|i| grants[i].flows).into_iter())
+        .chain(
+            (grants.iter().enumerate())
+                .filter(|&(i, _)| Some(i) != first)
+                .map(|(_, g)| g.flows),
+        )
+        .flatten()
+        .flatten();
+    let scopes = described(&required, flows);
+    let elected = candidate.filter(|_| settled.is_some()).map(|(i, _)| i);
+    let mut endpoints = settled.unwrap_or_default();
+    for (i, grant) in grants.iter().enumerate() {
+        let endpoints = if Some(i) == elected {
+            std::mem::take(&mut endpoints)
+        } else {
+            Vec::new()
+        };
+        oauth2.insert(
+            grant.name.to_owned(),
+            crate::security::OAuth2 {
+                endpoints,
+                scopes: scopes.clone(),
+            },
+        );
+    }
+}
+/// Requested scopes, each named once, and their descriptions as a JSON object, `None` when
+/// none is requested. A scope takes the description of the first of `flows` declaring it,
+/// found in one pass over the scopes they declare, and is otherwise described as empty.
+fn described<'a>(
+    scopes: &[&'a String],
+    flows: impl Iterator<Item = &'a dynamic_openapi_client::inspect::OAuthFlowDescription>,
+) -> Option<Arc<str>> {
+    // Each distinct name in request order, and where it is among them.
+    let mut slots = BTreeMap::new();
+    let mut entries: Vec<(&String, Option<&String>)> = Vec::with_capacity(scopes.len());
+    for &scope in scopes {
+        slots.entry(scope.as_str()).or_insert_with(|| {
+            entries.push((scope, None));
+            entries.len() - 1
+        });
+    }
+    let mut pending = entries.len();
+    for f in flows {
+        if pending == 0 {
+            break;
+        }
+        for (scope, description) in &f.scopes {
+            let Some(&i) = slots.get(scope.as_str()) else {
+                continue;
+            };
+            if entries[i].1.is_none() {
+                entries[i].1 = Some(description);
+                pending -= 1;
+            }
+        }
+    }
+    let described: serde_json_compat::Map<_, _> = (entries.into_iter())
+        .map(|(scope, description)| {
+            let description = description.cloned().unwrap_or_default();
+            (scope.clone(), description.into())
+        })
+        .collect();
+    (!described.is_empty()).then(|| {
+        serde_json_compat::Value::Object(described)
+            .to_string()
+            .into()
+    })
 }
 /// Whether `value` is cookie-octets (RFC 6265 section 4.1.1): US-ASCII characters other
 /// than controls, whitespace, `"`, `,`, `;` and `\`, which a cookie pair carries unchanged.
@@ -3344,5 +3491,35 @@ mod tests {
         assert!(prepared.unit("/p0", "GET").is_none());
         assert!(prepared.unit("/p0", "put").is_none());
         assert!(prepared.unit("/absent", "get").is_none());
+    }
+
+    #[test]
+    fn a_scope_takes_the_first_description_declaring_it() {
+        use dynamic_openapi_client::inspect::OAuthFlowDescription;
+        let flow = |scopes: &[(&str, &str)]| OAuthFlowDescription {
+            flow: "clientCredentials".to_owned(),
+            authorization_url: None,
+            device_authorization_url: None,
+            token_url: None,
+            refresh_url: None,
+            scopes: (scopes.iter())
+                .map(|&(name, description)| (name.to_owned(), description.to_owned()))
+                .collect(),
+        };
+        let flows = [
+            flow(&[("read", ""), ("other", "Unrequested")]),
+            flow(&[("read", "Later"), ("write", "Write")]),
+            flow(&[("write", "Later"), ("admin", "Admin")]),
+        ];
+        let names = ["write", "read", "missing", "write", "admin"].map(String::from);
+        let requested: Vec<&String> = names.iter().collect();
+        let scopes = described(&requested, flows.iter()).unwrap();
+        assert_eq!(
+            serde_json_compat::from_str::<serde_json_compat::Value>(&scopes).unwrap(),
+            serde_json_compat::json!({
+                "write": "Write", "read": "", "missing": "", "admin": "Admin"
+            })
+        );
+        assert!(described(&[], flows.iter()).is_none());
     }
 }

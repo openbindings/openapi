@@ -71,6 +71,23 @@ fn oauth_endpoint(reference: &str, base: &str) -> Option<String> {
     allowed.then(|| endpoint.into_owned())
 }
 
+/// Whether facts several OAuth or OpenID Connect schemes share for one credential establish
+/// one sign-in at the elected server: an authorization URL and a token URL, and every other
+/// scheme's reference under either key, resolve and are the same full URL, path included.
+pub(crate) fn established(facts: &crate::security::OAuth2, base: &str) -> bool {
+    ["authorizationUrl", "tokenUrl"].into_iter().all(|key| {
+        let mut urls = (facts.endpoints.iter())
+            .filter(|(k, _)| *k == key)
+            .map(|(_, reference)| {
+                oauth_endpoint(reference, base).and_then(|url| url::Url::parse(&url).ok())
+            });
+        match urls.next() {
+            Some(Some(first)) => urls.all(|url| url.as_ref() == Some(&first)),
+            _ => false,
+        }
+    })
+}
+
 /// A challenge under construction: one titled branch per security alternative.
 pub(crate) struct Challenge<'u> {
     writer: Bounded,
@@ -406,7 +423,13 @@ impl Bounded {
     ) -> Result<(), InvocationError> {
         self.raw(",\"oauth2\":{")?;
         let mut separator = "";
+        let mut keys = Vec::with_capacity(4);
         for (key, reference) in &facts.endpoints {
+            // A later reference under a key is another scheme's, the same sign-in.
+            if keys.contains(key) {
+                continue;
+            }
+            keys.push(*key);
             let Some(url) = oauth_endpoint(reference, base) else {
                 continue;
             };
@@ -786,6 +809,40 @@ mod tests {
         .unwrap();
         short.branch("A", &["A"], None).unwrap();
         assert!(short.finish().is_err());
+    }
+    #[test]
+    fn shared_sign_in_needs_the_same_full_urls_at_the_elected_server() {
+        let facts = |endpoints: &[(&'static str, &str)]| crate::security::OAuth2 {
+            endpoints: endpoints
+                .iter()
+                .map(|(k, u)| (*k, (*u).to_owned()))
+                .collect(),
+            scopes: None,
+        };
+        let base = "https://a.test/api/";
+        let pair = [
+            ("authorizationUrl", "https://a.test/t1/authorize"),
+            ("tokenUrl", "https://a.test/t1/token"),
+        ];
+        assert!(established(&facts(&pair), base));
+        // Another scheme's relative reference that resolves to the same URL agrees.
+        let same = [pair[0], pair[1], ("tokenUrl", "/t1/token")];
+        assert!(established(&facts(&same), base));
+        // A shared host with another path, an endpoint that does not resolve to a URL the
+        // challenge may carry, or a missing endpoint establishes none.
+        for endpoints in [
+            &[pair[0], pair[1], ("tokenUrl", "https://a.test/t2/token")][..],
+            &[pair[0], pair[1], ("authorizationUrl", "t1/authorize")],
+            &[
+                pair[0],
+                pair[1],
+                ("authorizationUrl", "http://a.test/t1/authorize"),
+            ],
+            &[pair[0]],
+            &[("refreshUrl", "https://a.test/t1/refresh"), pair[1]],
+        ] {
+            assert!(!established(&facts(endpoints), base), "{endpoints:?}");
+        }
     }
     #[test]
     fn a_large_server_applied_is_written_once() {
