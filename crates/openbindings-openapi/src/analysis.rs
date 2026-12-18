@@ -2869,8 +2869,14 @@ fn alternatives(
                                 None,
                                 &a.requirements
                                     .iter()
+                                    // Only OAuth and OpenID Connect requirements list
+                                    // scopes; another scheme's are roles, never requested.
                                     .filter(|other| {
-                                        group_for.get(&other.name) == group_for.get(&r.name)
+                                        matches!(
+                                            other.scheme,
+                                            SecurityScheme::OAuth2 { .. }
+                                                | SecurityScheme::OpenIdConnect { .. }
+                                        ) && group_for.get(&other.name) == group_for.get(&r.name)
                                     })
                                     .flat_map(|other| other.scopes.iter().cloned())
                                     .collect::<Vec<_>>(),
