@@ -892,6 +892,164 @@ async fn a_grouped_openid_connect_schemes_scopes_stay_requested_and_roles_alone_
 }
 
 #[tokio::test]
+async fn several_oauth_schemes_sharing_a_credential_offer_sign_in_only_from_one_authority() {
+    // One token satisfies every OAuth or OpenID Connect scheme of a credential. Sign-in is
+    // offered only when one authorization code flow lists every required scope with both
+    // endpoints, and every other scheme's URLs resolve to the same full URLs. Otherwise each
+    // alias keeps the combined scopes alone, with the fixed description.
+    const UNESTABLISHED: &str = "No single sign-in is established for these permissions. Use a credential that covers them all or contact the service administrator.";
+    let tenant = |path: &str| format!("{ORIGIN}/tenant-a/{path}");
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        let schemes = &mut document["components"]["securitySchemes"];
+        let code = |authorize: String, token: String| {
+            json!({"type": "oauth2", "flows": {"authorizationCode": {
+                "authorizationUrl": authorize, "tokenUrl": token,
+                "scopes": {"read": "Read things", "write": "Change things"}
+            }}})
+        };
+        schemes["Code"] = code(tenant("authorize"), tenant("token"));
+        schemes["Code"]["flows"]["authorizationCode"]["refreshUrl"] = json!(tenant("refresh"));
+        schemes["Relative"] = code("/tenant-a/authorize".into(), "/tenant-a/token".into());
+        schemes["Tenant"] = code(
+            format!("{ORIGIN}/tenant-b/authorize"),
+            format!("{ORIGIN}/tenant-b/token"),
+        );
+        schemes["OtherToken"] = code(tenant("authorize"), tenant("other-token"));
+        schemes["Implicit"] = json!({"type": "oauth2", "flows": {"implicit": {
+            "authorizationUrl": tenant("authorize"), "scopes": {"read": "Read things"}
+        }}});
+        schemes["Machine"] = json!({"type": "oauth2", "flows": {"clientCredentials": {
+            "tokenUrl": tenant("token"), "scopes": {"write": "Change things"}
+        }}});
+        schemes["Cleartext"] = json!({"type": "oauth2", "flows": {"implicit": {
+            "authorizationUrl": "http://secure.example.test/tenant-a/authorize", "scopes": {}
+        }}});
+        schemes["Oidc"] = json!({"type": "openIdConnect", "openIdConnectUrl": tenant(".well-known/openid-configuration")});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let paths = document["paths"].as_object_mut().unwrap();
+        for (path, security) in [
+            (
+                "/shared-implicit",
+                json!([{"Implicit": ["read"], "Code": ["read"]}]),
+            ),
+            (
+                "/relative",
+                json!([{"Code": ["read"], "Relative": ["write"]}]),
+            ),
+            (
+                "/machine",
+                json!([{"Code": ["read"], "Machine": ["write"]}]),
+            ),
+            ("/tenants", json!([{"Code": ["read"], "Tenant": ["read"]}])),
+            (
+                "/token-urls",
+                json!([{"Code": ["read"], "OtherToken": ["read"]}]),
+            ),
+            (
+                "/no-code",
+                json!([{"Implicit": ["read"], "Machine": ["write"]}]),
+            ),
+            (
+                "/mixed-oidc",
+                json!([{"Code": ["read"], "Oidc": ["openid"]}]),
+            ),
+            ("/cleartext", json!([{"Code": ["read"], "Cleartext": []}])),
+            ("/roles", json!([{"Code": ["read"], "Token": ["admin"]}])),
+            ("/or", json!([{"Code": ["read"]}, {"Tenant": ["write"]}])),
+        ] {
+            paths.insert(path.into(), get(security));
+        }
+        let src = source(kind, &document, None);
+        let offered = |prompt: &Value, i: usize| {
+            alternatives(prompt)[i]["properties"]["credentials"]["properties"][ORIGIN]["properties"]
+                .clone()
+        };
+        let sign_in = json!({"authorizationUrl": tenant("authorize"), "tokenUrl": tenant("token")});
+        let read = json!({"read": "Read things"});
+        let both = json!({"read": "Read things", "write": "Change things"});
+        let mut established = sign_in.clone();
+        established["refreshUrl"] = json!(tenant("refresh"));
+        established["scopes"] = read.clone();
+        let mut covering = established.clone();
+        covering["scopes"] = both.clone();
+        let mut relative = sign_in.clone();
+        relative["scopes"] = both.clone();
+        for (path, aliases, expected) in [
+            ("/shared-implicit", ["Implicit", "Code"], &established),
+            ("/machine", ["Code", "Machine"], &covering),
+            ("/roles", ["Code", "Token"], &established),
+            ("/relative", ["Code", "Relative"], &relative),
+        ] {
+            let prompt = challenge(&send(&src, path, None).await.unwrap_err());
+            let named = offered(&prompt, 0);
+            for name in aliases {
+                let mut hint = named[name]["oauth2"].clone();
+                // Either code flow may give the annotation; only `Code` declares a refresh URL.
+                if path == "/relative" && hint.get("refreshUrl") == Some(&json!(tenant("refresh")))
+                {
+                    hint.as_object_mut().unwrap().remove("refreshUrl");
+                }
+                assert_eq!(hint, *expected, "{version} {path} {name} {prompt}");
+                assert_eq!(
+                    named[name]["description"], "A bearer token, sent in the Authorization header.",
+                    "{version} {path}"
+                );
+            }
+        }
+        for (path, aliases, scopes) in [
+            ("/tenants", ["Code", "Tenant"], read.clone()),
+            ("/token-urls", ["Code", "OtherToken"], read.clone()),
+            ("/no-code", ["Implicit", "Machine"], both.clone()),
+            (
+                "/mixed-oidc",
+                ["Code", "Oidc"],
+                json!({"read": "Read things", "openid": ""}),
+            ),
+            ("/cleartext", ["Code", "Cleartext"], read.clone()),
+        ] {
+            let prompt = challenge(&send(&src, path, None).await.unwrap_err());
+            let named = offered(&prompt, 0);
+            for name in aliases {
+                assert_eq!(
+                    named[name]["oauth2"],
+                    json!({"scopes": scopes.clone()}),
+                    "{version} {path} {name} {prompt}"
+                );
+                assert_eq!(
+                    named[name]["description"], UNESTABLISHED,
+                    "{version} {path}"
+                );
+            }
+            // A supplied token is still sent for the alternative.
+            let wire = send(&src, path, Some(&context(&[aliases[0]])))
+                .await
+                .unwrap();
+            assert_eq!(
+                wire.header("authorization"),
+                Some(format!("Bearer fixture-{}", aliases[0]).as_str()),
+                "{version} {path}"
+            );
+        }
+        // Alternatives stay separate: each keeps its own scheme's sign-in.
+        let prompt = challenge(&send(&src, "/or", None).await.unwrap_err());
+        assert_eq!(
+            offered(&prompt, 0)["Code"]["oauth2"]["tokenUrl"],
+            tenant("token")
+        );
+        assert_eq!(
+            offered(&prompt, 1)["Tenant"]["oauth2"],
+            json!({
+                "authorizationUrl": format!("{ORIGIN}/tenant-b/authorize"),
+                "tokenUrl": format!("{ORIGIN}/tenant-b/token"),
+                "scopes": {"write": "Change things"}
+            }),
+            "{version} {prompt}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_challenge_filters_flow_urls_and_only_annotates_entry_document_schemes() {
     // OAuth and OpenID Connect URLs are the description's claims. A challenge carries one
     // for HTTPS or loopback HTTP endpoints, and carries no annotation at all for a scheme

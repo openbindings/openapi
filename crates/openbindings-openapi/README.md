@@ -1628,18 +1628,32 @@ nor a pull needs or stores secrets.
   a `writeOnly` string, or for Basic as an object with a plain string `username`
   and a `writeOnly` string `password`. An API key's description names the declared header,
   query parameter or cookie. An `oauth2` or `openIdConnect` scheme carries the
-  context interface's `oauth2` annotation. It gives the authorization code flow's
-  `authorizationUrl` and `tokenUrl` when declared, with the implicit flow as a source
-  for the authorization URL and the client credentials or password flow for the token
-  URL. A declared `refreshUrl` and OpenID Connect's `openIdConnectUrl` (as
-  `metadataUrl`) can also appear. The annotation includes the requested scopes and
-  their descriptions. Each relative endpoint resolves against the elected server URL,
-  including its path, expanded variables or a caller's `server.baseUrl` (OA31-088
+  context interface's `oauth2` annotation, with the requested scopes and their
+  descriptions. For authorization-code sign-in it gives only an `authorizationCode`
+  flow's own `authorizationUrl` and `tokenUrl`, never a pair assembled from an implicit
+  flow and a client credentials or password flow (OA31-131); a scheme whose single flow
+  is another kind gives only that flow's URLs. A declared `refreshUrl` and OpenID
+  Connect's `openIdConnectUrl` (as `metadataUrl`) can also appear, and a lone OpenID
+  Connect scheme remains eligible through discovery. When several `oauth2` or
+  `openIdConnect` schemes of the elected alternative share one bearer credential, the
+  challenge asks for it once, keeping every scheme name and required scope. It gives
+  acquisition URLs only when one `authorizationCode` flow declares all those scopes and
+  both URLs, and every such scheme shows the same authority can issue the token: each
+  resolved authorization URL among them, path included, must equal the declared
+  authorization URL, and each resolved token URL the declared token URL. An implicit
+  flow at the code flow's authorization endpoint agrees; one at another path does not.
+  An unresolved external source or OpenID Connect authority fails the inference, and a
+  shared host is not enough. Without that evidence the annotation keeps the `oauth2`
+  marker and the scopes but no acquisition URLs, and the challenge tells the caller why
+  rather than guessing an endpoint or dropping a scope. Supplied tokens, renewal through
+  a token's original grant and destination checks are unchanged; each alternative is
+  inferred on its own, and no scheme takes a distinct role. Each relative endpoint
+  resolves against the elected server URL, including its path, expanded variables or a caller's `server.baseUrl` (OA31-088
   through OA31-091). A relative server URL first resolves against its document base.
   Server election must succeed before a credential challenge can supply endpoints.
   A credential challenge carries absolute HTTPS URLs and HTTP
-  URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A scheme declared in a
-  resource obtained by reference, which is live input, gets no annotation.
+  URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A lone scheme declared in a
+  resource obtained by reference, which is live input, still gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
   ordering requirement, and it is optional: without it the alternative is chosen by the
   credentials supplied for the destination, as [security selection](#security-selection)

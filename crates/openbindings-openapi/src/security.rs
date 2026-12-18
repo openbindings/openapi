@@ -15,7 +15,7 @@ use crate::Message;
 use crate::{
     DirectLoopback, Options,
     analysis::Profile,
-    challenge::{Challenge, Credentials, Secret, offered},
+    challenge::{Challenge, Credentials, Secret, established, offered},
     context::{Destination, Supplied},
     request::Totals,
     stop::{Stop, refused_because},
@@ -171,16 +171,24 @@ impl Family {
         })
     }
 }
-/// OAuth endpoint references are relative to the server elected for this call.
+/// What a credential several OAuth or OpenID Connect schemes share says when no one
+/// sign-in is established for them.
+const UNESTABLISHED: &str = "No single sign-in is established for these permissions. Use a credential that covers them all or contact the service administrator.";
+
+/// OAuth endpoint references are relative to the server elected for this call. A key's
+/// first reference is the annotation's; any later one under it is another scheme's that
+/// must resolve to the same URL ([`crate::challenge::established`]).
 pub(crate) struct OAuth2 {
     pub endpoints: Vec<(&'static str, String)>,
-    /// The requested scopes and their descriptions, already encoded as a JSON object.
-    pub scopes: Option<String>,
+    /// The requested scopes and their descriptions, already encoded as a JSON object, one
+    /// text every scheme a credential satisfies shares.
+    pub scopes: Option<std::sync::Arc<str>>,
 }
 
 impl OAuth2 {
+    /// Each entry charges its scopes in full, shared or not.
     pub fn retained_bytes(&self) -> usize {
-        crate::analysis::kept(&self.scopes, 0)
+        self.scopes.as_deref().map_or(0, str::len)
             + crate::analysis::kept(self.endpoints.iter().map(|(_, url)| url), 48)
     }
 }
@@ -849,23 +857,37 @@ fn challenge(
             .iter()
             .filter(|(g, _)| !g.iter().any(|n| emitted.keys.contains(n)))
             .map(|(group, alt)| {
-                let name = group
-                    .iter()
-                    .find(|n| {
-                        alt.oauth2
-                            .get(*n)
-                            .is_some_and(|f| f.endpoints.iter().any(|(key, _)| *key == "tokenUrl"))
-                    })
-                    .unwrap_or(&group[0]);
+                let token = group.iter().find(|n| {
+                    alt.oauth2
+                        .get(*n)
+                        .is_some_and(|f| f.endpoints.iter().any(|(key, _)| *key == "tokenUrl"))
+                });
+                // Several OAuth or OpenID Connect schemes share this credential: without one
+                // sign-in at the elected server, each alias keeps the scopes alone.
+                let unestablished = (group.iter())
+                    .filter(|n| alt.oauth2.contains_key(*n))
+                    .nth(1)
+                    .is_some()
+                    && !token.is_some_and(|n| established(&alt.oauth2[n], &destination.base));
+                let name = if unestablished {
+                    (group.iter())
+                        .find(|n| alt.oauth2.get(*n).is_some_and(|f| f.endpoints.is_empty()))
+                } else {
+                    token
+                }
+                .unwrap_or(&group[0]);
                 let family = &alt.schemes[name];
                 (
                     name.as_str(),
                     Secret {
                         aliases: group,
-                        description: alt
-                            .descriptions
-                            .get(name)
-                            .map_or(family.description(), String::as_str),
+                        description: if unestablished {
+                            UNESTABLISHED
+                        } else {
+                            alt.descriptions
+                                .get(name)
+                                .map_or(family.description(), String::as_str)
+                        },
                         basic: *family == Family::Basic,
                         oauth2: alt
                             .oauth2
