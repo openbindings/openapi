@@ -34,7 +34,7 @@ impl Choice {
 }
 
 pub(crate) fn get(data: Option<JsonRef<'_>>, location: &str, field: &str) -> Option<ArrayFormat> {
-    parse(data?.get(location)?.get(field)?.as_str()?)
+    parse(&data?.get(location)?.get(field)?.as_str()?)
 }
 
 impl Profile {
@@ -56,14 +56,14 @@ pub(crate) fn problem(data: &BindingData<'_>, profile: &Profile) -> Option<(Mess
         .into_iter()
         .flatten()
     {
-        let at = location.name.as_str()?;
+        let at: &str = &location.name.as_str()?;
         let choices = profile
-            .formats(data.media)
+            .formats(data.media.as_deref())
             .find(|(key, _)| *key == at)
             .map(|(_, choices)| choices);
         for entry in location.value.members()? {
-            let field = entry.name.as_str()?;
-            let format = parse(entry.value.as_str()?)?;
+            let field: &str = &entry.name.as_str()?;
+            let format = parse(&entry.value.as_str()?)?;
             if !choices
                 .and_then(|c| c.get(field))
                 .is_some_and(|c| c.formats.formats.contains(&format))
@@ -79,7 +79,7 @@ pub(crate) fn problem(data: &BindingData<'_>, profile: &Profile) -> Option<(Mess
             }
         }
     }
-    for (at, choices) in profile.formats(data.media) {
+    for (at, choices) in profile.formats(data.media.as_deref()) {
         for (field, c) in choices {
             if c.formats.required && get(data.array_format, at, field).is_none() {
                 return Some(missing(at, field, c.formats.formats[0]));

@@ -13,7 +13,6 @@ use crate::{
     analysis::Profile,
     security::{Family, credential_pointer},
 };
-use base64::Engine as _;
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     inspect::MediaType,
@@ -675,19 +674,19 @@ impl Output {
     pub fn of(map: &crate::binding::OutputMap<'_>) -> Self {
         use crate::binding::Slot;
         Self {
-            body: map.body.map(|slot| match slot {
-                Slot::Member(name) => Some(name.to_owned()),
+            body: map.body.as_ref().map(|slot| match slot {
+                Slot::Member(name) => Some((**name).to_owned()),
                 _ => None,
             }),
             header: map
                 .header
                 .iter()
-                .map(|(field, member)| (field.clone(), (*member).to_owned()))
+                .map(|(field, member)| (field.clone(), (**member).to_owned()))
                 .collect(),
             held: map
                 .header
                 .iter()
-                .map(|(_, member)| (*member).to_owned())
+                .map(|(_, member)| (**member).to_owned())
                 .collect(),
         }
     }
@@ -698,10 +697,34 @@ impl Output {
     /// or a spread member sharing a header member's name, cannot become a value. The
     /// status is never available, and nothing is evaluated.
     pub fn shape(&self, headers: &[Header], value: Option<JsonValue>) -> Result<JsonValue, Unread> {
+        self.shape_within(headers, value, JsonLimits::default())
+    }
+    /// [`Self::shape`] within `limits`. A body member holding native octets is built
+    /// natively with the header members, never through text, so the octets keep their
+    /// backing. The native spelling of a control, `\u0009`, can be longer than the text
+    /// path's `\t`; an object only that pushes past `max_bytes` keeps the text path. A map
+    /// in which two members could share a name keeps the text path.
+    fn shape_within(
+        &self,
+        headers: &[Header],
+        value: Option<JsonValue>,
+        mut limits: JsonLimits,
+    ) -> Result<JsonValue, Unread> {
         let mut members: Vec<(String, String)> = Vec::new();
+        let content = value.as_ref().map(JsonValue::view);
+        let distinct = self.held.len() == self.header.len();
+        // The body member's name, its quoted text and its octets, which are kept natively.
+        let mut native = None;
         match (&self.body, &value) {
             (Some(Some(name)), Some(value)) => {
-                members.push((json_string(name)?, value.text().to_owned()));
+                let octets = (content.as_ref())
+                    .and_then(|content| content.native_octets())
+                    .filter(|_| distinct && !self.held.contains(name));
+                let name_text = json_string(name)?;
+                match octets {
+                    Some(octets) => native = Some((name.as_str(), name_text, octets)),
+                    None => members.push((name_text, value.text().into_owned())),
+                }
             }
             (Some(None), Some(value)) => {
                 let spread = value.view().members().ok_or_else(|| {
@@ -716,29 +739,55 @@ impl Output {
                     })?;
                     #[cfg(test)]
                     COMPARED.with(|c| c.set(c.get() + 1));
-                    if self.held.contains(name) {
+                    if self.held.contains(&*name) {
                         return Err(unreadable(
                             "the binding's output gives a header field and a content member the same name (OA31-045)",
                             Remedy::binding_data("/output"),
                         ));
                     }
                     members.push((
-                        member.name.text().to_owned(),
-                        member.value.text().to_owned(),
+                        member.name.text().into_owned(),
+                        member.value.text().into_owned(),
                     ));
                 }
             }
             _ => {}
         }
         let view = view(headers);
+        let mut fields = Vec::new();
         for (field, member) in &self.header {
             if let Some(value) = view.get(field) {
                 members.push((json_string(member)?, json_string(value)?));
+                fields.push((member.as_str(), value.as_str()));
             }
         }
         let mut text = String::from("{");
-        for (i, (name, value)) in members.iter().enumerate() {
-            if i > 0 {
+        if let Some((name, name_text, octets)) = native {
+            let shaped = Shaped {
+                body: (name, octets),
+                header: &fields,
+            };
+            // The object, then a name and a value for each member: no names charged again.
+            let mut within = limits;
+            within.max_nodes = within.max_nodes.max(3 + 2 * fields.len());
+            if let Ok(shaped) = JsonValue::from_native_with_limits(&shaped, within) {
+                return Ok(shaped);
+            }
+            // Braces, the name, a colon and the quoted Base64 bound the text from below, so
+            // the octets are exported for the text path only when they could fit.
+            base64::encoded_len(octets.len(), true)
+                .and_then(|n| n.checked_add(name_text.len() + 5))
+                .filter(|n| *n <= limits.max_bytes)
+                .ok_or(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))?;
+            // The quoted padded Base64 the native value spells, encoded into the text itself.
+            use base64::Engine as _;
+            text.push_str(&name_text);
+            text.push_str(":\"");
+            base64::engine::general_purpose::STANDARD.encode_string(octets, &mut text);
+            text.push('"');
+        }
+        for (name, value) in &members {
+            if text.len() > 1 {
                 text.push(',');
             }
             text.push_str(name);
@@ -746,11 +795,31 @@ impl Output {
             text.push_str(value);
         }
         text.push('}');
+        // The text now holds every member: the parts and the content need not outlive it.
+        drop((members, value));
         // The body and header values are already admitted. Counting their member
         // names again must not impose a smaller bound on a mapped response.
-        let mut limits = JsonLimits::default();
         limits.max_nodes = limits.max_nodes.max(text.len());
-        JsonValue::parse_with_limits(text, limits).map_err(|error| sdk_value_error(error, limits))
+        JsonValue::parse_owned_with_limits(text.into_bytes(), limits)
+            .map_err(|error| sdk_value_error(error, limits))
+    }
+}
+
+/// An output object of a body member holding octets, then its header members' strings,
+/// in that order: serialized natively, so the octets stay a binary-backed string.
+struct Shaped<'a> {
+    body: (&'a str, &'a [u8]),
+    header: &'a [(&'a str, &'a str)],
+}
+impl serde::Serialize for Shaped<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(1 + self.header.len()))?;
+        map.serialize_entry(self.body.0, &Octets(self.body.1))?;
+        for (name, value) in self.header {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
     }
 }
 fn sdk_value_error(error: openbindings::InputError, limits: JsonLimits) -> Unread {
@@ -1096,7 +1165,7 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
         Value(JsonRef<'a>),
         Text(&'a [u8]),
     }
-    let mut out = Vec::with_capacity(value.bytes().len());
+    let mut out = Vec::with_capacity(value.encoded_len());
     let mut steps = vec![Step::Value(value.view())];
     while let Some(step) = steps.pop() {
         let value = match step {
@@ -1140,7 +1209,8 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
             for (index, member) in kept.into_iter().enumerate() {
                 steps.push(Step::Value(member.value));
                 steps.push(Step::Text(b":"));
-                steps.push(Step::Text(member.name.text().as_bytes()));
+                // A name is a string, so it is written as its own exact text.
+                steps.push(Step::Value(member.name));
                 if index + 1 < count {
                     steps.push(Step::Text(b","));
                 }
@@ -1153,17 +1223,27 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
 /// The octets as a JSON string of their padded Base64 encoding (RFC 4648 section 4),
 /// within the SDK's default JSON byte limit.
 fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
-    let limits = JsonLimits::default();
-    let length = base64::encoded_len(content.len(), true)
+    base64_within(content, JsonLimits::default())
+}
+
+/// [`base64()`] within `limits`: the encoded string, quotes included, is held to
+/// `max_bytes` before the value is built, and the value keeps the octets themselves.
+fn base64_within(content: &[u8], limits: JsonLimits) -> Result<JsonValue, Unread> {
+    base64::encoded_len(content.len(), true)
         .and_then(|n| n.checked_add(2))
         .filter(|n| *n <= limits.max_bytes)
         .ok_or(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))?;
-    let mut out = String::with_capacity(length);
-    out.push('"');
-    base64::engine::general_purpose::STANDARD.encode_string(content, &mut out);
-    out.push('"');
-    JsonValue::parse_owned_with_limits(out.into_bytes(), limits)
+    JsonValue::from_native_with_limits(&Octets(content), limits)
         .map_err(|_| Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))
+}
+
+/// Octets that serialize as bytes, which the SDK holds as a binary-backed Base64 string.
+/// A bare `&[u8]` or `Vec<u8>` serializes as an array of numbers.
+pub(crate) struct Octets<'a>(pub &'a [u8]);
+impl serde::Serialize for Octets<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
 }
 
 fn ows_trim(value: &[u8]) -> &[u8] {
@@ -1328,6 +1408,235 @@ mod tests {
     }
 
     #[test]
+    fn base64_values_keep_their_octets_and_read_as_strings() {
+        use base64::Engine as _;
+        for content in [
+            &b""[..],
+            b"f",
+            &[0x00, 0xFF, 0xFE, 0x3E, 0x3F],
+            &[0xA5; 1000],
+        ] {
+            let value = base64(content).ok().unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(content);
+            let view = value.view();
+            assert_eq!(view.native_octets(), Some(content));
+            assert_eq!(view.kind(), JsonKind::String);
+            assert_eq!(view.as_str().as_deref(), Some(encoded.as_str()));
+            assert_eq!(value.text(), format!("\"{encoded}\""));
+            // The same string read from JSON text is no binary-backed string.
+            let parsed = JsonValue::parse(value.text().as_bytes()).unwrap();
+            assert_eq!(parsed.view().native_octets(), None);
+            assert_eq!(parsed.view().as_str().as_deref(), Some(encoded.as_str()));
+        }
+        // Octets carry no encoding of their own: a byte vector is an array of numbers.
+        let array = JsonValue::from_native_with_limits(&vec![0u8, 255], JsonLimits::default())
+            .ok()
+            .unwrap();
+        assert_eq!(array.view().kind(), JsonKind::Array);
+        assert_eq!(array.view().native_octets(), None);
+    }
+
+    #[test]
+    fn base64_holds_the_encoded_length_to_max_bytes() {
+        let mut limits = JsonLimits::default();
+        // Six octets encode as eight characters, ten with the quotes; seven as twelve.
+        limits.max_bytes = 10;
+        let within = base64_within(&[1; 6], limits).ok().unwrap();
+        assert_eq!(within.view().native_octets(), Some(&[1; 6][..]));
+        assert!(matches!(
+            base64_within(&[1; 7], limits),
+            Err(Unread::Bound("JsonLimits.max_bytes", 10))
+        ));
+        limits.max_bytes = 2;
+        let empty = base64_within(&[], limits).ok().unwrap();
+        assert_eq!(empty.text(), r#""""#);
+        assert_eq!(empty.view().native_octets(), Some(&[][..]));
+        limits.max_bytes = 1;
+        assert!(matches!(
+            base64_within(&[], limits),
+            Err(Unread::Bound("JsonLimits.max_bytes", 1))
+        ));
+    }
+
+    #[test]
+    fn a_mapped_body_keeps_native_octets_with_its_header_members() {
+        let output = Output {
+            body: Some(Some("file".into())),
+            header: vec![
+                ("x-name".into(), "name".into()),
+                ("x-absent".into(), "absent".into()),
+            ],
+            held: BTreeSet::from(["name".to_owned(), "absent".to_owned()]),
+        };
+        let headers = [
+            Header::new("content-type", "application/octet-stream"),
+            Header::new("x-name", b"a\"b\t\xff".as_slice()),
+        ];
+        for content in [&b""[..], &[0x00, 0xFF, 0x7B], &[0xA5; 1000]] {
+            let native = base64(content).ok().unwrap();
+            let encoded = native.text().into_owned();
+            let text = JsonValue::parse(encoded.as_bytes()).unwrap();
+            let shaped = output.shape(&headers, Some(native)).ok().unwrap();
+            let view = shaped.view();
+            assert_eq!(view.get("file").unwrap().native_octets(), Some(content));
+            assert_eq!(
+                view.get("name").unwrap().as_str().as_deref(),
+                Some("a\"b\t\u{ff}")
+            );
+            assert!(view.get("absent").is_none());
+            // Native spelling escapes every control as `\u00xx`.
+            assert_eq!(
+                shaped.text(),
+                format!(r#"{{"file":{encoded},"name":"a\"b\u0009ÿ"}}"#)
+            );
+            // The same value read from text keeps the text path, its tokens and order.
+            let from_text = output.shape(&headers, Some(text)).ok().unwrap();
+            let from_view = from_text.view();
+            assert_eq!(from_view.get("file").unwrap().native_octets(), None);
+            assert_eq!(
+                from_view.get("name").unwrap().as_str(),
+                view.get("name").unwrap().as_str()
+            );
+            assert_eq!(
+                from_text.text(),
+                format!(r#"{{"file":{encoded},"name":"a\"b\tÿ"}}"#)
+            );
+        }
+    }
+
+    #[test]
+    fn a_longer_native_escape_keeps_the_text_path_within_max_bytes() {
+        let output = Output {
+            body: Some(Some("f".into())),
+            header: vec![("x-a".into(), "a".into())],
+            held: BTreeSet::from(["a".to_owned()]),
+        };
+        let headers = [Header::new("x-a", "\t")];
+        // `{"f":"AQEB","a":"\t"}` holds 21 bytes; natively `\u0009` makes it 25.
+        let parsed = r#"{"f":"AQEB","a":"\t"}"#;
+        let spelled = r#"{"f":"AQEB","a":"\u0009"}"#;
+        let mut limits = JsonLimits::default();
+        for (max_bytes, expected) in [
+            (20, None),
+            (21, Some((parsed, false))),
+            (24, Some((parsed, false))),
+            (25, Some((spelled, true))),
+        ] {
+            limits.max_bytes = max_bytes;
+            let native = base64_within(&[1; 3], limits).ok().unwrap();
+            match (
+                output.shape_within(&headers, Some(native), limits),
+                expected,
+            ) {
+                (Ok(shaped), Some((text, backed))) => {
+                    assert_eq!(shaped.text(), text, "{max_bytes}");
+                    let view = shaped.view();
+                    let octets = view.get("f").unwrap().native_octets();
+                    assert_eq!(octets.is_some(), backed, "{max_bytes}");
+                    assert_eq!(view.get("a").unwrap().as_str().as_deref(), Some("\t"));
+                }
+                (Err(Unread::Bound("JsonLimits.max_bytes", n)), None) if n == max_bytes => {}
+                (other, _) => panic!("{max_bytes}: {:?}", other.map(|v| v.text().into_owned())),
+            }
+        }
+    }
+
+    #[test]
+    fn a_native_body_on_the_text_path_spells_the_parsed_bodys_text() {
+        let output = Output {
+            body: Some(Some("f".into())),
+            header: vec![("x-a".into(), "a".into())],
+            held: BTreeSet::from(["a".to_owned()]),
+        };
+        let headers = [Header::new("x-a", "\t")];
+        // Padding, `+` and `/`, and a long body, each at the text path's exact length.
+        for content in [
+            &b""[..],
+            b"\xff",
+            &[0x00, 0xFF, 0xFE, 0x3E, 0x3F],
+            &[0xA5; 1000],
+        ] {
+            let native = base64(content).ok().unwrap();
+            let parsed = JsonValue::parse(native.text().as_bytes()).unwrap();
+            let expected = output.shape(&headers, Some(parsed)).ok().unwrap();
+            let mut limits = JsonLimits::default();
+            limits.max_bytes = expected.text().len();
+            let shaped = output.shape_within(&headers, Some(native), limits);
+            let shaped = shaped.ok().unwrap();
+            assert_eq!(shaped.text(), expected.text(), "{content:?}");
+            assert_eq!(shaped.view().get("f").unwrap().native_octets(), None);
+        }
+    }
+
+    #[test]
+    fn a_mapped_body_keeps_the_text_paths_byte_bound() {
+        let mut limits = JsonLimits::default();
+        // `{"f":"` and `"}` hold 8 bytes, and `,"a":"b"` 8.
+        limits.max_bytes = 20;
+        for (name, field, content, within) in [
+            ("f", None, &[1u8; 9][..], true),
+            ("fg", None, &[1u8; 9][..], false),
+            ("f", Some("b"), &[1u8; 3][..], true),
+            ("f", Some("bc"), &[1u8; 3][..], false),
+        ] {
+            let output = Output {
+                body: Some(Some(name.into())),
+                header: vec![("x-a".into(), "a".into())],
+                held: BTreeSet::from(["a".to_owned()]),
+            };
+            let headers: Vec<_> = field.map(|v| Header::new("x-a", v)).into_iter().collect();
+            let native = base64_within(content, limits).ok().unwrap();
+            let text = JsonValue::parse(native.text().as_bytes()).unwrap();
+            for (value, backed) in [(native, true), (text, false)] {
+                match output.shape_within(&headers, Some(value), limits) {
+                    Ok(shaped) if within => assert_eq!(
+                        shaped.view().get(name).unwrap().native_octets().is_some(),
+                        backed
+                    ),
+                    Err(Unread::Bound("JsonLimits.max_bytes", 20)) if !within => {}
+                    other => panic!(
+                        "{name} {field:?} backed={backed}: {:?}",
+                        other.map(|v| v.text().into_owned())
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mapped_body_keeps_the_text_path_otherwise() {
+        let native = || base64(&[0x00, 0xFF]).ok().unwrap();
+        // A header member that may share the body member's name keeps the text path.
+        let shared = Output {
+            body: Some(Some("m".into())),
+            header: vec![("x-m".into(), "m".into())],
+            held: BTreeSet::from(["m".to_owned()]),
+        };
+        let shaped = shared.shape(&[Header::new("x-m", "v")], Some(native()));
+        let shaped = shaped.ok().unwrap();
+        assert_eq!(shaped.text(), r#"{"m":"AP8=","m":"v"}"#);
+        assert_eq!(shaped.view().get("m").unwrap().native_octets(), None);
+        // A spread of octets is still refused.
+        let spread = Output {
+            body: Some(None),
+            header: vec![],
+            held: BTreeSet::new(),
+        };
+        assert!(matches!(
+            spread.shape(&[], Some(native())),
+            Err(Unread::Unreadable(..))
+        ));
+        // Without a body value only the header members remain.
+        let output = Output {
+            body: Some(Some("file".into())),
+            header: vec![("x-a".into(), "a".into())],
+            held: BTreeSet::from(["a".to_owned()]),
+        };
+        let shaped = output.shape(&[Header::new("x-a", "b")], None).ok().unwrap();
+        assert_eq!(shaped.text(), r#"{"a":"b"}"#);
+    }
+
+    #[test]
     fn empty_sequence_charges_one_value_and_no_wire_bytes() {
         let read = |body_bytes, nodes| {
             let limits = Limits {
@@ -1399,7 +1708,12 @@ mod tests {
             (true, "", Some("gzip"), Ok(None)),
             // Bytes HTTP framing cannot deliver are an exchange failure.
             (true, "[1]", None, Err("ERR_EXECUTION_FAILED")),
-            (false, "[1]", None, Ok(Some("[1]"))),
+            (
+                false,
+                "[1]",
+                None,
+                Ok(Some(std::borrow::Cow::Borrowed("[1]"))),
+            ),
             (false, "", None, Err(crate::CODE_RESPONSE)),
             (false, "", Some("gzip"), Err(crate::CODE_RESPONSE)),
             // A coding this implementation cannot remove leaves content it cannot read.

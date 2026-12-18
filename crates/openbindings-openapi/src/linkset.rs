@@ -2,18 +2,19 @@
 //! The same ASCII bytes serve as a header or body. No context URI is inferred.
 use crate::content::{ValueProblem, past};
 use openbindings::JsonRef;
+use std::borrow::Cow;
 
 fn invalid() -> ValueProblem {
     "the value cannot be written as an RFC 9264 link set (OA32-032)".into()
 }
 
-fn text(value: JsonRef<'_>) -> Result<&str, ValueProblem> {
+fn text<'a>(value: JsonRef<'a>) -> Result<Cow<'a, str>, ValueProblem> {
     value.as_str().ok_or_else(invalid)
 }
 
-fn reference(value: JsonRef<'_>) -> Result<&str, ValueProblem> {
+fn reference<'a>(value: JsonRef<'a>) -> Result<Cow<'a, str>, ValueProblem> {
     let uri = text(value)?;
-    fluent_uri::UriRef::parse(uri).map_err(|_| invalid())?;
+    fluent_uri::UriRef::parse(&*uri).map_err(|_| invalid())?;
     Ok(uri)
 }
 
@@ -62,7 +63,7 @@ impl Writer {
         if item
             .members()
             .ok_or_else(invalid)?
-            .any(|m| !matches!(m.name.as_str(), Some("value" | "language")))
+            .any(|m| !matches!(m.name.as_str().as_deref(), Some("value" | "language")))
         {
             return Err(invalid());
         }
@@ -70,10 +71,10 @@ impl Writer {
         self.push("UTF-8'")?;
         if let Some(tag) = item.get("language") {
             let tag = text(tag)?;
-            if !language(tag) {
+            if !language(&tag) {
                 return Err(invalid());
             }
-            self.push(tag)?;
+            self.push(&tag)?;
         }
         self.push("'")?;
         // RFC 8187 ext-value. Even a literal percent must be encoded.
@@ -118,12 +119,12 @@ impl Writer {
                 return self.international(v);
             }
             let s = text(v)?;
-            if (name == "hreflang" && !language(s))
-                || (name == "type" && !crate::media::Media::parse(s).is_some_and(|m| m.concrete()))
+            if (name == "hreflang" && !language(&s))
+                || (name == "type" && !crate::media::Media::parse(&s).is_some_and(|m| m.concrete()))
             {
                 return Err(invalid());
             }
-            self.quoted(s)
+            self.quoted(&s)
         };
         if matches!(name, "media" | "type" | "title") {
             return emit(value);
@@ -150,7 +151,7 @@ impl Writer {
             self.push(", ")?;
         }
         self.push("<")?;
-        self.push(href)?;
+        self.push(&href)?;
         self.push(">; rel=")?;
         self.quoted(rel)?;
         if let Some(anchor) = anchor {
@@ -160,7 +161,7 @@ impl Writer {
         for a in target.members().ok_or_else(invalid)? {
             let name = a.name.as_str().ok_or_else(invalid)?;
             if name != "href" {
-                self.attribute(name, a.value)?;
+                self.attribute(&name, a.value)?;
             }
         }
         Ok(())
@@ -198,13 +199,17 @@ pub(crate) fn write(
             if name == "anchor" {
                 continue;
             }
-            if !relation(name) {
+            if !relation(&name) {
                 return Err(invalid());
             }
             let mut targets = group.value.elements().ok_or_else(invalid)?;
-            out.link(anchor, name, targets.next().ok_or_else(invalid)?)?;
+            out.link(
+                anchor.as_deref(),
+                &name,
+                targets.next().ok_or_else(invalid)?,
+            )?;
             for target in targets {
-                out.link(anchor, name, target)?;
+                out.link(anchor.as_deref(), &name, target)?;
             }
         }
         if out.result.len() == before {

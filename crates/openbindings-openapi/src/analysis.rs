@@ -9,6 +9,7 @@ use dynamic_openapi_client::{
 };
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -147,7 +148,11 @@ impl Unit {
     }
     /// The path and exact method selector its binding data names.
     pub(crate) fn target(&self) -> (&str, &str) {
-        let member = |name| self.binding.get(name).and_then(|v| v.as_str());
+        // The binding is parsed text, whose strings always borrow.
+        let member = |name| match self.binding.get(name)?.as_str()? {
+            Cow::Borrowed(text) => Some(text),
+            Cow::Owned(_) => None,
+        };
         (
             member("path").unwrap_or(""),
             member("method")
@@ -1088,8 +1093,8 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
                 index + 1
             ))
         })?;
-        if !names.insert(name) {
-            let pointer = format!("/{}", crate::request::pointer_token(name));
+        if !names.insert(name.clone()) {
+            let pointer = format!("/{}", crate::request::pointer_token(&name));
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "duplicate-member",
@@ -1100,8 +1105,8 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
                 pointer
             )));
         }
-        if !matches!(name, "document" | "location") && !name.starts_with("x-") {
-            let pointer = format!("/{}", crate::request::pointer_token(name));
+        if !matches!(&*name, "document" | "location") && !name.starts_with("x-") {
+            let pointer = format!("/{}", crate::request::pointer_token(&name));
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "undefined-member",
@@ -1117,7 +1122,7 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
 }
 /// The entry document's text: a string's decoded text, or an embedded object's own
 /// exact JSON text. The object is never re-serialized, so its numbers stay exact.
-fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
+fn document_text(document: JsonRef<'_>) -> Result<Cow<'_, str>, Error> {
     let invalid = || {
         Error::new(
             ErrorKind::InvalidInput,
@@ -1245,7 +1250,7 @@ pub(crate) fn admit(
         .map(|v| {
             v.as_str()
                 .filter(|uri| {
-                    fluent_uri::UriRef::parse(*uri).is_ok_and(|u| {
+                    fluent_uri::UriRef::parse(&**uri).is_ok_and(|u| {
                         u.scheme().is_some()
                             && u.fragment().is_none()
                             && u.authority().is_none_or(|a| a.userinfo().is_none())
@@ -1260,9 +1265,11 @@ pub(crate) fn admit(
                 })
         })
         .transpose()?;
+    let location = location.as_deref();
     let embedded = data.get("document");
-    let bytes = if let Some(document) = embedded {
-        document_text(document)?.as_bytes()
+    let text = embedded.map(document_text).transpose()?;
+    let bytes = if let Some(text) = &text {
+        text.as_bytes()
     } else if let Some(uri) = location {
         options
             .location_documents

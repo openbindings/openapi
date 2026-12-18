@@ -217,7 +217,7 @@ pub(crate) fn server(
     message: &str,
     remedy: Remedy,
     declared: &[Declared<'_>],
-    kept: &[(&str, &str)],
+    kept: &[(&str, String)],
     named: &[&str],
     base_url: bool,
     limit: usize,
@@ -328,7 +328,7 @@ impl Bounded {
     fn declared(
         &mut self,
         server: &Declared<'_>,
-        kept: &[(&str, &str)],
+        kept: &[(&str, String)],
         named: &[&str],
     ) -> Result<(), InvocationError> {
         self.raw("{\"title\":")?;
@@ -520,7 +520,7 @@ mod tests {
     use serde_json_compat::{Value, json};
     fn schema(error: InvocationError) -> Value {
         let data = error.context_required().unwrap();
-        serde_json_compat::from_str(data.value().value().get("schema").unwrap().text()).unwrap()
+        serde_json_compat::from_str(&data.value().value().get("schema").unwrap().text()).unwrap()
     }
     fn secret(description: &str) -> Secret<'_> {
         Secret {
@@ -637,13 +637,8 @@ mod tests {
             server("Choose.", &declared, &[], &[], 64).code(),
             "ERR_REFUSED"
         );
-        let with = schema(server(
-            "Choose.",
-            &declared,
-            &[("region", r#""eu""#)],
-            &[],
-            4096,
-        ));
+        let chosen = [("region", r#""eu""#.to_owned())];
+        let with = schema(server("Choose.", &declared, &chosen, &[], 4096));
         // Each declared server is a branch titled by its URL, with its description. A
         // variable already chosen is required again unchanged, and every other variable
         // the server's URL substitutes may be given, with its enum and default.
@@ -858,7 +853,7 @@ mod tests {
         for names in [&["A"][..], &["B"], &[]] {
             c.branch("title", names, None).unwrap();
         }
-        let text = c.finish().unwrap().to_json().unwrap().text().to_owned();
+        let text = c.finish().unwrap().to_json().unwrap().text().into_owned();
         assert_eq!(text.matches(&"h".repeat(20000)).count(), 1);
         assert!(text.len() < 20000 + 4096, "{}", text.len());
     }

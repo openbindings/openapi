@@ -170,7 +170,7 @@ impl Server {
         let expanded = substitute(&self.url, |name| self.value(choice, name), target_bytes);
         if let Some((name, defect)) = expanded.as_deref().and_then(|url| {
             uri::server_expansion_defect(&self.url, url, |name| {
-                self.value(choice, name).map(str::len)
+                self.value(choice, name).map(|v| v.len())
             })
         }) {
             return Err(refused_because(
@@ -204,10 +204,11 @@ impl Server {
             crate::Remedy::context("/server/variables"),
         )
     }
-    fn value<'a>(&'a self, choice: &Choice<'a>, name: &str) -> Option<&'a str> {
-        choice
-            .supplied(name)
-            .or_else(|| self.variable(name).map(|v| v.default.as_str()))
+    fn value<'a>(&'a self, choice: &Choice<'a>, name: &str) -> Option<Cow<'a, str>> {
+        choice.supplied(name).or_else(|| {
+            self.variable(name)
+                .map(|v| Cow::Borrowed(v.default.as_str()))
+        })
     }
 
     /// Try a plain value in each template position. For an enum, try its
@@ -316,7 +317,7 @@ impl Server {
         if (!self.live && !retrieved_entry) || location == Some(destination.canonical.as_str()) {
             return true;
         }
-        choice.url == Some(self.url.as_str())
+        choice.url.as_deref() == Some(self.url.as_str())
             && self.authority_variables().is_some_and(|names| {
                 names.iter().all(|name| {
                     choice
@@ -363,7 +364,7 @@ impl Server {
             .flat_map(|v| v.members().into_iter().flatten())
         {
             let name = member.name.as_str().unwrap_or_default();
-            let Some(variable) = self.variables.get(name) else {
+            let Some(variable) = self.variables.get(&*name) else {
                 return Some(message!(
                     "Context gives a server variable the server {} does not declare (OA31-089). It declares {}.",
                     url,
@@ -382,7 +383,7 @@ impl Server {
                 ));
             };
             if let Some(allowed) = &variable.allowed
-                && !allowed.contains_key(value)
+                && !allowed.contains_key(&*value)
             {
                 return Some(message!(
                     "Context gives the variable {:?} of the server {} a value outside its enum (OA31-089). It allows {}.",
@@ -1109,16 +1110,20 @@ fn pieces(template: &str) -> Option<Vec<Piece<'_>>> {
 /// Substitute each variable with the value the caller admits. The URL is
 /// never longer than `target_bytes`: each piece is checked before it is copied, so a
 /// value repeated many times cannot build more. The client refuses a longer target too.
-fn join<'a>(
+fn join<V: AsRef<str>>(
     pieces: &[Piece<'_>],
-    value: impl Fn(&str) -> Option<&'a str>,
+    value: impl Fn(&str) -> Option<V>,
     target_bytes: usize,
 ) -> Result<String, Unjoined> {
     let mut out = String::new();
     for piece in pieces {
-        let text = match piece {
+        let supplied;
+        let text: &str = match piece {
             Piece::Literal(text) => text,
-            Piece::Variable(name) => value(name).ok_or(Unjoined::Unusable)?,
+            Piece::Variable(name) => {
+                supplied = value(name).ok_or(Unjoined::Unusable)?;
+                supplied.as_ref()
+            }
         };
         if out
             .len()
@@ -1131,14 +1136,14 @@ fn join<'a>(
     }
     Ok(out)
 }
-fn substitute<'a>(
+fn substitute<V: AsRef<str>>(
     template: &str,
-    value: impl Fn(&str) -> Option<&'a str>,
+    value: impl Fn(&str) -> Option<V>,
     target_bytes: usize,
 ) -> Option<String> {
     join(
         &pieces(template)?,
-        |name| value(name).filter(|v| !v.contains(['{', '}'])),
+        |name| value(name).filter(|v| !v.as_ref().contains(['{', '}'])),
         target_bytes,
     )
     .ok()
@@ -1197,12 +1202,12 @@ fn absolute(url: &str) -> bool {
 
 /// The caller's `server`, checked against the chosen declaration.
 pub(crate) struct Choice<'a> {
-    url: Option<&'a str>,
+    url: Option<Cow<'a, str>>,
     variables: Option<JsonRef<'a>>,
 }
 impl<'a> Choice<'a> {
     /// The value supplied for the variable `name`, if any.
-    pub fn supplied(&self, name: &str) -> Option<&'a str> {
+    pub fn supplied(&self, name: &str) -> Option<Cow<'a, str>> {
         self.variables
             .and_then(|v| v.get(name))
             .and_then(JsonRef::as_str)
@@ -1210,9 +1215,9 @@ impl<'a> Choice<'a> {
     /// The supplied variables the server's URL substitutes, each name and its value as JSON
     /// text, which a challenge requires again unchanged. A supplied value for a variable the
     /// URL does not use changes nothing and is left out, so a challenge never repeats it.
-    pub fn kept(&self, server: &Server) -> Vec<(&'a str, &'a str)> {
+    pub fn kept(&self, server: &Server) -> Vec<(&'a str, String)> {
         self.used(server)
-            .map(|(name, value)| (name, value.text()))
+            .map(|(name, value)| (name, value.text().into_owned()))
             .collect()
     }
 
@@ -1225,7 +1230,7 @@ impl<'a> Choice<'a> {
             .into_iter()
             .flat_map(|v| v.members().into_iter().flatten())
             .filter_map(|m| {
-                let name = m.name.as_str()?;
+                let name = borrowed(m.name.as_str()?)?;
                 server
                     .variable(name)
                     .is_some_and(|v| v.used)
@@ -1240,7 +1245,7 @@ impl<'a> Choice<'a> {
             return None;
         }
         let mut text = String::from("{");
-        if let Some(url) = self.url {
+        if let Some(url) = self.url.as_deref() {
             text.push_str("\"url\":");
             text.push_str(&serde_json_compat::to_string(url).ok()?);
         }
@@ -1255,8 +1260,15 @@ impl<'a> Choice<'a> {
         Some(text)
     }
 }
+/// A member name as context spells it. Names always borrow, so none is lost here.
+fn borrowed(name: Cow<'_, str>) -> Option<&str> {
+    match name {
+        Cow::Borrowed(name) => Some(name),
+        Cow::Owned(_) => None,
+    }
+}
 /// A JSON object of members named by `name`, with values already spelled as JSON text.
-fn object<'t>(members: impl Iterator<Item = (&'t str, &'t str)>) -> String {
+fn object<'t>(members: impl Iterator<Item = (&'t str, String)>) -> String {
     let mut text = String::from("{");
     for (i, (name, value)) in members.enumerate() {
         if i > 0 {
@@ -1264,7 +1276,7 @@ fn object<'t>(members: impl Iterator<Item = (&'t str, &'t str)>) -> String {
         }
         text.push_str(&quoted(name));
         text.push(':');
-        text.push_str(value);
+        text.push_str(&value);
     }
     text.push('}');
     text
@@ -1278,7 +1290,7 @@ pub(crate) enum Chosen<'s, 'c> {
     /// which admits the variables already supplied, which are asked for again (each name
     /// and value as JSON text) when some offered URL substitutes them, or supplies a base
     /// URL of its own.
-    Ask(Vec<&'s Server>, Vec<(&'c str, &'c str)>),
+    Ask(Vec<&'s Server>, Vec<(&'c str, String)>),
     /// The server elected, or the only kind offered, needs a base URL of the caller's own.
     BaseUrl(Option<&'static str>),
     AmbiguousUrl,
@@ -1317,7 +1329,9 @@ pub(crate) fn choose<'s, 'c>(
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
-    let named = url.map(|url| servers.iter().find(|s| s.url == url));
+    let named = url
+        .as_deref()
+        .map(|url| servers.iter().find(|s| s.url == url));
     let server = match named {
         Some(Some(server)) => server,
         None if servers.len() == 1 => &servers[0],
@@ -1361,13 +1375,13 @@ pub(crate) fn choose<'s, 'c>(
                     m.name.as_str().is_some_and(|name| {
                         offered
                             .iter()
-                            .any(|s| s.variable(name).is_some_and(|v| v.used))
+                            .any(|s| s.variable(&name).is_some_and(|v| v.used))
                     })
                 })
                 .collect();
             let kept = kept
                 .into_iter()
-                .filter_map(|m| Some((m.name.as_str()?, m.value.text())))
+                .filter_map(|m| Some((borrowed(m.name.as_str()?)?, m.value.text().into_owned())))
                 .collect();
             return Ok(Chosen::Ask(offered, kept));
         }

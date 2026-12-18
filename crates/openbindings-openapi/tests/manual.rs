@@ -462,11 +462,10 @@ async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
                     .unwrap()
                     .get("path")
                     .and_then(openbindings::JsonRef::as_str)
+                    .as_deref()
                     == Some(path)
             })
             .unwrap()
-            .operation_key()
-            .to_owned()
     };
     let operation = target("/parcels/{parcelId}");
     let create = target("/parcels");
@@ -484,7 +483,7 @@ async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
     let output = call(
         &invoker,
         &document,
-        &operation,
+        &operation.operation_key(),
         // The path and query parameters share a name; the later location's is qualified.
         r#"{"parcelId":"box-7","query_parcelId":"alias-9"}"#,
     )
@@ -498,7 +497,7 @@ async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
     let created = call(
         &invoker,
         &document,
-        &create,
+        &create.operation_key(),
         r#"{"payload":{"tracking":9007199254740993,"label":"雪"}}"#,
     )
     .await
@@ -558,16 +557,14 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
             .text()
     };
     let doc = sdk::conformant(&saved);
-    let keys: Vec<_> = ["/mounted/{parcelId}", "/alternate/{parcelId}"]
+    let bindings: Vec<_> = ["/mounted/{parcelId}", "/alternate/{parcelId}"]
         .into_iter()
         .map(|path| {
             doc.bindings()
                 .unwrap()
                 .into_iter()
-                .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some(path))
+                .find(|b| b.data().unwrap().get("path").unwrap().as_str().as_deref() == Some(path))
                 .unwrap()
-                .operation_key()
-                .to_owned()
         })
         .collect();
     let client = dynamic_openapi_client_reqwest::Client::new().unwrap();
@@ -580,15 +577,21 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
         },
     );
     let invoker = sdk::operations(provider);
-    for key in &keys {
+    for binding in &bindings {
         assert_eq!(
-            call(&invoker, &doc, key, r#"{"parcelId":"box-7"}"#)
-                .await
-                .unwrap()
-                .unwrap()
-                .get("parcelId")
-                .unwrap()
-                .as_str(),
+            call(
+                &invoker,
+                &doc,
+                &binding.operation_key(),
+                r#"{"parcelId":"box-7"}"#
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get("parcelId")
+            .unwrap()
+            .as_str()
+            .as_deref(),
             Some("box-7")
         );
     }
@@ -606,10 +609,15 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
     });
     let invoker = sdk::operations(no_resources);
     assert_eq!(
-        call(&invoker, &doc, &keys[0], r#"{"parcelId":"box-7"}"#)
-            .await
-            .unwrap_err()
-            .code(),
+        call(
+            &invoker,
+            &doc,
+            &bindings[0].operation_key(),
+            r#"{"parcelId":"box-7"}"#
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "ERR_REFUSED"
     );
 }

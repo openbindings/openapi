@@ -188,7 +188,7 @@ async fn cancelling_once_the_value_is_taken_sends_nothing_more() {
         match output.next().await {
             Some(OutputEvent::InputClosed) => continue,
             Some(OutputEvent::Output(value)) => {
-                seen.push(value.text().to_owned());
+                seen.push(value.text().into_owned());
                 control.cancel();
                 break;
             }

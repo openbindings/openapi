@@ -63,7 +63,14 @@ macro_rules! values {
         })+
     };
 }
-values!(str, String, usize, u16, crate::Diagnostic);
+values!(
+    str,
+    String,
+    std::borrow::Cow<'_, str>,
+    usize,
+    u16,
+    crate::Diagnostic
+);
 impl Part for Message {
     fn add(&self, to: &mut Message, _: bool) {
         to.push(self);

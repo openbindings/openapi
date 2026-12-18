@@ -6,10 +6,10 @@ fn json(text: &str) -> JsonValue {
 }
 /// The result over a root value, as JSON text.
 fn over(expression: &str, root: &str) -> Result<Option<String>, Error> {
-    evaluate(expression, Some(&json(root)), &[]).map(|v| v.map(|v| v.text().to_owned()))
+    evaluate(expression, Some(&json(root)), &[]).map(|v| v.map(|v| v.text().into_owned()))
 }
 fn alone(expression: &str) -> Result<Option<String>, Error> {
-    evaluate(expression, None, &[]).map(|v| v.map(|v| v.text().to_owned()))
+    evaluate(expression, None, &[]).map(|v| v.map(|v| v.text().into_owned()))
 }
 
 #[test]

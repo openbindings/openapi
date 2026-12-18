@@ -14,7 +14,7 @@ fn reload(text: &str) -> ConformantDocument {
 }
 /// Each target the pull reports, added or omitted, by its operation pointer.
 fn targets(result: &openbindings_source_pull::PullResult) -> Vec<String> {
-    let report: serde_json::Value = serde_json::from_str(result.value().value().text()).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&result.value().value().text()).unwrap();
     let mut targets: Vec<String> = report["additions"]["bindings"]
         .as_object()
         .into_iter()
@@ -71,18 +71,14 @@ async fn authored_and_reloaded(content: &str, kind: JsonKind) {
         .unwrap();
     assert!(result.text().contains("9007199254740993"));
     assert!(result.text().contains("urn:example:unknown-dialect"));
-    let reloaded = reload(result.text());
+    let reloaded = reload(&result.text());
     let data = reloaded.source(SOURCE).unwrap().data().unwrap();
     // The OBI carries the source as authored: an embedded object stays an object, and its
     // own text is the description the client reads.
     let document = data.get("document").unwrap();
     assert_eq!(document.kind(), kind);
-    let client = ClientDocument::parse(
-        document.as_str().unwrap_or(document.text()),
-        Some(LOCATION),
-        Limits::default(),
-    )
-    .unwrap();
+    let text = document.as_str().unwrap_or_else(|| document.text());
+    let client = ClientDocument::parse(&*text, Some(LOCATION), Limits::default()).unwrap();
     let operation = client.operation("/a~b/c", Method::Get).unwrap();
     assert_eq!(operation.id().as_deref(), Some("totally.different-É"));
     assert_eq!(
@@ -90,8 +86,14 @@ async fn authored_and_reloaded(content: &str, kind: JsonKind) {
         "9007199254740993"
     );
     let binding = reloaded.binding(BINDING).unwrap().data().unwrap();
-    assert_eq!(binding.get("path").unwrap().as_str(), Some("/a~b/c"));
-    assert_eq!(binding.get("method").unwrap().as_str(), Some("get"));
+    assert_eq!(
+        binding.get("path").unwrap().as_str().as_deref(),
+        Some("/a~b/c")
+    );
+    assert_eq!(
+        binding.get("method").unwrap().as_str().as_deref(),
+        Some("get")
+    );
     // Independent manual OBI construction does not use what the pull offers.
     let entry = checked(&OpenApi::default(), content).await.unwrap();
     let manual = author(
@@ -99,10 +101,16 @@ async fn authored_and_reloaded(content: &str, kind: JsonKind) {
         JsonValue::parse(r#"{"path":"/a~b/c","method":"get"}"#).unwrap(),
     )
     .unwrap();
-    let manual_reload = reload(manual.text());
+    let manual_reload = reload(&manual.text());
     let manual_binding = manual_reload.binding(BINDING).unwrap().data().unwrap();
-    assert_eq!(manual_binding.get("path").unwrap().as_str(), Some("/a~b/c"));
-    assert_eq!(manual_binding.get("method").unwrap().as_str(), Some("get"));
+    assert_eq!(
+        manual_binding.get("path").unwrap().as_str().as_deref(),
+        Some("/a~b/c")
+    );
+    assert_eq!(
+        manual_binding.get("method").unwrap().as_str().as_deref(),
+        Some("get")
+    );
 }
 #[tokio::test]
 async fn real_resource_recovery_from_public_packages() {
@@ -134,25 +142,16 @@ async fn real_resource_recovery_from_public_packages() {
     assert_eq!(targets(&full), ["/paths/~1mounted/get"]);
     let selected = openapi_authoring_consumer::target(&full, "/paths/~1mounted/get").unwrap();
     let authored = author(entry, selected).unwrap();
-    let reloaded = reload(authored.text());
+    let reloaded = reload(&authored.text());
     let content = reloaded.source(SOURCE).unwrap().data().unwrap();
     let mut graph = dynamic_openapi_client::graph::DocumentBuilder::new(
         Limits::default(),
         dynamic_openapi_client::graph::GraphLimits::default(),
     );
+    let location = content.get("location").unwrap().as_str().unwrap();
+    let document = content.get("document").unwrap().as_str().unwrap();
     let entry = graph
-        .add(
-            ResourceInput::at(
-                content.get("location").unwrap().as_str().unwrap(),
-                content
-                    .get("document")
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .as_bytes(),
-            )
-            .unwrap(),
-        )
+        .add(ResourceInput::at(&location, document.as_bytes()).unwrap())
         .unwrap();
     graph
         .add(
@@ -175,7 +174,8 @@ async fn real_resource_recovery_from_public_packages() {
             .unwrap()
             .get("path")
             .unwrap()
-            .as_str(),
+            .as_str()
+            .as_deref(),
         Some("/mounted")
     );
 }
@@ -212,11 +212,10 @@ async fn offered_neighbors_remain_preparable_after_manual_authoring_and_reload()
         // The report includes known unsupported targets; authoring selects
         // the neighbor whose direct client preparation succeeds.
         let authored = check_and_author(&content, target).await.unwrap();
-        let reloaded = reload(authored.text());
+        let reloaded = reload(&authored.text());
         let data = reloaded.source(SOURCE).unwrap().data().unwrap();
-        let document = data.get("document").unwrap();
-        let client =
-            ClientDocument::parse(document.as_str().unwrap(), None, Limits::default()).unwrap();
+        let document = data.get("document").unwrap().as_str().unwrap();
+        let client = ClientDocument::parse(&*document, None, Limits::default()).unwrap();
         let operation = client.operation("/x", method.clone()).unwrap();
         let request = operation.request().prepare().unwrap();
         assert_eq!(request.method(), method);

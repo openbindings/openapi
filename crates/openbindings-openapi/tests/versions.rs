@@ -268,7 +268,7 @@ async fn a_schema_is_carried_only_under_a_supported_lexical_schema_dialect() {
         let draft = &report.document;
         let input = draft.operations().remove(0).input().unwrap().json();
         let member: serde_json_compat::Value =
-            serde_json_compat::from_str(input.at("/properties/limit").unwrap().text()).unwrap();
+            serde_json_compat::from_str(&input.at("/properties/limit").unwrap().text()).unwrap();
         if carried {
             // A `$schema` is never written: the document's schemas are 2020-12 already.
             assert_eq!(
@@ -277,7 +277,7 @@ async fn a_schema_is_carried_only_under_a_supported_lexical_schema_dialect() {
                 "{case}"
             );
             let count: serde_json_compat::Value =
-                serde_json_compat::from_str(draft.schema("Count").unwrap().json().text()).unwrap();
+                serde_json_compat::from_str(&draft.schema("Count").unwrap().json().text()).unwrap();
             let expected = if lossless {
                 serde_json_compat::json!({"type": "integer"})
             } else {
@@ -378,7 +378,7 @@ async fn each_editions_schema_is_written_with_its_own_meaning() {
             .unwrap()
             .json();
         let member: serde_json_compat::Value =
-            serde_json_compat::from_str(input.at("/properties/q").unwrap().text()).unwrap();
+            serde_json_compat::from_str(&input.at("/properties/q").unwrap().text()).unwrap();
         assert_eq!(
             member,
             serde_json_compat::from_str::<serde_json_compat::Value>(written).unwrap(),
@@ -405,7 +405,7 @@ async fn each_editions_schema_is_written_with_its_own_meaning() {
     // sibling `content` is ignored, and so is the Request Body Object's.
     let schema = |slot: Option<openbindings::Schema>, pointer: &str| -> serde_json_compat::Value {
         let slot = slot.unwrap().json();
-        serde_json_compat::from_str(slot.at(pointer).unwrap().text()).unwrap()
+        serde_json_compat::from_str(&slot.at(pointer).unwrap().text()).unwrap()
     };
     let nullable = serde_json_compat::json!({"type": ["object", "null"]});
     assert_eq!(schema(op.output(), ""), nullable);
@@ -442,17 +442,18 @@ fn natural(native: &str, binding: &openbindings::Binding) -> String {
     let mut members = Vec::new();
     for slot in map.members().unwrap() {
         let location = slot.name.as_str().unwrap();
-        let Some(value) = native.get(location) else {
+        let Some(value) = native.get(&location) else {
             continue;
         };
         match slot.value.as_str() {
-            Some(member) => members.push((member.to_owned(), value.text().to_owned())),
+            Some(member) => members.push((member.into_owned(), value.text().into_owned())),
             None => {
                 for parameter in slot.value.members().unwrap() {
                     let name = parameter.name.as_str().unwrap();
-                    if let (Some(member), Some(value)) = (parameter.value.as_str(), value.get(name))
+                    if let (Some(member), Some(value)) =
+                        (parameter.value.as_str(), value.get(&name))
                     {
-                        members.push((member.to_owned(), value.text().to_owned()));
+                        members.push((member.into_owned(), value.text().into_owned()));
                     }
                 }
             }
@@ -622,9 +623,12 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
                 .bindings()
                 .unwrap()
                 .into_iter()
-                .find(|b| b.data().unwrap().get("method").unwrap().as_str() == Some(&method))
+                .find(|b| {
+                    b.data().unwrap().get("method").unwrap().as_str().as_deref()
+                        == Some(method.as_str())
+                })
                 .unwrap();
-            let name = binding.operation_key().to_owned();
+            let name = binding.operation_key();
             // The manual bindings take the native request; the pulled ones take natural
             // input, which their member maps place.
             let input = natural(row["input"].as_str().unwrap(), &binding);
@@ -646,8 +650,8 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
     let draft = sdk::conformant(&saved);
     let entry = draft.source("archive").unwrap();
     let src = &Source {
-        kind: entry.kind().to_owned(),
-        data: entry.data().unwrap().text().to_owned(),
+        kind: entry.kind().into_owned(),
+        data: entry.data().unwrap().text().into_owned(),
     };
     let count = Rc::new(Cell::new(0));
     let missing = OpenApi::default().with_transport(transport(

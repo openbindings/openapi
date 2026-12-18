@@ -1386,14 +1386,14 @@ impl<T> OpenApi<T> {
             request,
             control,
             |source, target| {
-                self.prepare_scope(source.kind(), source.data().as_ref(), target, control)
+                self.prepare_scope(&source.kind(), source.data().as_ref(), target, control)
             },
         ))
     }
     /// Read `source` once, to judge many of its bindings against that reading.
     pub fn prepare_source(&self, source: Source, control: &CancellationToken) -> PreparedSource {
         PreparedSource {
-            prepared: self.prepare(source.kind(), source.data().as_ref(), control),
+            prepared: self.prepare(&source.kind(), source.data().as_ref(), control),
             options: self.options.clone(),
             source,
         }
@@ -1459,19 +1459,19 @@ fn admit(
     control: &CancellationToken,
 ) -> Result<openbindings::Binding, Stop> {
     let binding = binding(request)?;
-    let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
+    let kind = Kind::from_label(&binding.source().kind()).ok_or_else(|| {
         refused_because(
             "unsupported-kind",
             message!(
                 "This implementation does not act on a source of the kind {:?}.",
-                binding.source().kind()
+                &*binding.source().kind()
             ),
             crate::Remedy::implementation("the binding's kind"),
         )
     })?;
     let data = binding.value().get("data").ok_or_else(data_absent)?;
     let data = BindingData::for_kind(data, kind).map_err(unacted_refusal)?;
-    expression::check(data.expressions, control)?;
+    expression::check(&data.expressions, control)?;
     Ok(binding)
 }
 
@@ -1648,12 +1648,14 @@ fn bound<'d>(
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
     // reports it.
+    let path = data.get("path").and_then(|v| v.as_str());
+    let method = data
+        .get("method")
+        .or_else(|| data.get("additionalMethod"))
+        .and_then(|v| v.as_str());
     let target = (
-        data.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-        data.get("method")
-            .or_else(|| data.get("additionalMethod"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
+        path.as_deref().unwrap_or(""),
+        method.as_deref().unwrap_or(""),
         data.get("additionalMethod").is_some(),
     );
     let p = prepare(&source, Some(target)).map_err(|error| match error.refusal() {
@@ -1661,7 +1663,7 @@ fn bound<'d>(
         _ => InvocationError::cancelled().into(),
     })?;
     let data = BindingData::for_kind(data, p.graph.kind).map_err(unacted_refusal)?;
-    let target = p.selected_unit(data.path, data.method, data.additional);
+    let target = p.selected_unit(&data.path, &data.method, data.additional);
     if data.additional
         && (target.is_none_or(|(_, u)| {
             u.profile
@@ -1669,12 +1671,12 @@ fn bound<'d>(
                 .is_err_and(|f| f.code == "ambiguous-path-item-merge")
         }) || data.method == "CONNECT")
     {
-        return Err(p.additional_method(data.path, data.method));
+        return Err(p.additional_method(&data.path, &data.method));
     }
     if target.is_none_or(|(_, unit)| unit.profile.is_err())
-        && let Some(needs) = p.unread_path_item(data.path)
+        && let Some(needs) = p.unread_path_item(&data.path)
     {
-        let (message, remedy) = crate::needs::bound_path_item(data.path, &needs);
+        let (message, remedy) = crate::needs::bound_path_item(&data.path, &needs);
         return Err(refused_because(
             crate::needs::PATH_ITEM_RESOURCE_MISSING,
             message,
@@ -1682,15 +1684,15 @@ fn bound<'d>(
         ));
     }
     let (unit_index, unit) = target.ok_or_else(|| {
-        if let Some((message, remedy)) = p.missing_method(data.path, data.method) {
+        if let Some((message, remedy)) = p.missing_method(&data.path, &data.method) {
             return refused_because("target-absent", message, remedy);
         }
         refused_because(
             "target-absent",
             message!(
                 "The source has no operation at the binding's path {:?} and method {}.",
-                data.path,
-                data.method
+                &*data.path,
+                &*data.method
             ),
             crate::Remedy::binding_data("/path"),
         )
@@ -1835,11 +1837,11 @@ fn prepare_request<T>(
     let options = &provider.options;
     let binding = binding(request)?;
     let (data, p, unit_index) = bound(options, request, &binding, control, |source, target| {
-        provider.prepare_scope(source.kind(), source.data().as_ref(), target, control)
+        provider.prepare_scope(&source.kind(), source.data().as_ref(), target, control)
     })?;
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
-    let made = data.expressions.input;
+    let made = data.expressions.input.as_deref();
     let evaluated = made
         .map(|text| expression::input(text, value, &options.limits, control))
         .transpose()?;
@@ -1864,17 +1866,17 @@ fn prepare_request<T>(
                     if !taken.rest {
                         for member in value.and_then(|v| v.view().members()).into_iter().flatten() {
                             if let Some(name) = member.name.as_str()
-                                && !taken.names.contains(name)
-                                && let Some(reason) = profile.unavailable("header", name)
+                                && !taken.names.contains(&*name)
+                                && let Some(reason) = profile.unavailable("header", &name)
                             {
                                 return Err(refused_because(
                                     "input-member-unplaced",
                                     message!(
                                         "The binding has no place for {:?} because {}.",
-                                        name,
+                                        &*name,
                                         Message::from(reason)
                                     ),
-                                    Remedy::input(format!("/{}", request::pointer_token(name))),
+                                    Remedy::input(format!("/{}", request::pointer_token(&name))),
                                 ));
                             }
                         }
@@ -1925,7 +1927,7 @@ fn prepare_request<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        let emitted = request::emitted(Some(&native), profile, data.path)?;
+        let emitted = request::emitted(Some(&native), profile, &data.path)?;
         // Every other parameter that is also an API key was refused with its own name.
         if profile.trace && emitted.keys.len() > profile.fixed_keys.len() {
             return Err(refused_because(
@@ -1941,17 +1943,27 @@ fn prepare_request<T>(
                 input = input.media(media).serialized_body(octets)
             }
             Some((media, Sent::Fields(fields), _)) => {
+                // Each part's chosen media, read here so a choice outlives its lookup.
+                let choices: Vec<_> = data
+                    .part_media
+                    .and_then(|parts| parts.members())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
+                    .collect();
                 input = crate::form::send_fields(
                     input.media(media),
                     None,
                     &fields,
                     |name| {
-                        let choice = data.part_media?.get(name)?.as_str()?;
+                        let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
                         (profile.whole_query.is_none()
-                            || profile
-                                .sent_body()?
-                                .matches_part_media(data.media, name, choice))
-                        .then_some(choice)
+                            || profile.sent_body()?.matches_part_media(
+                                data.media.as_deref(),
+                                name,
+                                choice,
+                            ))
+                        .then_some(&**choice)
                     },
                     data.array_format,
                     profile.kind == Kind::OpenApi32,
@@ -1982,7 +1994,7 @@ fn prepare_request<T>(
                     && let Err(diagnostic) = input.base_url("https://preflight.invalid").prepare()
                     && input_refusal(&diagnostic, false)
                 {
-                    return Err(unbuildable(&diagnostic, &native, data.path));
+                    return Err(unbuildable(&diagnostic, &native, &data.path));
                 }
                 return Err(stop);
             }
@@ -1996,7 +2008,7 @@ fn prepare_request<T>(
         totals.check(&options.limits)?;
         // The client compares concrete keys at each operation's declared servers. An
         // explicit base URL replaces those servers, including the alternatives.
-        let template_path = dynamic_openapi_client::inspect::path_components(data.path)
+        let template_path = dynamic_openapi_client::inspect::path_components(&data.path)
             .0
             .contains('{');
         let election = declared
@@ -2041,7 +2053,7 @@ fn prepare_request<T>(
                     && input_refusal(&error, true)
                 {
                     // A credential cannot repair a path that selects another operation.
-                    return Err(unbuildable(&error, &native, data.path));
+                    return Err(unbuildable(&error, &native, &data.path));
                 }
                 return Err(stop);
             }
@@ -2051,7 +2063,7 @@ fn prepare_request<T>(
         // given.
         let prepared = dynamic_openapi_client::advanced::prepare(input)
             .0
-            .map_err(|diagnostic| unbuildable(&diagnostic, &native, data.path))?;
+            .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?;
         // A header parameter is one field line whose value is visible US-ASCII, space and tab,
         // not beginning or ending with space or tab.
         if let Some(header) = prepared.headers().iter().find(|h| {
@@ -2092,8 +2104,8 @@ fn prepare_request<T>(
             failure: data.failure,
             response_media: data.response_media,
             output: data.output.as_ref().map(response::Output::of),
-            output_expression: data.expressions.output.map(str::to_owned),
-            failure_expression: data.expressions.failure.map(str::to_owned),
+            output_expression: data.expressions.output.map(Cow::into_owned),
+            failure_expression: data.expressions.failure.map(Cow::into_owned),
             reauthentication,
         },
     ))
@@ -2115,7 +2127,7 @@ fn content<'p>(
     at: Option<&str>,
     profile: &'p analysis::Profile,
     declared: Option<&'p crate::media::RequestMedia>,
-    data: &BindingData<'p>,
+    data: &'p BindingData<'_>,
     limits: &dynamic_openapi_client::Limits,
     invocation: Option<&BindingRequest>,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
@@ -2131,7 +2143,7 @@ fn content<'p>(
         None => "The binding's member map gives a constant body",
     };
     let declared = declared.ok_or_else(|| request::body_undeclared(what))?;
-    let media = data.media;
+    let media = data.media.as_deref();
     if let Some((cause, remedy)) = declared.excluded_choice(media) {
         return Err(classified(
             "body-unsendable",
@@ -2204,7 +2216,7 @@ fn content<'p>(
             parts.any(|part| {
                 part.name
                     .as_str()
-                    .is_some_and(|name| form.takes_choice(name, multipart))
+                    .is_some_and(|name| form.takes_choice(&name, multipart))
             })
         });
     }
@@ -2236,15 +2248,19 @@ fn content<'p>(
             body_remedy(at, &crate::content::Unsendable::body(request::SURROGATE)),
         ));
     }
+    // A binary-backed string is canonical Base64, ASCII text, which neither advice below
+    // concerns; reading it as text would build that Base64 whatever its size.
+    let native = body.view().native_octets().is_some();
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
         let mut message = unsendable_message(sent, at, &why);
-        if body
-            .view()
-            .as_str()
-            .is_some_and(|text| !text.is_ascii() && text.len() <= limits.body_bytes)
+        if !native
+            && body
+                .view()
+                .as_str()
+                .is_some_and(|text| !text.is_ascii() && text.len() <= limits.body_bytes)
             && !crate::content::unlabelled_utf8(&parsed)
-            && let Some(media) = declared.utf8_text(data.media, &parsed)
+            && let Some(media) = declared.utf8_text(data.media.as_deref(), &parsed)
         {
             remedy = Remedy::binding_data("/media").stated();
             message.push(&message!(
@@ -2253,6 +2269,7 @@ fn content<'p>(
             ));
         }
         if parsed.row() == crate::media::Row::Text
+            && !native
             && body.view().as_str().is_none()
             && let Some(request) = invocation
             && let Some(binding) = request.interface.binding(&request.binding)
@@ -2303,7 +2320,9 @@ fn content<'p>(
     totals.text(sent.len());
     let content = match content {
         Content::Json => {
-            let value = exact_request_json(body.text(), limits)
+            // The admitted body's own JSON, owned by this statement alone: compact for a
+            // native value, the exact token for a parsed one. The client copies what it takes.
+            let value = exact_request_json(&body.view().export_json(), limits)
                 .map_err(|why| unsendable(crate::content::Unsendable::body(why)))?;
             totals.value(&value);
             Sent::Json(value)
@@ -2345,20 +2364,18 @@ fn text_body_repair(
     // This optional repair can name only an authored consumer input. A
     // referenced operation keeps its own schema scope and edit location.
     let document = binding.document().document().value();
-    let schema = document
-        .get("operations")?
-        .get(binding.operation_key())?
-        .get("input")?;
+    let operation = binding.operation_key();
+    let schema = document.get("operations")?.get(&operation)?.get("input")?;
     let input = local_body_schema(schema, document, reference_steps);
     let member = match data.input {
         Some(map) => match crate::binding::Slot::read(map.get("body")?, true)? {
             crate::binding::Slot::Member(name) => name,
             _ => return None,
         },
-        None => "body",
+        None => Cow::Borrowed("body"),
     };
     let body = local_body_schema(
-        input.get("properties")?.get(member)?,
+        input.get("properties")?.get(&member)?,
         document,
         reference_steps,
     );
@@ -2391,7 +2408,7 @@ fn text_body_repair(
             " The operation's input schema excludes a string here.".into(),
             Remedy::obi_document(format!(
                 "/operations/{}/input",
-                request::pointer_token(binding.operation_key())
+                request::pointer_token(&operation)
             )),
         ),
     })
@@ -2403,7 +2420,7 @@ fn local_body_schema<'a>(
     document: &'a JsonValue,
     reference_steps: usize,
 ) -> openbindings::JsonRef<'a> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::<Cow<'a, str>>::new();
     for _ in 0..reference_steps {
         if schema.get("$id").is_some()
             || schema.get("$schema").is_some()
@@ -2414,10 +2431,10 @@ fn local_body_schema<'a>(
         let Some(reference) = schema.get("$ref").and_then(openbindings::JsonRef::as_str) else {
             break;
         };
-        if !reference.starts_with('#') || !seen.insert(reference) {
+        if !reference.starts_with('#') || seen.contains(&reference) {
             break;
         }
-        let Some(target) = fluent_uri::UriRef::parse(reference)
+        let Some(target) = fluent_uri::UriRef::parse(&*reference)
             .ok()
             .and_then(|uri| uri.fragment()?.decode().to_string().ok())
             .filter(|pointer| pointer.starts_with("/schemas/"))
@@ -2425,6 +2442,7 @@ fn local_body_schema<'a>(
         else {
             break;
         };
+        seen.insert(reference);
         schema = target;
     }
     schema
@@ -2544,17 +2562,17 @@ pub(crate) fn constant_defects<'d>(
                 totals.add(sent.2);
             }
             (
-                request::emitted(Some(&constants), profile, data.path)?,
+                request::emitted(Some(&constants), profile, &data.path)?,
                 totals,
             )
         }
         None => (
-            request::emitted(None, profile, data.path)?,
+            request::emitted(None, profile, &data.path)?,
             request::Totals::default(),
         ),
     };
     let accept = p
-        .selected_unit(data.path, data.method, data.additional)
+        .selected_unit(&data.path, &data.method, data.additional)
         .map(|(_, unit)| acceptance(&unit.operation, profile, data))
         .transpose()?
         .flatten();
@@ -2933,6 +2951,192 @@ mod tests {
         assert!(problem.message.contains("malformed JSON"));
         let action = body_remedy(Some("/request"), &crate::content::Unsendable::body(problem));
         assert_eq!((action.kind(), action.target()), ("input", "/request"));
+    }
+
+    #[tokio::test]
+    async fn a_json_body_beside_a_megabyte_is_measured_exported_and_sent_alone() {
+        use dynamic_openapi_client::transport::{
+            BodyState, HeaderDelivery, HostCapabilities, Provenance, ResponseInput,
+            TransportResult, UploadState,
+        };
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Upload", "version": "1"},
+            "servers": [{"url": "https://a.test"}],
+            "paths": {"/upload": {"post": {
+                "requestBody": {"required": true, "content": {"application/json": {}}},
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let source =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &source,
+            &crate::Options::default(),
+            &CancellationToken::new(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let (_, unit) = prepared.unit("/upload", "post").unwrap();
+        let profile = unit.profile.as_ref().unwrap();
+        let binding = JsonValue::parse(r#"{"path":"/upload","method":"post"}"#).unwrap();
+        let data = BindingData::read(binding.view()).ok().unwrap();
+
+        // 1 MiB beside the body in each parent, native and parsed.
+        let blob = "u".repeat(1 << 20);
+        let native = JsonValue::from_native(&serde_json_compat::json!({
+            "blob": blob, "payload": {"a": "x", "b": [true, null]}
+        }))
+        .expect("a native value");
+        const TOKEN: &str = r#"{"n":1.50,"e":1e2,"big":123456789012345678901234567890,"s":"é"}"#;
+        let parsed = JsonValue::parse_with_limits(
+            format!(r#"{{"blob":"{blob}","payload":{TOKEN}}}"#),
+            crate::admitted_json_limits(),
+        )
+        .unwrap();
+        for (parent, exact) in [(&native, r#"{"a":"x","b":[true,null]}"#), (&parsed, TOKEN)] {
+            let body = request::Body::Value(parent.view().get("payload").unwrap());
+            let limits = |body_bytes| dynamic_openapi_client::Limits {
+                body_bytes,
+                ..Default::default()
+            };
+            let call = |limits: &dynamic_openapi_client::Limits| {
+                content(
+                    &body,
+                    Some("/payload"),
+                    profile,
+                    profile.sent_body(),
+                    &data,
+                    limits,
+                    None,
+                )
+            };
+            // One octet short of the body alone refuses, naming the setting and its bound.
+            let Err(Stop::Refused(refusal)) = call(&limits(exact.len() - 1)) else {
+                panic!("one octet past limits.body_bytes refuses");
+            };
+            assert_eq!(refusal.code(), "body-unsendable");
+            assert_eq!(refusal.remedy().target(), "limits.body_bytes");
+            let bound = format!("limits.body_bytes, {}", exact.len() - 1);
+            assert!(refusal.sentence().to_string().contains(&bound));
+            // At the bound the selected value is exported alone, exactly.
+            let Ok((media, Sent::Json(value), _)) = call(&limits(exact.len())) else {
+                panic!("a body at limits.body_bytes is JSON content");
+            };
+            assert_eq!(value.source(), exact);
+            // And the existing client sends those octets.
+            let builder = unit
+                .operation
+                .request()
+                .base_url("https://a.test")
+                .media(media)
+                .json_exact(&value);
+            let Ok(request) = dynamic_openapi_client::advanced::prepare(builder).0 else {
+                panic!("the client builds the request");
+            };
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let sink = seen.clone();
+            let _outcome = request
+                .invoke(
+                    Cancellation::default(),
+                    &HostCapabilities::programmable(),
+                    move |wire, _| async move {
+                        *sink.borrow_mut() = Some(wire.body().map(|b| b.to_vec()));
+                        let mut response = ResponseInput::new(
+                            204,
+                            vec![],
+                            std::sync::Arc::from([]),
+                            BodyState::Complete,
+                            Provenance::Wire,
+                        );
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            upload: UploadState::Complete,
+                            response: Some(response),
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await;
+            let sent = seen.borrow_mut().take().flatten();
+            assert_eq!(sent.as_deref(), Some(exact.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn binary_backed_text_bodies_refuse_as_their_parsed_base64_does() {
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Upload", "version": "1"},
+            "servers": [{"url": "https://a.test"}],
+            "paths": {"/upload": {"post": {
+                "requestBody": {"required": true, "content": {"text/plain": {}}},
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let source =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &source,
+            &crate::Options::default(),
+            &CancellationToken::new(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let (_, unit) = prepared.unit("/upload", "post").unwrap();
+        let profile = unit.profile.as_ref().unwrap();
+        let binding = JsonValue::parse(r#"{"path":"/upload","method":"post"}"#).unwrap();
+        let data = BindingData::read(binding.view()).ok().unwrap();
+
+        let octets = crate::response::Octets(&[0x00, 0xFF, 0xFE, 0x3E, 0x3F][..]);
+        let native =
+            JsonValue::from_native_with_limits(&octets, openbindings::JsonLimits::default())
+                .ok()
+                .unwrap();
+        let parsed = JsonValue::parse(r#""AP/+Pj8=""#).unwrap();
+        assert!(native.view().native_octets().is_some());
+        assert_eq!(parsed.view().native_octets(), None);
+        let call = |value: &JsonValue, body_bytes| {
+            let limits = dynamic_openapi_client::Limits {
+                body_bytes,
+                ..Default::default()
+            };
+            content(
+                &request::Body::Value(value.view()),
+                Some("/data"),
+                profile,
+                profile.sent_body(),
+                &data,
+                &limits,
+                None,
+            )
+        };
+        let refused = |value: &JsonValue| {
+            let Err(Stop::Refused(refusal)) = call(value, 7) else {
+                panic!("Base64 one octet past limits.body_bytes refuses");
+            };
+            assert_eq!(refusal.code(), "body-unsendable");
+            (
+                refusal.sentence().to_string(),
+                refusal.class(),
+                refusal.remedy().kind().to_owned(),
+                refusal.remedy().target().to_owned(),
+            )
+        };
+        let (sentence, class, kind, target) = refused(&native);
+        assert!(sentence.contains("limits.body_bytes, 7"));
+        assert!(!sentence.contains("Set the binding's media"));
+        assert_eq!(target, "limits.body_bytes");
+        assert_eq!((sentence, class, kind, target), refused(&parsed));
+        for value in [&native, &parsed] {
+            let Ok((media, Sent::Written(sent), _)) = call(value, 8) else {
+                panic!("Base64 at limits.body_bytes is written");
+            };
+            assert_eq!(media, "text/plain");
+            assert_eq!(sent, b"AP/+Pj8=");
+        }
     }
 
     #[test]

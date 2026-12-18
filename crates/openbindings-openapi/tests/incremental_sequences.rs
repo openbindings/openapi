@@ -351,7 +351,7 @@ async fn a_host_deadline_while_records_wait_for_the_caller_ends_the_sequence() {
     let terminal = loop {
         match output.next().await {
             Some(OutputEvent::Output(value)) => {
-                values.push(value.text().to_owned());
+                values.push(value.text().into_owned());
                 // The deadline passes while the caller holds the first record, with two
                 // more of the offered chunk still owed to it.
                 if values.len() == 1 {

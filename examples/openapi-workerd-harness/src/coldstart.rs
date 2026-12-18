@@ -153,7 +153,7 @@ pub fn cs_source() -> Result<(), JsValue> {
             .ok_or_else(|| harness("binding"))?
             .source();
         steps.check = Some(
-            CheckSourceRequest::new(source.kind(), source.data(), None)
+            CheckSourceRequest::new(&*source.kind(), source.data(), None)
                 .map_err(|_| harness("check request"))?,
         );
         Ok(())

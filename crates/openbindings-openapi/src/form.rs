@@ -338,6 +338,7 @@ pub(crate) fn urlencoded(
         budget: Budget::new(limits),
     };
     for (name, value, plan) in plan(body, form, false)? {
+        let name: &str = &name;
         let failed = |out: &Urlencoded<'_>, reason: ValueProblem| {
             Unsendable::member(name, out.budget.passed().unwrap_or(reason))
         };
@@ -417,6 +418,7 @@ pub(crate) fn multipart(
                 )
             }));
     for (name, value, plan) in plans {
+        let name: &str = &name;
         let failed = |budget: &Budget<'_>, charges: &Charges, reason: ValueProblem| {
             Unsendable::member(
                 name,
@@ -1193,7 +1195,7 @@ fn plan<'a>(
     body: JsonRef<'a>,
     form: Form<'_>,
     multipart: bool,
-) -> Result<Vec<(&'a str, JsonRef<'a>, Plan)>, Unsendable> {
+) -> Result<Vec<(Cow<'a, str>, JsonRef<'a>, Plan)>, Unsendable> {
     let members = body
         .members()
         .ok_or_else(|| Unsendable::body("a form body must be an object (OA31-073)"))?;
@@ -1206,8 +1208,8 @@ fn plan<'a>(
         let Some(name) = member.name.as_str() else {
             continue;
         };
-        let encoding = form.encoding.and_then(|e| e.get(name));
-        let property = properties.as_ref().and_then(|p| p.get(name));
+        let encoding = form.encoding.and_then(|e| e.get(&name));
+        let property = properties.as_ref().and_then(|p| p.get(&name));
         let styled = rules.styled(encoding.as_ref());
         let array = member.value.kind() == JsonKind::Array;
         let items = property
@@ -1228,10 +1230,10 @@ fn plan<'a>(
     sending.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(sending.len());
     for (name, value, encoding, property) in sending {
-        let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
+        let conflict = form.conflicts.and_then(|conflicts| conflicts.get(&*name));
         if let Some(issue) = conflict.and_then(|facts| facts.identity_issue.as_ref()) {
             return Err(Unsendable::member(
-                name,
+                &name,
                 ValueProblem {
                     message: issue.message.clone(),
                     class: issue.class,
@@ -1247,13 +1249,14 @@ fn plan<'a>(
             rules,
             conflict,
             form.part_media
-                .and_then(|parts| parts.get(name)?.as_str())
-                .filter(|_| form.takes_choice(name, multipart)),
+                .and_then(|parts| parts.get(&name)?.as_str())
+                .filter(|_| form.takes_choice(&name, multipart))
+                .as_deref(),
             || selected(schema, property.as_ref(), rules),
         )
         .map_err(|why| {
             let problem = if why.message == PART_MEDIA_REQUIRED.message {
-                ValueProblem::from(why).with_remedy(part_media_remedy(name))
+                ValueProblem::from(why).with_remedy(part_media_remedy(&name))
             } else {
                 part_schema_problem(
                     why,
@@ -1263,7 +1266,7 @@ fn plan<'a>(
                     rules,
                 )
             };
-            Unsendable::member(name, problem)
+            Unsendable::member(&name, problem)
         })?;
         out.push((name, value, plan));
     }
@@ -2174,7 +2177,9 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             part.other
                 .retain(|candidate| query.matches(name, candidate));
         }
-        let chosen = authored.or(choice.as_ref().map(|part| part.media.as_str()));
+        let chosen = authored
+            .as_deref()
+            .or(choice.as_ref().map(|part| part.media.as_str()));
         let range_only = encoding
             .as_ref()
             .is_some_and(|entry| lacks_choice(form, name, entry, rules));
@@ -2377,8 +2382,8 @@ pub(crate) fn check_choices(
     other_matches: impl Fn(&str, &str) -> bool,
 ) -> Result<(), crate::stop::Stop> {
     for part in parts.members().into_iter().flatten() {
-        let name = part.name.as_str().expect("validated partMedia name");
-        let choice = part.value.as_str().expect("validated partMedia value");
+        let name: &str = &part.name.as_str().expect("validated partMedia name");
+        let choice: &str = &part.value.as_str().expect("validated partMedia value");
         if let Err(why) = check_part_media(form, multipart, name, choice)
             && (form.takes_choice(name, multipart) || !other_matches(name, choice))
         {
@@ -2669,7 +2674,7 @@ pub(crate) fn logical_fields(
         || (multipart
             && body.members().into_iter().flatten().any(|m| {
                 m.name.as_str().is_some_and(|name| {
-                    let property = properties.as_ref().and_then(|p| p.get(name));
+                    let property = properties.as_ref().and_then(|p| p.get(&name));
                     transfer(
                         property.as_ref(),
                         form.openapi30,
@@ -2683,11 +2688,11 @@ pub(crate) fn logical_fields(
     }
     let mut fields = Vec::new();
     for (name, value, _) in plan(body, form, multipart)? {
-        if multipart && !part_name(name) {
-            return Err(Unsendable::member(name, part_name_problem(name)));
+        if multipart && !part_name(&name) {
+            return Err(Unsendable::member(&name, part_name_problem(&name)));
         }
-        let exact = canonical_field(value, limits).map_err(|why| Unsendable::member(name, why))?;
-        fields.push((name.into(), exact));
+        let exact = canonical_field(value, limits).map_err(|why| Unsendable::member(&name, why))?;
+        fields.push((name.into_owned(), exact));
     }
     Ok(Some(fields))
 }
@@ -3201,7 +3206,7 @@ fn member_octets(
             }
             crate::content::decoded(value, remaining, limits.body_bytes)
                 .map_err(|_| "a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020)")?;
-            Ok(text.as_bytes().to_vec())
+            Ok(text.into_owned().into_bytes())
         }
         Kind::Octets => crate::content::decoded(value, remaining, limits.body_bytes),
         Kind::ByValue => Err("this implementation does not decide how it is written".into()),
@@ -3262,7 +3267,7 @@ impl Compact {
     /// One value, with `depth` more levels of arrays and objects allowed inside it.
     fn write(&mut self, value: JsonRef<'_>, depth: usize) -> Result<(), Unwritten> {
         match value.kind() {
-            JsonKind::Null | JsonKind::Boolean => self.push(value.text()),
+            JsonKind::Null | JsonKind::Boolean => self.push(&value.text()),
             JsonKind::Number => {
                 let numeral = value
                     .as_number()
@@ -3273,7 +3278,7 @@ impl Compact {
             JsonKind::String => {
                 let escaped = value
                     .as_str()
-                    .and_then(|s| serde_json_compat::to_string(s).ok())
+                    .and_then(|s| serde_json_compat::to_string(&*s).ok())
                     .ok_or(Unwritten::Undecoded)?;
                 self.push(&escaped)
             }
@@ -3305,7 +3310,7 @@ impl Compact {
                     let name = member
                         .name
                         .as_str()
-                        .and_then(|n| serde_json_compat::to_string(n).ok())
+                        .and_then(|n| serde_json_compat::to_string(&*n).ok())
                         .ok_or(Unwritten::Undecoded)?;
                     self.push(&name)?;
                     self.push(":")?;

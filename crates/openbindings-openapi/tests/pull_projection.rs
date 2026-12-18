@@ -1444,7 +1444,7 @@ async fn adopted(kind: &str, text: &str) -> ConformantDocument {
     pulled(kind, text).await.document
 }
 fn edit(document: &ConformantDocument, edits: &[Edit]) -> ConformantDocument {
-    Document::parse(document.value().text())
+    Document::parse(&*document.value().text())
         .unwrap()
         .edit(edits)
         .unwrap()
@@ -4718,7 +4718,7 @@ async fn refresh_preserves_each_authored_wire_choice_across_editions() {
         }}}});
         let fresh = adopted(kind, &api.to_string()).await;
         for changed in [false, true] {
-            let mut held: Value = parse(fresh.value().text());
+            let mut held: Value = parse(&fresh.value().text());
             if changed {
                 let mut revised = api.clone();
                 revised["paths"]["/other"] = json!({"get":{"operationId":"other","responses":{"204":{"description":"empty"}}}});
@@ -4759,7 +4759,7 @@ async fn refresh_preserves_each_authored_wire_choice_across_editions() {
 async fn unreadable_optional_body_never_removes_the_saved_slot_or_input_contract() {
     let mut api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"paths":{"/form":{"post":{"operationId":"upload","requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"token":{"type":"string"}}}}}},"responses":{"204":{"description":"empty"}}}}}});
     let held = adopted(KIND_31, &api.to_string()).await;
-    let original = parse(held.value().text());
+    let original = parse(&held.value().text());
     assert_eq!(
         original["bindings"]["upload.api"]["data"]["input"]["body"],
         "payload"
@@ -4770,7 +4770,7 @@ async fn unreadable_optional_body_never_removes_the_saved_slot_or_input_contract
     let row = entry(&result, "upload.api");
     assert_eq!(row["status"], "unassessed", "{row}");
     assert!(row.get("proposal").is_none(), "{row}");
-    let applied = parse(after.document.value().text());
+    let applied = parse(&after.document.value().text());
     assert_eq!(applied["bindings"], original["bindings"]);
     assert_eq!(applied["operations"], original["operations"]);
 }
@@ -4821,7 +4821,7 @@ async fn refresh_keeps_held_parameter_output_and_named_schema_when_constraints_a
         "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Record"}}}}}
     }}}});
     let saved = adopted(KIND_31, &api.to_string()).await;
-    let original = parse(saved.value().text());
+    let original = parse(&saved.value().text());
     let sites = [
         ("records.api", "/paths/~1records/get/parameters/0/schema"),
         (
@@ -4856,7 +4856,7 @@ async fn refresh_keeps_held_parameter_output_and_named_schema_when_constraints_a
             assert_eq!(row["status"], "unassessed", "{site}{at}: {row}");
             let said = |part: &Value| part.to_string().contains(&format!("{site}{at}"));
             assert!(said(&row["message"]) || said(&row["notices"]), "{row}");
-            let updated = parse(after.document.value().text());
+            let updated = parse(&after.document.value().text());
             for key in ["bindings", "operations", "schemas"] {
                 assert_eq!(updated[key], original[key], "{site}{at} {key}: {rows:?}");
             }
@@ -5366,7 +5366,7 @@ async fn negotiation_keys_alone_do_not_establish_a_response_projection() {
         offer.result
     );
 
-    let saved = parse(result.document.value().text());
+    let saved = parse(&result.document.value().text());
     api["components"]
         .as_object_mut()
         .unwrap()
@@ -5378,7 +5378,7 @@ async fn negotiation_keys_alone_do_not_establish_a_response_projection() {
         row["reasonCode"], "openbindings.openapi.operation-description-unavailable",
         "{row}"
     );
-    let updated = parse(after.document.value().text());
+    let updated = parse(&after.document.value().text());
     for key in ["bindings", "operations", "schemas"] {
         assert_eq!(updated[key], saved[key], "{key}");
     }

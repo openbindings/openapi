@@ -40,8 +40,8 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
     let provider = OpenApi::default();
     for (kind, version) in KINDS {
         let description = describe(&provider, kind).await;
-        assert_eq!(description.kind().as_str(), Some(kind));
-        let text = description.description().as_str().unwrap().to_owned();
+        assert_eq!(description.kind().as_str().as_deref(), Some(kind));
+        let text = description.description().as_str().unwrap().into_owned();
         assert!(text.contains(&version[..3]), "{text}");
         assert!(text.contains("not a published standard"), "{text}");
         let check = description.check().unwrap();
@@ -84,7 +84,7 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
             .invoke()
             .unwrap();
         assert!(!invoke.executes());
-        let text = invoke.description().as_str().unwrap().to_owned();
+        let text = invoke.description().as_str().unwrap().into_owned();
         assert_eq!(text.contains("base URL"), base_url, "{text}");
         assert_eq!(text.contains("server.baseUrl"), base_url, "{text}");
         assert!(
@@ -104,7 +104,7 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
             .description()
             .as_str()
             .unwrap()
-            .to_owned();
+            .into_owned();
         for member in ["server.url", "server.variables", "security", "credentials"] {
             assert!(overview.contains(member), "{member}: {overview}");
         }
@@ -322,7 +322,7 @@ async fn a_checked_source_is_the_proposed_entry_unchanged() {
             .await
         {
             Ok(CheckResult::Rejected(rejection)) => assert_eq!(
-                rejection.code().as_str(),
+                rejection.code().as_str().as_deref(),
                 Some("openbindings.openapi.missing-source-data")
             ),
             _ => panic!("absent data is accepted"),
@@ -454,8 +454,8 @@ async fn the_32_kind_describes_each_sequence_record_as_its_own_output() {
     use openbindings_openapi::KIND_32;
     let provider = OpenApi::default();
     let described = describe(&provider, KIND_32).await;
-    assert_eq!(described.kind().as_str(), Some(KIND_32));
-    let text = described.description().as_str().unwrap().to_owned();
+    assert_eq!(described.kind().as_str().as_deref(), Some(KIND_32));
+    let text = described.description().as_str().unwrap().into_owned();
     for phrase in [
         "OpenAPI 3.2 descriptions, read under OpenAPI 3.2.1.",
         "A final 2xx response whose content is a JSON sequence the binding accepts",
@@ -497,10 +497,10 @@ async fn the_32_kind_describes_each_sequence_record_as_its_own_output() {
             .await
             .ok()
             .unwrap();
-        assert_eq!(description.kind().as_str(), Some(kind));
+        assert_eq!(description.kind().as_str().as_deref(), Some(kind));
         assert!(description.supports().any(|s| s == call), "{kind}");
         let invoke = description.invoke().unwrap();
-        disclosures.push(invoke.description().as_str().unwrap().to_owned());
+        disclosures.push(invoke.description().as_str().unwrap().into_owned());
     }
     assert_eq!(disclosures[0], disclosures[1]);
     // A 3.2 source checks under the 3.2 label, returned unchanged.

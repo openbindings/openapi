@@ -313,7 +313,7 @@ async fn a_refusal_has_a_static_reason_outside_the_portable_record() {
         let (result, reported) = sdk::diagnosed(&provider, request, &inputs).await;
         let error = result.unwrap_err();
         assert_eq!(
-            error.to_json().unwrap().bytes(),
+            &*error.to_json().unwrap().bytes(),
             br#"{"code":"ERR_REFUSED"}"#,
             "{case}"
         );
@@ -348,7 +348,7 @@ async fn a_second_input_leaves_exactly_one_portable_error_frame() {
             panic!("expected an error frame")
         };
         assert_eq!(
-            error.to_json().unwrap().bytes(),
+            &*error.to_json().unwrap().bytes(),
             br#"{"code":"ERR_REFUSED"}"#
         );
         assert!(output.next_frame().await.is_none());
@@ -442,7 +442,7 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
     // The credential a call would ask for, whatever its input.
     let challenge = preflight(secured.clone(), None).await.unwrap().unwrap();
     let schema: Value =
-        serde_json_compat::from_str(challenge.value().value().get("schema").unwrap().text())
+        serde_json_compat::from_str(&challenge.value().value().get("schema").unwrap().text())
             .unwrap();
     assert_eq!(sdk::credential_origin(&schema).as_deref(), Some(ORIGIN));
     let token = json!({"credentials": {ORIGIN: {"Token": "abc"}}});
@@ -518,7 +518,7 @@ async fn preflight_asks_for_a_server_among_several() {
         .unwrap()
         .unwrap();
     let challenge = json!({"schema": serde_json_compat::from_str::<Value>(
-        challenge.value().value().get("schema").unwrap().text()
+        &challenge.value().value().get("schema").unwrap().text()
     ).unwrap()});
     // The declared servers, in document order.
     assert_eq!(
@@ -1114,7 +1114,7 @@ async fn an_api_key_supplied_by_an_input_member_is_private_in_refusal_text() {
     for text in [format!("{why:?}"), why.to_string()] {
         assert!(!text.contains(marker));
     }
-    let (outcome, why) = sdk::diagnosed(&provider, request(), &[value.text()]).await;
+    let (outcome, why) = sdk::diagnosed(&provider, request(), &[&*value.text()]).await;
     assert_eq!(outcome.unwrap_err().code(), "ERR_REFUSED");
     let diagnostic = why.unwrap();
     assert!(!format!("{diagnostic:?}").contains(marker));

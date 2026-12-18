@@ -38,7 +38,7 @@ async fn pull(document: &Value, source: &str, prefix: Option<&str>) -> (Value, C
 }
 
 fn value(document: &ConformantDocument) -> Value {
-    serde_json_compat::from_str(document.value().text()).unwrap()
+    serde_json_compat::from_str(&document.value().text()).unwrap()
 }
 
 #[tokio::test]

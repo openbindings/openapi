@@ -516,7 +516,7 @@ impl Projection {
     /// that slot, a parameter can take the plain name `payload`.
     pub fn payload_schema<'v>(&self, input: JsonRef<'v>) -> Option<JsonRef<'v>> {
         let member = self.data.get("input")?.get("body")?.as_str()?;
-        input.get("properties")?.get(member)
+        input.get("properties")?.get(&member)
     }
 }
 
@@ -834,11 +834,10 @@ impl<'a> Projector<'a> {
         // Check the held spelling against the same facts and name allocator that
         // produced it before treating the name as an author's alias.
         for member in held.and_then(JsonRef::members).into_iter().flatten() {
-            let Some(name) = member
-                .name
-                .as_str()
-                .and_then(|n| n.strip_prefix(self.key_prefix))
-            else {
+            let Some(spelled) = member.name.as_str() else {
+                continue;
+            };
+            let Some(name) = spelled.strip_prefix(self.key_prefix) else {
                 continue;
             };
             if self.names.contains_key(name) {
@@ -2067,7 +2066,7 @@ impl<'a> Projector<'a> {
             let parts = binding.and_then(|b| b.part_media);
             if profile.body_required
                 && let Some((message, remedy)) =
-                    requested.excluded_choice(binding.and_then(|b| b.media))
+                    requested.excluded_choice(binding.and_then(|b| b.media.as_deref()))
             {
                 return Ok(Err(Omission {
                     code: "request-representation-excluded",
@@ -2075,7 +2074,7 @@ impl<'a> Projector<'a> {
                     remedy,
                 }));
             }
-            if requested.sole_malformed && binding.and_then(|b| b.media).is_none() {
+            if requested.sole_malformed && binding.and_then(|b| b.media.as_deref()).is_none() {
                 return Ok(Err(Omission {
                     code: "request-media-unchosen",
                     message: Some(requested.unchosen(None).to_string()),
@@ -2086,8 +2085,8 @@ impl<'a> Projector<'a> {
                 None
             } else if let Some(binding) = binding {
                 requested
-                    .selection(binding.media)
-                    .map(|(index, row)| (binding.media.map(str::to_owned), index, row))
+                    .selection(binding.media.as_deref())
+                    .map(|(index, row)| (binding.media.as_deref().map(str::to_owned), index, row))
             } else {
                 requested.choose(self.control, &BTreeSet::new())?
             };
@@ -2116,7 +2115,7 @@ impl<'a> Projector<'a> {
                         crate::Remedy::implementation("the declared request media"),
                     )
                 } else if let Some(issue) =
-                    requested.form_schema_issue(binding.and_then(|b| b.media))
+                    requested.form_schema_issue(binding.and_then(|b| b.media.as_deref()))
                 {
                     (issue.reason, issue.remedy.clone())
                 } else if let Some(defect) = requested.range_only_part() {
@@ -2423,7 +2422,7 @@ impl<'a> Projector<'a> {
                     .and_then(|b| b.part_media)
                     .and_then(|p| p.get(name)?.as_str())
                     .is_some_and(|choice| {
-                        profile.matches_part_media(media.as_deref(), name, choice)
+                        profile.matches_part_media(media.as_deref(), name, &choice)
                     })
                 {
                     continue;
@@ -2470,8 +2469,8 @@ impl<'a> Projector<'a> {
                     let name = p.name.as_str()?;
                     let choice = p.value.as_str()?;
                     (profile.whole_query.is_none()
-                        || profile.matches_part_media(media.as_deref(), name, choice))
-                    .then(|| (name.to_owned(), J::str(choice)))
+                        || profile.matches_part_media(media.as_deref(), &name, &choice))
+                    .then(|| (name.into_owned(), J::str(&choice)))
                 }));
             }
             data.push(("partMedia", J::Obj(parts)));

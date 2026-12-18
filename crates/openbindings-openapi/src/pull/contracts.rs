@@ -12,7 +12,7 @@ impl Pull<'_> {
         let mut bindings = BTreeMap::<_, Vec<_>>::new();
         for binding in self.interface.bindings().into_iter().flatten() {
             bindings
-                .entry(binding.operation_key().to_owned())
+                .entry(binding.operation_key().into_owned())
                 .or_default()
                 .push(binding);
         }
@@ -48,19 +48,19 @@ impl Pull<'_> {
                 continue;
             };
             let operation = binding.operation_key();
-            let peers = &bindings[operation];
+            let peers = &bindings[&*operation];
             for (index, side) in ["input", "output"].into_iter().enumerate() {
                 let value = proposal.get(side);
                 if value.is_none() && !removes(proposal, side) {
                     continue;
                 }
-                if !referred.contains_key(crate::request::pointer_token(operation).as_str())
+                if !referred.contains_key(crate::request::pointer_token(&operation).as_str())
                     && peers.len() > 1
                 {
                     let old = self
                         .original
                         .document()
-                        .at(&operation_slot(operation, index == 1));
+                        .at(&operation_slot(&operation, index == 1));
                     let mut named = false;
                     renames::walk_refs(old.into_iter().chain(value), self.control, |_, _| {
                         named = true
@@ -70,14 +70,14 @@ impl Pull<'_> {
                     }
                 }
                 if !checked.insert((
-                    operation.to_owned(),
+                    operation.to_string(),
                     index,
-                    value.map(|schema| schema.text().to_owned()),
+                    value.map(|schema| schema.text().into_owned()),
                 )) {
                     continue;
                 }
                 let place = referred
-                    .get(crate::request::pointer_token(operation).as_str())
+                    .get(crate::request::pointer_token(&operation).as_str())
                     .map(|place| place.to_string());
                 if place.is_some()
                     || matches!(inventory, ReferenceReport::Incomplete { .. })
@@ -99,7 +99,7 @@ impl Pull<'_> {
                             })
                         })
                 {
-                    blocked.insert(operation.to_owned(), place);
+                    blocked.insert(operation.to_string(), place);
                 }
             }
         }
@@ -113,11 +113,12 @@ impl Pull<'_> {
             let Some(binding) = value
                 .get("binding")
                 .and_then(JsonRef::as_str)
-                .and_then(|key| self.interface.binding(key))
+                .and_then(|key| self.interface.binding(&key))
             else {
                 continue;
             };
-            let Some(place) = blocked.get(binding.operation_key()) else {
+            let operation = binding.operation_key();
+            let Some(place) = blocked.get(&*operation) else {
                 continue;
             };
             self.round.expected.remove(binding.key());
@@ -126,7 +127,7 @@ impl Pull<'_> {
                 let place = crate::stop::quoted(place);
                 format!("also changes {place}, which refers to it. Give that place its own schema.")
             } else {
-                let mut peers = bindings[binding.operation_key()].iter();
+                let mut peers = bindings[&*operation].iter();
                 let peer = peers.find(|peer| peer.key() != binding.key());
                 let peer = peer.map_or("another contract".into(), |peer| {
                     format!("binding {}", crate::stop::quoted(peer.key()))
@@ -135,23 +136,20 @@ impl Pull<'_> {
                     "may break {peer}, which shares it. Give the dependent bindings their own operations."
                 )
             };
-            let own = || {
-                format!(
-                    "/operations/{}",
-                    crate::request::pointer_token(binding.operation_key())
-                )
-            };
+            let own = || format!("/operations/{}", crate::request::pointer_token(&operation));
             let mut guarded = unassessed(
                 "operation-contract-shared",
                 &format!(
                     "{} Changing this operation's schema {shared}",
-                    changed.unwrap_or("Another binding changes this operation.")
+                    changed
+                        .as_deref()
+                        .unwrap_or("Another binding changes this operation.")
                 ),
                 &Remedy::obi_document(place.clone().unwrap_or_else(own)).stated(),
             );
             guarded.insert("binding", J::str(binding.key()));
             if let Some(notices) = value.get("notices") {
-                guarded.insert("notices", J::Raw(notices.text().to_owned()));
+                guarded.insert("notices", J::Raw(notices.text().into_owned()));
             }
             self.round.report += row.len();
             self.round.existing[at] = self.charge(guarded)?;
@@ -160,7 +158,7 @@ impl Pull<'_> {
     }
 
     fn binding_in(&self, row: JsonRef<'_>) -> Option<openbindings::Binding> {
-        self.interface.binding(row.get("binding")?.as_str()?)
+        self.interface.binding(&row.get("binding")?.as_str()?)
     }
 
     fn reference_report(&self) -> &ReferenceReport {
@@ -241,7 +239,7 @@ impl Pull<'_> {
                 value
                     .get("binding")
                     .and_then(JsonRef::as_str)
-                    .map(str::to_owned),
+                    .map(Cow::into_owned),
             );
         }
         // The source has no operation left for these bindings, so it has no contract
@@ -257,7 +255,8 @@ impl Pull<'_> {
             if absent.contains(binding.key()) {
                 continue;
             }
-            let slots = [false, true].map(|output| operation_slot(binding.operation_key(), output));
+            let operation = binding.operation_key();
+            let slots = [false, true].map(|output| operation_slot(&operation, output));
             let mut pending: Vec<_> = slots.iter().map(String::as_str).collect();
             let mut reached = BTreeSet::new();
             while let Some(pointer) = pending.pop() {
@@ -287,7 +286,7 @@ impl Pull<'_> {
             if used.peek().is_none() {
                 continue;
             }
-            affected_operations.insert(binding.operation_key().to_owned());
+            affected_operations.insert(operation.into_owned());
             let mut offered = BTreeSet::new();
             if let Some(index) = targets
                 .get(binding.key())
@@ -349,15 +348,16 @@ impl Pull<'_> {
         let offered_context = &self.offered_context;
         let operation_sites = self.round.expected.iter().flat_map(|(key, sides)| {
             let binding = self.interface.binding(key).expect("judged binding");
-            sides.iter().enumerate().filter_map(move |(side, schema)| {
-                affected_operations
-                    .contains(binding.operation_key())
-                    .then_some(())?;
-                Some((
-                    operation_slot(binding.operation_key(), side == 1),
-                    offered_context.schema(schema.clone()?),
-                ))
-            })
+            let operation = binding.operation_key();
+            let slots = affected_operations
+                .contains(&*operation)
+                .then(|| [false, true].map(|output| operation_slot(&operation, output)));
+            sides
+                .iter()
+                .zip(slots.into_iter().flatten())
+                .filter_map(move |(schema, slot)| {
+                    Some((slot, offered_context.schema(schema.clone()?)))
+                })
         });
         let mut candidates = Vec::new();
         for (pointer, offered) in schema_sites.chain(operation_sites) {
@@ -383,16 +383,16 @@ impl Pull<'_> {
             .flatten()
         {
             if let Some(name) = entry.name.as_str() {
-                definitions.insert(name.to_owned(), J::Raw(entry.value.text().to_owned()));
+                definitions.insert(name.into_owned(), J::Raw(entry.value.text().into_owned()));
             }
         }
         for (_, key, row) in schemas {
             if let Some(proposal) = row.get("proposal") {
                 let proposed =
-                    JsonValue::parse_with_limits(proposal.text(), crate::admitted_json_limits())
+                    JsonValue::parse_with_limits(&*proposal.text(), crate::admitted_json_limits())
                         .map_err(limit)?;
                 let schema = proposed.get("schema").expect("schema proposal");
-                definitions.insert(key.clone(), J::Raw(schema.text().to_owned()));
+                definitions.insert(key.clone(), J::Raw(schema.text().into_owned()));
             }
         }
         let contents = J::from(Row::from([
@@ -405,7 +405,7 @@ impl Pull<'_> {
                         .get("operations")
                         .expect("document operations")
                         .text()
-                        .to_owned(),
+                        .into_owned(),
                 ),
             ),
         ]));
@@ -470,5 +470,5 @@ fn removes(proposal: JsonRef<'_>, side: &str) -> bool {
     proposal
         .get("remove")
         .and_then(JsonRef::elements)
-        .is_some_and(|mut items| items.any(|value| value.as_str() == Some(side)))
+        .is_some_and(|mut items| items.any(|value| value.as_str().as_deref() == Some(side)))
 }

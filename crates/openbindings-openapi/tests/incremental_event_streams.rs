@@ -344,7 +344,7 @@ async fn run(
     let terminal = loop {
         match output.next().await {
             Some(OutputEvent::Output(value)) => {
-                values.push(value.text().to_owned());
+                values.push(value.text().into_owned());
                 if let Some(gate) = gate {
                     gate.open();
                 }
@@ -484,7 +484,7 @@ async fn cancelled_after_the_first(host: &Host) -> (Vec<String>, Result<(), Stri
         loop {
             match output.next().await {
                 Some(OutputEvent::Output(value)) => {
-                    values.push(value.text().to_owned());
+                    values.push(value.text().into_owned());
                     control.cancel();
                 }
                 Some(OutputEvent::Complete) => break Ok(()),
@@ -880,7 +880,7 @@ async fn a_pulled_event_stream_binding_delivers_outputs_its_operation_admits() {
 async fn pull_reports_an_authored_output_one_event_breaks_and_keeps_it() {
     let first = pulled(&events(None)).await.document;
     let held = json!({"type":"array","minItems":2});
-    let document = Document::parse(first.value().text())
+    let document = Document::parse(&*first.value().text())
         .unwrap()
         .edit(&[Edit::set(
             &["operations", "events", "output"],
@@ -908,6 +908,6 @@ async fn pull_reports_an_authored_output_one_event_breaks_and_keeps_it() {
         proposal.is_none_or(|p| p.get("output").is_none() && p.get("remove").is_none()),
         "{entry}"
     );
-    let output: Value = serde_json_compat::from_str(after.document.value().text()).unwrap();
+    let output: Value = serde_json_compat::from_str(&after.document.value().text()).unwrap();
     assert_eq!(output["operations"]["events"]["output"], held);
 }

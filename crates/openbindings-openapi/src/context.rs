@@ -16,7 +16,7 @@ use crate::{
 /// What a refusal of context `server.baseUrl` says. It never repeats the URL.
 pub(crate) const BASE_URL_INVALID: &str = "Context server.baseUrl is no absolute http or https URL without userinfo, query or fragment that parsing leaves unchanged (OA31-088).";
 use openbindings::{JsonKind, JsonRef, JsonValue};
-use std::{collections::BTreeSet, net::Ipv6Addr};
+use std::{borrow::Cow, collections::BTreeSet, net::Ipv6Addr};
 
 /// What a context supplies, checked.
 pub(crate) struct Supplied<'c> {
@@ -25,9 +25,9 @@ pub(crate) struct Supplied<'c> {
     pub server: Option<JsonRef<'c>>,
     /// `server.baseUrl`, as the URL Standard serializes it, when it replaces the effective
     /// servers; and as supplied, as JSON text.
-    pub base_url: Option<(String, &'c str)>,
+    pub base_url: Option<(String, String)>,
     /// `security`: an exact set of scheme names; empty selects the anonymous alternative.
-    pub security: Option<BTreeSet<&'c str>>,
+    pub security: Option<BTreeSet<Cow<'c, str>>>,
     /// `credentials`: objects of credentials keyed by scheme name, keyed by canonical origin.
     credentials: Option<JsonRef<'c>>,
 }
@@ -84,7 +84,7 @@ impl<'c> Supplied<'c> {
                 let origin = entry.name.as_str().ok_or_else(|| {
                     invalid("An origin key in context credentials has an unpaired surrogate")
                 })?;
-                if !is_canonical_origin(origin) {
+                if !is_canonical_origin(&origin) {
                     return Err(refused_because(
                         "credentials-origin-invalid",
                         message!(
@@ -119,7 +119,7 @@ impl<'c> Supplied<'c> {
     }
 }
 
-fn check_security(names: JsonRef<'_>) -> Result<BTreeSet<&str>, Stop> {
+fn check_security(names: JsonRef<'_>) -> Result<BTreeSet<Cow<'_, str>>, Stop> {
     let items = names.elements().ok_or_else(|| {
         refused_because(
             "context-security-invalid",
@@ -155,7 +155,7 @@ fn check_security(names: JsonRef<'_>) -> Result<BTreeSet<&str>, Stop> {
 }
 
 /// Read the shape of a server selection before using any of its members.
-fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
+fn check_server(server: JsonRef<'_>) -> Result<Option<(String, String)>, Stop> {
     let invalid = |pointer, cause| {
         refused_because(
             "context-server-invalid",
@@ -175,7 +175,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                 "A member name of context server has an unpaired surrogate",
             )
         })?;
-        let pointer = match name {
+        let pointer = match &*name {
             "url" => "/server/url",
             "variables" => "/server/variables",
             "baseUrl" => "/server/baseUrl",
@@ -186,10 +186,11 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                 ));
             }
         };
-        if !names.insert(name) {
+        // Each member has its own pointer, so the pointers seen are the names seen.
+        if !names.insert(pointer) {
             return Err(invalid(pointer, "Context server repeats the member"));
         }
-        match name {
+        match &*name {
             "url" => {
                 member.value.as_str().ok_or_else(|| {
                     invalid(
@@ -205,14 +206,14 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                         "Context server.baseUrl must be a string without unpaired surrogates",
                     )
                 })?;
-                let serialized = crate::server::normalized(written).ok_or_else(|| {
+                let serialized = crate::server::normalized(&written).ok_or_else(|| {
                     refused_because(
                         "base-url-invalid",
                         BASE_URL_INVALID.into(),
                         Remedy::context(pointer),
                     )
                 })?;
-                base_url = Some((serialized, member.value.text()));
+                base_url = Some((serialized, member.value.text().into_owned()));
             }
             _ => {
                 let mut variables = BTreeSet::new();

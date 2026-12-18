@@ -209,8 +209,8 @@ fn row(media: &Media) -> Row {
 /// The content of `body` under the media type `sent`, the `Content-Type` chosen, or why it
 /// cannot be sent here. `form` is the chosen Media Type Object's `schema` and `encoding`,
 /// which a form body reads within the client's request `limits`. JSON content is the
-/// body's own text, which the caller sends with its numbers exact, and which is held to
-/// `limits.body_bytes` as every other content is. Under `text/json`, which the client does
+/// body's own JSON, which the caller exports and sends with its numbers exact, and whose
+/// encoded length is held to `limits.body_bytes` as every other content is. Under `text/json`, which the client does
 /// not send as JSON, that text goes as its UTF-8 octets.
 pub(crate) fn content(
     sent: &str,
@@ -225,7 +225,8 @@ pub(crate) fn content(
     let limit = limits.body_bytes;
     let whole = |reason: ValueProblem| Unsendable::body(reason);
     match row(&media) {
-        Row::Json if body.text().len() > limit => Err(whole(past("limits.body_bytes", limit))),
+        // Measured without text: a native body's compact length, a parsed one's token's.
+        Row::Json if body.encoded_len() > limit => Err(whole(past("limits.body_bytes", limit))),
         Row::Json => Ok(Content::Json),
         Row::Text => text(&media, body, limit)
             .map(|octets| {
@@ -270,6 +271,11 @@ pub(crate) fn unlabelled_utf8(media: &Media) -> bool {
 /// A string's UTF-8 octets under a text media type, at most `limit` of them, or why they
 /// cannot be sent.
 fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, ValueProblem> {
+    // A binary-backed string is its canonical Base64, which is not built past `limit`: its
+    // JSON token is that Base64 within two quotes, so its length is never under 2.
+    if body.native_octets().is_some() && body.encoded_len().saturating_sub(2) > limit {
+        return Err(past("limits.body_bytes", limit));
+    }
     let text = body
         .as_str()
         .ok_or("a text media type sends a string, and the body is not one (OA31-073)")?;
@@ -283,11 +289,11 @@ fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, Value
     if utf8_by_default
         && !text.is_ascii()
         && xml_text(media)
-        && xml_encoding(text).is_some_and(|encoding| !encoding.eq_ignore_ascii_case("utf-8"))
+        && xml_encoding(&text).is_some_and(|encoding| !encoding.eq_ignore_ascii_case("utf-8"))
     {
         return Err("its XML declaration names an encoding other than UTF-8 (OA31-074)".into());
     }
-    Ok(text.as_bytes().to_vec())
+    Ok(text.into_owned().into_bytes())
 }
 
 fn xml_text(media: &Media) -> bool {
@@ -318,13 +324,21 @@ fn xml_encoding(text: &str) -> Option<&str> {
 /// The octets a canonical Base64 string encodes, at most `limit` of them: RFC 4648 section
 /// 4's alphabet, padded, with canonical pad bits and no whitespace. A string encoding more
 /// is refused before it is decoded: its four-character groups each encode three octets,
-/// less at most two of padding. Otherwise, why the value cannot be sent: past `limit`, it
-/// passes the client's `body_bytes`, whose bound is `body_bytes`.
+/// less at most two of padding. A binary-backed string is canonical Base64 of the octets it
+/// holds, which are taken as they are, never encoded and decoded again. Otherwise, why the
+/// value cannot be sent: past `limit`, it passes the client's `body_bytes`, whose bound is
+/// `body_bytes`.
 pub(crate) fn decoded(
     body: JsonRef<'_>,
     limit: usize,
     body_bytes: usize,
 ) -> Result<Vec<u8>, ValueProblem> {
+    if let Some(octets) = body.native_octets() {
+        if octets.len() > limit {
+            return Err(past("limits.body_bytes", body_bytes));
+        }
+        return Ok(octets.to_vec());
+    }
     let base64 = || "this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)";
     let text = body
         .as_str()
@@ -334,10 +348,196 @@ pub(crate) fn decoded(
         return Err(past("limits.body_bytes", body_bytes));
     }
     let octets = base64::engine::general_purpose::STANDARD
-        .decode(text)
+        .decode(text.as_bytes())
         .map_err(|_| base64())?;
     if octets.len() > limit {
         return Err(past("limits.body_bytes", body_bytes));
     }
     Ok(octets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openbindings::{JsonLimits, JsonValue};
+
+    const NOT_BASE64: &str = "this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)";
+
+    fn native(octets: &[u8]) -> JsonValue {
+        let octets = crate::response::Octets(octets);
+        JsonValue::from_native_with_limits(&octets, JsonLimits::default())
+            .ok()
+            .unwrap()
+    }
+
+    #[test]
+    fn binary_backed_strings_send_their_own_octets() {
+        for octets in [&b""[..], b"f", &[0x00, 0xFF, 0xFE, 0x3E, 0x3F]] {
+            let value = native(octets);
+            assert_eq!(value.view().native_octets(), Some(octets));
+            assert_eq!(decoded(value.view(), octets.len(), 99), Ok(octets.to_vec()));
+        }
+        let value = native(&[0x00, 0xFF]);
+        let limits = Limits::default();
+        let Ok(Content::Octets(sent)) = content(
+            "application/octet-stream",
+            value.view(),
+            Form::default(),
+            &limits,
+        ) else {
+            panic!("binary content is sent");
+        };
+        assert_eq!(sent, [0x00, 0xFF]);
+    }
+
+    #[test]
+    fn binary_backed_strings_past_the_limit_are_refused() {
+        let value = native(&[7; 4]);
+        assert_eq!(decoded(value.view(), 4, 99), Ok(vec![7; 4]));
+        assert_eq!(
+            decoded(value.view(), 3, 99),
+            Err(past("limits.body_bytes", 99))
+        );
+        assert_eq!(decoded(native(&[]).view(), 0, 0), Ok(Vec::new()));
+        let limits = Limits {
+            body_bytes: 3,
+            ..Limits::default()
+        };
+        let Err(refused) = content(
+            "application/octet-stream",
+            value.view(),
+            Form::default(),
+            &limits,
+        ) else {
+            panic!("content past body_bytes is refused");
+        };
+        assert_eq!(refused.reason, past("limits.body_bytes", 3));
+    }
+
+    /// The written octets of `body` under the text media type `sent`, or why it is refused.
+    fn sent_text(
+        sent: &str,
+        body: JsonRef<'_>,
+        body_bytes: usize,
+    ) -> Result<Vec<u8>, ValueProblem> {
+        let limits = Limits {
+            body_bytes,
+            ..Limits::default()
+        };
+        match content(sent, body, Form::default(), &limits) {
+            Ok(Content::Written(octets)) => Ok(octets),
+            Ok(_) => panic!("ASCII text is written unlabelled"),
+            Err(refused) => Err(refused.reason),
+        }
+    }
+
+    #[test]
+    fn binary_backed_text_is_held_to_body_bytes_by_its_base64_length() {
+        use base64::Engine as _;
+        for size in 0..=7 {
+            let octets = vec![0xA5; size];
+            let base64 = base64::engine::general_purpose::STANDARD.encode(&octets);
+            let value = native(&octets);
+            // Its token is the Base64 within two quotes, so the length never underflows.
+            assert!(value.view().encoded_len() >= 2, "{size}");
+            assert_eq!(value.view().encoded_len() - 2, base64.len(), "{size}");
+            assert_eq!(value.view().as_str().as_deref(), Some(base64.as_str()));
+            let parsed = JsonValue::parse(format!("\"{base64}\"")).unwrap();
+            assert_eq!(parsed.view().native_octets(), None);
+            for body in [value.view(), parsed.view()] {
+                assert_eq!(
+                    sent_text("text/plain", body, base64.len()),
+                    Ok(base64.clone().into_bytes()),
+                    "{size}"
+                );
+                if let Some(short) = base64.len().checked_sub(1) {
+                    assert_eq!(
+                        sent_text("text/plain", body, short),
+                        Err(past("limits.body_bytes", short)),
+                        "{size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_backed_text_keeps_the_refusal_order_of_parsed_text() {
+        let value = native(&[0x00, 0xFF, 0xFE, 0x3E, 0x3F]);
+        let parsed = JsonValue::parse(r#""AP/+Pj8=""#).unwrap();
+        for sent in [
+            "text/plain",
+            "text/plain; charset=us-ascii",
+            "text/plain; charset=iso-8859-1",
+            "text/xml",
+            "application/xml; charset=utf-8",
+        ] {
+            for limit in [0, 7, 8, 9] {
+                assert_eq!(
+                    sent_text(sent, value.view(), limit),
+                    sent_text(sent, parsed.view(), limit),
+                    "{sent} {limit}"
+                );
+            }
+        }
+        // Past the bound, the length is refused before the charset.
+        let excluded = "text/plain; charset=iso-8859-1";
+        assert_eq!(
+            sent_text(excluded, value.view(), 7),
+            Err(past("limits.body_bytes", 7))
+        );
+        assert_eq!(
+            sent_text(excluded, value.view(), 8),
+            Err(ValueProblem::excluded(
+                "its media type names a charset other than utf-8 or us-ascii (OA31-074)"
+            ))
+        );
+        // A value that is no string is refused as one, before any bound.
+        assert_eq!(
+            sent_text("text/plain", JsonValue::parse("1").unwrap().view(), 0),
+            Err(ValueProblem::from(
+                "a text media type sends a string, and the body is not one (OA31-073)"
+            ))
+        );
+    }
+
+    #[test]
+    fn parsed_strings_keep_the_canonical_base64_rules() {
+        let parsed = |text: &str| JsonValue::parse(text).unwrap();
+        // The same Base64 read from JSON text holds no octets of its own and is decoded.
+        let text = parsed(r#""AP/+Pj8=""#);
+        assert_eq!(text.view().native_octets(), None);
+        assert_eq!(
+            decoded(text.view(), 5, 99),
+            Ok(vec![0x00, 0xFF, 0xFE, 0x3E, 0x3F])
+        );
+        assert_eq!(
+            decoded(text.view(), 4, 99),
+            Err(past("limits.body_bytes", 99))
+        );
+        // Refused by its length before it is decoded.
+        assert_eq!(
+            decoded(parsed(r#""Zm9vYmFy""#).view(), 3, 99),
+            Err(past("limits.body_bytes", 99))
+        );
+        assert_eq!(decoded(parsed(r#""""#).view(), 0, 0), Ok(Vec::new()));
+        for rejected in [
+            r#""Zg""#,
+            r#""Zh==""#,
+            r#""Zg==\n""#,
+            r#"" Zg==""#,
+            r#""Zm9v!""#,
+            "1",
+            "null",
+            r#"["Zg=="]"#,
+        ] {
+            let value = parsed(rejected);
+            assert_eq!(value.view().native_octets(), None, "{rejected}");
+            assert_eq!(
+                decoded(value.view(), 99, 99),
+                Err(ValueProblem::from(NOT_BASE64)),
+                "{rejected}"
+            );
+        }
+    }
 }

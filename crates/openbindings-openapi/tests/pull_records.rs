@@ -71,7 +71,7 @@ fn edit(document: &ConformantDocument, edits: &[Edit]) -> ConformantDocument {
 }
 /// The document with `edits` applied, when it stays conformant.
 fn edited(document: &ConformantDocument, edits: &[Edit]) -> Option<ConformantDocument> {
-    Document::parse(document.value().text())
+    Document::parse(&*document.value().text())
         .unwrap()
         .edit(edits)
         .unwrap()
@@ -138,7 +138,7 @@ fn satisfies(document: &ConformantDocument, key: &str, text: &str) -> bool {
     )
 }
 fn output(document: &ConformantDocument) -> Value {
-    parse(document.value().text())["operations"]["items"]["output"].clone()
+    parse(&document.value().text())["operations"]["items"]["output"].clone()
 }
 /// That the entry proposes nothing for the operation's output.
 fn keeps_output(entry: &Value) {
@@ -322,7 +322,7 @@ async fn follows_named_and_composed_authored_outputs_to_their_item_count() {
     );
     keeps_output(items);
     assert_eq!(output(&after.document), authored);
-    let schemas = &parse(after.document.value().text())["schemas"];
+    let schemas = &parse(&after.document.value().text())["schemas"];
     assert_eq!(schemas["Batch"], json!({"type":"array","minItems":3}));
 }
 

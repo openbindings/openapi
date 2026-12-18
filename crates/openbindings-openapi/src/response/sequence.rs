@@ -389,7 +389,7 @@ impl Records {
 mod tests {
     use super::*;
     fn read_as(media: &str, bytes: &[u8], limits: &Limits) -> Result<String, Unread> {
-        read(&MediaType::parse(media).unwrap(), bytes, limits).map(|v| v.text().to_owned())
+        read(&MediaType::parse(media).unwrap(), bytes, limits).map(|v| v.text().into_owned())
     }
     #[test]
     fn records_are_whole_json_texts() {
@@ -511,7 +511,7 @@ mod tests {
 
     fn inner(singleton: JsonValue) -> String {
         let mut items = singleton.view().elements().unwrap();
-        let item = items.next().unwrap().text().to_owned();
+        let item = items.next().unwrap().text().into_owned();
         assert!(items.next().is_none(), "{}", singleton.text());
         item
     }

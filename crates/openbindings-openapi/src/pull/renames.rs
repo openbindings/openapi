@@ -1,7 +1,7 @@
 //! Pair local schema references at corresponding positions of an offer and a held schema.
 //! Unambiguous pairs also supply the document names used by new operations and schemas.
 use super::through::{charge, parsed};
-use crate::{Error, check};
+use crate::{Error, ErrorKind, Remedy, check};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::ComparisonContext;
 use std::{
@@ -87,7 +87,7 @@ fn write_members(
         return Ok(());
     };
     let Some(members) = value.members() else {
-        out.push_str(value.text());
+        out.push_str(&value.text());
         return Ok(());
     };
     out.push('{');
@@ -95,7 +95,7 @@ fn write_members(
         if index != 0 {
             out.push(',');
         }
-        out.push_str(member.name.text());
+        out.push_str(&member.name.text());
         out.push(':');
         write(member.value, out)?;
     }
@@ -113,6 +113,8 @@ fn write_schema<'a>(
         Schema(JsonRef<'a>),
         Map(JsonRef<'a>),
         Array(JsonRef<'a>),
+        /// A value or member name as its own JSON text.
+        Json(JsonRef<'a>),
         Text(&'a str),
     }
     let mut pending = vec![Write::Schema(schema)];
@@ -120,9 +122,10 @@ fn write_schema<'a>(
         check(control)?;
         match next {
             Write::Text(text) => out.push_str(text),
+            Write::Json(value) => out.push_str(&value.text()),
             Write::Array(value) => {
                 let Some(items) = value.elements() else {
-                    out.push_str(value.text());
+                    out.push_str(&value.text());
                     continue;
                 };
                 out.push('[');
@@ -139,7 +142,7 @@ fn write_schema<'a>(
             }
             Write::Schema(value) | Write::Map(value) => {
                 let Some(fields) = value.members() else {
-                    out.push_str(value.text());
+                    out.push_str(&value.text());
                     continue;
                 };
                 out.push('{');
@@ -147,7 +150,8 @@ fn write_schema<'a>(
                 let start = pending.len();
                 for field in fields {
                     check(control)?;
-                    let name = field.name.as_str().unwrap_or_default();
+                    let name = field.name.as_str();
+                    let name = name.as_deref().unwrap_or_default();
                     let value = field.value;
                     let action = match next {
                         Write::Map(_) => Write::Schema(value),
@@ -161,12 +165,12 @@ fn write_schema<'a>(
                         _ if COMBINATORS.contains(&name) || name == "prefixItems" => {
                             Write::Array(value)
                         }
-                        _ => Write::Text(value.text()),
+                        _ => Write::Json(value),
                     };
                     if pending.len() != start {
                         pending.push(Write::Text(","));
                     }
-                    pending.push(Write::Text(field.name.text()));
+                    pending.push(Write::Json(field.name));
                     pending.push(Write::Text(":"));
                     pending.push(action);
                 }
@@ -280,7 +284,7 @@ pub(super) struct Alignment<'a> {
     pub retargeted: BTreeSet<Pair>,
     uncertain_sources: BTreeSet<String>,
     uncertain_targets: BTreeSet<String>,
-    replacements: Vec<(Range<usize>, &'a str)>,
+    replacements: Vec<(Range<usize>, Cow<'a, str>)>,
 }
 impl Alignment<'_> {
     pub fn without_uncertain_refs(
@@ -345,7 +349,7 @@ impl Alignment<'_> {
         let mut cursor = 0;
         for (range, replacement) in self.replacements {
             text.push_str(&offered[cursor..range.start]);
-            text.push_str(replacement);
+            text.push_str(&replacement);
             cursor = range.end;
         }
         text.push_str(&offered[cursor..]);
@@ -363,10 +367,10 @@ pub(super) fn align<'a>(
     control: &dyn WorkControl,
 ) -> Result<Alignment<'a>, Error> {
     let mut result = Alignment::default();
-    if !offered.text().contains("#/schemas/") {
+    let text = offered.text();
+    if !text.contains("#/schemas/") {
         return Ok(result);
     }
-    let start = offered.text().as_ptr().addr();
     let mut pending = vec![(offered, held, None::<std::rc::Rc<BTreeMap<String, String>>>)];
     while let Some((left, right, allowed)) = pending.pop() {
         check(control)?;
@@ -399,10 +403,13 @@ pub(super) fn align<'a>(
         if let Some(reference) = left.get("$ref")
             && let Some(from) = reference
                 .as_str()
-                .and_then(key)
+                .and_then(spelled_key)
                 .filter(|key| proof.offered(key))
             && let Some(target) = right.get("$ref")
-            && let Some(to) = target.as_str().and_then(key).filter(|key| proof.held(key))
+            && let Some(to) = target
+                .as_str()
+                .and_then(spelled_key)
+                .filter(|key| proof.held(key))
             && allowed.as_ref().is_none_or(|pairs| {
                 from == to
                     || pairs
@@ -422,9 +429,7 @@ pub(super) fn align<'a>(
                     result
                         .retargeted
                         .insert((from.into_owned(), to.into_owned()));
-                    // Each token here is a view of the offered root's exact source text.
-                    let offset = reference.text().as_ptr().addr() - start;
-                    let range = offset..offset + reference.text().len();
+                    let range = token_range(offered, &text, reference)?;
                     result.replacements.push((range, target.text()));
                 }
             }
@@ -438,7 +443,7 @@ pub(super) fn align<'a>(
                     .filter_map(|m| Some((m.name.as_str()?, m.value)))
                     .collect();
                 pending.extend(
-                    a.filter_map(|m| Some((m.value, *b.get(m.name.as_str()?)?, allowed.clone()))),
+                    a.filter_map(|m| Some((m.value, *b.get(&*m.name.as_str()?)?, allowed.clone()))),
                 );
             }
         }
@@ -497,20 +502,23 @@ pub(super) fn align<'a>(
                 } else {
                     std::rc::Rc::new(proved_names(&from, &to, proof, control)?)
                 };
+                // A branch is known by its position among the remaining branches. Separate
+                // exports of equal branches can share an address or have different ones.
                 let bare: BTreeMap<_, _> = b
                     .iter()
-                    .filter_map(|&branch| Some((standalone_ref(branch)?, branch)))
+                    .enumerate()
+                    .filter_map(|(j, &branch)| Some((standalone_ref(branch)?, (j, branch))))
                     .collect();
                 let mut matched_left = BTreeSet::new();
                 let mut matched_right = BTreeSet::new();
-                for &branch in &a {
+                for (i, &branch) in a.iter().enumerate() {
                     if let Some(name) = standalone_ref(branch)
                         && let Some(target) = pairs.get(name.as_ref())
-                        && let Some(&other) = bare.get(target.as_str())
+                        && let Some(&(j, other)) = bare.get(target.as_str())
                     {
                         pending.push((branch, other, Some(pairs.clone())));
-                        matched_left.insert(branch.text().as_ptr().addr());
-                        matched_right.insert(other.text().as_ptr().addr());
+                        matched_left.insert(i);
+                        matched_right.insert(j);
                     }
                 }
 
@@ -518,7 +526,7 @@ pub(super) fn align<'a>(
                 let mut left_inline = Vec::new();
                 let mut right_inline = Vec::new();
                 if !pairs.is_empty() {
-                    for branch in a.iter().copied().filter(|&schema| inline(schema)) {
+                    for (i, &branch) in a.iter().enumerate().filter(|(_, s)| inline(**s)) {
                         let names = references(
                             std::iter::once(branch),
                             &|name| from.contains(name),
@@ -527,24 +535,24 @@ pub(super) fn align<'a>(
                         if !names.is_empty()
                             && names.iter().all(|name| pairs.contains_key(name.as_ref()))
                         {
-                            left_inline.push((branch, names));
+                            left_inline.push((i, branch, names));
                         }
                     }
-                    for branch in b.iter().copied().filter(|&schema| inline(schema)) {
+                    for (j, &branch) in b.iter().enumerate().filter(|(_, s)| inline(**s)) {
                         let names = references(
                             std::iter::once(branch),
                             &|name| to.contains(name),
                             control,
                         )?;
                         if !names.is_empty() {
-                            right_inline.push((branch, names));
+                            right_inline.push((j, branch, names));
                         }
                     }
                 }
                 if proof.can_compare(left_inline.len(), right_inline.len()) {
                     let fits = unique_pairs(left_inline.len(), right_inline.len(), |i, j| {
-                        let (left, names) = &left_inline[i];
-                        let (right, targets) = &right_inline[j];
+                        let (_, left, names) = &left_inline[i];
+                        let (_, right, targets) = &right_inline[j];
                         if names.len() != targets.len()
                             || !names
                                 .iter()
@@ -559,22 +567,26 @@ pub(super) fn align<'a>(
                         proof.compare_branch(*left, *right, &names)
                     })?;
                     for (i, j) in fits {
-                        let (left, _) = left_inline[i];
-                        let (right, _) = right_inline[j];
+                        let (at_left, left, _) = left_inline[i];
+                        let (at_right, right, _) = right_inline[j];
                         pending.push((left, right, Some(pairs.clone())));
-                        matched_left.insert(left.text().as_ptr().addr());
-                        matched_right.insert(right.text().as_ptr().addr());
+                        matched_left.insert(at_left);
+                        matched_right.insert(at_right);
                     }
                 }
                 let open_left = references(
                     a.into_iter()
-                        .filter(|branch| !matched_left.contains(&branch.text().as_ptr().addr())),
+                        .enumerate()
+                        .filter(|(i, _)| !matched_left.contains(i))
+                        .map(|(_, branch)| branch),
                     &|name| from.contains(name),
                     control,
                 )?;
                 let open_right = references(
                     b.into_iter()
-                        .filter(|branch| !matched_right.contains(&branch.text().as_ptr().addr())),
+                        .enumerate()
+                        .filter(|(j, _)| !matched_right.contains(j))
+                        .map(|(_, branch)| branch),
                     &|name| to.contains(name),
                     control,
                 )?;
@@ -663,10 +675,10 @@ fn unique_pairs(
 fn standalone_ref(schema: JsonRef<'_>) -> Option<Cow<'_, str>> {
     let mut members = schema.members()?;
     let member = members.next()?;
-    if members.len() != 0 || member.name.as_str() != Some("$ref") {
+    if members.len() != 0 || member.name.as_str().as_deref() != Some("$ref") {
         return None;
     }
-    key(member.value.as_str()?)
+    spelled_key(member.value.as_str()?)
 }
 
 fn standalone_refs<'a>(
@@ -683,7 +695,7 @@ fn singleton(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {
     let mut members = schema.members()?;
     if members.len() == 1 {
         let member = members.next()?;
-        if COMBINATORS.contains(&member.name.as_str()?) {
+        if COMBINATORS.contains(&&*member.name.as_str()?) {
             let mut children = member.value.elements()?;
             if children.len() == 1 {
                 return children.next();
@@ -729,6 +741,14 @@ pub(super) fn key(spelling: &str) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(token.replace("~1", "/").replace("~0", "~")))
 }
 
+/// [`key`] for a reference string that may be owned by the caller.
+pub(super) fn spelled_key(spelling: Cow<'_, str>) -> Option<Cow<'_, str>> {
+    match spelling {
+        Cow::Borrowed(spelling) => key(spelling),
+        Cow::Owned(spelling) => key(&spelling).map(|name| Cow::Owned(name.into_owned())),
+    }
+}
+
 #[test]
 fn opaque_schema_keys_round_trip() {
     for name in ["a/b", "a~1b", "a%2Fb", "é", "e\u{301}", "\0", "# ?"] {
@@ -762,20 +782,43 @@ pub(super) fn named(
     budget: &Cell<usize>,
     control: &dyn WorkControl,
 ) -> Result<Option<JsonValue>, Error> {
-    if names.is_empty() || !schema.text().contains("#/schemas/") {
+    let text = schema.text();
+    if names.is_empty() || !text.contains("#/schemas/") {
         return Ok(None);
     }
-    let start = schema.text().as_ptr().addr();
-    let mut alignment = Alignment::default();
+    let mut replacements = Vec::new();
     walk_refs(std::iter::once(schema), control, |reference, name| {
         if let Some(token) = names.get(name.as_ref()) {
-            let offset = reference.text().as_ptr().addr() - start;
-            alignment
-                .replacements
-                .push((offset..offset + reference.text().len(), token));
+            let range = token_range(schema, &text, reference);
+            replacements.push(range.map(|range| (range, Cow::Borrowed(token.as_str()))));
         }
     })?;
-    alignment.rewritten(schema.text(), budget)
+    let alignment = Alignment {
+        replacements: replacements.into_iter().collect::<Result<_, _>>()?,
+        ..Alignment::default()
+    };
+    alignment.rewritten(&text, budget)
+}
+
+/// Where `token`, a node under `root`, is spelled in `text`, what `root` exports. Nodes of
+/// one value are located in the text its root exports, exact or canonical, so the token
+/// starts where its offset passes the root's. Exports are separate buffers, so their
+/// addresses say nothing. A token not spelled there refuses the comparison.
+fn token_range(root: JsonRef<'_>, text: &str, token: JsonRef<'_>) -> Result<Range<usize>, Error> {
+    let spelled = token.text();
+    token
+        .location()
+        .byte_offset
+        .checked_sub(root.location().byte_offset)
+        .and_then(|start| Some(start..start.checked_add(spelled.len())?))
+        .filter(|range| text.get(range.clone()) == Some(&*spelled))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unsupported,
+                "comparison-unavailable",
+                Remedy::implementation("comparison of the held and offered schemas"),
+            )
+        })
 }
 
 pub(super) fn walk_refs<'a>(
@@ -790,7 +833,7 @@ pub(super) fn walk_refs<'a>(
             continue;
         }
         if let Some(reference) = schema.get("$ref")
-            && let Some(name) = reference.as_str().and_then(key)
+            && let Some(name) = reference.as_str().and_then(spelled_key)
         {
             visit(reference, name);
         }
@@ -877,6 +920,107 @@ mod tests {
         let message = alignment.uncertainty().unwrap();
         assert!(message.contains("#/schemas/Other"));
         assert!(message.contains("#/schemas/Extra"));
+    }
+
+    /// A selection after a sibling that spells the same reference, as a native value and as
+    /// exact parsed text.
+    fn selections(exact: &str) -> [JsonValue; 2] {
+        let sibling = serde_json_compat::json!({"anyOf": [{"$ref": "#/schemas/Source"}]});
+        let selected: serde_json_compat::Value = serde_json_compat::from_str(exact).unwrap();
+        let native = serde_json_compat::json!({"before": sibling.clone(), "selected": selected});
+        [
+            JsonValue::from_native(&native).unwrap(),
+            parsed(format!(r#"{{"before":{sibling},"selected":{exact}}}"#)).unwrap(),
+        ]
+    }
+
+    fn string_at(value: &JsonValue, path: &[&str]) -> Option<String> {
+        let mut node = value.view();
+        for name in path {
+            node = node.get(name)?;
+        }
+        node.as_str().map(Cow::into_owned)
+    }
+
+    #[test]
+    fn named_rewrites_equal_references_of_native_and_exact_selections() {
+        let exact = r##"{ "properties" : { "a" : {"$ref":"#/schemas/Source"}, "b": {"$ref" : "#/schemas/Source"} }, "const": {"$ref":"#/schemas/Source"} }"##;
+        let stored = r##""#/schemas/Stored""##.to_owned();
+        let names = BTreeMap::from([("Source".to_owned(), stored)]);
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let [native, exact_value] = selections(exact);
+        for value in [&native, &exact_value] {
+            let selected = value.view().get("selected").unwrap();
+            let budget = Cell::new(usize::MAX);
+            let renamed = named(selected, &names, &budget, &control).unwrap().unwrap();
+            for member in ["a", "b"] {
+                let at = string_at(&renamed, &["properties", member, "$ref"]);
+                assert_eq!(at.as_deref(), Some("#/schemas/Stored"));
+            }
+            // Instance data spelling a reference keeps it.
+            let kept = string_at(&renamed, &["const", "$ref"]);
+            assert_eq!(kept.as_deref(), Some("#/schemas/Source"));
+            if std::ptr::eq(value, &exact_value) {
+                assert_eq!(
+                    renamed.text(),
+                    exact.replacen("Source", "Stored", 2),
+                    "the exact spelling around each token is kept"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_branches_of_native_and_exact_selections_match_by_position() {
+        let exact = r##"{"anyOf":[{"$ref":"#/schemas/Source"}, {"$ref":"#/schemas/Source"}],"const":{"$ref":"#/schemas/Source"}}"##;
+        let held = parsed(
+            r##"{"anyOf":[{"$ref":"#/schemas/Stored"},{"$ref":"#/schemas/Stored"}]}"##.into(),
+        )
+        .unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let [native, exact_value] = selections(exact);
+        for value in [&native, &exact_value] {
+            let selected = value.view().get("selected").unwrap();
+            let alignment = align(selected, held.view(), &TestProof, &control).unwrap();
+            // Both offered branches are matched, so no reference is left open.
+            assert!(alignment.uncertainty().is_none());
+            let pair = ("Source".to_owned(), "Stored".to_owned());
+            assert_eq!(alignment.retargeted, BTreeSet::from([pair]));
+            let budget = Cell::new(usize::MAX);
+            let rewritten = alignment
+                .rewritten(&selected.text(), &budget)
+                .unwrap()
+                .unwrap();
+            let branches = rewritten.view().get("anyOf").and_then(JsonRef::elements);
+            let branches: Vec<_> = branches.unwrap().collect();
+            assert_eq!(branches.len(), 2);
+            for branch in branches {
+                let at = branch.get("$ref").and_then(|r| r.as_str());
+                assert_eq!(at.as_deref(), Some("#/schemas/Stored"));
+            }
+            let kept = string_at(&rewritten, &["const", "$ref"]);
+            assert_eq!(kept.as_deref(), Some("#/schemas/Source"));
+            if std::ptr::eq(value, &exact_value) {
+                assert_eq!(rewritten.text(), exact.replacen("Source", "Stored", 2));
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_outside_its_root_refuses_instead_of_underflowing() {
+        for value in selections(r##"{"$ref":"#/schemas/Source"}"##) {
+            let before = value.view().get("before").unwrap();
+            let selected = value.view().get("selected").unwrap();
+            let earlier = before.get("anyOf").and_then(JsonRef::elements);
+            let earlier = earlier.unwrap().next().unwrap().get("$ref").unwrap();
+            let later = selected.get("$ref").unwrap();
+            for (root, token) in [(selected, earlier), (before, later)] {
+                let refused = token_range(root, &root.text(), token).unwrap_err();
+                assert_eq!(refused.code(), "comparison-unavailable");
+            }
+            let range = token_range(selected, &selected.text(), later).unwrap();
+            assert_eq!(&selected.text()[range], r##""#/schemas/Source""##);
+        }
     }
 
     #[test]

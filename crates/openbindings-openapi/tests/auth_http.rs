@@ -156,7 +156,7 @@ fn the_hosts_token_request_goes_to_the_elected_server() {
             panic!("expected a credential challenge");
         };
         let challenge: serde_json_compat::Value =
-            serde_json_compat::from_str(prompt.value().value().text()).unwrap();
+            serde_json_compat::from_str(&prompt.value().value().text()).unwrap();
         let facts = &challenge["schema"]["properties"]["credentials"]["properties"][&origin]["properties"]
             ["OAuth"]["oauth2"];
         assert_eq!(facts["authorizationUrl"], format!("{server}authorize"));

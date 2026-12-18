@@ -65,8 +65,8 @@ pub fn target(result: &PullResult, pointer: &str) -> Result<JsonValue, Box<dyn E
             .flatten()
             .filter_map(|member| member.value.get("data"))
             .find(|data| {
-                data.get("path").and_then(|v| v.as_str()) == Some(&path)
-                    && data.get("method").and_then(|v| v.as_str()) == Some(method)
+                data.get("path").and_then(|v| v.as_str()).as_deref() == Some(&path)
+                    && data.get("method").and_then(|v| v.as_str()).as_deref() == Some(method)
             })
             .map(|data| data.to_owned())
     });
@@ -84,6 +84,7 @@ pub fn target(result: &PullResult, pointer: &str) -> Result<JsonValue, Box<dyn E
                 .value()
                 .at("/details/target")
                 .and_then(|v| v.as_str())
+                .as_deref()
                 == Some(pointer)
         });
     if !reported {
@@ -123,7 +124,7 @@ pub fn author(entry: JsonValue, data: JsonValue) -> Result<JsonValue, Box<dyn Er
         ),
     ]);
     let encoded = JsonValue::from_serializable(&document)?;
-    let reloaded = conformant(encoded.text())?;
+    let reloaded = conformant(&encoded.text())?;
     assert_eq!(
         reloaded.binding(BINDING).unwrap().operation_key(),
         OPERATION
@@ -173,13 +174,13 @@ mod wasm {
             .await
             .map_err(|_| JsValue::from_str("cancelled or refused"))?;
         drop(provider);
-        Ok(result.value().value().text().to_owned())
+        Ok(result.value().value().text().into_owned())
     }
     #[wasm_bindgen(js_name=authorSource)]
     pub async fn author_source(data: String, target: String) -> Result<String, JsValue> {
         check_and_author(&data, &target)
             .await
-            .map(|v| v.text().to_owned())
+            .map(|v| v.text().into_owned())
             .map_err(refusal)
     }
     #[wasm_bindgen(js_name=liveClientOwners)]

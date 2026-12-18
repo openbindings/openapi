@@ -23,6 +23,7 @@ use crate::{
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, WorkControl};
 use openbindings_invocation::InvocationError;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,11 +137,11 @@ impl Family {
                     .into_iter()
                     .filter_map(|member| value.get(member)?.as_str())
                     .fold(0usize, |n, text| {
-                        n.saturating_add(nfc.normalize(text).len())
+                        n.saturating_add(nfc.normalize(&text).len())
                     })
             }
             Self::Excluded | Self::Certificate | Self::Undefined => 0,
-            _ => value.as_str().map_or(0, str::len),
+            _ => value.as_str().map_or(0, |text| text.len()),
         }
     }
     /// The client credential for a supplied value in this family's form, released to
@@ -151,8 +152,8 @@ impl Family {
     fn credential(self, value: JsonRef<'_>, origins: Vec<String>) -> Option<Credential> {
         if self == Self::Basic {
             let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
-            let username = nfc.normalize(value.get("username")?.as_str()?);
-            let password = nfc.normalize(value.get("password")?.as_str()?);
+            let username = composed(&nfc, value.get("username")?.as_str()?);
+            let password = composed(&nfc, value.get("password")?.as_str()?);
             if username.contains(':')
                 || username
                     .chars()
@@ -165,10 +166,22 @@ impl Family {
         }
         let value = value.as_str().filter(|v| self.sendable(v))?;
         Some(match self {
-            Self::Key(_) => Credential::api_key(value, origins),
+            Self::Key(_) => Credential::api_key(&*value, origins),
             Self::Excluded | Self::Certificate | Self::Undefined => return None,
-            _ => Credential::bearer(value, origins),
+            _ => Credential::bearer(&*value, origins),
         })
+    }
+}
+/// `text` in Unicode Normalization Form C: `text` itself, borrowed or owned, when it already
+/// is, so a composed value is never copied to be normalized.
+fn composed<'t>(
+    nfc: &icu_normalizer::ComposingNormalizerBorrowed<'_>,
+    text: Cow<'t, str>,
+) -> Cow<'t, str> {
+    if nfc.is_normalized(&text) {
+        text
+    } else {
+        Cow::Owned(nfc.normalize(&text).into_owned())
     }
 }
 /// What a credential several OAuth or OpenID Connect schemes share says when no one
@@ -221,7 +234,7 @@ impl Alternative {
             self.schemes
                 .keys()
                 .map(String::as_str)
-                .eq(names.iter().copied())
+                .eq(names.iter().map(|name| &**name))
         })
     }
 }
@@ -540,7 +553,7 @@ pub(crate) fn select<'p>(
         Some(set) => {
             let chosen = alternatives
                 .iter()
-                .find(|(names, _)| names.iter().eq(set.iter()))
+                .find(|(names, _)| names.iter().copied().eq(set.iter().map(|name| &**name)))
                 .ok_or_else(|| offer(UNMATCHED, None))?;
             if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];

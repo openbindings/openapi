@@ -580,7 +580,7 @@ async fn a_kept_report_cannot_change_records_read_after_the_outcome() {
         let terminal = loop {
             match output.next().await {
                 Some(OutputEvent::Output(value)) => {
-                    values.push(value.text().to_owned());
+                    values.push(value.text().into_owned());
                     if late.is_none() {
                         let mut stale = host.kept.borrow()[0].clone();
                         stale.invalid_content_coding();

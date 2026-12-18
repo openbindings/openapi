@@ -446,7 +446,7 @@ async fn exact_integer_assessment_is_independent_of_both_invokers() {
         .unwrap();
     let document = pulled.document;
     let binding = document.bindings().unwrap().remove(0);
-    let name = binding.operation_key().to_owned();
+    let name = binding.operation_key();
     let key = binding.key().to_owned();
     let operations = sdk::operations(&provider);
     let evaluator = openbindings_json_schema_evaluator::DefaultEvaluator::new();
@@ -473,7 +473,7 @@ async fn exact_integer_assessment_is_independent_of_both_invokers() {
         let direct = BindingRequest::new(document.clone(), &key);
         let (_, outcome) = sdk::drive(&provider, direct, &[&input]).await;
         assert!(outcome.is_ok(), "binding {token}");
-        let request = OperationRequest::operation(document.clone(), &name);
+        let request = OperationRequest::operation(document.clone(), &*name);
         let (_, outcome) = sdk::operate(&operations, request, &[&input]).await;
         assert!(outcome.is_ok(), "operation {token}");
         assert_eq!(calls.get() - before, 2);
