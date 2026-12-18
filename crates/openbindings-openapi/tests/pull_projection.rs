@@ -2682,9 +2682,14 @@ async fn a_sequential_response_is_refused_in_one_well_formed_sentence() {
         "servers":[{"url":"https://stream.example"}],"paths":{"/items":{"get":{"operationId":"items",
             "responses":{"200":{"description":"ok"}}}}}});
     let pulled = pulled(KIND_32, &api.to_string()).await;
+    // Mixed multipart stays unreadable under 3.2 (S32-009); an event stream is read.
     let provider = OpenApi::default().with_transport(host(
         Seen::default(),
-        reply(200, Some("text/event-stream"), "data: hello\n\n"),
+        reply(
+            200,
+            Some("multipart/mixed; boundary=B"),
+            "--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B--\r\n",
+        ),
     ));
     let request = BindingRequest::new(pulled.document.clone(), "items.api");
     let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;

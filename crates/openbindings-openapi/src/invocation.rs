@@ -179,9 +179,10 @@ impl TransportReport {
     /// to retain at most `n` octets as the outcome's diagnostic prefix, reporting them as
     /// stream evidence. `None` leaves the response buffered, as without observation.
     ///
-    /// Only a [`crate::KIND_32`] call answers `Some`, for a 2xx in a JSON sequence media
-    /// type the binding accepts. Each record, as it completes, is then mapped by the binding's
-    /// `output` and sent as an output, unless the mapping leaves it undefined.
+    /// Only a [`crate::KIND_32`] call answers `Some`, for a 2xx with content in a JSON
+    /// sequence media type or in `text/event-stream` that the binding accepts. Each record or
+    /// dispatched event, as it completes, is then mapped by the binding's `output` and sent as
+    /// an output, unless the mapping leaves it undefined.
     /// `n` is [`crate::Options::diagnostic_content_bytes`].
     pub fn retain_prefix(&mut self, status: u16, headers: &[Header]) -> Option<usize> {
         let mut relay = lock(&self.relay);
@@ -308,6 +309,10 @@ impl TransportReport {
             waker.wake();
         }
     }
+    /// Whether a response's content was admitted to be offered while received.
+    fn observed(&self) -> bool {
+        lock(&self.relay).status.is_some()
+    }
     /// Octets acknowledged, and whether any offered octets are not.
     fn delivery(&self) -> (usize, bool) {
         let relay = lock(&self.relay);
@@ -367,9 +372,9 @@ fn forward(mut output: ProviderOutput, value: JsonValue) -> Forward {
 /// Octets a sequence reads before it yields, when no record completes among them.
 const SCAN: usize = 8192;
 
-/// A [`crate::KIND_32`] response read record by record.
+/// A [`crate::KIND_32`] response read record by record, or event by event.
 struct Sequence {
-    records: response::sequence::Records,
+    records: response::Reader,
     status: u16,
     headers: Vec<Header>,
     /// Offered octets, read from `at`.
@@ -378,6 +383,9 @@ struct Sequence {
     /// The final response, once received: its content follows, and ends the records.
     received: Option<Received>,
     finished: bool,
+    /// For retained event-stream content that ended early, the diagnostic, if any, of the
+    /// exchange failure that follows the events its received octets dispatched.
+    cut: Option<Option<OpenApiDiagnostic>>,
 }
 struct Received {
     sent: PreparedRequest,
@@ -388,13 +396,14 @@ struct Received {
 impl Sequence {
     fn new(media: &MediaType, status: u16, headers: Vec<Header>) -> Self {
         Self {
-            records: response::sequence::Records::new(media),
+            records: response::Reader::new(media),
             status,
             headers,
             chunk: Vec::new(),
             at: 0,
             received: None,
             finished: false,
+            cut: None,
         }
     }
     fn bytes(&self) -> &[u8] {
@@ -418,6 +427,9 @@ enum Advance {
     Idle,
     /// Every record is read, and each one's output sent or suppressed.
     Ended,
+    /// Every event that content which ended early dispatched is read, and each one's output
+    /// sent or suppressed: the exchange failure follows.
+    Cut,
     Failed(response::Unread),
 }
 
@@ -694,6 +706,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 }
                 return Advance::Idle;
             }
+            // An event the content ended inside is never dispatched.
+            if sequence.cut.is_some() {
+                return Advance::Cut;
+            }
             if std::mem::replace(&mut sequence.finished, true) {
                 return Advance::Ended;
             }
@@ -750,9 +766,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
     }
 
     /// Under [`crate::KIND_32`], read a final 2xx in a JSON sequence media type record by
-    /// record: after the octets the host offered while receiving it, or from the content
-    /// the outcome retains when it offered none. `None` reads the response whole, as every
-    /// other response and every earlier edition's kind is read.
+    /// record, or in `text/event-stream` event by event: after the octets the host offered
+    /// while receiving it, or from the content the outcome retains when it offered none.
+    /// `None` reads the response whole, as every other response and every earlier edition's
+    /// kind is read.
     fn incremental(
         &mut self,
         sent: &PreparedRequest,
@@ -817,6 +834,39 @@ impl<T: Transport> InvocationFuture<'_, T> {
         };
         self.sequence = Some(sequence);
         Some(Ok(()))
+    }
+
+    /// Under [`crate::KIND_32`], the events of a final 2xx `text/event-stream` whose exchange
+    /// failed after its complete header section, from the content the outcome retains when
+    /// the host offered none: what its received octets dispatched, as a host offering them
+    /// while receiving them delivers, before the failure ends the call. `None` for anything
+    /// else, which fails at once.
+    fn cut_events(&self, sent: &PreparedRequest, outcome: &Outcome) -> Option<Sequence> {
+        let plan = self.plan.as_ref()?;
+        if !plan.incremental()
+            || self.sequence.is_some()
+            || self.transport_report.observed()
+            || self.transport_report.delivery() != (0, false)
+            || outcome.streamed_bytes().is_some()
+            || outcome.dispatch() != DispatchEvidence::Dispatched
+            || outcome.raw().is_none()
+        {
+            return None;
+        }
+        let status = response::complete(outcome).ok()?;
+        let headers = outcome.headers()?;
+        let selected = plan.response_media.as_ref();
+        let media = response::incremental(status, self.head, headers, selected)
+            .filter(crate::media::event_stream)?;
+        let invalid = self.transport_report.has_invalid_content_coding();
+        response::decoded(headers, outcome.provenance(), invalid).ok()?;
+        let mut sequence = Sequence::new(&media, status, headers.to_vec());
+        sequence.received = Some(Received {
+            sent: sent.clone(),
+            outcome: outcome.clone(),
+            whole: true,
+        });
+        Some(sequence)
     }
 
     /// The outcome of a complete final response of `status`.
@@ -1024,6 +1074,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         return Poll::Pending;
                     }
                     Advance::Ended => break Poll::Ready(Ok(())),
+                    Advance::Cut => {
+                        if let Some(why) = this.sequence.take().and_then(|s| s.cut).flatten() {
+                            this.report(why);
+                        }
+                        break Poll::Ready(Err(InvocationError::execution_failed()));
+                    }
                     Advance::Failed(unread) => {
                         if let Some(error) = this.fail_late(unread) {
                             break Poll::Ready(Err(error));
@@ -1135,14 +1191,24 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                     Err(redirect::End::Failed(cause)) => {
-                        if let Some(mut why) =
-                            OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched)
+                        let mut why =
+                            OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched);
+                        // A retained event stream that ended early delivers the events its
+                        // received octets dispatched first, as an observing host's does.
+                        let cut = this.cut_events(&sent, &outcome);
+                        // Outputs of a sequence may already be queued under this response, or
+                        // will be: its status stays with the failure that ends it.
+                        if let Some(why) = &mut why
+                            && (this.sequence.is_some() || cut.is_some())
                         {
-                            // Outputs of an observed sequence may already be queued under this
-                            // response: its status stays with the failure that ended it.
-                            if this.sequence.is_some() {
-                                why.response = facts();
-                            }
+                            why.response = facts();
+                        }
+                        if let Some(mut sequence) = cut {
+                            sequence.cut = Some(why);
+                            this.sequence = Some(sequence);
+                            continue;
+                        }
+                        if let Some(why) = why {
                             this.report(why);
                         }
                         break Poll::Ready(Err(InvocationError::execution_failed()));
@@ -1700,9 +1766,17 @@ fn preflight(
 
 fn acceptance(
     operation: &dynamic_openapi_client::Operation,
+    profile: &analysis::Profile,
     data: &BindingData<'_>,
 ) -> Result<Option<Header>, Stop> {
     let selected = data.response_media.as_ref().map(|m| m.canonical());
+    // Without a selection, under 3.2, the declared ranges the kind can read once it has left
+    // out what no response of the operation can be read in (OA32-021). Otherwise the client's.
+    if selected.is_none()
+        && let Some(line) = profile.responses.accept()
+    {
+        return Ok(line.map(|line| Header::new("accept", line)));
+    }
     let failures: Vec<u16> = if data.failure.is_empty() {
         vec![]
     } else {
@@ -1814,7 +1888,7 @@ fn prepare_request<T>(
         if let Some((_, _, taken)) = &body {
             totals.add(*taken);
         }
-        let accept = acceptance(&unit.operation, &data)?;
+        let accept = acceptance(&unit.operation, profile, &data)?;
         if let Some(accept) = &accept {
             totals.text("Accept".len().saturating_add(accept.value().len()));
         }
@@ -2454,7 +2528,7 @@ pub(crate) fn constant_defects<'d>(
     };
     let accept = p
         .selected_unit(data.path, data.method, data.additional)
-        .map(|(_, unit)| acceptance(&unit.operation, data))
+        .map(|(_, unit)| acceptance(&unit.operation, profile, data))
         .transpose()?
         .flatten();
     if let Some(accept) = &accept {

@@ -23,9 +23,41 @@ use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, Js
 use openbindings_invocation::InvocationError;
 use std::collections::BTreeSet;
 
+pub(crate) mod events;
 pub(crate) mod sequence;
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
+
+/// A final 2xx read one record at a time: a JSON-based sequence's records, or an event
+/// stream's dispatched events. Each becomes a singleton array as soon as its end is received.
+pub(crate) enum Reader {
+    Records(sequence::Records),
+    Events(events::Events),
+}
+impl Reader {
+    /// The reader of media [`incremental`] admitted.
+    pub(crate) fn new(media: &MediaType) -> Self {
+        if crate::media::event_stream(media) {
+            Self::Events(events::Events::new())
+        } else {
+            Self::Records(sequence::Records::new(media))
+        }
+    }
+    /// Receive the next octet: the singleton array of the record it ends, if any.
+    pub(crate) fn push(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
+        match self {
+            Self::Records(records) => records.push(byte, limits),
+            Self::Events(events) => events.push(byte, limits),
+        }
+    }
+    /// End the content: the singleton array of a last record it ends, if any.
+    pub(crate) fn finish(&mut self, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
+        match self {
+            Self::Records(records) => records.finish(limits),
+            Self::Events(events) => events.finish(limits),
+        }
+    }
+}
 
 /// The status of a complete final response, or how the exchange failed.
 pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)> {
@@ -597,10 +629,11 @@ pub(crate) fn decoded(
     ))
 }
 
-/// The JSON sequence media of a 2xx whose records the 3.2 kind delivers one at a time,
-/// judged from its header section alone: content the status and method allow, one
-/// `Content-Type` naming a JSON sequence, and one the binding's `responseMedia` accepts
-/// when it names one. `None` leaves the response to [`content`], which reads it whole.
+/// The media of a 2xx whose records or events the 3.2 kind delivers one at a time, judged
+/// from its header section alone: content the status and method allow, one `Content-Type`
+/// naming a JSON sequence or `text/event-stream`, and one the binding's `responseMedia`
+/// accepts when it names one. `None` leaves the response to [`content`], which reads it
+/// whole.
 pub(crate) fn incremental(
     status: u16,
     head: bool,
@@ -618,7 +651,7 @@ pub(crate) fn incremental(
         return None;
     }
     let (media, carried) = received_media(field.value())?;
-    if !crate::media::sequence_array(&media) {
+    if !crate::media::item_sequence(&media) {
         return None;
     }
     if let Some(selected) = selected

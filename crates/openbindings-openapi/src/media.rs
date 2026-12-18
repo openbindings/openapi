@@ -90,6 +90,10 @@ impl Media {
         if kind == crate::Kind::OpenApi32 && (sequence_array(self) || sequence_array(other)) {
             return sequence_array(self) && sequence_array(other);
         }
+        // An event stream's events are no text a text type's string shares.
+        if kind == crate::Kind::OpenApi32 && (event_stream(self) || event_stream(other)) {
+            return event_stream(self) && event_stream(other);
+        }
         // A type/* range admits both JSON and non-JSON subtypes. A suffix
         // range constrains the reading just as a concrete subtype does.
         if [self, other]
@@ -223,6 +227,10 @@ fn accept_field(ranges: std::collections::BTreeSet<String>) -> Option<String> {
 /// exact response with no media still takes precedence over a range or default.
 pub(crate) struct ResponseMedia {
     all: Option<String>,
+    /// Whether the 3.2 kind writes the field itself: it left out a declared key it cannot
+    /// read, or keeps an event stream a 2xx reads, which the client's field leaves out
+    /// (OA32-021).
+    narrowed: bool,
     keys: std::collections::BTreeMap<String, Vec<String>>,
 }
 impl ResponseMedia {
@@ -232,6 +240,23 @@ impl ResponseMedia {
     ) -> Result<Self, Message> {
         let mut keys = std::collections::BTreeMap::new();
         let mut all = std::collections::BTreeSet::new();
+        let mut narrowed = false;
+        // The declarations a final 2xx with content dispatches to: its exact code's, else
+        // `2XX`, else `default`. A 204 or 205 carries no content.
+        let declared: std::collections::BTreeSet<&str> = d
+            .responses
+            .iter()
+            .map(|(status, _)| status.as_str())
+            .collect();
+        let successes: std::collections::BTreeSet<&str> = (200..300u16)
+            .filter(|code| !matches!(code, 204 | 205))
+            .filter_map(|code| {
+                let exact = code.to_string();
+                [exact.as_str(), "2XX", "default"]
+                    .into_iter()
+                    .find_map(|key| declared.get(key).copied())
+            })
+            .collect();
         for (status, declaration) in &d.responses {
             let mut ranges = Vec::new();
             let content = declaration.target.get("content");
@@ -242,7 +267,16 @@ impl ResponseMedia {
                 let Some(media) = Media::parse(key) else {
                     continue;
                 };
-                if kind == crate::Kind::OpenApi32 && media.sequential() && !sequence_array(&media) {
+                // Under 3.2, sequential media the kind cannot read are not accepted. An event
+                // stream is read only in a 2xx with content, so only a declaration such a
+                // response dispatches to names it (OA32-021).
+                let success = successes.contains(status.as_str());
+                if kind == crate::Kind::OpenApi32
+                    && media.sequential()
+                    && !sequence_array(&media)
+                    && !(success && event_stream(&media))
+                {
+                    narrowed = true;
                     continue;
                 }
                 let canonical = Self::key(key).ok_or_else(|| {
@@ -252,13 +286,26 @@ impl ResponseMedia {
                         key
                     )
                 })?;
+                // Without a selection the client names no 3.2 event stream, and names nothing
+                // when one is a success's only readable key, so the kind writes the field.
+                narrowed |= kind == crate::Kind::OpenApi32 && event_stream(&media);
                 all.insert(canonical.clone());
                 ranges.push(canonical);
             }
             keys.insert(status.clone(), ranges);
         }
         let all = accept_field(all);
-        Ok(Self { all, keys })
+        Ok(Self {
+            all,
+            narrowed,
+            keys,
+        })
+    }
+    /// The `Accept` field without a selection, only when the 3.2 kind left out a declared
+    /// range it cannot read or keeps an event stream: every other declared range, if any.
+    /// `None` leaves the field to the client, as for every other operation and kind.
+    pub fn accept(&self) -> Option<Option<&str>> {
+        self.narrowed.then_some(self.all.as_deref())
     }
     pub fn key(key: &str) -> Option<String> {
         let media = Media::parse(key)?;
@@ -1438,8 +1485,18 @@ pub(crate) fn sequence_array(media: &MediaType) -> bool {
             "application/jsonl" | "application/x-ndjson"
         )
 }
+/// Whether this is the event stream media type, whose final 2xx content the 3.2 kind reads
+/// event by event. Any other response in it under that kind cannot be read.
+pub(crate) fn event_stream(media: &MediaType) -> bool {
+    media.essence() == "text/event-stream"
+}
+/// Whether a final 2xx in this media is read one item at a time under the 3.2 kind, each a
+/// one-item array: a JSON sequence's records or an event stream's dispatched events.
+pub(crate) fn item_sequence(media: &MediaType) -> bool {
+    sequence_array(media) || event_stream(media)
+}
 pub(crate) fn sequential(media: &MediaType) -> bool {
-    sequence_array(media) || matches!(media.essence(), "text/event-stream" | "multipart/mixed")
+    sequence_array(media) || event_stream(media) || media.essence() == "multipart/mixed"
 }
 
 #[cfg(test)]

@@ -15,8 +15,9 @@
 //!   by exact code, then `2XX`, then `default` when no 2xx is declared: one schema, or an
 //!   `anyOf` of the distinct ones. A media range, whose content may be read in more than
 //!   one way, gives any value unless pull selects a concrete representation. Under the 3.2
-//!   kind a sequential response gives one value per record, a one-item array of what
-//!   `itemSchema` says; what its `schema` says of the whole sequence is disclosed.
+//!   kind a JSON sequence gives one value per record, and an event stream one per dispatched
+//!   event, each a one-item array of what `itemSchema` says; what its `schema` says of the
+//!   whole content is disclosed.
 //! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
 //!   each reference rewritten to `#/schemas/<key>`. Requests keep `readOnly` properties
 //!   as optional under 3.1 and omit them under 3.0. Responses omit `writeOnly` properties. A schema
@@ -48,7 +49,8 @@ use std::{
 pub(crate) const PAYLOAD_MEMBER: &str = "payload";
 
 /// How a projection's output values come from record sequences under [`crate::KIND_32`],
-/// which gives one value for each record, a one-item array, least certain first.
+/// which gives one value for each record or dispatched event, a one-item array, least
+/// certain first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Records {
     /// No success reading is a record sequence.
@@ -57,8 +59,8 @@ pub(crate) enum Records {
     /// A reading can be a record sequence, but none is certain: the response offers other
     /// media, declares a range, or is the default response.
     Possible,
-    /// A documented 2xx response declares only concrete record-sequence media, so every
-    /// value it gives is a one-item array.
+    /// A documented 2xx response declares only concrete record-sequence or event-stream
+    /// media, so every value it gives is a one-item array.
     Certain,
 }
 
@@ -3480,13 +3482,13 @@ impl<'a> Projector<'a> {
                     .flat_map(|v| v.members().into_iter().flatten())
             };
             // Whatever representation the service sends, a documented 2xx declaring only
-            // concrete record sequences gives one-item arrays. Another key, a range or the
-            // default response leaves that open.
+            // concrete record sequences or event streams gives one-item arrays. Another key, a
+            // range or the default response leaves that open.
             let only_records = self.kind == Kind::OpenApi32
                 && response.status != "default"
                 && entries().all(|(key, _)| {
                     Media::parse(key)
-                        .is_some_and(|m| m.concrete() && crate::media::sequence_array(&m))
+                        .is_some_and(|m| m.concrete() && crate::media::item_sequence(&m))
                 });
             // A key whose parameters the selector already requires always applies.
             // More specific compatible keys can apply when the service sends extra parameters.
@@ -3517,7 +3519,7 @@ impl<'a> Projector<'a> {
                 if self.kind == Kind::OpenApi32
                     && selected
                         .or(Media::parse(key).as_ref().filter(|m| m.concrete()))
-                        .is_some_and(|m| crate::media::sequence_array(m))
+                        .is_some_and(|m| crate::media::item_sequence(m))
                 {
                     let read = if only_records {
                         Records::Certain
@@ -3585,6 +3587,9 @@ impl<'a> Projector<'a> {
         if self.kind == Kind::OpenApi32 && crate::media::sequence_array(parsed) {
             return self.record(fields, emit, losses);
         }
+        if self.kind == Kind::OpenApi32 && crate::media::event_stream(parsed) {
+            return self.event(fields, emit, losses);
+        }
         if parsed.json() {
             return Ok(match schema {
                 Some(schema) => self.root(schema, Side::Response, emit)?,
@@ -3639,6 +3644,35 @@ impl<'a> Projector<'a> {
             0 => {}
             1 => shape.push(("items", items.pop().unwrap())),
             _ => shape.push(("items", J::obj(vec![("allOf", J::Arr(items))]))),
+        }
+        Ok(J::obj(shape))
+    }
+    /// One value of an event stream under [`crate::KIND_32`]: a one-item array whose item is
+    /// what `itemSchema` says of every dispatched event. A `schema` describes the stream's
+    /// whole content, not an array of its events, so neither it nor any `items` of it is
+    /// carried into an event; what it constrains is left out and disclosed.
+    fn event(
+        &mut self,
+        fields: &ResponseFields,
+        emit: &mut Emit,
+        losses: &mut BTreeSet<&'static str>,
+    ) -> Result<J, Error> {
+        let one = || J::Raw("1".into());
+        let mut shape = vec![
+            ("type", J::str("array")),
+            ("minItems", one()),
+            ("maxItems", one()),
+        ];
+        if let Some(item) = &fields.item_schema {
+            let item = self.root(item, Side::Response, emit)?;
+            if item != J::any() && item != J::Bool(true) {
+                shape.push(("items", item));
+            }
+        }
+        if let Some(schema) = &fields.schema
+            && whole_sequence_constraint(schema, false)
+        {
+            losses.insert(SEQUENCE_LOSS);
         }
         Ok(J::obj(shape))
     }
@@ -3743,7 +3777,7 @@ impl<'a> Projector<'a> {
                     continue;
                 };
                 if self.kind == Kind::OpenApi32
-                    && !crate::media::sequence_array(&media)
+                    && !crate::media::item_sequence(&media)
                     && (media.sequential() || fields.item_schema.is_some())
                 {
                     excluded_success |= response.status != "default";
@@ -3789,7 +3823,7 @@ impl<'a> Projector<'a> {
                     0
                 } else if m.json() {
                     1
-                } else if self.kind == Kind::OpenApi32 && crate::media::sequence_array(m) {
+                } else if self.kind == Kind::OpenApi32 && crate::media::item_sequence(m) {
                     2
                 } else if m.kind() == "text" || m.parameter("charset").is_some() {
                     3

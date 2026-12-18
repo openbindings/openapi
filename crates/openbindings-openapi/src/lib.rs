@@ -75,9 +75,10 @@ pub const KIND_31: &str = "local.openapi-3.1.r3";
 /// is 3.0.x. Defined by this project for its own use; not a published standard.
 pub const KIND_30: &str = "local.openapi-3.0.r3";
 /// The private kind for OpenAPI 3.2 descriptions: sources whose document's `openapi` is
-/// 3.2.x. A final 2xx response in a JSON sequence media type the binding accepts delivers
-/// each record as its own output value, a one-element array, as it is received. Defined
-/// by this project for its own use; not a published standard.
+/// 3.2.x. A final 2xx response with content in a JSON sequence media type, or in
+/// `text/event-stream`, that the binding accepts delivers each record or dispatched event
+/// as its own output value, a one-element array, as it is received. Defined by this project
+/// for its own use; not a published standard.
 pub const KIND_32: &str = "local.openapi-3.2.r4";
 /// The code of a call that completes unsuccessfully because the final response is a
 /// non-2xx that the binding's `failure` does not map. It carries no data; the response's

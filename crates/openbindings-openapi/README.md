@@ -15,26 +15,39 @@ unknown kind ([roles and kinds](#roles-and-kinds)).
 
 ### 3.2 sequence records
 
-Under `local.openapi-3.2.r4`, a final 2xx JSON sequence is read record by record:
+Under `local.openapi-3.2.r4`, a final 2xx JSON sequence is read record by record, and a
+final 2xx event stream event by event:
 
 - A final 2xx response whose content is a JSON sequence the binding accepts
   (`application/json-seq` or a `+json-seq` type, `application/jsonl` or
   `application/x-ndjson`) delivers each record as its own output value, a one-element
   array holding that record. The binding's `output` applies to each array once. It is not
   applied again at the end of the sequence.
-- An empty sequence delivers no output values.
+- A final 2xx response with content in `text/event-stream` that the binding accepts
+  delivers each event it dispatches (WHATWG HTML, "Server-sent events") as its own output
+  value, a one-element array holding the event object: `data`, a string, then `event` and
+  `id`, strings, and `retry`, an integer, each only when the event's own block supplied a
+  valid one. `data` lines are joined with LF and never parsed as JSON. A block without
+  `data` dispatches nothing, and nothing is implied: no `message` type, no last event ID
+  carried over, no reconnection. The binding's `output` applies to each array once.
+- An empty sequence, or a stream that dispatches no event, delivers no output values.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
-  JSON sequence is read whole, as one array, for `failure` mapping and diagnostics.
+  JSON sequence is read whole, as one array, for `failure` mapping and diagnostics. A
+  non-2xx event stream cannot be read. A 204, a 304, an empty 205 and a response to HEAD
+  have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
-  `ERR_EXECUTION_FAILED` for a failed body). A body that the host retains whole and that
-  is incomplete delivers nothing.
+  `ERR_EXECUTION_FAILED` for a failed body). A JSON sequence body that the host retains
+  whole and that is incomplete delivers nothing. An event stream whose content ends early
+  delivers the events its received octets dispatched, whether the host offered or
+  retained them, and the call then fails with `ERR_EXECUTION_FAILED`; an event the
+  content ended inside is discarded.
 
-Records are delivered as they arrive only when the transport offers the content through
-its `TransportReport` while receiving it. Otherwise they are read from the retained
-content once the response completes. Either way, the configured limits still apply. The
-kind promises no unbounded streaming, and no streaming on every host. The 3.1 and 3.0
-kinds read every response whole.
+Records and events are delivered as they arrive only when the transport offers the
+content through its `TransportReport` while receiving it. Otherwise they are read from the
+retained content once the response ends. Either way, the configured limits still apply.
+The kind promises no unbounded streaming, and no streaming on every host. The 3.1 and 3.0
+kinds read every response whole, an event stream as one string.
 
 ## Embedding
 
@@ -347,7 +360,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 222 vectors give 220 passes and 2 refusals,
+the 3.2 delta corpus's 243 vectors give 241 passes and 2 refusals,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1145,7 +1158,12 @@ binding member is added for this case.
   spellings count once, and they go in ascending order of that spelling, joined by `, `
   without weights, so declaration order never changes the field. It is omitted when none
   is declared. A malformed response media key is ignored. A key carrying `q` makes
-  the target unusable (`openbindings.openapi.response-media-key-unusable`).
+  the target unusable (`openbindings.openapi.response-media-key-unusable`). In 3.2,
+  `multipart/mixed`, and `text/event-stream` under a key no final 2xx with content
+  dispatches to, are left out, since the kind cannot read them there (OA32-021). A 2xx goes
+  to its exact code, else `2XX`, else `default`, and a 204 or 205 carries no content, so an
+  event stream declared only under a non-2xx status, a 204 or 205, or a `default` beside
+  `2XX` is not named.
 - **Header names an API key cannot use:** connection-specific fields (`Connection`,
   `Keep-Alive`, `Proxy-Connection`), `Host`, `Transfer-Encoding`, `TE`, `Trailer`,
   `Upgrade`, `Expect` and every name beginning `Proxy-`; the fields the kinds
@@ -1235,10 +1253,12 @@ How content becomes a value:
 - **Typed zero-length representations** follow the same decoding rules as other
   representations. Empty text and empty binary data both yield `""`. Empty JSON
   fails decoding. In 3.2 a final 2xx JSON Lines, NDJSON or JSON text sequence the
-  binding accepts gives one value per record ([sequence records](#32-sequence-records)).
-  Any other complete sequence, such as a non-2xx one, becomes one ordered array, and an
+  binding accepts gives one value per record, and an event stream one per dispatched
+  event ([sequence records](#32-sequence-records)).
+  Any other complete JSON sequence, such as a non-2xx one, becomes one ordered array, and an
   empty one yields `[]`. There an incomplete item fails the whole representation, and the
-  decoder never emits a partial array. Event streams and mixed multipart remain unreadable.
+  decoder never emits a partial array. In 3.2 any other event stream, such as a non-2xx
+  one, and mixed multipart remain unreadable.
 - **Discarding a successful response.** Set `"output": false` on an operation
   whose contract admits no values. To discard a readable response, use
   `"output": "()"` in the binding data. The JSONata expression yields undefined.
@@ -1939,8 +1959,9 @@ those media under OA31-105 makes the binding stale, including when the selector
 omits a declared parameter. Pull proposes removing the selector, and
 an author can record a keep to retain the narrower selection. When the outputs
 differ, pull keeps an authored selection matching a declared success media.
-Where a choice is needed, pull prefers application/json, then other JSON, text,
-then bytes, breaking ties by canonical spelling. When pull selects among several
+Where a choice is needed, pull prefers application/json, then other JSON, then in 3.2
+JSON sequences and event streams, then text, then bytes, breaking ties by canonical
+spelling. When pull selects among several
 success media types, `response-media-chosen` names its choice and the alternatives.
 If the only success content key
 is `*/*` or `application/*`, pull selects `application/json` when each schema under
@@ -1955,7 +1976,11 @@ media keys give what the kinds' response reading (OA31-121) yields. In 3.2 a JSO
 sequence projects one output value per record: a one-item array whose item the projected
 `itemSchema`, and the plain `items` of a whole-sequence `schema`, constrain. What that
 `schema` says of the whole sequence, such as `minItems`, constrains no single value, so it
-is left out and reported as `sequence-constraints-not-projected`. Other representations follow
+is left out and reported as `sequence-constraints-not-projected`. An event stream projects
+one output value per dispatched event: a one-item array whose item the projected
+`itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
+so nothing of it, `items` included, is carried into an event, and any constraint it states
+is reported the same way. Other representations follow
 the ordinary media rules. A JSON type (`application/json`, `text/json` or any
 `+json` subtype) uses its schema and admits any value without one. A `text/*`
 type or another type with a `charset` parameter, including a non-sequential
