@@ -1669,7 +1669,8 @@ fn preflight(
     let profile = unit.profile.as_ref().expect("bound checked the profile");
     // A member map's constants are in every call, so one a call refuses at step 3
     // refuses them all.
-    let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
+    let (emitted, mut totals) =
+        constant_defects(&data, &p, profile, profile.sent_body(), options, control)?;
     let supplied = Supplied::read(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
@@ -1801,6 +1802,7 @@ fn prepare_request<T>(
                     body,
                     native.body_at.as_deref(),
                     profile,
+                    profile.sent_body(),
                     &data,
                     &options.limits,
                     Some(request),
@@ -1846,8 +1848,7 @@ fn prepare_request<T>(
                         let choice = data.part_media?.get(name)?.as_str()?;
                         (profile.whole_query.is_none()
                             || profile
-                                .body
-                                .as_ref()?
+                                .sent_body()?
                                 .matches_part_media(data.media, name, choice))
                         .then_some(choice)
                     },
@@ -2006,10 +2007,13 @@ fn prepare_request<T>(
 /// text, each multipart field's name and each value it is given, and nothing of octets.
 /// `at` is where the body is in the input value, `None` for a literal of the binding, which
 /// a refusal of content that cannot be sent names with the media type and the reason.
+/// `declared` is the request body as the caller reads it: a call's
+/// ([`analysis::Profile::sent_body`]), or a pull's judgment's.
 fn content<'p>(
     body: &request::Body<'_>,
     at: Option<&str>,
     profile: &'p analysis::Profile,
+    declared: Option<&'p crate::media::RequestMedia>,
     data: &BindingData<'p>,
     limits: &dynamic_openapi_client::Limits,
     invocation: Option<&BindingRequest>,
@@ -2025,10 +2029,7 @@ fn content<'p>(
         Some(_) => "The request gives a body",
         None => "The binding's member map gives a constant body",
     };
-    let declared = profile
-        .body
-        .as_ref()
-        .ok_or_else(|| request::body_undeclared(what))?;
+    let declared = declared.ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media;
     if let Some((cause, remedy)) = declared.excluded_choice(media) {
         return Err(classified(
@@ -2424,10 +2425,12 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
 /// expand to a concrete Paths key, a constant body's content, and the client's totals over
 /// the constants and the `Accept` line, which every call holds. The query names the
 /// constants emit, which a credential cannot share, are returned with those totals.
+/// `declared` is the request body as the caller reads it ([`content`]).
 pub(crate) fn constant_defects<'d>(
     data: &BindingData<'d>,
     p: &analysis::Prepared,
     profile: &analysis::Profile,
+    declared: Option<&crate::media::RequestMedia>,
     options: &crate::Options,
     control: &CancellationToken,
 ) -> Result<(security::SuppliedFields, request::Totals), Stop> {
@@ -2436,7 +2439,8 @@ pub(crate) fn constant_defects<'d>(
             let constants = request::mapped(map, None, &options.limits)?;
             let mut totals = request::constants(&constants, profile, &options.limits, control)?;
             if let Some(body) = &constants.body {
-                totals.add(content(body, None, profile, data, &options.limits, None)?.2);
+                let sent = content(body, None, profile, declared, data, &options.limits, None)?;
+                totals.add(sent.2);
             }
             (
                 request::emitted(Some(&constants), profile, data.path)?,

@@ -18,6 +18,10 @@ pub(crate) struct Reader<'a> {
     pub cancellation: &'a Cancellation,
     pub openapi30: bool,
     pub openapi32: bool,
+    /// Whether a 3.0 multipart member's own contentType stands in for its type list
+    /// ([`Self::typed_by_part`]). Only a call's reading sets it: the list gives no 3.0
+    /// type, so pull and every authoring judgment keep the OA30-017 refusal at the type.
+    pub part_types: bool,
 }
 
 enum Issue {
@@ -194,6 +198,34 @@ fn type_bit(value: &Value, openapi30: bool) -> Result<u8, Issue> {
         .ok_or_else(|| SchemaIssue::invalid_type(value, openapi30))
 }
 
+/// Whether a 3.0 `type` is a list of distinct JSON type names, which 3.0 does not read.
+fn listed_names(ty: &Value) -> bool {
+    let mut seen = BTreeSet::new();
+    ty.elements().is_some_and(|mut names| {
+        names.len() > 0
+            && names.all(|name| {
+                name.as_str().is_some_and(|name| {
+                    (name == "integer" || TYPE_NAMES.contains(&name))
+                        && seen.insert(name.to_owned())
+                })
+            })
+    })
+}
+
+/// The applicators any of which, on a 3.0 member or its body schema, keeps a type list's
+/// refusal ([`Reader::typed_by_part`]).
+const COMPOSITION: [&str; 4] = ["allOf", "oneOf", "anyOf", "not"];
+
+/// A schema value's authored site: its source and the offset where it starts.
+fn site(value: &Value) -> (usize, usize) {
+    (value.source_context().id, value.location().start)
+}
+
+/// Whether two schema values are the same authored site.
+fn same_site(a: &Value, b: &Value) -> bool {
+    site(a) == site(b)
+}
+
 fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
     if let Some(declaration) = schema.get("$schema") {
         if schema.get("$id").is_none() && !schema.location().pointer.is_empty() {
@@ -210,10 +242,13 @@ fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
 }
 
 impl Reader<'_> {
+    /// `parts` is the Encoding Object map of a `multipart/form-data` body, and `None` for any
+    /// other media ([`Self::typed_by_part`]).
     pub fn read(
         &self,
         schema: Option<&SchemaDescription>,
         form: bool,
+        parts: Option<&Value>,
         budget: &mut usize,
     ) -> Result<Schema, Error> {
         let Some(schema) = schema else {
@@ -221,7 +256,7 @@ impl Reader<'_> {
         };
         let read = (|| {
             self.profile(&schema.profile, &schema.value, Position::Body, form)?;
-            if !form || !self.needs_resolution(&schema.value)? {
+            if !form || !self.needs_resolution(&schema.value, parts)? {
                 return Ok(Schema::Readable {
                     wire: schema.value.clone(),
                     roots: Vec::new(),
@@ -229,7 +264,7 @@ impl Reader<'_> {
                     adapter_framed: false,
                 });
             }
-            self.resolve(&schema.value, budget)
+            self.resolve(&schema.value, parts, budget)
         })();
         match read {
             Ok(schema) => Ok(schema),
@@ -268,7 +303,7 @@ impl Reader<'_> {
     }
 
     /// Preserve the indexed wire schema without copying in the common inline case.
-    fn needs_resolution(&self, root: &Value) -> Result<bool, Issue> {
+    fn needs_resolution(&self, root: &Value, parts: Option<&Value>) -> Result<bool, Issue> {
         if referenced(root, self.openapi30)
             || ["allOf", "oneOf", "anyOf"]
                 .iter()
@@ -278,7 +313,7 @@ impl Reader<'_> {
         }
         let mut resolve = false;
         let properties = root.get("properties");
-        for (_, property) in properties
+        for (name, property) in properties
             .as_ref()
             .and_then(Value::members)
             .into_iter()
@@ -294,14 +329,24 @@ impl Reader<'_> {
                     check_child_dialect(schema)?;
                 }
                 if let Some(ty) = schema.get("type") {
-                    if !self.openapi30
-                        && let Some(types) = ty.elements()
-                    {
+                    if self.openapi30 {
+                        // OA30-017: a `type` that is not one 3.0 type name makes the form
+                        // body unusable, but where the member's own contentType stands in
+                        // for a list ([`Self::typed_by_part`]). The resolved view drops it.
+                        if type_bit(&ty, true).is_err() {
+                            if !(std::ptr::eq(schema, &property)
+                                && self.typed_by_part(name, &property, parts))
+                            {
+                                return Err(SchemaIssue::invalid_type(&ty, true));
+                            }
+                            resolve = true;
+                        }
+                    } else if let Some(types) = ty.elements() {
                         for name in types {
                             type_bit(&name, false)?;
                         }
                     } else {
-                        type_bit(&ty, self.openapi30)?;
+                        type_bit(&ty, false)?;
                     }
                 }
             }
@@ -323,6 +368,53 @@ impl Reader<'_> {
             resolve |= resolve_facts(&property) || items.as_ref().is_some_and(resolve_facts);
         }
         Ok(resolve)
+    }
+
+    /// OA30-016, OA30-017: a 3.0 `type` is one type name, and a list of names gives no row.
+    /// In a `multipart/form-data` body (`parts`) a list stands on a member's own inline
+    /// schema only where that member's Encoding Object names one concrete `contentType` the
+    /// client writes and no `Content-Transfer-Encoding` header
+    /// ([`crate::form::declares_part_media`]), which decides its part in place of the list. A
+    /// list holding anything but distinct JSON type names, a `format` that is not a string or
+    /// marks binary data, a `nullable` that is not a boolean, and `items`, a reference or a
+    /// composition, `not` included, beside the list keep the refusal. A reading that is not a
+    /// call's ([`Self::part_types`]) keeps it always.
+    fn typed_by_part(&self, name: &str, property: &Value, parts: Option<&Value>) -> bool {
+        self.openapi30
+            && self.part_types
+            && property.get("type").is_some_and(|ty| listed_names(&ty))
+            && property
+                .get("format")
+                .is_none_or(|f| f.as_str().is_some_and(|f| !matches!(f, "binary" | "byte")))
+            && property
+                .get("nullable")
+                .is_none_or(|n| n.as_bool().is_some())
+            && ["$ref", "items"]
+                .iter()
+                .chain(&COMPOSITION)
+                .all(|key| property.get(key).is_none())
+            && crate::form::declares_part_media(parts, name)
+    }
+
+    /// The sites of the member schemas whose type list [`Self::typed_by_part`] lets stand:
+    /// inline in a body schema that is itself neither a reference nor composed, `not`
+    /// included, never one reached through a reference or a composition.
+    fn listed(&self, body: &Value, parts: Option<&Value>) -> BTreeSet<(usize, usize)> {
+        if parts.is_none()
+            || referenced(body, self.openapi30)
+            || COMPOSITION.iter().any(|key| body.get(key).is_some())
+        {
+            return BTreeSet::new();
+        }
+        let properties = body.get("properties");
+        properties
+            .as_ref()
+            .and_then(Value::members)
+            .into_iter()
+            .flatten()
+            .filter(|(name, property)| self.typed_by_part(name, property, parts))
+            .map(|(_, property)| site(&property))
+            .collect()
     }
 
     fn handle(&self, value: &Value) -> Result<SchemaHandle, Issue> {
@@ -442,11 +534,21 @@ impl Reader<'_> {
         }
     }
 
-    fn resolve(&self, root: &Value, budget: &mut usize) -> Result<Schema, Issue> {
+    fn resolve(
+        &self,
+        root: &Value,
+        parts: Option<&Value>,
+        budget: &mut usize,
+    ) -> Result<Schema, Issue> {
         let mut work = self.limits.schema_fact_work;
         let roots = self.chain(root, Position::Body, &mut work)?;
+        // A body schema reached through a reference is not inline, so no member's own
+        // contentType stands in for its type list there ([`Self::typed_by_part`]).
+        let parts = parts.filter(|_| !referenced(root, self.openapi30));
+        // `root` itself already needs resolution; only a reference target is read again.
         if let [only] = roots.as_slice()
-            && !self.needs_resolution(only)?
+            && !same_site(only, root)
+            && !self.needs_resolution(only, parts)?
         {
             return Ok(Schema::Readable {
                 wire: only.clone(),
@@ -455,6 +557,10 @@ impl Reader<'_> {
                 adapter_framed: false,
             });
         }
+        let listed = match roots.as_slice() {
+            [only] => self.listed(only, parts),
+            _ => BTreeSet::new(),
+        };
         let mut remaining = *budget;
         let mut view = View {
             reader: self,
@@ -462,6 +568,7 @@ impl Reader<'_> {
             work,
             conflicts: BTreeMap::new(),
             adapter_framed: false,
+            listed,
         };
         let text = view.root(&roots, 0)?.text();
         let wire = Value::parse_with_cancellation(text, self.limits.clone(), self.cancellation)?;
@@ -509,6 +616,8 @@ struct View<'a, 'd> {
     work: usize,
     conflicts: BTreeMap<String, Conflict>,
     adapter_framed: bool,
+    /// The sites of the 3.0 member schemas whose type list their contentType stands in for.
+    listed: BTreeSet<(usize, usize)>,
 }
 impl View<'_, '_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Issue> {
@@ -650,8 +759,17 @@ impl View<'_, '_> {
                 match key {
                     "allOf" | "oneOf" | "anyOf" if position == Position::Body => {}
                     "allOf" | "oneOf" | "anyOf" if compose => {}
+                    // OA30-017: a `type` that is not one 3.0 type name makes the form body
+                    // unusable, but on a member whose contentType stands in for its list
+                    // ([`Reader::typed_by_part`]). The client refuses that list, so the
+                    // adapter drops it and frames the body.
+                    "type" if compose && type_bit(&v, true).is_err() => {
+                        if !self.listed.contains(&site(part)) {
+                            return Err(SchemaIssue::invalid_type(&v, true));
+                        }
+                        self.adapter_framed = true;
+                    }
                     "type" if compose => {
-                        type_bit(&v, true)?;
                         let previous = facts.get(key).and_then(Value::as_str);
                         match (previous, v.as_str()) {
                             (None, _) | (Some("number"), Some("integer")) => {
@@ -963,6 +1081,14 @@ impl View<'_, '_> {
                         if self.reader.openapi30 {
                             if !seen.insert((part.source_context().id, part.location().start)) {
                                 continue;
+                            }
+                            // A listed site stands only as the member's own schema, never
+                            // one a sibling, `items` or `allOf` reaches through a reference.
+                            if (depth > 0 || !same_site(&part, &root))
+                                && self.listed.contains(&site(&part))
+                                && let Some(ty) = part.get("type")
+                            {
+                                return Err(SchemaIssue::invalid_type(&ty, true));
                             }
                             self.adapter_framed |=
                                 part.get("anyOf").is_some() || part.get("oneOf").is_some();

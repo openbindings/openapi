@@ -1086,6 +1086,462 @@ async fn a_member_with_a_null_type_or_no_property_schema_takes_its_media_from_th
 }
 
 #[tokio::test]
+async fn a_30_type_list_stands_only_where_its_members_own_content_type_decides_its_part() {
+    // OA30-016 and OA30-017 (Q30-034): a 3.0 `type` that is not one 3.0 type name, a list or
+    // another name, makes the form body unusable. In `multipart/form-data` alone, a list of
+    // distinct type names on a member's own inline schema stands where that member's
+    // Encoding Object names one concrete `contentType` the client writes. That media type
+    // then decides the part, and the value must have a representation under it.
+    use openbindings_openapi::RefusalClass;
+    async fn refused(
+        src: &Source,
+        path: &str,
+        input: &str,
+    ) -> (
+        &'static str,
+        Option<openbindings_openapi::RefusalClass>,
+        String,
+    ) {
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let data = json!({"path": path, "method": "post"});
+        let request = sdk::request(KIND_30, &src.data, &data, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{path} {input}");
+        assert!(seen.borrow().is_empty(), "{path} {input}");
+        let why = why.unwrap();
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        let message = refusal.message().unwrap_or_default().to_owned();
+        (refusal.code(), refusal.class(), message)
+    }
+    let listed = json!({"type": ["string", "null"]});
+    let body = |meta: Value| json!({"type": "object", "properties": {"meta": meta, "note": {"type": "string"}}});
+    let own = |content_type: &str| Some(json!({"meta": {"contentType": content_type}}));
+    let as_json = own("application/json");
+    let multipart = "multipart/form-data";
+    // A declared Content-Transfer-Encoding could make the part Base64, as `format: byte`
+    // does (OA30-019). The adapter does not read its coding, so even an identity one counts.
+    let transfer = |header: &str, coding: &str| {
+        json!({"contentType": "application/json",
+            "headers": {header: {"schema": {"type": "string", "enum": [coding]}}}})
+    };
+    let composed_body = |key: &str, applied: Value| {
+        let mut schema = body(listed.clone());
+        schema[key] = applied;
+        schema
+    };
+    let pair =
+        json!({"type": "object", "properties": {"meta": listed.clone(), "other": listed.clone()}});
+    // A sibling reaching the listed member's own inline schema through a reference.
+    let meta_of = |path: &str| {
+        json!({"$ref": format!(
+            "#/paths/~1{}/post/requestBody/content/multipart~1form-data/schema/properties/meta",
+            &path[1..]
+        )})
+    };
+    let beside = |other: Value| {
+        let mut schema = body(listed.clone());
+        schema["properties"]["other"] = other;
+        schema
+    };
+    let mut api = document("3.0.4");
+    api["components"] = json!({"schemas": {
+        "Listed": listed.clone(),
+        "Body": body(listed.clone()),
+        "Chained": {"$ref": "#/components/schemas/Body"},
+        "Plain": body(json!({}))
+    }});
+    let paths = api["paths"].as_object_mut().unwrap();
+    for (path, media, schema, encoding) in [
+        ("/json", multipart, body(listed.clone()), as_json.clone()),
+        ("/text", multipart, body(listed.clone()), own("text/plain")),
+        ("/absent", multipart, body(listed.clone()), None),
+        (
+            "/invalid",
+            multipart,
+            body(listed.clone()),
+            own("not a media type"),
+        ),
+        (
+            "/list",
+            multipart,
+            body(listed.clone()),
+            own("application/json, text/plain"),
+        ),
+        (
+            "/wildcard",
+            multipart,
+            body(listed.clone()),
+            own("application/*"),
+        ),
+        (
+            "/charset",
+            multipart,
+            body(listed.clone()),
+            own("text/plain; charset=iso-8859-1"),
+        ),
+        (
+            "/other",
+            multipart,
+            body(listed.clone()),
+            Some(json!({"note": {"contentType": "application/json"}})),
+        ),
+        (
+            "/items",
+            multipart,
+            body(json!({"type": "array", "items": listed.clone()})),
+            as_json.clone(),
+        ),
+        (
+            "/all-of",
+            multipart,
+            body(json!({"allOf": [listed.clone()]})),
+            as_json.clone(),
+        ),
+        (
+            "/composed",
+            multipart,
+            json!({"allOf": [body(listed.clone())]}),
+            as_json.clone(),
+        ),
+        (
+            "/ref",
+            multipart,
+            body(json!({"$ref": "#/components/schemas/Listed"})),
+            as_json.clone(),
+        ),
+        // The Media Type Object's schema reaches the body through a reference, directly
+        // or along a chain; a referenced body without a list is the control.
+        (
+            "/body-ref",
+            multipart,
+            json!({"$ref": "#/components/schemas/Body"}),
+            as_json.clone(),
+        ),
+        (
+            "/body-chain",
+            multipart,
+            json!({"$ref": "#/components/schemas/Chained"}),
+            as_json.clone(),
+        ),
+        (
+            "/body-ref-plain",
+            multipart,
+            json!({"$ref": "#/components/schemas/Plain"}),
+            as_json.clone(),
+        ),
+        (
+            "/sibling-ref",
+            multipart,
+            beside(meta_of("/sibling-ref")),
+            as_json.clone(),
+        ),
+        (
+            "/sibling-items",
+            multipart,
+            beside(json!({"type": "array", "items": meta_of("/sibling-items")})),
+            as_json.clone(),
+        ),
+        (
+            "/sibling-all-of",
+            multipart,
+            beside(json!({"allOf": [meta_of("/sibling-all-of")]})),
+            as_json.clone(),
+        ),
+        (
+            "/binary",
+            multipart,
+            body(json!({"type": ["string", "null"], "format": "binary"})),
+            own("application/octet-stream"),
+        ),
+        (
+            "/format",
+            multipart,
+            body(json!({"type": ["string", "null"], "format": 5})),
+            as_json.clone(),
+        ),
+        (
+            "/unknown",
+            multipart,
+            body(json!({"type": ["string", "nothing"]})),
+            as_json.clone(),
+        ),
+        (
+            "/repeated",
+            multipart,
+            body(json!({"type": ["string", "string"]})),
+            as_json.clone(),
+        ),
+        (
+            "/named",
+            multipart,
+            body(json!({"type": "file"})),
+            as_json.clone(),
+        ),
+        (
+            "/not",
+            multipart,
+            body(json!({"type": ["string", "null"], "not": {"type": "object"}})),
+            as_json.clone(),
+        ),
+        (
+            "/one-of",
+            multipart,
+            body(json!({"type": ["string", "null"], "oneOf": [{"type": "string"}]})),
+            as_json.clone(),
+        ),
+        (
+            "/body-not",
+            multipart,
+            composed_body("not", json!({"required": ["absent"]})),
+            as_json.clone(),
+        ),
+        (
+            "/body-any-of",
+            multipart,
+            composed_body("anyOf", json!([{"required": ["note"]}])),
+            as_json.clone(),
+        ),
+        (
+            "/transfer",
+            multipart,
+            body(listed.clone()),
+            Some(json!({"meta": transfer("Content-Transfer-Encoding", "base64")})),
+        ),
+        (
+            "/transfer-identity",
+            multipart,
+            body(listed.clone()),
+            Some(json!({"meta": transfer("content-transfer-encoding", "binary")})),
+        ),
+        // Each member's own Encoding Object decides for that member alone.
+        (
+            "/cross-other",
+            multipart,
+            pair.clone(),
+            Some(json!({"meta": {"contentType": "application/json"},
+                "other": transfer("Content-Transfer-Encoding", "base64")})),
+        ),
+        (
+            "/cross-own",
+            multipart,
+            pair.clone(),
+            Some(
+                json!({"meta": transfer("Content-Transfer-Encoding", "base64"),
+                "other": {"contentType": "application/json"}}),
+            ),
+        ),
+        ("/untyped", multipart, body(json!({})), as_json.clone()),
+        (
+            "/urlencoded",
+            "application/x-www-form-urlencoded",
+            body(listed.clone()),
+            as_json.clone(),
+        ),
+    ] {
+        let mut content = json!({"schema": schema});
+        if let Some(encoding) = encoding {
+            content["encoding"] = encoding;
+        }
+        paths.insert(
+            path.into(),
+            json!({"post": {
+                "requestBody": {"content": {media: content}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+    }
+    let src = source(KIND_30, &api, None);
+    // The member's contentType decides its part, and the adapter frames the body.
+    for (path, input, media, content) in [
+        (
+            "/json",
+            r#"{"body":{"meta":{"n":1},"note":"y"}}"#,
+            "application/json",
+            r#"{"n":1}"#,
+        ),
+        (
+            "/json",
+            r#"{"body":{"meta":"x","note":"y"}}"#,
+            "application/json",
+            r#""x""#,
+        ),
+        (
+            "/text",
+            r#"{"body":{"meta":"x","note":"y"}}"#,
+            "text/plain",
+            "x",
+        ),
+        // With no type, there is no list, and the member's contentType decides as before.
+        (
+            "/untyped",
+            r#"{"body":{"meta":"x","note":"y"}}"#,
+            "application/json",
+            r#""x""#,
+        ),
+        // So too in a body reached through a reference.
+        (
+            "/body-ref-plain",
+            r#"{"body":{"meta":"x","note":"y"}}"#,
+            "application/json",
+            r#""x""#,
+        ),
+    ] {
+        let wire = send(&src, path, "post", None, input).await.unwrap();
+        let boundary = wire
+            .header("content-type")
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        let part = |name: &str, media: &str, content: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+            )
+        };
+        let expected = [
+            part("meta", media, content),
+            part("note", "text/plain", "y"),
+            format!("--{boundary}--\r\n"),
+        ]
+        .concat();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(expected.as_str()),
+            "{path} {input}"
+        );
+    }
+    // What that media type cannot carry is refused before any request: an object as
+    // text/plain, a form charset other than UTF-8 or US-ASCII (OA31-074) and an unpaired
+    // surrogate (OA31-053).
+    for (path, input) in [
+        ("/text", r#"{"body":{"meta":{"n":1}}}"#),
+        ("/json", r#"{"body":{"_charset_":"iso-8859-1","meta":"x"}}"#),
+        ("/json", r#"{"body":{"meta":"\ud800"}}"#),
+    ] {
+        let (code, _, _) = refused(&src, path, input).await;
+        assert_eq!(code, "body-unsendable", "{path} {input}");
+    }
+    // A contentType that is not a media type keeps its own refusal.
+    let (_, class, message) = refused(&src, "/invalid", r#"{"body":{"meta":"x"}}"#).await;
+    assert_eq!(class, Some(RefusalClass::Unusable));
+    assert!(message.contains("contentType"), "{message}");
+    // Everywhere else the type keeps the refusal at the type itself: no encoding, a list or
+    // range, a charset the client does not write, an encoding for another member, a list on
+    // `items`, under `allOf`, inside a composed body or through a reference, in a body
+    // reached through a reference, directly or along a chain, a member a sibling reaches
+    // through a reference, its `items` or its `allOf`, a binary or malformed `format`,
+    // unknown or repeated names, another name, `not` or `oneOf` beside the list, `not` or
+    // `anyOf` on the body, a Content-Transfer-Encoding header in the member's own Encoding
+    // Object, under any spelling and for any coding, and form-urlencoded content. Where one
+    // member keeps the refusal and another's own encoding stands in, the refusal names the
+    // member that keeps it.
+    for (path, at) in [
+        ("/absent", "/properties/meta/type"),
+        ("/not", "/properties/meta/type"),
+        ("/one-of", "/properties/meta/type"),
+        ("/body-not", "/properties/meta/type"),
+        ("/body-any-of", "/properties/meta/type"),
+        ("/transfer", "/properties/meta/type"),
+        ("/transfer-identity", "/properties/meta/type"),
+        ("/cross-other", "/properties/other/type"),
+        ("/cross-own", "/properties/meta/type"),
+        ("/list", "/properties/meta/type"),
+        ("/wildcard", "/properties/meta/type"),
+        ("/charset", "/properties/meta/type"),
+        ("/other", "/properties/meta/type"),
+        ("/items", "/properties/meta/items/type"),
+        ("/all-of", "/properties/meta/allOf/0/type"),
+        ("/composed", "/schema/allOf/0/properties/meta/type"),
+        ("/ref", "/components/schemas/Listed/type"),
+        ("/body-ref", "/components/schemas/Body/properties/meta/type"),
+        (
+            "/body-chain",
+            "/components/schemas/Body/properties/meta/type",
+        ),
+        (
+            "/sibling-ref",
+            "/paths/~1sibling-ref/post/requestBody/content/multipart~1form-data/schema/properties/meta/type",
+        ),
+        (
+            "/sibling-items",
+            "/paths/~1sibling-items/post/requestBody/content/multipart~1form-data/schema/properties/meta/type",
+        ),
+        (
+            "/sibling-all-of",
+            "/paths/~1sibling-all-of/post/requestBody/content/multipart~1form-data/schema/properties/meta/type",
+        ),
+        ("/binary", "/properties/meta/type"),
+        ("/format", "/properties/meta/type"),
+        ("/unknown", "/properties/meta/type"),
+        ("/repeated", "/properties/meta/type"),
+        ("/named", "/properties/meta/type"),
+        ("/urlencoded", "/properties/meta/type"),
+    ] {
+        let (code, class, message) = refused(&src, path, r#"{"body":{"meta":"x"}}"#).await;
+        assert_eq!(
+            (code, class),
+            ("body-unsendable", Some(RefusalClass::Unusable)),
+            "{path}"
+        );
+        assert!(
+            message.contains(at) && message.contains("(OA30-017, OA31-023)"),
+            "{path}: {message}"
+        );
+    }
+    // The list makes the body unusable even when a call leaves its member out and sends
+    // other parts, whether no member names an encoding or its own declares a transfer coding.
+    for path in ["/absent", "/transfer"] {
+        let (code, class, message) = refused(&src, path, r#"{"body":{"note":"y"}}"#).await;
+        assert_eq!(
+            (code, class),
+            ("body-unsendable", Some(RefusalClass::Unusable)),
+            "{path}"
+        );
+        assert!(
+            message.contains("/properties/meta/type") && message.contains("(OA30-017, OA31-023)"),
+            "{path}: {message}"
+        );
+    }
+    // Under the 3.1 and 3.2 kinds a type that names no JSON type still makes the form
+    // body unusable (OA31-079, OA32-020).
+    for (kind, version) in [(KIND_31, "3.1.2"), (openbindings_openapi::KIND_32, "3.2.0")] {
+        for member in [
+            json!({"type": ["string", "nothing"]}),
+            json!({"type": "file"}),
+        ] {
+            for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+                let mut api = document(version);
+                api["paths"].as_object_mut().unwrap().insert(
+                    "/listed".into(),
+                    json!({"post": {
+                        "requestBody": {"content": {media: {"schema": {
+                            "type": "object", "properties": {"meta": member.clone()}
+                        }}}},
+                        "responses": {"204": {"description": "empty"}}
+                    }}),
+                );
+                let src = source(kind, &api, None);
+                assert_eq!(
+                    send(
+                        &src,
+                        "/listed",
+                        "post",
+                        None,
+                        r#"{"body":{"meta":{"n":1}}}"#
+                    )
+                    .await
+                    .unwrap_err()
+                    .code(),
+                    "ERR_REFUSED",
+                    "{version} {media} {member}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_part_the_value_types_is_refused_before_any_challenge_where_the_client_types_it_otherwise()
  {
     // OA31-078 and OA30-016 let a multipart member's value choose its part's media type when

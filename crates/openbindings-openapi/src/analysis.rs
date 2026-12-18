@@ -748,6 +748,10 @@ pub(crate) struct Profile {
     pub query_styles: BTreeMap<String, QueryStyle>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
+    /// The request body as a call reads it, where that differs from `body`: a 3.0 multipart
+    /// member's own contentType stands in for its type list there
+    /// ([`crate::form_schema::Reader::part_types`]). Read it through [`Self::sent_body`].
+    sent_body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
     pub body_required: bool,
     /// Canonical response media by status, used for binding usability and `Accept`.
@@ -759,6 +763,11 @@ pub(crate) struct Profile {
     pub distinct: Vec<usize>,
 }
 impl Profile {
+    /// The request body a call sends. A pull, a check and a judgment of a binding read
+    /// `body`, which derives no contract from a type 3.0 does not read.
+    pub(crate) fn sent_body(&self) -> Option<&crate::media::RequestMedia> {
+        self.sent_body.as_ref().or(self.body.as_ref())
+    }
     /// partMedia is keyed by member name only. A shared choice must work
     /// in every form that takes it, even when the caller omits the field.
     pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
@@ -834,6 +843,10 @@ impl Profile {
                 + oauth2.sum::<usize>()
         });
         body.map_or(0, crate::media::RequestMedia::retained_bytes)
+            + self
+                .sent_body
+                .as_ref()
+                .map_or(0, crate::media::RequestMedia::retained_bytes)
             + self.responses.retained_bytes()
             + security.sum::<usize>()
             + self.security_failure.as_ref().map_or(0, |failure| {
@@ -2592,26 +2605,30 @@ fn profile(
     if query && request_body.is_none() {
         return Err(QUERY_BODY_EXCLUDED.into());
     }
+    let mut reader = crate::form_schema::Reader {
+        document,
+        limits: stop.limits,
+        control: stop.control,
+        cancellation: stop.cancellation,
+        openapi32: kind == Kind::OpenApi32,
+        openapi30: kind == Kind::OpenApi30,
+        part_types: false,
+    };
     let body = request_body
-        .map(|body| {
-            crate::media::RequestMedia::declared(
-                operation,
-                body,
-                query,
-                &crate::form_schema::Reader {
-                    document,
-                    limits: stop.limits,
-                    control: stop.control,
-                    cancellation: stop.cancellation,
-                    openapi32: kind == Kind::OpenApi32,
-                    openapi30: kind == Kind::OpenApi30,
-                },
-                budget,
-            )
-        })
+        .map(|body| crate::media::RequestMedia::declared(operation, body, query, &reader, budget))
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
+    // A call alone lets a 3.0 multipart member's own contentType stand in for its type list.
+    let sent_body = match (request_body, &body) {
+        (Some(declared), Some(read)) if read.part_typed() => {
+            reader.part_types = true;
+            crate::media::RequestMedia::declared(operation, declared, query, &reader, budget)
+                .map_err(NoProfile::Stopped)?
+                .ok()
+        }
+        _ => None,
+    };
     let responses = crate::media::ResponseMedia::read(&d, kind)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
     let distinct = if let Some(failure) = &security_failure {
@@ -2631,6 +2648,7 @@ fn profile(
         security,
         body_required: query || request_body.is_some_and(|b| b.required),
         body,
+        sent_body,
         responses,
         servers,
         server_failure,
