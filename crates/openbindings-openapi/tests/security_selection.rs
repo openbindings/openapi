@@ -9,7 +9,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{DirectLoopback, KIND_30, KIND_31, OpenApi, Options};
+use openbindings_openapi::{DirectLoopback, KIND_30, KIND_31, KIND_32, OpenApi, Options};
 use sdk::{alternatives, credential_origin, selected};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, call, challenge, host, source};
@@ -776,6 +776,118 @@ async fn oauth2_and_openid_connect_send_bearer_tokens_and_annotate_their_challen
             }),
             "{version}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_grouped_bearer_schemes_roles_are_never_requested_oauth_scopes() {
+    // OAS 3.1 and 3.2 let a requirement list roles for a scheme other than OAuth or OpenID
+    // Connect; they are not scopes. A bearer scheme sharing the Authorization header with an
+    // OAuth scheme adds none to its annotation, while another OAuth scheme's scopes do.
+    for (kind, version) in [(KIND_32, "3.2.0"), (KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let mut document = document(version);
+        let schemes = &mut document["components"]["securitySchemes"];
+        schemes["OAuth"] = json!({"type": "oauth2", "flows": {"authorizationCode": {
+            "authorizationUrl": "https://auth.example.test/authorize",
+            "tokenUrl": "https://auth.example.test/token",
+            "scopes": {"read": "Read things", "write": "Change things"}
+        }}});
+        schemes["Implicit"] = json!({"type": "oauth2", "flows": {"implicit": {
+            "authorizationUrl": "https://auth.example.test/authorize",
+            "scopes": {"write": "Change things"}
+        }}});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/roles".into(),
+            get(json!([{"OAuth": ["read"], "Token": ["admin"]}])),
+        );
+        paths.insert(
+            "/scopes".into(),
+            get(json!([{"OAuth": ["read"], "Implicit": ["write"]}])),
+        );
+        let src = source(kind, &document, None);
+        for (path, aliases, scopes) in [
+            ("/roles", ["OAuth", "Token"], json!({"read": "Read things"})),
+            (
+                "/scopes",
+                ["OAuth", "Implicit"],
+                json!({"read": "Read things", "write": "Change things"}),
+            ),
+        ] {
+            let challenge = challenge(&send(&src, path, None).await.unwrap_err());
+            let alternatives = alternatives(&challenge);
+            assert_eq!(alternatives.len(), 1, "{version} {path} {challenge}");
+            let offered =
+                &alternatives[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"];
+            for name in aliases {
+                assert_eq!(
+                    offered[name]["oauth2"]["scopes"], scopes,
+                    "{version} {path} {name} {challenge}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_grouped_openid_connect_schemes_scopes_stay_requested_and_roles_alone_request_none() {
+    // The role filter keeps OpenID Connect scopes: grouped with an OAuth scheme, they join its
+    // annotation. An OAuth requirement listing no scopes beside a bearer scheme's roles requests
+    // none, so the annotation carries no `scopes` member at all.
+    for (kind, version) in [(KIND_32, "3.2.0"), (KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let mut document = document(version);
+        let schemes = &mut document["components"]["securitySchemes"];
+        schemes["OAuth"] = json!({"type": "oauth2", "flows": {"authorizationCode": {
+            "authorizationUrl": "https://auth.example.test/authorize",
+            "tokenUrl": "https://auth.example.test/token",
+            "scopes": {"read": "Read things", "write": "Change things"}
+        }}});
+        schemes["Oidc"] = json!({"type": "openIdConnect", "openIdConnectUrl": "https://auth.example.test/.well-known/openid-configuration"});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/openid".into(),
+            get(json!([{"OAuth": ["read"], "Oidc": ["openid"]}])),
+        );
+        paths.insert(
+            "/roles-alone".into(),
+            get(json!([{"OAuth": [], "Token": ["admin"]}])),
+        );
+        let src = source(kind, &document, None);
+        let offered = |prompt: &Value| {
+            let alternatives = alternatives(prompt);
+            assert_eq!(alternatives.len(), 1, "{version} {prompt}");
+            alternatives[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"].clone()
+        };
+
+        let prompt = challenge(&send(&src, "/openid", None).await.unwrap_err());
+        let named = offered(&prompt);
+        for name in ["OAuth", "Oidc"] {
+            assert_eq!(
+                named[name]["oauth2"]["scopes"],
+                json!({"read": "Read things", "openid": ""}),
+                "{version} {name} {prompt}"
+            );
+        }
+
+        let prompt = challenge(&send(&src, "/roles-alone", None).await.unwrap_err());
+        let named = offered(&prompt);
+        for name in ["OAuth", "Token"] {
+            let hint = named[name].get("oauth2").cloned();
+            assert_eq!(
+                hint,
+                Some(json!({
+                    "authorizationUrl": "https://auth.example.test/authorize",
+                    "tokenUrl": "https://auth.example.test/token"
+                })),
+                "{version} {name} {prompt}"
+            );
+            assert!(
+                hint.unwrap().get("scopes").is_none(),
+                "{version} {name} {prompt}"
+            );
+        }
     }
 }
 
