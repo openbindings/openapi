@@ -103,19 +103,20 @@ impl Family {
             }
         }
     }
-    /// Whether a supplied credential is in this family's form: `{username, password}`, two
-    /// strings, for HTTP Basic, and a string otherwise. A string holding an unpaired
-    /// surrogate does not decode, so it is in no form.
+    /// Whether a supplied credential is in this family's form: for HTTP Basic, an object of
+    /// exactly two members, `username` and `password`, each a string, and a string otherwise.
+    /// A string holding an unpaired surrogate does not decode, so it is in no form. Member
+    /// names compare decoded, as [`Self::credential`] reads them, so an escaped spelling is
+    /// the plain one, and a name repeated in either spelling leaves the other absent. An
+    /// object of any other size is rejected by its member count alone.
     fn in_form(self, value: JsonRef<'_>) -> bool {
         match self {
-            Self::Basic => value.members().is_some_and(|members| {
-                let mut names = BTreeSet::new();
-                members.into_iter().all(|m| {
-                    matches!(m.name.as_str(), Some("username" | "password"))
-                        && m.value.as_str().is_some()
-                        && names.insert(m.name.text())
-                }) && names.len() == 2
-            }),
+            Self::Basic => {
+                value.members().is_some_and(|members| members.len() == 2)
+                    && ["username", "password"]
+                        .into_iter()
+                        .all(|name| value.get(name).is_some_and(|v| v.as_str().is_some()))
+            }
             // Never read, so in no form it could fail.
             Self::Excluded | Self::Undefined => true,
             // A client certificate is never a value: any value under its name is in no
@@ -968,5 +969,41 @@ mod tests {
             examined <= N,
             "{examined} scheme sets examined for {N} alternatives"
         );
+    }
+
+    #[test]
+    fn basic_credential_member_names_compare_decoded() {
+        // `username` with its `n` escaped, as JSON text spells it.
+        const ESCAPED: &str = concat!("user", "\\", "u006eame");
+        assert_eq!(ESCAPED.as_bytes(), b"user\x5Cu006eame");
+        let in_form = |text: &str| Family::Basic.in_form(JsonValue::parse(text).unwrap().view());
+        // Either order, and either spelling of a member name.
+        for (case, text) in [
+            r#"{"username":"u","password":"p"}"#.to_owned(),
+            r#"{"password":"p","username":"u"}"#.to_owned(),
+            format!(r#"{{"{ESCAPED}":"u","password":"p"}}"#),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(in_form(text), "case {case}");
+        }
+        // A member repeated in either spelling, absent or extra, a value that is no decoded
+        // string, and anything but an object.
+        for (case, text) in [
+            r#"{"username":"u","username":"v"}"#.to_owned(),
+            format!(r#"{{"username":"u","{ESCAPED}":"v"}}"#),
+            format!(r#"{{"username":"u","{ESCAPED}":"v","password":"p"}}"#),
+            r#"{"username":"u"}"#.to_owned(),
+            r#"{"username":"u","password":"p","realm":"r"}"#.to_owned(),
+            r#"{"username":"u","password":1}"#.to_owned(),
+            r#"{"username":"u","password":"\uD800"}"#.to_owned(),
+            r#"["u","p"]"#.to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(!in_form(text), "case {case}");
+        }
     }
 }
