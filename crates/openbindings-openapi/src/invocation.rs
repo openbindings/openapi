@@ -184,6 +184,10 @@ impl TransportReport {
     /// dispatched event, as it completes, is then mapped by the binding's `output` and sent as
     /// an output, unless the mapping leaves it undefined.
     /// `n` is [`crate::Options::diagnostic_content_bytes`].
+    ///
+    /// `Some` commits the host to that response: an outcome that then claims no dispatch, no
+    /// response or another status fails the call, with no redirect, challenge, refusal or
+    /// advice to send again, even when no content was offered and no output sent.
     pub fn retain_prefix(&mut self, status: u16, headers: &[Header]) -> Option<usize> {
         let mut relay = lock(&self.relay);
         let armed = relay.armed.as_ref()?;
@@ -309,9 +313,9 @@ impl TransportReport {
             waker.wake();
         }
     }
-    /// Whether a response's content was admitted to be offered while received.
-    fn observed(&self) -> bool {
-        lock(&self.relay).status.is_some()
+    /// The status of the response whose content was admitted to be offered while received.
+    fn observed(&self) -> Option<u16> {
+        lock(&self.relay).status
     }
     /// Octets acknowledged, and whether any offered octets are not.
     fn delivery(&self) -> (usize, bool) {
@@ -817,23 +821,40 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 sequence.received = Some(received(true));
                 sequence
             }
-            _ => {
-                let mut why = OpenApiDiagnostic::failure(
-                    "The transport's outcome does not match the response content it offered while receiving it.".into(),
-                    Remedy::implementation("response observation"),
-                );
-                why.response = response::ResponseDiagnostics::of(
-                    sent,
-                    outcome,
-                    self.head,
-                    self.provider.options.diagnostic_content_bytes,
-                );
-                self.report(why);
-                return Some(Err(InvocationError::execution_failed().into()));
-            }
+            _ => return Some(Err(self.mismatch(sent, outcome).into())),
         };
         self.sequence = Some(sequence);
         Some(Ok(()))
+    }
+
+    /// Whether `outcome` contradicts the response the host admitted through
+    /// [`TransportReport::retain_prefix`]: the outcome claims that nothing was sent, no
+    /// response, or another status. Admission follows a 2xx's complete header section, so it
+    /// shows the request was sent and answered whether or not any content was offered, read
+    /// or mapped to an output: no redirect, challenge, refusal or advice to send again may
+    /// follow from the outcome.
+    fn contradicts(&self, outcome: &Outcome) -> bool {
+        let Some(status) = self.transport_report.observed() else {
+            return false;
+        };
+        outcome.dispatch() == DispatchEvidence::NotDispatched || outcome.status() != Some(status)
+    }
+
+    /// Report an outcome that does not match the response content the host offered while
+    /// receiving it, with the response it claims, and the terminal that ends the call.
+    fn mismatch(&self, sent: &PreparedRequest, outcome: &Outcome) -> InvocationError {
+        let mut why = OpenApiDiagnostic::failure(
+            "The transport's outcome does not match the response content it offered while receiving it.".into(),
+            Remedy::implementation("response observation"),
+        );
+        why.response = response::ResponseDiagnostics::of(
+            sent,
+            outcome,
+            self.head,
+            self.provider.options.diagnostic_content_bytes,
+        );
+        self.report(why);
+        InvocationError::execution_failed()
     }
 
     /// Under [`crate::KIND_32`], the events of a final 2xx `text/event-stream` whose exchange
@@ -845,7 +866,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let plan = self.plan.as_ref()?;
         if !plan.incremental()
             || self.sequence.is_some()
-            || self.transport_report.observed()
+            || self.transport_report.observed().is_some()
             || self.transport_report.delivery() != (0, false)
             || outcome.streamed_bytes().is_some()
             || outcome.dispatch() != DispatchEvidence::Dispatched
@@ -1111,6 +1132,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 // the host made of the exchange it asked to end.
                 if let Some((status, unread)) = this.late.take() {
                     break Poll::Ready(Err(this.fail(unread, status, &sent, &outcome)));
+                }
+                // An admitted response, with or without content taken, outranks an outcome
+                // that contradicts it: nothing is sent again, no credentials are asked for and
+                // nothing is refused on that outcome's word.
+                if this.contradicts(&outcome) {
+                    break Poll::Ready(Err(this.mismatch(&sent, &outcome)));
                 }
                 // A request the host or the client's admission shows was never dispatched was
                 // not sent: before the first request is sent the invocation is refused; after
