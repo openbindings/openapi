@@ -5,4 +5,3 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q30-034 profile body-unsendable -- The multipart schema reader rejects a type expressed as an array. OA30-017 calls for the supplied value’s JSON type in this case.

@@ -542,7 +542,17 @@ impl RequestMedia {
                     }
                 }
             }
-            key.schema = reader.read(declared.schema.as_ref(), form_read(&key.media), budget)?;
+            // A 3.0 multipart member's own contentType can stand in for a type list.
+            let parts = declared
+                .encoding
+                .as_ref()
+                .filter(|_| key.media.is("multipart", "form-data"));
+            key.schema = reader.read(
+                declared.schema.as_ref(),
+                form_read(&key.media),
+                parts,
+                budget,
+            )?;
         }
         // A QUERY needs a representation even when the Request Body Object is optional.
         // An open range or a sole malformed key can still admit an explicit media election.
@@ -613,6 +623,20 @@ impl RequestMedia {
             openapi32: false,
             binary_format_default: false,
         })
+    }
+    /// Whether a call's reading ([`crate::form_schema::Reader::part_types`]) can differ from
+    /// this one: a 3.0 `multipart/form-data` key with an Encoding Object whose schema keeps
+    /// the OA30-017 refusal at a type.
+    pub fn part_typed(&self) -> bool {
+        self.openapi30
+            && self.keys.iter().any(|key| {
+                key.media.is("multipart", "form-data")
+                    && key.encoding.is_some()
+                    && matches!(
+                        &key.schema,
+                        Schema::Detailed(issue) if issue.reason == crate::pull::FORM_DECLARATION
+                    )
+            })
     }
     /// Whether a declared key makes the request body unusable (OA31-035): one that is not a
     /// media type or range, carries `boundary` or holds CR or LF, or one equal to another.

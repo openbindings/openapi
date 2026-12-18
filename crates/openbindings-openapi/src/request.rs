@@ -843,8 +843,7 @@ pub(crate) fn parameters(
     {
         crate::form::check_choices(query.view(), false, parts, |name, choice| {
             profile
-                .body
-                .as_ref()
+                .sent_body()
                 .is_some_and(|b| b.matches_part_media(data.and_then(|d| d.media), name, choice))
         })?;
     }

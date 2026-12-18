@@ -348,7 +348,7 @@ beside it. A profile refusal is one before any request where the kinds send one 
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
 the 3.2 delta corpus's 222 vectors give 220 passes and 2 refusals,
-and the 3.0 delta corpus's 87 vectors give 86 passes and 1 refusal. Every vector that does not pass is listed with its reason in
+and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -1097,7 +1097,7 @@ style-branch part; form-urlencoded keeps the style branch. A member's default me
 is keyed on its Schema Object's `type`, a string naming one of OAS 3.0's six types with
 `nullable` changing nothing, and on `format`: `object` JSON, `string` with `format: binary`
 Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items by
-`items`, and no schema, no `type` or another `type` following the value, where 3.1 sends a
+`items`, and no schema, no `type` or another type name following the value, where 3.1 sends a
 schema without `type` as octets. A member whose schema declares `format: byte`, whatever
 its `type`, is sent as its own text in form-urlencoded content, whatever its `contentType`
 (OA30-020, ruling R3-13), and so is each item of an array value whose `items` declares it,
@@ -1110,6 +1110,23 @@ meaning either, and the members beside a Reference Object's `$ref` are ignored (
 so a static reference supplies its target’s wire facts. If the reference cannot be resolved,
 a member that needs those facts refuses when supplied. Other members can still be sent. A multipart member whose media type its value decides is a
 part as in 3.1.
+
+An absent 3.0 `type` keeps that fallback, but a `type` holding a list of type names is
+malformed, and it makes the `multipart/form-data` body declaration unusable even when the
+other parts are sound. The one exception is a direct inline property of the body's own
+schema whose `encoding.<member>.contentType` names a single concrete media type the
+adapter can send. For example, if a `meta` property has `"type": ["string", "null"]`
+and the supplied value is the object `{"n":1}`, that object is sent as one
+`application/json` part when `encoding.meta.contentType` is `application/json`. It is
+refused when that Encoding Object is absent. When the Encoding Object names `text/plain`,
+that object is refused, but a supplied string could be sent as `text/plain`. The
+exception covers only that shape in `multipart/form-data` content. It does not apply to
+a property reached by `$ref` or by `allOf`, `oneOf` or `anyOf`; to array `items`; to a
+schema that also declares `format: binary` or `format: byte`, or a malformed `nullable`
+or `format`; to form-urlencoded content; to a transfer coding; or to a list holding an
+invalid or repeated type name. Pull still warns
+about the malformed schema and does not derive an input contract from that list. No
+binding member is added for this case.
 
 ### Fields the kinds set
 
@@ -1672,7 +1689,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   `patternProperties` or `unevaluatedProperties`. The adapter reads the same schemas'
   own `type` and refuses a part whose media type the client would choose otherwise,
   before any challenge, and a pull does not offer a multipart body it refuses whatever
-  the value. The client would need to take the part media type the adapter elects
+  the value. A 3.0 list of type names instead makes the whole body unusable, with the
+  one exception [request media](#request-media) gives. The client would need to take the part media type the adapter elects
   whenever no `contentType` is declared. It also reads a fact of the body schema for
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`

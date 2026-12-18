@@ -64,7 +64,10 @@
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
 //! `allowReserved` are ignored, so every member takes the media branch; a member's default
 //! media type is keyed on its Schema Object's one `type` name and `format` (`binary` and
-//! `byte` are octets), a schema without `type` following the value; a member whose schema
+//! `byte` are octets), a schema without `type` following the value; a `type` that is not one
+//! 3.0 type name makes the body unusable, but a list of type names on a multipart member's
+//! own schema stands where that member's Encoding Object names one concrete `contentType`,
+//! in a body the adapter frames ([`crate::form_schema`]); a member whose schema
 //! declares `format: byte`, whatever its `type`, is sent as its own text in form-urlencoded
 //! content, whatever its `contentType`, as is each item of an array value whose `items`
 //! declares it, whatever the property's `type`, and a multipart part whose schema declares
@@ -2659,17 +2662,7 @@ pub(crate) fn logical_fields(
         && form
             .encoding
             .and_then(Value::members)
-            .is_some_and(|mut entries| {
-                entries.any(|(_, e)| {
-                    e.get("headers")
-                        .and_then(|h| {
-                            Some(h.members()?.any(|(key, _)| {
-                                key.eq_ignore_ascii_case("content-transfer-encoding")
-                            }))
-                        })
-                        .unwrap_or(false)
-                })
-            });
+            .is_some_and(|mut entries| entries.any(|(_, e)| transfer_header(&e) == Some(true)));
     let use_client = per_item
         || declares_transfer
         || formats.and_then(|f| f.get("body")).is_some()
@@ -2697,6 +2690,19 @@ pub(crate) fn logical_fields(
         fields.push((name.into(), exact));
     }
     Ok(Some(fields))
+}
+
+/// Whether an Encoding Object declares a `Content-Transfer-Encoding` part header, whatever
+/// its declaration; `None` when its `headers` is not an object, which rules none out.
+fn transfer_header(entry: &Value) -> Option<bool> {
+    let Some(headers) = entry.get("headers") else {
+        return Some(false);
+    };
+    Some(
+        headers
+            .members()?
+            .any(|(key, _)| key.eq_ignore_ascii_case("content-transfer-encoding")),
+    )
 }
 
 pub(crate) fn identity_coding(coding: &Value) -> bool {
@@ -3102,6 +3108,27 @@ fn content_type(declared: &str) -> Result<Kind, FormProblem> {
         media::Row::Text => Ok(Kind::Text),
         media::Row::Other => Ok(Kind::Octets),
     }
+}
+
+/// Whether the multipart member `name`'s own Encoding Object, in `encoding`, declares one
+/// concrete `contentType` that decides its part: no list, range or form ([`content_type`]),
+/// a media type the client reads, and no charset but UTF-8 ([`client_charset`]). That
+/// Encoding Object must declare no `Content-Transfer-Encoding` header and have readable
+/// `headers` ([`transfer_header`]). This adapter does not read such a header's coding, so it
+/// cannot rule out Base64, the effect of `format: byte` (OA30-019).
+pub(crate) fn declares_part_media(encoding: Option<&Value>, name: &str) -> bool {
+    let Some(entry) = encoding.and_then(|e| e.get(name)) else {
+        return false;
+    };
+    transfer_header(&entry) == Some(false)
+        && entry
+            .get("contentType")
+            .and_then(|t| t.as_str().map(str::to_owned))
+            .is_some_and(|text| {
+                content_type(&text).is_ok()
+                    && Media::parse(&text).is_some_and(|m| m.client_reads())
+                    && client_charset(&text)
+            })
 }
 
 /// A media-branch value's octets under a decided `kind`, at most `remaining` of them; in
