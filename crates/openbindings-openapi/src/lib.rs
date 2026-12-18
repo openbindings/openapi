@@ -850,7 +850,7 @@ mod cache_tests {
         let provider = OpenApi::default();
         let control = CancellationToken::new();
         let data = |location: &str| {
-            serde_json_compat::from_str::<serde_json_compat::Value>(data(location).text()).unwrap()
+            serde_json_compat::from_str::<serde_json_compat::Value>(&data(location).text()).unwrap()
         };
         let binding = |source: &str, path: &str| {
             serde_json_compat::json!({"operation":"health","source":source,

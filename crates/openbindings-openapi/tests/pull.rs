@@ -49,7 +49,7 @@ async fn a_pull_adds_to_the_document_and_leaves_its_source_unchanged() {
         source.value().text(),
         document.source("user_source").unwrap().value().text()
     );
-    assert_eq!(result.document.name(), Some("Parcels"));
+    assert_eq!(result.document.name().as_deref(), Some("Parcels"));
     // Every added binding names the pulled source, and the original stays as it was.
     for binding in result.document.bindings().unwrap() {
         assert_eq!(binding.source_key(), "user_source");
@@ -141,7 +141,7 @@ async fn fresh_nested_resources_preserve_mounts_and_reference_bases() {
                 .unwrap()
                 .as_str()
                 .unwrap()
-                .to_owned()
+                .into_owned()
         })
         .collect();
     assert_eq!(

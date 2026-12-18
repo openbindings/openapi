@@ -73,11 +73,11 @@ const FAILURE: Unacted = Unacted::invalid(
 );
 /// Binding data this implementation can act on, borrowed from the binding.
 pub(crate) struct BindingData<'a> {
-    pub path: &'a str,
-    pub method: &'a str,
+    pub path: Cow<'a, str>,
+    pub method: Cow<'a, str>,
     pub additional: bool,
     /// The request content's media type, when the binding names one.
-    pub media: Option<&'a str>,
+    pub media: Option<Cow<'a, str>>,
     /// The media type selected for each named multipart member.
     pub array_format: Option<JsonRef<'a>>,
     pub part_media: Option<JsonRef<'a>>,
@@ -95,22 +95,22 @@ pub(crate) struct BindingData<'a> {
 }
 
 /// The text of each member written as a JSONata expression.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Expressions<'a> {
-    pub input: Option<&'a str>,
-    pub output: Option<&'a str>,
-    pub failure: Option<&'a str>,
+    pub input: Option<Cow<'a, str>>,
+    pub output: Option<Cow<'a, str>>,
+    pub failure: Option<Cow<'a, str>>,
 }
-impl<'a> Expressions<'a> {
+impl Expressions<'_> {
     /// Each expression with the pointer of its member.
-    pub fn each(self) -> impl Iterator<Item = (&'static str, &'a str)> {
+    pub fn each(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
-            ("/input", self.input),
-            ("/output", self.output),
-            ("/failure", self.failure),
+            ("/input", &self.input),
+            ("/output", &self.output),
+            ("/failure", &self.failure),
         ]
         .into_iter()
-        .filter_map(|(at, text)| Some((at, text?)))
+        .filter_map(|(at, text)| Some((at, text.as_deref()?)))
     }
 }
 
@@ -163,7 +163,7 @@ impl BindingData<'_> {
                 Remedy::binding_data("/media").stated(),
             ));
         }
-        let media = self.media?;
+        let media = self.media.as_deref()?;
         match &profile.body {
             None => Some((
                 "media-unmatched",
@@ -175,7 +175,7 @@ impl BindingData<'_> {
             )),
             Some(body) if profile.body_required && !body.matches(media) => Some((
                 "media-unmatched",
-                body.unchosen(self.media),
+                body.unchosen(Some(media)),
                 Remedy::binding_data("/media"),
             )),
             Some(_) => None,
@@ -190,7 +190,7 @@ impl BindingData<'_> {
             return None;
         }
         let body = profile.body.as_ref()?;
-        let (sent, _) = body.elect(self.media)?;
+        let (sent, _) = body.elect(self.media.as_deref())?;
         let takes = match crate::media::Media::parse(sent)?.row() {
             crate::media::Row::Text => "a string",
             crate::media::Row::Other => "a Base64 string",
@@ -218,7 +218,7 @@ impl BindingData<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct InputMembers<'a> {
     /// Exact names taken by slots. A constant consumes no input member.
-    pub names: BTreeSet<&'a str>,
+    pub names: BTreeSet<Cow<'a, str>>,
     /// Whether the body slot takes all remaining members.
     pub rest: bool,
 }
@@ -237,7 +237,7 @@ pub(crate) fn mapped_members(map: JsonRef<'_>) -> InputMembers<'_> {
         rest: false,
     };
     for part in map.members().into_iter().flatten() {
-        if part.name.as_str() == Some("body") {
+        if part.name.as_str().as_deref() == Some("body") {
             match Slot::read(part.value, true) {
                 Some(Slot::Member(name)) => {
                     taken.names.insert(name);
@@ -261,11 +261,14 @@ pub(crate) fn mapped_members(map: JsonRef<'_>) -> InputMembers<'_> {
 pub fn unexposed_output_headers(data: JsonRef<'_>) -> impl Iterator<Item = (&str, String)> {
     data.get("output").and_then(|m| m.get("header")).and_then(|h| h.members())
         .into_iter().flatten().filter_map(|field| {
-            let name = field.name.as_str()?;
+            // A member name borrows from the data whenever it is scalar text.
+            let Cow::Borrowed(name) = field.name.as_str()? else {
+                return None;
+            };
             let member = field.value.as_str()?;
             crate::response::ABSENT.iter().any(|absent| name.eq_ignore_ascii_case(absent)).then(|| (
                 name, format!("The response view always omits the header {}, so it cannot supply the output member {} (OA31-123).",
-                crate::stop::quoted(name), crate::stop::quoted(member))
+                crate::stop::quoted(name), crate::stop::quoted(&member))
             ))
         })
 }
@@ -276,7 +279,7 @@ pub(crate) struct OutputMap<'a> {
     /// The output member holding the value the content becomes, or `"*"` for its members.
     pub body: Option<Slot<'a>>,
     /// Each header field's lowercase name, with the output member holding its value.
-    pub header: Vec<(String, &'a str)>,
+    pub header: Vec<(String, Cow<'a, str>)>,
 }
 impl<'a> OutputMap<'a> {
     /// Read an `output` object: `body` names a member or is `"*"`; `header` maps field
@@ -298,7 +301,7 @@ impl<'a> OutputMap<'a> {
                 .name
                 .as_str()
                 .ok_or_else(|| parent("an output location has an unpaired surrogate"))?;
-            match slot_name {
+            match &*slot_name {
                 "body" if output.body.is_none() => {
                     let name = slot.value.as_str().ok_or_else(|| {
                         Unacted::invalid(
@@ -309,7 +312,7 @@ impl<'a> OutputMap<'a> {
                     output.body = Some(if name == "*" {
                         Slot::Rest
                     } else {
-                        if !members.insert(name) {
+                        if !members.insert(name.clone()) {
                             return Err(Unacted::invalid(
                                 "the output member is already used",
                                 "/output/body",
@@ -330,13 +333,13 @@ impl<'a> OutputMap<'a> {
                         let name = field.name.as_str().ok_or_else(|| {
                             invalid_header("an output header name has an unpaired surrogate")
                         })?;
-                        let invalid = |cause| Unacted::member(cause, "/output/header", name);
+                        let invalid = |cause| Unacted::member(cause, "/output/header", &name);
                         let member = field
                             .value
                             .as_str()
                             .ok_or_else(|| invalid("the header slot must name an output member"))?;
                         let lower = name.to_ascii_lowercase();
-                        if !token(name) {
+                        if !token(&name) {
                             return Err(invalid(
                                 "the output header name is outside the HTTP field name grammar",
                             ));
@@ -346,7 +349,7 @@ impl<'a> OutputMap<'a> {
                                 "the output header name repeats another ignoring case",
                             ));
                         }
-                        if !members.insert(member) {
+                        if !members.insert(member.clone()) {
                             return Err(invalid("the output member is already used"));
                         }
                         output.header.push((lower, member));
@@ -356,14 +359,14 @@ impl<'a> OutputMap<'a> {
                     return Err(Unacted::member(
                         "the output location is repeated",
                         "/output",
-                        slot_name,
+                        &slot_name,
                     ));
                 }
                 _ => {
                     return Err(Unacted::member(
                         "the output location is undefined",
                         "/output",
-                        slot_name,
+                        &slot_name,
                     ));
                 }
             }
@@ -385,7 +388,7 @@ impl<'a> BindingData<'a> {
             if data.get("additionalMethod").is_some() {
                 return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
             }
-            if data.get("method").and_then(|m| m.as_str()) == Some("query") {
+            if data.get("method").and_then(|m| m.as_str()).as_deref() == Some("query") {
                 return Err(METHOD);
             }
             for location in ["input", "arrayFormat"] {
@@ -407,7 +410,10 @@ impl<'a> BindingData<'a> {
     /// The data of a binding that adapts by maps alone, which a pull can judge, or `None`
     /// for one with an expression, whose text does not say what it takes or gives.
     pub fn mapped(data: JsonRef<'a>) -> Result<Option<Self>, Unacted> {
-        Self::read(data).map(|data| data.expressions.each().next().is_none().then_some(data))
+        Self::read(data).map(|data| {
+            let mapped = data.expressions.each().next().is_none();
+            mapped.then_some(data)
+        })
     }
     pub fn read(data: JsonRef<'a>) -> Result<Self, Unacted> {
         let members = data.members().ok_or(NOT_OBJECT)?;
@@ -421,11 +427,11 @@ impl<'a> BindingData<'a> {
         let mut expressions = Expressions::default();
         for member in members {
             let name = member.name.as_str().ok_or(NAME)?;
-            if !names.insert(name) {
-                return Err(Unacted::member("a member is repeated", "", name));
+            if !names.insert(name.clone()) {
+                return Err(Unacted::member("a member is repeated", "", &name));
             }
             let value = member.value;
-            match name {
+            match &*name {
                 "path" => {
                     path = Some(value.as_str().filter(|p| p.starts_with('/')).ok_or(PATH)?);
                 }
@@ -448,7 +454,7 @@ impl<'a> BindingData<'a> {
                     method = Some(
                         value
                             .as_str()
-                            .filter(|m| METHODS.contains(m) || *m == "query")
+                            .filter(|m| METHODS.contains(&&**m) || *m == "query")
                             .ok_or(METHOD)?,
                     );
                 }
@@ -470,7 +476,8 @@ impl<'a> BindingData<'a> {
                     let mut locations = BTreeSet::new();
                     for location in value.members().ok_or_else(invalid)? {
                         let at = location.name.as_str().ok_or_else(invalid)?;
-                        if !matches!(at, "query" | "body" | "querystring") || !locations.insert(at)
+                        if !matches!(&*at, "query" | "body" | "querystring")
+                            || !locations.insert(at)
                         {
                             return Err(invalid());
                         }
@@ -480,6 +487,7 @@ impl<'a> BindingData<'a> {
                                 || field
                                     .value
                                     .as_str()
+                                    .as_deref()
                                     .and_then(crate::formats::parse)
                                     .is_none()
                             {
@@ -495,7 +503,7 @@ impl<'a> BindingData<'a> {
                         let name = choice.name.as_str().ok_or(PART_MEDIA)?;
                         if !members.insert(name)
                             || !choice.value.as_str().is_some_and(|media| {
-                                !media.contains('*') && crate::media::Media::parse(media).is_some()
+                                !media.contains('*') && crate::media::Media::parse(&media).is_some()
                             })
                         {
                             return Err(PART_MEDIA);
@@ -507,6 +515,7 @@ impl<'a> BindingData<'a> {
                     response_media = Some(
                         value
                             .as_str()
+                            .as_deref()
                             .filter(|s| !s.contains('*'))
                             .and_then(crate::media::Media::parse)
                             .filter(|m| m.parameter("q").is_none())
@@ -530,7 +539,11 @@ impl<'a> BindingData<'a> {
                     JsonKind::String => expressions.failure = Some(value.as_str().ok_or(FAILURE)?),
                     JsonKind::Array => {
                         for key in value.elements().ok_or(FAILURE)? {
-                            let key = key.as_str().and_then(Selector::parse).ok_or(FAILURE)?;
+                            let key = key
+                                .as_str()
+                                .as_deref()
+                                .and_then(Selector::parse)
+                                .ok_or(FAILURE)?;
                             // The keys are distinct.
                             if failure.contains(&key) {
                                 return Err(FAILURE);
@@ -541,15 +554,14 @@ impl<'a> BindingData<'a> {
                     _ => return Err(FAILURE),
                 },
                 _ if name.starts_with("x-") => {}
-                _ => return Err(Unacted::member(MEMBERS, "", name)),
+                _ => return Err(Unacted::member(MEMBERS, "", &name)),
             }
         }
-        let (Some(path), Some(method)) = (path, method) else {
-            return Err(if path.is_none() {
-                Unacted::invalid("the target path is missing", "/path")
-            } else {
-                Unacted::invalid("the target method is missing", "/method")
-            });
+        let Some(path) = path else {
+            return Err(Unacted::invalid("the target path is missing", "/path"));
+        };
+        let Some(method) = method else {
+            return Err(Unacted::invalid("the target method is missing", "/method"));
         };
         Ok(Self {
             path,
@@ -568,9 +580,9 @@ impl<'a> BindingData<'a> {
 }
 
 /// One slot of a member map: the name of the input member that supplies it, or a literal.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Slot<'a> {
-    Member(&'a str),
+    Member(Cow<'a, str>),
     /// The body slot `"*"`: the input's members that no other slot names.
     Rest,
     Const(JsonRef<'a>),
@@ -590,7 +602,7 @@ impl<'a> Slot<'a> {
             JsonKind::Object => {
                 let mut members = value.members()?;
                 let only = members.next()?;
-                (members.next().is_none() && only.name.as_str() == Some("const"))
+                (members.next().is_none() && only.name.as_str().as_deref() == Some("const"))
                     .then_some(Self::Const(only.value))
             }
             _ => None,
@@ -607,11 +619,11 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
         let name = member.name.as_str().ok_or_else(|| {
             Unacted::invalid("an input location has an unpaired surrogate", "/input")
         })?;
-        let invalid = |cause| Unacted::member(cause, "/input", name);
-        if !NATIVE.contains(&name) {
+        let invalid = |cause| Unacted::member(cause, "/input", &name);
+        if !NATIVE.contains(&&*name) {
             return Err(invalid("the input location is undefined"));
         }
-        if !names.insert(name) {
+        if !names.insert(name.clone()) {
             return Err(invalid("the input location is repeated"));
         }
         if name == "body" {
@@ -629,7 +641,8 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
                 .name
                 .as_str()
                 .ok_or_else(|| invalid("a parameter slot name has an unpaired surrogate"))?;
-            let invalid_slot = |cause| Unacted::member(cause, &format!("/input/{name}"), parameter);
+            let invalid_slot =
+                |cause| Unacted::member(cause, &format!("/input/{name}"), &parameter);
             Slot::read(slot.value, false).ok_or_else(|| {
                 invalid_slot(
                     "the parameter slot must name an input member or hold one const member",
@@ -638,7 +651,7 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
             let key = if name == "header" {
                 parameter.to_ascii_lowercase()
             } else {
-                parameter.to_owned()
+                (*parameter).to_owned()
             };
             if !slots.insert(key) {
                 return Err(invalid_slot("the parameter slot repeats an earlier slot"));

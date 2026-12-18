@@ -114,7 +114,13 @@ async fn neither_pull_path_proposes_edits_to_a_reference_occurrence() {
     let (uri, value) = chain.sites().last().unwrap();
     assert_eq!(uri, Some("urn:catalog"));
     assert_eq!(
-        value.get("data").unwrap().get("path").unwrap().as_str(),
+        value
+            .get("data")
+            .unwrap()
+            .get("path")
+            .unwrap()
+            .as_str()
+            .as_deref(),
         Some("/notes")
     );
 }

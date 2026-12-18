@@ -1304,7 +1304,7 @@ async fn the_kind_descriptor_labels_what_this_implementation_refuses() {
         .ok()
         .unwrap();
     let schema: Value =
-        serde_json_compat::from_str(described.source_data().unwrap().text()).unwrap();
+        serde_json_compat::from_str(&described.source_data().unwrap().text()).unwrap();
     let document = &schema["properties"]["document"];
     assert!(
         document["description"]

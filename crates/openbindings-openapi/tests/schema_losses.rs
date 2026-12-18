@@ -152,7 +152,7 @@ async fn exact_numeric_keywords_are_retained_or_disclosed_at_their_declaration()
                     "/operations/go/input/properties/payload/{keyword}"
                 ));
                 assert_eq!(
-                    actual.map(|v| v.text()),
+                    actual.map(|v| v.text()).as_deref(),
                     (valid && !ignored).then_some(token),
                     "{version} {keyword} {token}"
                 );

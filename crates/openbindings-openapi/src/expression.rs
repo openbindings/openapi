@@ -14,10 +14,13 @@ use dynamic_openapi_client::{Header, Limits};
 use openbindings::{JsonRef, JsonValue};
 use openbindings_invocation::{CancellationToken, InvocationError};
 use openbindings_jsonata::{Error, Limit};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// Check the syntax of each expression.
-pub(crate) fn check(expressions: Expressions<'_>, control: &CancellationToken) -> Result<(), Stop> {
+pub(crate) fn check(
+    expressions: &Expressions<'_>,
+    control: &CancellationToken,
+) -> Result<(), Stop> {
     for (at, text) in expressions.each() {
         run(control, || openbindings_jsonata::check(text))?.map_err(|error| refusal(at, error))?;
     }
@@ -140,13 +143,14 @@ pub(crate) fn made(mut stop: Stop, made: Option<&JsonValue>) -> Stop {
     let Stop::Refused(refusal) = &mut stop else {
         return stop;
     };
-    let names = names(made);
+    let found = names(made);
+    let names: BTreeSet<&str> = found.iter().map(|name| &**name).collect();
     refusal.of_expression(|shown| request::spells(shown, &names));
     stop
 }
 
 /// Every member name in a value.
-fn names(value: Option<&JsonValue>) -> BTreeSet<&str> {
+fn names(value: Option<&JsonValue>) -> BTreeSet<Cow<'_, str>> {
     let mut names = BTreeSet::new();
     let mut pending: Vec<JsonRef<'_>> = value.map(JsonValue::view).into_iter().collect();
     while let Some(value) = pending.pop() {

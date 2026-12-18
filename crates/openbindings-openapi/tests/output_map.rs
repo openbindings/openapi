@@ -207,7 +207,7 @@ async fn a_2xx_becomes_an_object_of_its_content_and_header_fields() {
             assert!(
                 same(&result, &expected),
                 "{version} {output} {status}: {:?}",
-                result.map(|v| v.iter().map(|v| v.text().to_owned()).collect::<Vec<_>>())
+                result.map(|v| v.iter().map(|v| v.text().into_owned()).collect::<Vec<_>>())
             );
         }
     }

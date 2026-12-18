@@ -310,6 +310,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
             let kind = request
                 .kind()
                 .as_str()
+                .as_deref()
                 .and_then(Kind::from_label)
                 .ok_or_else(|| {
                     Error::new(
@@ -340,7 +341,7 @@ impl<T> SourceChecker for OpenApi<T> {
         let kind_ref = request.kind();
         let kind = kind_ref.as_str().unwrap_or_default();
         let data = request.data();
-        ready(match self.prepare(kind, data.as_ref(), &control) {
+        ready(match self.prepare(&kind, data.as_ref(), &control) {
             Ok(_) => SourceEntry::new_with_limits(
                 kind,
                 data,

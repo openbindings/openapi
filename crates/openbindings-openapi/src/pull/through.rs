@@ -155,7 +155,7 @@ impl Members<'_> {
 fn spread(offered: &JsonValue, schema: JsonRef<'_>, members: &Members<'_>) -> Option<J> {
     let names = members.names();
     if names.is_empty() && object(offered, schema) {
-        return Some(J::Raw(schema.text().to_owned()));
+        return Some(J::Raw(schema.text().into_owned()));
     }
     if !names.is_empty() && !open(offered, schema, &names) {
         return None;
@@ -163,7 +163,7 @@ fn spread(offered: &JsonValue, schema: JsonRef<'_>, members: &Members<'_>) -> Op
     Some(J::Obj(vec![(
         "allOf".into(),
         J::Arr(vec![
-            J::Raw(schema.text().to_owned()),
+            J::Raw(schema.text().into_owned()),
             members.object(false),
         ]),
     )]))
@@ -206,7 +206,7 @@ pub(super) fn input(
             .and_then(|i| i.get("required")?.elements())
             .into_iter()
             .flatten()
-            .any(|r| r.as_str() == Some(member))
+            .any(|r| r.as_str().as_deref() == Some(member))
     };
     let unread = |member: &str| {
         projection
@@ -233,8 +233,8 @@ pub(super) fn input(
                 .filter(|_| body_unjudged.is_none());
             match (slot, body) {
                 (Slot::Member(member), Some(body)) => members.add(
-                    member,
-                    body.text(),
+                    &member,
+                    &body.text(),
                     required(PAYLOAD_MEMBER),
                     unread(PAYLOAD_MEMBER),
                 )?,
@@ -244,7 +244,7 @@ pub(super) fn input(
                         Why::NonObjectForm { required } => required,
                         _ => profile.body_required,
                     };
-                    members.add(member, "{}", required, Some(why))?
+                    members.add(&member, "{}", required, Some(why))?
                 }
                 (_, Some(body)) => rest = Some(body),
                 (_, None)
@@ -266,7 +266,7 @@ pub(super) fn input(
             let compared = if location == "header" {
                 name.to_ascii_lowercase()
             } else {
-                name.to_owned()
+                (*name).to_owned()
             };
             if profile
                 .unsendable
@@ -275,14 +275,14 @@ pub(super) fn input(
             {
                 continue;
             }
-            match projected_slot(projected, location, name) {
+            match projected_slot(projected, &location, &name) {
                 // Pull's member for the parameter, and its schema.
                 Some(written) if written.kind() == JsonKind::String => {
                     let written = written.as_str().unwrap_or_default();
-                    let Some(at) = schema(written) else {
+                    let Some(at) = schema(&written) else {
                         return Ok(Err(super::NOT_ASSESSED));
                     };
-                    members.add(member, at.text(), required(written), unread(written))?;
+                    members.add(&member, &at.text(), required(&written), unread(&written))?;
                 }
                 // A required parameter whose schema admits one value: that value.
                 Some(constant) => {
@@ -290,7 +290,7 @@ pub(super) fn input(
                         return Ok(Err(super::NOT_ASSESSED));
                     };
                     let constant = format!(r#"{{"const":{}}}"#, value.text());
-                    members.add(member, &constant, true, None)?;
+                    members.add(&member, &constant, true, None)?;
                 }
                 // A slot naming no declared parameter makes the map unusable, which pull
                 // repairs before it projects.
@@ -333,9 +333,9 @@ pub(super) fn output(
     };
     let mut rest = None;
     let unread = projection.output_unread.then_some(Why::Unread);
-    match (map.body, read) {
+    match (&map.body, read) {
         (Some(Slot::Member(member)), Some(read)) => {
-            members.add(member, read.text(), projection.content, unread)?
+            members.add(member, &read.text(), projection.content, unread)?
         }
         (Some(Slot::Rest), Some(read)) => rest = Some(read),
         _ => {}
@@ -388,7 +388,7 @@ pub(super) fn rewrite(
     let fields = schema.members()?;
     if schema
         .members()?
-        .any(|m| m.name.as_str().is_some_and(|n| APPLICATORS.contains(&n)))
+        .any(|m| m.name.as_str().is_some_and(|n| APPLICATORS.contains(&&*n)))
     {
         return None;
     }
@@ -397,14 +397,14 @@ pub(super) fn rewrite(
         if index > 0 {
             out.push(',');
         }
-        out.push_str(field.name.text());
+        out.push_str(&field.name.text());
         out.push(':');
         let properties = field
             .value
             .members()
-            .filter(|_| field.name.as_str() == Some("properties"));
+            .filter(|_| field.name.as_str().as_deref() == Some("properties"));
         let Some(properties) = properties else {
-            out.push_str(field.value.text());
+            out.push_str(&field.value.text());
             continue;
         };
         out.push('{');
@@ -412,14 +412,17 @@ pub(super) fn rewrite(
             if index > 0 {
                 out.push(',');
             }
-            out.push_str(property.name.text());
+            out.push_str(&property.name.text());
             out.push(':');
             let replaced = property
                 .name
                 .as_str()
-                .filter(|name| members.contains(name))
-                .and_then(&with);
-            out.push_str(replaced.as_deref().unwrap_or(property.value.text()));
+                .filter(|name| members.contains(&**name))
+                .and_then(|name| with(&name));
+            match replaced {
+                Some(replaced) => out.push_str(&replaced),
+                None => out.push_str(&property.value.text()),
+            }
         }
         out.push('}');
     }
@@ -444,7 +447,7 @@ pub(super) fn annotation(name: &str) -> bool {
 }
 /// The schema a reference `#/schemas/<key>` names in the offered document.
 fn followed<'v>(offered: &'v JsonValue, reference: JsonRef<'_>) -> Option<JsonRef<'v>> {
-    let key = super::renames::key(reference.as_str()?)?;
+    let key = super::renames::spelled_key(reference.as_str()?)?;
     offered.get("schemas")?.get(key.as_ref())
 }
 
@@ -456,13 +459,13 @@ fn object(offered: &JsonValue, schema: JsonRef<'_>) -> bool {
         let Some(at) = schema else {
             return false;
         };
-        if at.get("type").and_then(|t| t.as_str()) == Some("object") {
+        if at.get("type").and_then(|t| t.as_str()).as_deref() == Some("object") {
             return true;
         }
         let plain = at.members().into_iter().flatten().all(|m| {
             m.name
                 .as_str()
-                .is_some_and(|name| name == "$ref" || annotation(name))
+                .is_some_and(|name| name == "$ref" || annotation(&name))
         });
         schema = at
             .get("$ref")
@@ -492,7 +495,8 @@ fn open(offered: &JsonValue, schema: JsonRef<'_>, names: &BTreeSet<&str>) -> boo
             return false;
         };
         for member in members {
-            let name = member.name.as_str().unwrap_or_default();
+            let name = member.name.as_str();
+            let name = name.as_deref().unwrap_or_default();
             let value = member.value;
             let admits = match name {
                 "type" => true,
@@ -511,11 +515,11 @@ fn open(offered: &JsonValue, schema: JsonRef<'_>, names: &BTreeSet<&str>) -> boo
                     None => false,
                 },
                 "properties" => value.members().is_some_and(|mut m| {
-                    m.all(|p| !p.name.as_str().is_some_and(|n| names.contains(n)))
+                    m.all(|p| !p.name.as_str().is_some_and(|n| names.contains(&*n)))
                 }),
-                "required" => value
-                    .elements()
-                    .is_some_and(|mut e| e.all(|r| !r.as_str().is_some_and(|n| names.contains(n)))),
+                "required" => value.elements().is_some_and(|mut e| {
+                    e.all(|r| !r.as_str().is_some_and(|n| names.contains(&*n)))
+                }),
                 "additionalProperties" => {
                     value.as_bool() == Some(true) || value.members().is_some_and(|m| m.len() == 0)
                 }

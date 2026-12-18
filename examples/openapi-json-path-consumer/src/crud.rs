@@ -40,7 +40,7 @@ pub async fn suite(v30: bool) {
     assert!(result.report().is_complete());
     // The description's schemas are carried whole, so no addition discloses a loss.
     assert!(result.report().added().all(|a| a.lossy().is_none()));
-    let saved = pulled.value().text().to_owned();
+    let saved = pulled.value().text().into_owned();
     drop((result, pulled));
     drop(provider);
     let exchanges: serde_json::Value =
@@ -56,7 +56,8 @@ pub async fn suite(v30: bool) {
                 .data()
                 .unwrap()
                 .get("document")
-                .and_then(|v| v.as_str()),
+                .and_then(|v| v.as_str())
+                .as_deref(),
             Some(description)
         );
         assert_eq!(draft.source("recordsApi").unwrap().kind(), kind);
@@ -71,8 +72,8 @@ pub async fn suite(v30: bool) {
                 .into_iter()
                 .find(|b| {
                     let data = b.data().unwrap();
-                    data.get("path").and_then(|v| v.as_str()) == Some(path)
-                        && data.get("method").and_then(|v| v.as_str()) == Some(&method)
+                    data.get("path").and_then(|v| v.as_str()).as_deref() == Some(path)
+                        && data.get("method").and_then(|v| v.as_str()).as_deref() == Some(&method)
                 })
                 .unwrap();
             let context = context(
@@ -157,10 +158,11 @@ pub async fn suite(v30: bool) {
                 );
                 let output = if operation_path {
                     let invoker = invoker(saved, provider);
+                    let operation_key = binding.operation_key();
                     call(
                         &invoker,
                         invoker
-                            .operation(binding.operation_key())
+                            .operation(&operation_key)
                             .with_context(context.clone()),
                         text(input),
                     )
@@ -173,7 +175,7 @@ pub async fn suite(v30: bool) {
                     finite(job, JsonValue::parse(text(input)).unwrap())
                         .await
                         .unwrap()
-                        .map(|value| value.text().to_owned())
+                        .map(|value| value.text().into_owned())
                 };
                 assert_eq!(output.as_deref(), exchange["output"].as_str());
                 assert_eq!(calls.get(), 1);

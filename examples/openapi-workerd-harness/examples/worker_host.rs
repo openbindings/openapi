@@ -90,7 +90,7 @@ pub async fn call(
         ),
     };
     // The value is spliced in as its exact text, so no number passes through a float.
-    let value = value.as_ref().map_or("null", JsonValue::text);
+    let value = value.as_ref().map_or("null".into(), JsonValue::text);
     let code = serde_json::to_string(&code).map_err(|_| fail("code"))?;
     let data = serde_json::to_string(&data).map_err(|_| fail("data"))?;
     let statuses = serde_json::to_string(&*statuses.borrow()).map_err(|_| fail("statuses"))?;

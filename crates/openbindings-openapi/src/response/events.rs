@@ -337,7 +337,7 @@ mod tests {
         let mut delivered = Vec::new();
         for (at, &byte) in bytes.iter().enumerate() {
             match events.push(byte, limits) {
-                Ok(event) => delivered.extend(event.map(|e| (at, e.text().to_owned()))),
+                Ok(event) => delivered.extend(event.map(|e| (at, e.text().into_owned()))),
                 Err(e) => return (delivered, Err((at, e))),
             }
         }

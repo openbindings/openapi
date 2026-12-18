@@ -93,7 +93,7 @@ async fn call(
     let (mut value, mut end) = (None, Err(InvocationError::transport_closed()));
     while let Some(event) = output.next().await {
         match event {
-            OutputEvent::Output(next) => value = Some(next.text().to_owned()),
+            OutputEvent::Output(next) => value = Some(next.text().into_owned()),
             OutputEvent::Complete => end = Ok(value.take()),
             OutputEvent::Error(error) => end = Err(error),
             _ => {}
@@ -149,7 +149,7 @@ async fn main() {
     );
     // The challenge's schema is the whole next context: the scheme set to select and the
     // credentials it needs, keyed by the destination's canonical origin.
-    let challenge: Value = serde_json_compat::from_str(error.data().unwrap().text()).unwrap();
+    let challenge: Value = serde_json_compat::from_str(&error.data().unwrap().text()).unwrap();
     let wanted = challenge["schema"]["properties"]["credentials"]["properties"].as_object();
     let (key, names) = wanted.and_then(|w| w.iter().next()).expect("one origin");
     let scheme = names["required"][0].as_str().unwrap();

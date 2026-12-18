@@ -182,7 +182,7 @@ impl<T> OpenApi<T> {
                 crate::Remedy::source_data("/source"),
             )
         })?;
-        let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
+        let prepared = self.prepare(&source.kind(), source.data().as_ref(), control)?;
         let (cancellation, relay) = crate::relay(control);
         let mut projector = Projector::new(
             &prepared,
@@ -191,7 +191,7 @@ impl<T> OpenApi<T> {
             self.options.result_bytes,
             &self.options.limits,
         )
-        .with_key_prefix(key_prefix);
+        .with_key_prefix(&key_prefix);
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {
             check(control)?;
@@ -207,7 +207,7 @@ impl<T> OpenApi<T> {
             });
         }
         let matches =
-            targets::match_bindings(request, key_prefix, &prepared, &projections, control)?;
+            targets::match_bindings(request, &key_prefix, &prepared, &projections, control)?;
         // Bindings of a matched target can select different request and response representations.
         let mut binding_projections = BTreeMap::new();
         let mut selections = BTreeMap::new();
@@ -255,7 +255,7 @@ impl<T> OpenApi<T> {
                 let written = default
                     .and_then(|p| p.data.get("responseMedia"))
                     .and_then(|m| m.as_str());
-                written != Some(choice.canonical().as_str())
+                written.as_deref() != Some(choice.canonical().as_str())
                     && !default.is_some_and(|p| p.shared_response)
                     && profile.responses.matches_success_content(choice)
             });
@@ -267,9 +267,9 @@ impl<T> OpenApi<T> {
                 *index,
                 request.map(|b| {
                     (
-                        b.media.map(str::to_owned),
-                        b.part_media.map(|p| p.text().to_owned()),
-                        b.array_format.map(|p| p.text().to_owned()),
+                        b.media.as_deref().map(str::to_owned),
+                        b.part_media.map(|p| p.text().into_owned()),
+                        b.array_format.map(|p| p.text().into_owned()),
                     )
                 }),
                 response.map(crate::media::Media::canonical),
@@ -306,7 +306,7 @@ impl<T> OpenApi<T> {
         drop(relay);
         let mut pull = Pull::new(
             request,
-            key_prefix,
+            &key_prefix,
             &prepared,
             control,
             &self.options,
@@ -422,7 +422,7 @@ fn rename_part(
     let Some(body) = &profile.body else {
         return Ok(None);
     };
-    let Some((_, form)) = body.elect(data.media) else {
+    let Some((_, form)) = body.elect(data.media.as_deref()) else {
         return Ok(None);
     };
     let Some(new) = form.schema.and_then(|s| s.get("properties")) else {
@@ -431,13 +431,13 @@ fn rename_part(
     let input = binding.operation().input().map(|s| s.json());
     let Some(old) = input.as_ref().and_then(|s| {
         let member = match data.input {
-            None => "body",
+            None => Cow::Borrowed("body"),
             Some(map) => match Slot::read(map.get("body")?, true)? {
                 Slot::Member(name) => name,
                 _ => return None,
             },
         };
-        s.get("properties")?.get(member)?.get("properties")
+        s.get("properties")?.get(&member)?.get("properties")
     }) else {
         return Ok(None);
     };
@@ -449,21 +449,21 @@ fn rename_part(
     if gone.next().is_some() {
         return Ok(None);
     }
-    let held = old.get(previous).unwrap().to_owned();
+    let held = old.get(&previous).unwrap().to_owned();
     let mut found = None;
     for (name, _) in new.members().into_iter().flatten() {
         if old.get(name).is_some()
             || parts.get(name).is_some()
-            || !body.matches_part_media(data.media, name, choice)
+            || !body.matches_part_media(data.media.as_deref(), name, &choice)
         {
             continue;
         }
         let edited = openbindings::Document::from_json(raw.clone())
             .edit(&[
-                openbindings::Edit::remove(&["partMedia", previous]),
+                openbindings::Edit::remove(&["partMedia", previous.as_ref()]),
                 openbindings::Edit::set(
                     &["partMedia", name],
-                    parts.get(previous).unwrap().to_owned(),
+                    parts.get(&previous).unwrap().to_owned(),
                 ),
             ])
             .map_err(limit)?;
@@ -497,7 +497,7 @@ fn projects_authored_body(
     let Some(body) = &profile.body else {
         return false;
     };
-    let Some(selected) = body.selection(data.media) else {
+    let Some(selected) = body.selection(data.media.as_deref()) else {
         return false;
     };
     if data.media.is_some() && body.non_object_form(selected).is_some() {
@@ -506,10 +506,10 @@ fn projects_authored_body(
     let different_media = data.media.is_some()
         && default.is_none_or(|p| {
             let written = p.data.get("media").and_then(|m| m.as_str());
-            body.selection(written) != Some(selected)
+            body.selection(written.as_deref()) != Some(selected)
         });
     if !part_entries(data.part_media)
-        .all(|(name, choice)| profile.matches_part_media(data.media, name, choice))
+        .all(|(name, choice)| profile.matches_part_media(data.media.as_deref(), &name, &choice))
     {
         // Use this key's defaults so judgment can repair the unmatched part choices.
         data.part_media = None;
@@ -537,7 +537,7 @@ fn slot_key(
     output: bool,
     side: Option<&through::Side>,
 ) -> Slots {
-    let text = || side.map_or("", |side| side.value.text()).to_owned();
+    let text = || side.map_or_else(String::new, |side| side.value.text().into_owned());
     let side = side.and_then(|side| side.generated).ok_or_else(text);
     (operation.key().to_owned(), output, side)
 }
@@ -751,7 +751,7 @@ fn plain_properties(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {
     if schema.get("type")?.as_str()? == "object"
         && schema.members()?.all(|field| {
             matches!(
-                field.name.as_str(),
+                field.name.as_str().as_deref(),
                 Some("type" | "properties" | "required" | "additionalProperties")
             )
         })
@@ -774,7 +774,7 @@ fn different_properties(a: Option<JsonRef<'_>>, b: Option<JsonRef<'_>>) -> bool 
         || left
             .next()
             .and_then(|m| m.name.as_str())
-            .is_some_and(|name| b.get(name).is_none())
+            .is_some_and(|name| b.get(&name).is_none())
 }
 
 struct Pull<'a> {
@@ -1082,7 +1082,7 @@ impl<'a> Pull<'a> {
             compared.verdict = Verdict::Different;
         }
         let targets = compared.pairs.iter().map(|(_, to)| to.clone()).collect();
-        let Some(value) = alignment.rewritten(offered.text(), &self.round.sides)? else {
+        let Some(value) = alignment.rewritten(&offered.text(), &self.round.sides)? else {
             return Ok(compared);
         };
         let limits = ComparisonLimits::default();
@@ -1236,7 +1236,7 @@ impl<'a> Pull<'a> {
                         entry
                             .name
                             .as_str()
-                            .is_some_and(|name| !renames::Proof::source_has_name(self, name))
+                            .is_some_and(|name| !renames::Proof::source_has_name(self, &name))
                     })
                 })
         {
@@ -1320,7 +1320,7 @@ impl<'a> Pull<'a> {
                             BindingData::for_kind(raw.view(), self.prepared.graph.kind)
                         && data.additional
                         && let crate::stop::Stop::Refused(why) =
-                            self.prepared.additional_method(data.path, data.method)
+                            self.prepared.additional_method(&data.path, &data.method)
                     {
                         unassessed(why.code(), why.cause(), why.remedy())
                     } else {
@@ -1343,7 +1343,7 @@ impl<'a> Pull<'a> {
                         .get("path")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    let (message, remedy) = crate::needs::bound_path_item(path, &needs);
+                    let (message, remedy) = crate::needs::bound_path_item(&path, &needs);
                     self.round
                         .missing_files
                         .extend(needs.resources.iter().cloned());
@@ -1453,6 +1453,7 @@ impl<'a> Pull<'a> {
                                     .and_then(|data| data.get("responseMedia"))
                                     .is_none_or(|m| {
                                         m.as_str()
+                                            .as_deref()
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
@@ -1499,6 +1500,7 @@ impl<'a> Pull<'a> {
                                     parts
                                         .and_then(|parts| parts.get(&choice.name))
                                         .and_then(|value| value.as_str())
+                                        .as_deref()
                                         == Some(choice.media.as_str())
                                 };
                                 if for_member(proposed) && !for_member(original) {
@@ -1592,7 +1594,7 @@ impl<'a> Pull<'a> {
                     if *location == "header" {
                         Cow::Owned(name.to_ascii_lowercase())
                     } else {
-                        Cow::Borrowed(name)
+                        name
                     }
                 })
                 .collect();
@@ -1654,7 +1656,8 @@ impl<'a> Pull<'a> {
         let input = operation.input().map(|input| input.json());
         let input = input.as_ref().map(JsonValue::view);
         let named = input.and_then(|input| {
-            let key = renames::key(input.get("$ref")?.as_str()?)?;
+            let reference = input.get("$ref")?.as_str()?;
+            let key = renames::key(&reference)?;
             self.original
                 .document()
                 .view()
@@ -1667,7 +1670,7 @@ impl<'a> Pull<'a> {
             .names
             .into_iter()
             .chain(held.filter_map(|member| member.name.as_str()))
-            .map(String::from)
+            .map(Cow::into_owned)
             .collect()
     }
 
@@ -1770,31 +1773,35 @@ impl<'a> Pull<'a> {
         let same = |output| {
             let offered = self.offered_slot(index, output);
             let held = self.existing_slot(operation, output);
-            self.compare_rename_slots(offered.as_ref(), held.as_ref())
+            self.compare_rename_slots(offered.as_ref(), true, held.as_ref())
         };
         Ok(same(false)? && same(true)?)
     }
 
+    /// `projected` says the offer resolves in the offered document, not the original. The
+    /// caller knows which context it built the offer in. Exports of two documents are separate
+    /// buffers whatever they hold, so neither their addresses nor their bytes can tell.
     fn compare_rename_slots(
         &self,
         offered: Option<&SchemaInput>,
+        projected: bool,
         existing: Option<&SchemaInput>,
     ) -> Result<bool, Error> {
         let (Some(offer), Some(held)) = (offered, existing) else {
             return Ok(offered.is_none() == existing.is_none());
         };
         let contexts = &self.round.unannotated;
-        let (original, projected) = match contexts.get() {
+        let (original, projected_context) = match contexts.get() {
             Some(pair) => pair,
             None => {
                 let original =
                     renames::annotation_context(self.original.document().view(), self.control)?;
-                let projected = renames::annotation_context(self.offered.view(), self.control)?;
-                contexts.get_or_init(|| (original, projected))
+                let offered = renames::annotation_context(self.offered.view(), self.control)?;
+                contexts.get_or_init(|| (original, offered))
             }
         };
-        let offer_context = if offer.document().text().as_ptr() == self.offered.text().as_ptr() {
-            projected
+        let offer_context = if projected {
+            projected_context
         } else {
             original
         };
@@ -1824,16 +1831,16 @@ impl<'a> Pull<'a> {
         let path = text("path").unwrap_or_default();
         let method = text("method").unwrap_or_default();
         let (mut message, remedy) = if let Some(token) = text("additionalMethod")
-            && let crate::stop::Stop::Refused(why) = self.prepared.additional_method(path, token)
+            && let crate::stop::Stop::Refused(why) = self.prepared.additional_method(&path, &token)
         {
             (why.cause().to_owned(), why.remedy().clone())
-        } else if let Some((message, remedy)) = self.prepared.missing_method(path, method) {
+        } else if let Some((message, remedy)) = self.prepared.missing_method(&path, &method) {
             (message.into(), remedy)
         } else {
             (
                 format!(
                     "The source has no operation at path {} and method {method}.",
-                    crate::stop::quoted(path)
+                    crate::stop::quoted(&path)
                 ),
                 Remedy::binding_data("/path"),
             )
@@ -1905,7 +1912,7 @@ impl<'a> Pull<'a> {
                 self.offered
                     .at(&format!("/operations/u{index}/input"))
                     .and_then(|input| projection.payload_schema(input)),
-                properties.get(member),
+                properties.get(&member),
             )
         {
             return Ok(None);
@@ -1965,11 +1972,16 @@ impl<'a> Pull<'a> {
                 None => self.offered_slot(index, output).map(|s| s.schema().clone()),
             };
             let held = self.existing_slot(&operation, output);
+            // A renamed offer spells the document's names and resolves in the original.
+            let mut projected = false;
             let side = if let Some(schema) = offered {
                 Some(
                     match renames::named(schema.view(), &self.round.names, scratch, self.control)? {
                         Some(named) => self.original.schema(named),
-                        None => self.offered_context.schema(schema),
+                        None => {
+                            projected = true;
+                            self.offered_context.schema(schema)
+                        }
                     },
                 )
             } else {
@@ -1977,7 +1989,8 @@ impl<'a> Pull<'a> {
             };
             let same = rename != Some(true)
                 && self.compare(side.as_ref(), held.as_ref()).0 == Verdict::Same
-                || rename.is_some() && self.compare_rename_slots(side.as_ref(), held.as_ref())?;
+                || rename.is_some()
+                    && self.compare_rename_slots(side.as_ref(), projected, held.as_ref())?;
             if !same {
                 return Ok(None);
             }
@@ -2014,7 +2027,7 @@ impl<'a> Pull<'a> {
             Err(unacted) => return refused(crate::invocation::unacted_refusal(unacted)),
             Ok(data) => data,
         };
-        if let Err(stop) = crate::expression::check(data.expressions, self.control) {
+        if let Err(stop) = crate::expression::check(&data.expressions, self.control) {
             return refused(stop);
         }
         if data.expressions.each().next().is_some()
@@ -2026,7 +2039,7 @@ impl<'a> Pull<'a> {
             Ok(profile) => profile,
             Err(reason) => {
                 if let Some(needs) = self.prepared.unread_path_item(unit.target().0) {
-                    let (message, remedy) = crate::needs::bound_path_item(data.path, &needs);
+                    let (message, remedy) = crate::needs::bound_path_item(&data.path, &needs);
                     let code = crate::needs::PATH_ITEM_RESOURCE_MISSING;
                     return Ok(Err(unassessed(code, &message, &remedy)));
                 }
@@ -2034,7 +2047,7 @@ impl<'a> Pull<'a> {
                 return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
         };
-        if let Some(row) = expression_unjudged(binding, data.expressions) {
+        if let Some(row) = expression_unjudged(binding, &data.expressions) {
             // A call refuses what no input can repair, so no expression is worth keeping there.
             if let Some((code, said, remedy)) = data.unusable_because(profile) {
                 return Ok(Err(unassessed(code, &said, &remedy)));
@@ -2045,7 +2058,7 @@ impl<'a> Pull<'a> {
                     Via::Expression
                 } else if let Some(map) = &data.output {
                     Via::Map(match &map.body {
-                        Some(Slot::Member(member)) => Some(*member),
+                        Some(Slot::Member(member)) => Some(member.as_ref()),
                         _ => None,
                     })
                 } else {
@@ -2064,9 +2077,9 @@ impl<'a> Pull<'a> {
         let form_choice = (profile.body_required || data.input.is_none() || body_slot.is_some())
             .then(|| {
                 profile.body.as_ref()?.non_object_form_choice(
-                    data.media,
+                    data.media.as_deref(),
                     profile.body_required,
-                    || match body_slot {
+                    || match &body_slot {
                         Some(Slot::Member(name)) => {
                             Remedy::input(format!("/{}", crate::request::pointer_token(name)))
                         }
@@ -2089,7 +2102,7 @@ impl<'a> Pull<'a> {
         if let Some((cause, remedy)) = profile
             .body
             .as_ref()
-            .and_then(|body| body.excluded_choice(data.media))
+            .and_then(|body| body.excluded_choice(data.media.as_deref()))
         {
             // Only another choice is a step. A description that declares no other is not wrong.
             let remedy = Some(&remedy).filter(|remedy| remedy.kind() == "bindingData");
@@ -2119,30 +2132,30 @@ impl<'a> Pull<'a> {
                 ) && let Some(parts) = data.part_media
                     && let Some(body) = &profile.body =>
             {
-                let described = if let Some((sent, mut form)) = body.elect(data.media) {
+                let described = if let Some((sent, mut form)) = body.elect(data.media.as_deref()) {
                     let multipart = crate::media::Media::parse(sent)
                         .is_some_and(|m| m.is("multipart", "form-data"));
                     form.part_media = Some(parts);
                     part_entries(Some(parts))
                         .find_map(|(name, choice)| {
-                            crate::form::check_part_media(form, multipart, name, choice)
+                            crate::form::check_part_media(form, multipart, &name, &choice)
                                 .err()
                                 .map(|why| {
                                     (
                                         why,
                                         Remedy::binding_data(format!(
                                             "/partMedia/{}",
-                                            crate::request::pointer_token(name)
+                                            crate::request::pointer_token(&name)
                                         )),
                                     )
                                 })
                         })
                         .or_else(|| {
-                            body.form_defect(data.media, Some(parts))
+                            body.form_defect(data.media.as_deref(), Some(parts))
                                 .map(|d| (d.sentence, d.remedy))
                         })
                         .or_else(|| {
-                            body.form_unprojected(data.media, Some(parts))
+                            body.form_unprojected(data.media.as_deref(), Some(parts))
                                 .map(|(message, _)| (message, reason.remedy.clone()))
                         })
                 } else {
@@ -2200,8 +2213,9 @@ impl<'a> Pull<'a> {
         let chosen = projection.data.get("media").and_then(|m| m.as_str());
         let keeps_media = |data: &BindingData<'_>| {
             data.media
+                .as_deref()
                 .zip(profile.body.as_ref())
-                .is_some_and(|(media, body)| body.applies_chosen(media, chosen))
+                .is_some_and(|(media, body)| body.applies_chosen(media, chosen.as_deref()))
         };
         let remove_selector = projection.shared_response
             && data
@@ -2221,10 +2235,11 @@ impl<'a> Pull<'a> {
                 let keep_media = keeps_media(&data)
                     || data
                         .media
+                        .as_deref()
                         .zip(profile.body.as_ref())
                         .is_some_and(|(media, body)| {
                             part_entries(data.part_media).any(|(name, choice)| {
-                                body.matches_part_media(Some(media), name, choice)
+                                body.matches_part_media(Some(media), &name, &choice)
                             })
                         });
                 Some(with_authored(
@@ -2236,7 +2251,11 @@ impl<'a> Pull<'a> {
                         &data,
                         projection,
                         profile,
-                        if keep_media { data.media } else { chosen },
+                        if keep_media {
+                            data.media.as_deref()
+                        } else {
+                            chosen.as_deref()
+                        },
                     ),
                 )?)
             }
@@ -2276,22 +2295,25 @@ impl<'a> Pull<'a> {
         let other_key = !authored_media
             && data
                 .media
+                .as_deref()
                 .zip(profile.body.as_ref())
                 .is_some_and(|(media, body)| body.matches(media));
         let own_response = keeps_response(&data);
         let media = if authored_media || other_key {
-            data.media
+            data.media.as_deref()
         } else {
-            chosen
+            chosen.as_deref()
         };
         let parts = part_media_for_pull(&data, projection, profile, media);
         let body_unjudged = if proposal.form_choice.is_some() {
-            let required = match (body_slot, operation.input()) {
+            let required = match (&body_slot, operation.input()) {
                 (Some(Slot::Member(member)), Some(input)) => input
                     .json()
                     .get("required")
                     .and_then(|r| r.elements())
-                    .is_some_and(|mut names| names.any(|name| name.as_str() == Some(member))),
+                    .is_some_and(|mut names| {
+                        names.any(|name| name.as_str().as_deref() == Some(member.as_ref()))
+                    }),
                 _ => false,
             };
             Some(Why::NonObjectForm { required })
@@ -2312,7 +2334,7 @@ impl<'a> Pull<'a> {
                 }
                 let range_parts = data.part_media.is_some()
                     && profile.body.as_ref().is_some_and(|body| {
-                        body.selection(data.media)
+                        body.selection(data.media.as_deref())
                             .is_some_and(|selected| body.range_only_selection(selected))
                     });
                 (operation.input().is_none() || range_parts)
@@ -2453,8 +2475,8 @@ impl<'a> Pull<'a> {
             input,
             output,
             maps_output: data.output.is_some(),
-            output_member: match data.output.as_ref().and_then(|map| map.body.as_ref()) {
-                Some(Slot::Member(member)) => Some((*member).to_owned()),
+            output_member: match data.output.and_then(|map| map.body) {
+                Some(Slot::Member(member)) => Some(member.into_owned()),
                 _ => None,
             },
             failure: raw.get("failure").is_some(),
@@ -2567,7 +2589,7 @@ impl<'a> Pull<'a> {
                     && let Some(uri) = &projection.external_output_reference
                     && let Some(schema) = operation.output().map(|output| output.json())
                     && schema.view().members().is_some_and(|m| m.len() == 1)
-                    && schema.get("$ref").and_then(|r| r.as_str()) == Some(uri.as_str())
+                    && schema.get("$ref").and_then(|r| r.as_str()).as_deref() == Some(uri.as_str())
                 {
                     external = Some(uri);
                 } else if projection.records != projection::Records::None {
@@ -2641,7 +2663,7 @@ impl<'a> Pull<'a> {
         ] {
             if let Some(value) = value {
                 self.room(value.text().len())?;
-                fields.insert(name, J::Raw(value.text().to_owned()));
+                fields.insert(name, J::Raw(value.text().into_owned()));
             }
         }
         if proposal.remove_output {
@@ -2878,7 +2900,7 @@ impl<'a> Pull<'a> {
             let text = through::rewrite(value.view(), &members, |member| {
                 own(member)
                     .or_else(|| projected(member))
-                    .map(|schema| schema.text().to_owned())
+                    .map(|schema| schema.text().into_owned())
             })
             .ok_or_else(through::over_limit)?;
             through::charge(&self.round.sides, text.len())?;
@@ -3086,10 +3108,8 @@ impl<'a> Pull<'a> {
             .and_then(|n| n.as_number()?.to_u64())
             .unwrap_or(0);
         if !scoped
-            && let Some(key) = schema
-                .get("$ref")
-                .and_then(|r| r.as_str())
-                .and_then(renames::key)
+            && let Some(reference) = schema.get("$ref").and_then(|r| r.as_str())
+            && let Some(key) = renames::key(&reference)
             && seen.insert(key.clone().into_owned())
             && let Some(target) = self
                 .original
@@ -3336,7 +3356,7 @@ impl<'a> Pull<'a> {
         let binding = Row::from([
             ("operation", J::str(&realized)),
             ("source", J::str(self.source)),
-            ("data", J::Raw(data.text().to_owned())),
+            ("data", J::Raw(data.text().into_owned())),
         ]);
         self.round
             .bindings
@@ -3729,7 +3749,7 @@ impl<'a> Pull<'a> {
                     renames::named(schema, &self.round.names, &self.round.sides, self.control)?;
                 fields.insert(
                     side,
-                    J::Raw(named.map_or_else(|| original.clone(), |v| v.text().to_owned())),
+                    J::Raw(named.map_or_else(|| original.clone(), |v| v.text().into_owned())),
                 );
             }
         }
@@ -3824,7 +3844,7 @@ impl<'a> Pull<'a> {
             let operations = J::Arr(
                 units
                     .into_iter()
-                    .map(|u| J::Raw(u.binding.text().to_owned()))
+                    .map(|u| J::Raw(u.binding.text().into_owned()))
                     .collect(),
             );
             let details = Row::from([("targets", operations)]);
@@ -3971,7 +3991,7 @@ impl<'a> Pull<'a> {
                         self.control,
                     );
                     self.room(schema.text().len())?;
-                    let proposal = Row::from([("schema", J::Raw(schema.text().to_owned()))]);
+                    let proposal = Row::from([("schema", J::Raw(schema.text().into_owned()))]);
                     let reached = projection::closure(refs.iter().cloned(), &self.relocated);
                     work.extend(reached.into_iter().map(|key| (key.clone(), key)));
                     self.round.needed.extend(refs);
@@ -4023,7 +4043,7 @@ impl<'a> Pull<'a> {
             let mut refs = self.refs([schema])?;
             refs.retain(|key| !self.round.names.contains_key(key));
             pending.extend(refs);
-            let text = named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned());
+            let text = named.map_or_else(|| relocated.schema.clone(), |v| v.text().into_owned());
             added.insert(key, J::Raw(text));
         }
         Ok(added)
@@ -4361,11 +4381,16 @@ fn stale_said(
     if let Some(new) = &proposal.data {
         said.push(data_changes(raw, new.view(), identity));
         for (name, choice) in part_entries(raw.get("partMedia")) {
-            if new.get("partMedia").and_then(|p| p.get(name)?.as_str()) != Some(choice) {
+            if new
+                .get("partMedia")
+                .and_then(|p| p.get(&name)?.as_str())
+                .as_deref()
+                != Some(choice.as_ref())
+            {
                 said.push(format!(
                     "The previous partMedia choice for {} was {}.",
-                    crate::stop::quoted(name),
-                    crate::stop::quoted(choice)
+                    crate::stop::quoted(&name),
+                    crate::stop::quoted(&choice)
                 ));
             }
         }
@@ -4375,15 +4400,16 @@ fn stale_said(
         {
             said.push(format!(
                 "Every success media type gives the same output, so pull proposes removing responseMedia {}.",
-                crate::stop::quoted(selected)
+                crate::stop::quoted(&selected)
             ));
         }
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
-            && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
+            && raw.get("responseMedia").and_then(|s| s.as_str()).as_deref()
+                != Some(selected.as_ref())
         {
             said.push(format!(
                 "Pull proposes responseMedia {} (OA31-105).",
-                crate::stop::quoted(selected)
+                crate::stop::quoted(&selected)
             ));
         }
     }
@@ -4457,7 +4483,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
                 .and_then(|l| l.members())
                 .into_iter()
                 .flatten()
-                .filter_map(|slot| Some((slot.name.as_str()?.to_owned(), slot.value.to_owned())))
+                .filter_map(|slot| Some((slot.name.as_str()?.into_owned(), slot.value.to_owned())))
                 .collect()
         };
         let (before, after) = (slots(old_map), slots(new_map));
@@ -4599,7 +4625,7 @@ fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Row {
     let message = format!("The source marks {} {path} deprecated.", method.as_str());
     let mut row = notice("code", "deprecated-operation", &message, None, Row::new());
     if include_target {
-        row.insert("details", J::Raw(unit.binding.text().to_owned()));
+        row.insert("details", J::Raw(unit.binding.text().into_owned()));
     }
     row
 }
@@ -4657,14 +4683,14 @@ fn schema_differences(
                 for key in keys.into_iter().rev() {
                     // Apply carries an old annotation at a surviving schema object.
                     // In a properties map or a literal the same spelling is data.
-                    if (through::annotation(key) || matches!(key, "$schema" | "discriminator"))
-                        && a.get(key).is_some()
+                    if (through::annotation(&key) || matches!(&*key, "$schema" | "discriminator"))
+                        && a.get(&key).is_some()
                         && schema_position(&path)
                     {
                         continue;
                     }
                     let token = key.replace('~', "~0").replace('/', "~1");
-                    work.push((format!("{path}/{token}"), a.get(key), b.get(key)));
+                    work.push((format!("{path}/{token}"), a.get(&key), b.get(&key)));
                 }
             }
             (a, b)
@@ -4675,7 +4701,7 @@ fn schema_differences(
                     v.and_then(|r| r.elements())
                         .into_iter()
                         .flatten()
-                        .filter_map(|n| n.as_str().map(str::to_owned))
+                        .filter_map(|n| n.as_str().map(Cow::into_owned))
                         .collect::<BTreeSet<_>>()
                 };
                 let (was, now) = (names(a), names(b));
@@ -4789,7 +4815,7 @@ fn generated_but(
             return false;
         };
         if location == "body" {
-            return member.value.as_str() == Some(PAYLOAD_MEMBER);
+            return member.value.as_str().as_deref() == Some(PAYLOAD_MEMBER);
         }
         member.value.members().is_some_and(|mut slots| {
             slots.all(|slot| {
@@ -4798,9 +4824,9 @@ fn generated_but(
                 };
                 if slot.value.kind() == JsonKind::Object {
                     return slot.value.get("const").is_some()
-                        && match projected_slot(projected, location, name) {
+                        && match projected_slot(projected, &location, &name) {
                             Some(written) => written.kind() == JsonKind::Object,
-                            None => !profile.declares(location, name),
+                            None => !profile.declares(&location, &name),
                         };
                 }
                 let Some(member) = slot.value.as_str() else {
@@ -4849,7 +4875,7 @@ fn with_authored(
     let authored = data.members().into_iter().flatten().filter(|member| {
         member.name.as_str().is_some_and(|name| {
             name.starts_with("x-")
-                || matches!(name, "output" | "failure")
+                || matches!(&*name, "output" | "failure")
                 || response_media && name == "responseMedia"
                 || name == "partMedia"
                     && parts.is_empty()
@@ -4860,10 +4886,10 @@ fn with_authored(
         .members()
         .into_iter()
         .flatten()
-        .find(|member| media && member.name.as_str() == Some("media"));
+        .find(|member| media && member.name.as_str().as_deref() == Some("media"));
     let mut members = Vec::new();
     for member in written.members().into_iter().flatten() {
-        match member.name.as_str() {
+        match member.name.as_str().as_deref() {
             Some("media") if media => {}
             Some("responseMedia") if response_media => {}
             Some("partMedia") => {}
@@ -4880,9 +4906,9 @@ fn with_authored(
         if index > 0 {
             out.push(',');
         }
-        J::str(member.name.as_str().unwrap_or_default()).write(&mut out);
+        J::str(&member.name.as_str().unwrap_or_default()).write(&mut out);
         out.push(':');
-        out.push_str(member.value.text());
+        out.push_str(&member.value.text());
     }
     if !parts.is_empty() {
         out.push_str(",\"partMedia\":");
@@ -4892,9 +4918,9 @@ fn with_authored(
     JsonValue::parse_with_limits(out, crate::admitted_json_limits()).map_err(limit)
 }
 
-type PartMedia<'a> = BTreeMap<&'a str, &'a str>;
+type PartMedia<'a> = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
 
-fn part_entries(parts: Option<JsonRef<'_>>) -> impl Iterator<Item = (&str, &str)> {
+fn part_entries(parts: Option<JsonRef<'_>>) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
     parts
         .and_then(|parts| parts.members())
         .into_iter()
@@ -4916,7 +4942,8 @@ fn part_media_for_pull<'a>(
         .get("media")
         .and_then(|media| media.as_str());
     let same_body = body.is_some_and(|b| {
-        media == projected || media.is_some_and(|m| b.applies_chosen(m, projected))
+        media == projected.as_deref()
+            || media.is_some_and(|m| b.applies_chosen(m, projected.as_deref()))
     });
     let mut parts = BTreeMap::new();
     parts.extend(
@@ -4939,7 +4966,7 @@ fn part_media_data(parts: &PartMedia<'_>) -> J {
     J::Obj(
         parts
             .iter()
-            .map(|(name, media)| ((*name).to_owned(), J::Str((*media).to_owned())))
+            .map(|(name, media)| (name.to_string(), J::str(media)))
             .collect(),
     )
 }
@@ -4995,20 +5022,20 @@ fn moved_slots<'a>(map: JsonRef<'a>, profile: &analysis::Profile) -> MovedSlots<
             let Some(name) = slot.name.as_str() else {
                 continue;
             };
-            if profile.declares(from, name) {
+            if profile.declares(from, &name) {
                 continue;
             }
             let mut destinations = LOCATIONS
                 .into_iter()
-                .filter(|to| profile.declares(to, name));
+                .filter(|to| profile.declares(to, &name));
             let Some(to) = destinations.next() else {
                 continue;
             };
-            if destinations.next().is_some() || projected_slot(Some(map), to, name).is_some() {
+            if destinations.next().is_some() || projected_slot(Some(map), to, &name).is_some() {
                 continue;
             }
             candidates
-                .entry((to, slot_name(to, name)))
+                .entry((to, slot_name(to, &name)))
                 .and_modify(|value| *value = None)
                 .or_insert(Some(slot.value));
         }
@@ -5042,16 +5069,16 @@ fn wire(
     if let Some(map) = data.input {
         let renamed = generated_but(map, projection, profile, true);
         let adds = |member: JsonRef<'_>| {
-            renamed && member.as_str().is_none_or(|name| !taken.contains(name))
+            renamed && member.as_str().is_none_or(|name| !taken.contains(&*name))
         };
         let mut locations: Vec<(String, J)> = Vec::new();
         for member in map.members().into_iter().flatten() {
-            let location = member.name.as_str().unwrap_or_default().to_owned();
+            let location = member.name.as_str().unwrap_or_default().into_owned();
             if location == "body" {
                 if profile.body.is_none() {
                     changed = true;
                 } else {
-                    locations.push((location, J::Raw(member.value.text().to_owned())));
+                    locations.push((location, J::Raw(member.value.text().into_owned())));
                 }
                 continue;
             }
@@ -5059,8 +5086,8 @@ fn wire(
             let mut removed = false;
             for slot in member.value.members().into_iter().flatten() {
                 let name = slot.name.as_str().unwrap_or_default();
-                if profile.declares(&location, name) {
-                    slots.push((name.to_owned(), J::Raw(slot.value.text().to_owned())));
+                if profile.declares(&location, &name) {
+                    slots.push((name.into_owned(), J::Raw(slot.value.text().into_owned())));
                 } else {
                     changed = true;
                     removed = true;
@@ -5080,19 +5107,21 @@ fn wire(
                 let Some(name) = slot.name.as_str() else {
                     continue;
                 };
-                let moved = moves.get(&(location, slot_name(location, name)));
-                if moved.is_none() && !requires(profile, location, name) && !adds(slot.value) {
+                let moved = moves.get(&(location, slot_name(location, &name)));
+                if moved.is_none() && !requires(profile, location, &name) && !adds(slot.value) {
                     continue;
                 }
-                if projected_slot(Some(map), location, name).is_some() {
+                if projected_slot(Some(map), location, &name).is_some() {
                     continue;
                 }
                 changed = true;
-                let value = J::Raw(moved.copied().unwrap_or(slot.value).text().to_owned());
+                let value = J::Raw(moved.copied().unwrap_or(slot.value).text().into_owned());
                 match locations.iter_mut().find(|(l, _)| l == location) {
-                    Some((_, J::Obj(slots))) => slots.push((name.to_owned(), value)),
-                    _ => locations
-                        .push((location.to_owned(), J::Obj(vec![(name.to_owned(), value)]))),
+                    Some((_, J::Obj(slots))) => slots.push((name.into_owned(), value)),
+                    _ => locations.push((
+                        location.to_owned(),
+                        J::Obj(vec![(name.into_owned(), value)]),
+                    )),
                 }
             }
         }
@@ -5112,18 +5141,18 @@ fn wire(
     let projected_media = projection.data.get("media").and_then(|m| m.as_str());
     // A `media` no declared key matches makes the binding unusable, so it goes, with the
     // request body or alone; where content can still be sent, pull's own choice replaces it.
-    let media = match (data.media, &profile.body) {
+    let media = match (data.media.as_deref(), &profile.body) {
         (Some(_), None) => {
             changed = true;
             None
         }
         (Some(media), Some(body)) if !body.matches(media) => {
             changed = true;
-            projected_media.filter(|_| content)
+            projected_media.as_deref().filter(|_| content)
         }
         (None, Some(_)) if content && projected_media.is_some() => {
             changed = true;
-            projected_media
+            projected_media.as_deref()
         }
         (media, _) => media,
     };
@@ -5151,7 +5180,7 @@ fn wire(
         let selected = projection.data.get("responseMedia");
         changed |= data.response_media.is_some() || selected.is_some();
         if let Some(selected) = selected {
-            members.push(("responseMedia".into(), J::Raw(selected.text().to_owned())));
+            members.push(("responseMedia".into(), J::Raw(selected.text().into_owned())));
         }
     }
     if !changed {
@@ -5161,7 +5190,7 @@ fn wire(
         let Some(name) = member.name.as_str() else {
             continue;
         };
-        match name {
+        match &*name {
             "media" => {}
             "arrayFormat" => {}
             "partMedia" if has_parts => {}
@@ -5172,14 +5201,14 @@ fn wire(
                 }
             }
             "path" | "method" | "additionalMethod" => {
-                members.push((name.to_owned(), J::Raw(member.value.text().to_owned())));
+                members.push((name.to_string(), J::Raw(member.value.text().into_owned())));
                 if name != "path"
                     && let Some(media) = media
                 {
                     members.push(("media".into(), J::Str(media.to_owned())));
                 }
             }
-            _ => members.push((name.to_owned(), J::Raw(member.value.text().to_owned()))),
+            _ => members.push((name.to_string(), J::Raw(member.value.text().into_owned()))),
         }
     }
     Some(J::Obj(members))
@@ -5253,7 +5282,7 @@ fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
 /// The entry of a valid binding with an expression, which its author reviews.
 fn expression_unjudged(
     binding: &openbindings::Binding,
-    expressions: crate::binding::Expressions<'_>,
+    expressions: &crate::binding::Expressions<'_>,
 ) -> Option<Row> {
     let (first, _) = expressions.each().next()?;
     let code = match first {
@@ -5529,7 +5558,7 @@ fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<Stri
         let slots = map.get(note.location)?;
         let slot = if body { slots } else { slots.get(&note.name)? };
         match Slot::read(slot, body)? {
-            Slot::Member(member) => format!("/{}", pointer_token(member)),
+            Slot::Member(member) => format!("/{}", pointer_token(&member)),
             Slot::Const(_) => return None,
             Slot::Rest => {
                 // A residual body cannot take a member already mapped to a parameter.
@@ -5537,7 +5566,7 @@ fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<Stri
                     .iter()
                     .filter_map(|loc| map.get(loc))
                     .flat_map(|slots| slots.members().into_iter().flatten())
-                    .any(|slot| slot.value.as_str() == Some(note.name.as_str()))
+                    .any(|slot| slot.value.as_str().as_deref() == Some(note.name.as_str()))
                 {
                     return None;
                 }
@@ -5678,7 +5707,7 @@ mod tests {
         let provider = OpenApi::default();
         let result = provider.pull(&request, &CancellationToken::new()).unwrap();
         let report =
-            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+            serde_json_compat::from_str::<serde_json_compat::Value>(&result.value().value().text())
                 .unwrap();
         let existing = report["report"]["existing"].as_array().unwrap();
         assert_eq!(existing.len(), BINDINGS);
@@ -5719,7 +5748,7 @@ mod tests {
                 .pull(&request(), &CancellationToken::new())
         };
         let result = pull(1 << 20).unwrap();
-        let report = JsonValue::parse(result.value().value().text())
+        let report = JsonValue::parse(&*result.value().value().text())
             .unwrap()
             .get("report")
             .unwrap()
@@ -5893,7 +5922,7 @@ mod tests {
             .pull(&request, &CancellationToken::new())
             .unwrap();
         let result =
-            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+            serde_json_compat::from_str::<serde_json_compat::Value>(&result.value().value().text())
                 .unwrap();
         let bindings = result["additions"]["bindings"].as_object().unwrap();
         assert_eq!(bindings.len(), OPERATIONS / 4);
@@ -5956,7 +5985,7 @@ mod tests {
             .pull(&request(BINDINGS / 2), &CancellationToken::new())
             .unwrap();
         let report =
-            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+            serde_json_compat::from_str::<serde_json_compat::Value>(&result.value().value().text())
                 .unwrap();
         let existing = report["report"]["existing"].as_array().unwrap();
         assert_eq!(existing.len(), BINDINGS / 2);
@@ -6006,7 +6035,7 @@ mod tests {
             )
             .unwrap();
         let report =
-            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+            serde_json_compat::from_str::<serde_json_compat::Value>(&result.value().value().text())
                 .unwrap();
         let existing = report["report"]["existing"].as_array().unwrap();
         assert_eq!(existing.len(), BINDINGS);

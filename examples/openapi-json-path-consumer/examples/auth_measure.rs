@@ -292,7 +292,7 @@ fn main() {
                                     if let Some(body) = input.get("body") {
                                         supplied = supplied.json_exact(
                                             &client::exact::Value::parse(
-                                                body.text(),
+                                                &*body.text(),
                                                 client::Limits::default(),
                                             )
                                             .unwrap(),
@@ -314,12 +314,12 @@ fn main() {
                                                 *name,
                                                 if *name == "Token" {
                                                     client::Credential::bearer(
-                                                        raw,
+                                                        &*raw,
                                                         vec!["https://measure.invalid".into()],
                                                     )
                                                 } else {
                                                     client::Credential::api_key(
-                                                        raw,
+                                                        &*raw,
                                                         vec!["https://measure.invalid".into()],
                                                     )
                                                 },

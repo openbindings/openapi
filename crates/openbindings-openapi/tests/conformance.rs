@@ -60,6 +60,7 @@ use openbindings_openapi::{
     ResourceInput, ResourceLayout,
 };
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Write as _,
@@ -208,7 +209,7 @@ fn translated(vector: JsonRef<'_>) -> Result<String, String> {
         .get("sources")
         .and_then(|s| s.members())
         .map_or(0, Iterator::count);
-    let mut text = obi.text().to_owned();
+    let mut text = obi.text().into_owned();
     let named: usize = CANDIDATES
         .iter()
         .map(|(candidate, _)| text.matches(candidate).count())
@@ -405,7 +406,7 @@ fn hex(text: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
         .collect()
 }
-fn string<'a>(value: JsonRef<'a>, name: &str) -> Option<&'a str> {
+fn string<'a>(value: JsonRef<'a>, name: &str) -> Option<Cow<'a, str>> {
     value.get(name).and_then(|v| v.as_str())
 }
 fn boolean(value: JsonRef<'_>, name: &str, default: bool) -> bool {
@@ -421,7 +422,7 @@ fn headers(value: JsonRef<'_>) -> Vec<(String, Vec<u8>)> {
             let mut fields = line.elements().unwrap();
             let name = fields.next().unwrap().as_str().unwrap();
             let value = fields.next().unwrap().as_str().unwrap();
-            (name.to_owned(), octets(value))
+            (name.into_owned(), octets(&value))
         })
         .collect()
 }
@@ -429,10 +430,10 @@ fn reply(value: JsonRef<'_>) -> Reply {
     Reply {
         status: value.get("status").unwrap().text().parse().unwrap(),
         headers: headers(value),
-        body: hex(string(value, "bodyHex").unwrap_or("")),
+        body: hex(string(value, "bodyHex").as_deref().unwrap_or("")),
         complete: boolean(value, "complete", true),
         observable: boolean(value, "observable", true),
-        abandon: string(value, "end") == Some("abandon"),
+        abandon: string(value, "end").as_deref() == Some("abandon"),
     }
 }
 
@@ -446,14 +447,14 @@ const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 /// response that is not a complete `200`. Each `Location` resolves against the URI that
 /// gave it.
 fn followed(
-    scripted: &BTreeMap<&str, Reply>,
+    scripted: &BTreeMap<Cow<'_, str>, Reply>,
     start: &str,
-    denied: &[&str],
+    denied: &[Cow<'_, str>],
     limit: usize,
 ) -> Option<(String, Vec<u8>)> {
     let mut at = start.to_owned();
     for _ in 0..=limit {
-        if denied.contains(&at.as_str()) {
+        if denied.iter().any(|denied| *denied == at) {
             return None;
         }
         let reply = scripted.get(at.as_str())?;
@@ -521,10 +522,10 @@ fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Opti
         .flatten()
         .filter_map(|member| member.name.as_str())
         .filter(|origin| !proxied.contains(origin))
-        .map(str::to_owned)
+        .map(Cow::into_owned)
         .collect();
     options.direct_loopback = DirectLoopback::Origins(direct_origins);
-    let denied: Vec<&str> = vector
+    let denied: Vec<Cow<'_, str>> = vector
         .get("host")
         .and_then(|h| h.get("deniedResolvedUrls"))
         .and_then(|d| d.elements())
@@ -537,7 +538,8 @@ fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Opti
         .and_then(|obi| obi.at("/sources/api/data"))
         .filter(|data| data.get("document").is_none())
         .and_then(|data| string(data, "location"));
-    let scripted: BTreeMap<&str, Reply> = vector
+    let entry_location = entry_location.as_deref();
+    let scripted: BTreeMap<Cow<'_, str>, Reply> = vector
         .get("resources")
         .and_then(|r| r.members())
         .into_iter()
@@ -549,7 +551,8 @@ fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Opti
     // entry's, and a resource at the entry's identity would collide with it.
     let mut finals: BTreeMap<String, (Vec<u8>, Vec<String>)> = BTreeMap::new();
     let limit = options.limits.redirects.min(20);
-    for (&uri, reply) in &scripted {
+    for (uri, reply) in &scripted {
+        let uri: &str = uri;
         if entry_location == Some(uri) || !REDIRECTS.contains(&reply.status) {
             continue;
         }
@@ -579,16 +582,16 @@ fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Opti
         if reply.status == 200
             && reply.complete
             && !denied.contains(&uri)
-            && !finals.contains_key(uri)
+            && !finals.contains_key(&*uri)
         {
-            if entry_location == Some(uri) {
+            if entry_location == Some(&*uri) {
                 options
                     .location_documents
-                    .insert(uri.to_owned(), reply.body.into());
+                    .insert(uri.into_owned(), reply.body.into());
             } else {
                 options.resources.push(
-                    ResourceInput::at(uri, reply.body)
-                        .map(|input| input.layout(layout(uri)))
+                    ResourceInput::at(&uri, reply.body)
+                        .map(|input| input.layout(layout(&uri)))
                         .expect("a resource identity"),
                 );
             }
@@ -657,7 +660,7 @@ async fn invoke_with(
             .and_then(|d| d.elements())
             .into_iter()
             .flatten()
-            .map(|u| u.as_str().unwrap().to_owned())
+            .map(|u| u.as_str().unwrap().into_owned())
             .collect();
         // A host removes the codings it has decoders for; a coding outside its list cannot
         // be removed, so the host delivers the octets as received.
@@ -666,7 +669,7 @@ async fn invoke_with(
                 .elements()
                 .into_iter()
                 .flatten()
-                .filter_map(|d| d.as_str().map(str::to_ascii_lowercase))
+                .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
                 .collect();
             let first = vector
                 .get("responses")
@@ -720,7 +723,7 @@ async fn invoke_with(
         .into_iter()
         .flatten()
         .filter_map(|event| string(event, "valueJson"))
-        .map(|text| JsonValue::parse(text).unwrap())
+        .map(|text| JsonValue::parse(&*text).unwrap())
         .collect();
     let call = provider
         .invoke(request, CancellationToken::new())
@@ -764,7 +767,7 @@ async fn invoke_with(
             .ok_or("wrong diagnostic type")?;
         let refusal = why.refusal().ok_or("missing refusal reason")?;
         // These vectors distinguish the declaration or election at fault as well as its class.
-        if let Some(expected) = match string(vector, "id") {
+        if let Some(expected) = match string(vector, "id").as_deref() {
             Some("Q32-010") => Some(
                 r##"target-absent: The Path Item reference for "/items" names "parts.json#/components/pathItems/items", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref."##,
             ),
@@ -970,7 +973,7 @@ fn differs(sent: &Sent, expected: JsonRef<'_>) -> Option<String> {
         return Some(format!("method {} where {method} is expected", sent.method));
     }
     let target = string(expected, "targetUri").unwrap();
-    if target_key(&sent.target) != target_key(target) {
+    if target_key(&sent.target) != target_key(&target) {
         return Some(format!("target {} where {target} is expected", sent.target));
     }
     let wanted = headers(expected);
@@ -994,7 +997,7 @@ fn differs(sent: &Sent, expected: JsonRef<'_>) -> Option<String> {
             show(&want)
         ));
     }
-    let body = hex(string(expected, "bodyHex").unwrap_or(""));
+    let body = hex(string(expected, "bodyHex").as_deref().unwrap_or(""));
     let (content, body) = match (decoded(&sent.headers, &sent.body), decoded(&wanted, &body)) {
         (Some(content), Some(body)) => (content, body),
         _ => (sent.body.clone(), body),
@@ -1049,13 +1052,13 @@ enum Class {
 /// The outcome a vector states, as the binding invoker realizes it: the code of an
 /// unsuccessful completion, or `None` for success.
 fn expected_code(expected: JsonRef<'_>) -> Option<String> {
-    match string(expected, "outcome").unwrap() {
+    match string(expected, "outcome").as_deref().unwrap() {
         "success" => None,
         "refused" => Some("ERR_REFUSED".into()),
         "contextRequired" => Some("CONTEXT_REQUIRED".into()),
         "exchangeFailure" => Some("ERR_EXECUTION_FAILED".into()),
         "cancelled" => Some("ERR_CANCELLED".into()),
-        _ => Some(string(expected, "code").unwrap().to_owned()),
+        _ => Some(string(expected, "code").unwrap().into_owned()),
     }
 }
 
@@ -1072,7 +1075,7 @@ fn requirement_differs(
         list.elements()
             .into_iter()
             .flatten()
-            .map(|n| n.as_str().unwrap().to_owned())
+            .map(|n| n.as_str().unwrap().into_owned())
             .collect()
     };
     let alternatives = sdk::alternatives(&challenge);
@@ -1252,7 +1255,7 @@ fn requirement_differs(
             for credential in origin.value.members().into_iter().flatten() {
                 if let Some(secret) = credential.value.as_str()
                     && secret.len() >= 4
-                    && text.contains(secret)
+                    && text.contains(&*secret)
                 {
                     return Some("the challenge carries a credential".into());
                 }
@@ -1296,7 +1299,7 @@ fn values_differ(run: &Run, expected: JsonRef<'_>) -> Option<String> {
         .and_then(|v| v.elements())
         .into_iter()
         .flatten()
-        .map(|v| JsonValue::parse(v.as_str().unwrap()).unwrap())
+        .map(|v| JsonValue::parse(&*v.as_str().unwrap()).unwrap())
         .collect();
     if values.len() != run.values.len()
         || values
@@ -1508,7 +1511,7 @@ fn request_class(vector: JsonRef<'_>, run: &Run) -> Result<(), String> {
             requests.len()
         ));
     }
-    if string(vector, "id") == Some("Q438") {
+    if string(vector, "id").as_deref() == Some("Q438") {
         let first = &run.sent[0];
         if !first.requires_content_length
             || first
@@ -1530,7 +1533,7 @@ fn request_class(vector: JsonRef<'_>, run: &Run) -> Result<(), String> {
     if let Some(fields) = vector.get("fieldAssertions") {
         for field in fields.members().into_iter().flatten() {
             let name = field.name.as_str().unwrap().to_ascii_lowercase();
-            let value = octets(field.value.as_str().unwrap());
+            let value = octets(&field.value.as_str().unwrap());
             if !run
                 .sent
                 .iter()
@@ -1669,7 +1672,7 @@ async fn reason(vector: JsonRef<'_>, host: &impl Fn(JsonRef<'_>) -> Options) -> 
     let check = CheckSourceRequest::new(kind, data, None).unwrap();
     match provider.check_source(check, CancellationToken::new()).await {
         Ok(CheckResult::Rejected(rejection)) => {
-            return short(rejection.code().as_str().unwrap());
+            return short(&rejection.code().as_str().unwrap());
         }
         Err(KindError::Provider(CheckFailure::Operational(error))) => {
             return error.code().to_owned();
@@ -1719,7 +1722,7 @@ async fn reason(vector: JsonRef<'_>, host: &impl Fn(JsonRef<'_>) -> Options) -> 
         .and_then(|o| o.at("/sources/api/data"))
         .unwrap()
         .text()
-        .to_owned();
+        .into_owned();
     let alone = sdk::pulled(&provider, kind, &data).await;
     sdk::omissions(&alone)
         .into_iter()
@@ -1791,7 +1794,7 @@ async fn run(corpus: &Corpus) {
     for (file, requests) in [(corpus.requests, true), (corpus.responses, false)] {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
-            let id = string(vector, "id").unwrap().to_owned();
+            let id = string(vector, "id").unwrap().into_owned();
             if !requests && corpus.format.is_some() {
                 let differences = response_differences(vector).await;
                 if differences.is_empty() {
@@ -1982,7 +1985,7 @@ fn format_differs(corpus: &Corpus, format: &str) -> Vec<String> {
         let mut present = 0;
         for vector in vectors.view().elements().unwrap() {
             present += 1;
-            let id = string(vector, "id").unwrap_or("").to_owned();
+            let id = string(vector, "id").unwrap_or_default().into_owned();
             if !ids.insert(id.clone()) {
                 problems.push(format!("{id} names more than one vector"));
             }
@@ -2081,7 +2084,7 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
     for (at, object, read) in objects {
         for member in object.and_then(|o| o.members()).into_iter().flatten() {
             let name = member.name.as_str().unwrap();
-            if !read.contains(&name) {
+            if !read.contains(&&*name) {
                 unread.push(format!("{at}/{name}"));
             }
         }
@@ -2110,7 +2113,7 @@ fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
     let Some(outcome) = string(expected, "outcome") else {
         return Some("the expectation states no outcome".into());
     };
-    if !OUTCOMES.contains(&outcome) {
+    if !OUTCOMES.contains(&&*outcome) {
         return Some(format!("the outcome {outcome} is not one the format names"));
     }
     let Some(code) = expected.get("code") else {
@@ -2123,7 +2126,7 @@ fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
         }
         (false, Some(stated)) => {
             let realized = expected_code(expected);
-            if realized.as_deref() != Some(stated) {
+            if realized.as_deref() != Some(&*stated) {
                 return Some(format!(
                     "{outcome} with the code {stated} where it is realized as {}",
                     realized.unwrap_or_default()
@@ -2137,7 +2140,7 @@ fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
     for value in values {
         if !value
             .as_str()
-            .is_some_and(|text| JsonValue::parse(text).is_ok())
+            .is_some_and(|text| JsonValue::parse(&*text).is_ok())
         {
             return Some(format!("the value {} is not a JSON text", value.text()));
         }
@@ -2218,7 +2221,7 @@ fn exact_numbers_differ(run: &Run, expected: JsonRef<'_>, numerals: JsonRef<'_>)
         .and_then(|v| v.elements())
         .into_iter()
         .flatten()
-        .map(|v| JsonValue::parse(v.as_str().unwrap()).unwrap())
+        .map(|v| JsonValue::parse(&*v.as_str().unwrap()).unwrap())
         .collect();
     if prefix.len() > run.values.len()
         || prefix
@@ -2235,7 +2238,7 @@ fn exact_numbers_differ(run: &Run, expected: JsonRef<'_>, numerals: JsonRef<'_>)
     let later = run.values.get(prefix.len()..).unwrap_or_default();
     for numeral in numerals.elements().into_iter().flatten() {
         let numeral = numeral.as_str().unwrap_or_default();
-        let exact = JsonValue::parse(numeral).ok();
+        let exact = JsonValue::parse(&*numeral).ok();
         let rounded = numeral
             .parse::<f64>()
             .ok()
@@ -2282,7 +2285,7 @@ async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
     const ROUNDED: &str = "9007199254740992";
     const CAPABLE: &str = r#"{"outcome":"success","code":null,"valuesJson":["[{\"data\":\"a\"}]","[{\"retry\":9007199254740993,\"data\":\"b\"}]"]}"#;
     let corpus = JsonValue::parse(CORPUS_32.responses).unwrap();
-    let limited: Vec<&str> = corpus
+    let limited: Vec<Cow<'_, str>> = corpus
         .view()
         .elements()
         .unwrap()
@@ -2294,9 +2297,9 @@ async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
         .view()
         .elements()
         .unwrap()
-        .find(|v| string(*v, "id") == Some("S32-060"))
+        .find(|v| string(*v, "id").as_deref() == Some("S32-060"))
         .unwrap();
-    let numerals: Vec<&str> = vector
+    let numerals: Vec<Cow<'_, str>> = vector
         .at("/host/exactNumberUnavailable")
         .and_then(|n| n.elements())
         .into_iter()
@@ -2396,7 +2399,7 @@ async fn a_host_supplied_layout_types_external_objects() {
             .view()
             .elements()
             .unwrap()
-            .find(|v| string(*v, "id") == Some(id))
+            .find(|v| string(*v, "id").as_deref() == Some(id))
             .unwrap();
         assert!(
             vector.get("resources").and_then(|r| r.get(uri)).is_some(),
@@ -2438,9 +2441,9 @@ async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
         .view()
         .elements()
         .unwrap()
-        .find(|v| string(*v, "id") == Some("Q186"))
+        .find(|v| string(*v, "id").as_deref() == Some("Q186"))
         .unwrap();
-    let expected: Vec<(&str, &str)> = vector
+    let expected: Vec<(Cow<'_, str>, Cow<'_, str>)> = vector
         .get("expected")
         .and_then(|e| e.get("operationRequests"))
         .and_then(|r| r.elements())
@@ -2453,7 +2456,7 @@ async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
             )
         })
         .collect();
-    let (_, target) = expected[0];
+    let (_, target) = &expected[0];
     let (_, numeral) = target.split_once("?q=").unwrap();
     let default = Options::default().limits.number_conversion_chars;
     assert!(numeral.len() > default, "{numeral} fits the default limit");
@@ -2468,10 +2471,10 @@ async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
         .await
         .unwrap();
     assert_eq!(request_class(vector, &run), Ok(()));
-    let sent: Vec<(&str, &str)> = run
+    let sent: Vec<(Cow<'_, str>, Cow<'_, str>)> = run
         .sent
         .iter()
-        .map(|sent| (sent.method.as_str(), sent.target.as_str()))
+        .map(|sent| (sent.method.as_str().into(), sent.target.as_str().into()))
         .collect();
     assert_eq!(sent, expected);
     assert!(run.terminal.is_ok());
@@ -2669,7 +2672,7 @@ fn the_host_supplies_a_redirected_resource_only_with_its_final_bytes() {
         .view()
         .elements()
         .unwrap()
-        .find(|v| string(*v, "id") == Some("Q32-090"))
+        .find(|v| string(*v, "id").as_deref() == Some("Q32-090"))
         .unwrap();
     assert_eq!(
         admitted(options(vector)),

@@ -120,7 +120,7 @@ pub async fn author(kind: &str, text: &str) -> String {
     let (result, document) = pull(&provider, source.alone("owned_api"), "owned_api").await;
     assert_eq!(result.report().added().len(), 1);
     assert!(result.report().is_complete());
-    document.value().text().to_owned()
+    document.value().text().into_owned()
 }
 
 /// The default operation invoker over one saved document.
@@ -155,7 +155,7 @@ pub async fn call<P: BindingInvoker + CanActOnKind>(
     let input = JsonValue::parse(input).map_err(|_| InvocationError::refused())?;
     finite(call, input)
         .await
-        .map(|value| value.map(|v| v.text().to_owned()))
+        .map(|value| value.map(|v| v.text().into_owned()))
 }
 /// One finite call: send one value, which fits the default input queue, close input and
 /// drain. At most one value succeeds. A value the call does not accept, such as one over

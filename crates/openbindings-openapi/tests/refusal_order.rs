@@ -935,7 +935,7 @@ async fn an_openapi_30_multipart_member_takes_the_media_branch_whatever_its_enco
     let request = sdk::request(openbindings_openapi::KIND_30, &data, &binding, None);
     let seen = Seen::default();
     let calling = OpenApi::default().with_transport(host(seen.clone()));
-    let (_, terminal) = sdk::drive(&calling, request, &[value.text()]).await;
+    let (_, terminal) = sdk::drive(&calling, request, &[&*value.text()]).await;
     assert!(terminal.is_ok(), "{terminal:?}");
     let seen = seen.borrow();
     let wire = &seen[0];
@@ -1687,7 +1687,7 @@ async fn a_deep_object_pair_name_never_shares_a_usable_api_keys_name() {
             panic!("{context}: {decided:?}");
         };
         let challenge: Value =
-            serde_json_compat::from_str(challenge.value().value().text()).unwrap();
+            serde_json_compat::from_str(&challenge.value().value().text()).unwrap();
         let offered: Vec<Vec<String>> = sdk::alternatives(&challenge)
             .iter()
             .map(sdk::selected)

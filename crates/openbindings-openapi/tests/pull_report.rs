@@ -22,7 +22,7 @@ async fn adopted() -> ConformantDocument {
 }
 fn edit(document: &ConformantDocument, edits: &[Edit]) -> ConformantDocument {
     let text = document.value().text();
-    Document::parse(text)
+    Document::parse(&*text)
         .unwrap()
         .edit(edits)
         .unwrap()
@@ -741,7 +741,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         } else {
             operation.output()
         };
-        serde_json_compat::from_str(schema.unwrap().json().text()).unwrap()
+        serde_json_compat::from_str(&schema.unwrap().json().text()).unwrap()
     };
     let (result, pulled) = report(changed).await;
     assert!(pulled.complete());
@@ -1123,7 +1123,12 @@ async fn an_existing_operation_with_other_schemas_is_a_conflict() {
     // The author's operation is untouched and nothing else is bound to it.
     assert!(pulled.document.binding("health.api").is_none());
     assert_eq!(
-        pulled.document.operation("health").unwrap().description(),
+        pulled
+            .document
+            .operation("health")
+            .unwrap()
+            .description()
+            .as_deref(),
         Some("Authored")
     );
     assert_eq!(sdk::added(&pulled.result).len(), 2);
@@ -1255,7 +1260,8 @@ async fn a_parameter_schema_is_carried_whole_with_its_annotations_and_constraint
                     .input()
                     .unwrap()
                     .json()
-                    .text(),
+                    .text()
+                    .as_ref(),
             )
             .unwrap();
             assert_eq!(input["properties"]["q"], expected, "{version}");
@@ -1396,7 +1402,7 @@ async fn a_schema_the_document_holds_under_another_name_is_not_judged_by_the_off
         .ok()
         .unwrap()
         .document;
-    let item = adopted.schema("Item").unwrap().json().text().to_owned();
+    let item = adopted.schema("Item").unwrap().json().text().into_owned();
     // Control: a reference spelled alike on both sides is a leaf, listed at the top level
     // and nested, and a change behind the nested one is reported at its own entry.
     let (result, pulled) = report(adopted.clone()).await;

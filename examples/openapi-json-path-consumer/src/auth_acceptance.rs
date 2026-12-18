@@ -47,7 +47,7 @@ fn reset(seen: &Seen) {
 /// Pull `src` into a document holding only it, as `api`.
 async fn authored(src: &Source) -> (String, PullResult) {
     let (result, document) = pull(&OpenApi::default(), src.alone("api"), "api").await;
-    (document.value().text().to_owned(), result)
+    (document.value().text().into_owned(), result)
 }
 /// Whether the pull's addition for the target at `path` and `method` discloses a loss.
 fn lossy(saved: &str, result: &PullResult, path: &str, method: &str) -> bool {
@@ -55,7 +55,7 @@ fn lossy(saved: &str, result: &PullResult, path: &str, method: &str) -> bool {
     result
         .report()
         .added()
-        .find(|added| added.binding().as_str() == Some(key.as_str()))
+        .find(|added| added.binding().as_str().as_deref() == Some(key.as_str()))
         .unwrap()
         .lossy()
         .is_some()
@@ -424,7 +424,7 @@ pub async fn suite(v30: bool) {
     for (path, method) in [("/combined", "post"), ("/choice", "get")] {
         assert!(!lossy(&saved, &report, path, method), "{path}");
     }
-    let report_text = report.value().value().text().to_owned();
+    let report_text = report.value().value().text().into_owned();
     for output in [saved.as_str(), report_text.as_str()] {
         assert!(!output.contains("fixture-bearer-"));
         assert!(!output.contains("fixture-key-"));

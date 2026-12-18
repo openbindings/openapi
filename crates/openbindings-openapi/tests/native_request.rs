@@ -636,24 +636,24 @@ async fn a_pulled_operation_takes_natural_input_that_its_member_map_sends() {
                 .into_iter()
                 .find(|b| {
                     let data = b.data().unwrap();
-                    data.get("path").unwrap().as_str() == Some(path)
-                        && data.get("method").unwrap().as_str() == Some(method)
+                    data.get("path").unwrap().as_str().as_deref() == Some(path)
+                        && data.get("method").unwrap().as_str().as_deref() == Some(method)
                 })
                 .unwrap()
         };
         for (path, method, schema, map) in &expected {
             let binding = binding(path, method);
-            let operation = document.operation(binding.operation_key()).unwrap();
+            let operation = document.operation(&binding.operation_key()).unwrap();
             let actual: Value =
-                serde_json_compat::from_str(operation.input().unwrap().json().text()).unwrap();
+                serde_json_compat::from_str(&operation.input().unwrap().json().text()).unwrap();
             assert_eq!(&actual, schema, "{version} {method} {path}");
-            let data: Value = serde_json_compat::from_str(binding.data().unwrap().text()).unwrap();
+            let data: Value = serde_json_compat::from_str(&binding.data().unwrap().text()).unwrap();
             assert_eq!(&data["input"], map, "{version} {method} {path}");
         }
         // The contract's verdicts agree with what the member map sends.
         let put = binding("/items/{id}", "put");
         let contract = document
-            .operation(put.operation_key())
+            .operation(&put.operation_key())
             .unwrap()
             .input()
             .unwrap()

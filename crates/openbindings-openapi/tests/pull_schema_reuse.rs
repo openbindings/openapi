@@ -61,7 +61,7 @@ async fn pull(obi: &Value) -> (Value, Value) {
         .unwrap();
     (
         sdk::result_json(&result),
-        serde_json_compat::from_str(prospective.value().text()).unwrap(),
+        serde_json_compat::from_str(&prospective.value().text()).unwrap(),
     )
 }
 

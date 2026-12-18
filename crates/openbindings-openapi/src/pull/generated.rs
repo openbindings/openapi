@@ -51,7 +51,7 @@ impl Pull<'_> {
             {
                 offered_roots.extend(proj.input_refs.iter().chain(&proj.output_refs).cloned());
             }
-            if let Some(operation) = self.interface.operation(binding.operation_key()) {
+            if let Some(operation) = self.interface.operation(&binding.operation_key()) {
                 for schema in [operation.input(), operation.output()]
                     .into_iter()
                     .flatten()
@@ -247,10 +247,10 @@ impl Pull<'_> {
             let view = value.as_ref().map_or(schema.value, JsonValue::view);
             let without_annotations = renames::without_openapi_annotations(view, self.control)?;
             if let Ok(value) =
-                serde_json_compat::from_str::<serde_json_compat::Value>(without_annotations.text())
+                serde_json_compat::from_str::<serde_json_compat::Value>(&without_annotations.text())
             {
                 result.insert(
-                    name.to_owned(),
+                    name.into_owned(),
                     Shape {
                         text: value.to_string(),
                         refs,
@@ -334,7 +334,7 @@ impl Pull<'_> {
                 if let Some(changed) =
                     renames::named(value.view(), &tokens, &self.round.sides, self.control)?
                 {
-                    *schema = changed.text().to_owned();
+                    *schema = changed.text().into_owned();
                 }
                 *refs = std::mem::take(refs)
                     .into_iter()

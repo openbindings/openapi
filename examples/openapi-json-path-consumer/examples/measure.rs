@@ -166,9 +166,9 @@ fn main() {
         assert_eq!(initial.operations().len(), n);
         // Baseline and candidate contain the same source and operation schemas.
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(authored(&src, &document).value().text())
+            serde_json::from_str::<serde_json::Value>(&authored(&src, &document).value().text())
                 .unwrap(),
-            serde_json::from_str::<serde_json::Value>(initial.value().text()).unwrap()
+            serde_json::from_str::<serde_json::Value>(&initial.value().text()).unwrap()
         );
         for cold in [false, true] {
             let samples = sample(|| {
@@ -250,8 +250,11 @@ fn main() {
                     "input-bridge" => {
                         if let Some(body) = value.get("body") {
                             black_box(
-                                client::exact::Value::parse(body.text(), client::Limits::default())
-                                    .unwrap(),
+                                client::exact::Value::parse(
+                                    &*body.text(),
+                                    client::Limits::default(),
+                                )
+                                .unwrap(),
                             );
                         } else {
                             black_box(&value);
@@ -329,7 +332,7 @@ fn main() {
             rows.push(serde_json::json!({"workload":"cold-setup-and-invocation","method":method,"bytes":bytes,"source_bytes":text.len(),"samples_ns":samples}));
             // Separate matched contract overhead, not attributed to protocol adaptation.
             let doc = conformant(
-                Document::parse(interface.value().text())
+                &Document::parse(&*interface.value().text())
                     .unwrap()
                     .edit(&[Edit::set(
                         &["operations", "call", "input"],

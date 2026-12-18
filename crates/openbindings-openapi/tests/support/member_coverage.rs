@@ -25,8 +25,8 @@ pub fn unplaced(binding: &Binding) -> Option<String> {
             .filter_map(|n| n.as_str());
         properties
             .chain(required)
-            .find(|n| !places.names.contains(n))
-            .map(str::to_owned)
+            .find(|n| !places.names.contains(&**n))
+            .map(std::borrow::Cow::into_owned)
     };
     let name = direct(&root);
     if name.is_some()
@@ -57,7 +57,7 @@ pub fn unplaced(binding: &Binding) -> Option<String> {
             return Some(name);
         }
         if let Some(reference) = value.get("$ref").and_then(|v| v.as_str())
-            && let Ok(target) = environment.resolve(&node, reference)
+            && let Ok(target) = environment.resolve(&node, &reference)
         {
             pending.push(target.schema);
         }

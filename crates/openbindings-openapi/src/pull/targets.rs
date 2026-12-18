@@ -2,7 +2,10 @@
 use super::{CancellationToken, Error, Projection, PullRequest, analysis, check, limit};
 use crate::binding::BindingData;
 use openbindings::{Binding, Document, Edit, JsonRef, JsonValue};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[derive(Default)]
 pub(super) struct Matches {
@@ -126,6 +129,7 @@ fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Bind
     ) else {
         return Bound::Unrecognized;
     };
+    let (path, method) = (&*path, &*method);
     let additional = field("additionalMethod").is_some();
     if let Some((index, _)) = prepared.selected_unit(path, method, additional) {
         Bound::Target(index, Identity::Exact)
@@ -161,7 +165,7 @@ pub(super) fn rename_slots(
     template_only: bool,
 ) -> Result<Option<JsonValue>, Error> {
     let slots = data.input.and_then(|map| map.get("path"));
-    let mut old = analysis::template_names(data.path);
+    let mut old = analysis::template_names(&data.path);
     let mut new = analysis::template_names(path);
     let mut renamed: BTreeMap<&str, JsonRef<'_>> = BTreeMap::new();
     if template_only && slots.is_none() {
@@ -217,8 +221,8 @@ pub(super) fn rename_slots(
     }
     for slot in slots.and_then(|s| s.members()).into_iter().flatten() {
         let name = slot.name.as_str().expect("valid slot name");
-        if !renamed.contains_key(name) {
-            edits.push(Edit::remove(&["input", "path", name]));
+        if !renamed.contains_key(&*name) {
+            edits.push(Edit::remove(&["input", "path", &*name]));
         }
     }
     for (name, slot) in renamed {
@@ -241,7 +245,7 @@ pub(super) fn replaces_path_member(repaired: JsonRef<'_>, written: JsonRef<'_>) 
         let projected = slot
             .name
             .as_str()
-            .and_then(|name| path?.get(name)?.as_str());
+            .and_then(|name| path?.get(&name)?.as_str());
         slot.value
             .as_str()
             .is_some_and(|member| projected != Some(member))
@@ -258,8 +262,8 @@ pub(super) fn move_message(
     let method = |v: JsonRef<'_>| {
         v.get("additionalMethod")
             .and_then(|m| m.as_str())
-            .map(str::to_owned)
-            .or_else(|| v.get("method")?.as_str().map(str::to_ascii_uppercase))
+            .map(Cow::into_owned)
+            .or_else(|| Some(v.get("method")?.as_str()?.to_ascii_uppercase()))
     };
     let (was, now) = (method(old)?, method(new)?);
     let mut message = match identity {
@@ -273,22 +277,22 @@ pub(super) fn move_message(
             was, now
         ),
     };
-    fn member<'a>(slots: Option<JsonRef<'a>>, name: &str) -> Option<&'a str> {
+    fn member<'a>(slots: Option<JsonRef<'a>>, name: &str) -> Option<Cow<'a, str>> {
         slots?.get(name)?.as_str()
     }
     let before = old.get("input").and_then(|m| m.get("path"));
     let after = new.get("input").and_then(|m| m.get("path"));
     let mut kept = Vec::new();
-    for (left, right) in analysis::template_names(from)
+    for (left, right) in analysis::template_names(&from)
         .into_iter()
-        .zip(analysis::template_names(to))
+        .zip(analysis::template_names(&to))
     {
         if left != right
             && let Some(name) = member(before, left)
-            && member(after, right) == Some(name)
-            && !kept.iter().any(|n| n == name)
+            && member(after, right).as_deref() == Some(&*name)
+            && !kept.iter().any(|n| n == &*name)
         {
-            kept.push(name.to_owned());
+            kept.push(name.into_owned());
         }
     }
     if !kept.is_empty() {

@@ -22,7 +22,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-/// The request content's value.
+/// The request content's value. It has no text of its own: a value selected from a native
+/// input would have to serialize its whole parent for one, so JSON content is measured with
+/// `encoded_len` and exported with `export_json`, the selected value alone.
 pub(crate) enum Body<'a> {
     /// A value of the input or a literal of the binding.
     Value(JsonRef<'a>),
@@ -30,12 +32,6 @@ pub(crate) enum Body<'a> {
     Rest(JsonValue),
 }
 impl Body<'_> {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Value(value) => value.text(),
-            Self::Rest(value) => value.text(),
-        }
-    }
     /// The value itself.
     pub fn view(&self) -> JsonRef<'_> {
         match self {
@@ -131,11 +127,15 @@ pub(crate) const SURROGATE: &str =
     "it holds a string or member name with an unpaired surrogate (OA31-053)";
 
 /// Whether every string `value` holds decodes, member names included, at any depth: one
-/// holding an unpaired surrogate does not. The walk keeps its own stack, so depth costs no
-/// recursion, and visits each value once.
+/// holding an unpaired surrogate does not. Native octets stand for canonical Base64, which
+/// holds none, so they are passed without being encoded. The walk keeps its own stack, so
+/// depth costs no recursion, and visits each value once.
 pub(crate) fn decodes(value: JsonRef<'_>) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
+        if value.native_octets().is_some() {
+            continue;
+        }
         match value.kind() {
             JsonKind::String if value.as_str().is_none() => return false,
             JsonKind::Array => pending.extend(value.elements().into_iter().flatten()),
@@ -169,7 +169,7 @@ pub(crate) fn duplicate_name(root: JsonRef<'_>, limits: &Limits, show: bool) -> 
     let totals = Totals {
         bytes: text.len(),
         nodes: if text.len() <= limits.document_bytes {
-            json_nodes(text)
+            json_nodes(&text)
         } else {
             0
         },
@@ -201,7 +201,7 @@ fn duplicate_pointer(root: JsonRef<'_>) -> String {
     use std::fmt::Write;
 
     enum Token<'a> {
-        Name(Option<&'a str>),
+        Name(Option<Cow<'a, str>>),
         Index(usize),
     }
 
@@ -267,14 +267,14 @@ fn map_invalid() -> Stop {
 }
 
 /// Where a parameter value came from, for a refusal that names its input.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ParameterInput<'a> {
     Native,
-    Member(&'a str),
+    Member(Cow<'a, str>),
     Constant,
 }
 impl<'a> ParameterInput<'a> {
-    fn remedy(self, location: &str, name: &str) -> Remedy {
+    fn remedy(&self, location: &str, name: &str) -> Remedy {
         match self {
             Self::Native => Remedy::input(parameter_pointer(location, name)),
             Self::Member(member) => Remedy::input(format!("/{}", pointer_token(member))),
@@ -284,7 +284,7 @@ impl<'a> ParameterInput<'a> {
         }
     }
 
-    fn query_pointer(self, name: &str) -> String {
+    fn query_pointer(&self, name: &str) -> String {
         match self {
             Self::Native => parameter_pointer("query", name),
             Self::Member(member) => format!("/{}", pointer_token(member)),
@@ -300,7 +300,7 @@ fn parameter_pointer(location: &str, name: &str) -> String {
 /// One native request: its parameters in the order it presents them, and its body.
 pub(crate) struct Native<'a> {
     input_map: Option<JsonRef<'a>>,
-    parameters: Vec<(&'static str, &'a str, JsonRef<'a>, ParameterInput<'a>)>,
+    parameters: Vec<(&'static str, Cow<'a, str>, JsonRef<'a>, ParameterInput<'a>)>,
     pub body: Option<Body<'a>>,
     /// Where the body is in the input value, as a JSON Pointer: `/body` for the native
     /// request itself, `/<member>` for the input member a member map names, and the empty
@@ -352,7 +352,7 @@ impl<'a> Native<'a> {
                     slot.get(name)
                 }
             });
-        match slot.and_then(JsonRef::as_str) {
+        match slot.and_then(JsonRef::as_str).as_deref() {
             Some("*") => Remedy::input(""),
             Some(member) => Remedy::input(format!("/{}", pointer_token(member))),
             None if location == "body" => Remedy::input("/body"),
@@ -363,7 +363,12 @@ impl<'a> Native<'a> {
     /// A native request of one parameter and no body.
     pub fn one(location: &'static str, name: &'a str, member: &'a str, value: JsonRef<'a>) -> Self {
         Self {
-            parameters: vec![(location, name, value, ParameterInput::Member(member))],
+            parameters: vec![(
+                location,
+                Cow::Borrowed(name),
+                value,
+                ParameterInput::Member(Cow::Borrowed(member)),
+            )],
             input_map: None,
             body: None,
             body_at: None,
@@ -405,7 +410,7 @@ pub(crate) fn identity<'a>(
         let Some(location) = NATIVE.iter().find(|n| known(n)).copied() else {
             return Err(not_native(message!(
                 "The input member /{} is none of path, query, header, cookie and body",
-                pointer_token(name)
+                pointer_token(&name)
             )));
         };
         if location == "body" {
@@ -471,14 +476,14 @@ pub(crate) fn protect_credentials(
             let key = if location == "header" {
                 name.to_ascii_lowercase()
             } else {
-                name.to_owned()
+                name.into_owned()
             };
             let value = match map {
                 None => Some(slot.value),
                 Some(_) => slot
                     .value
                     .as_str()
-                    .and_then(|member| input.view().get(member)),
+                    .and_then(|member| input.view().get(&member)),
             };
             if !secret(location, key) {
                 continue;
@@ -488,8 +493,11 @@ pub(crate) fn protect_credentials(
                 if let Some(text) = value.as_str() {
                     tokens.insert(text);
                 }
-                if matches!(value.kind(), JsonKind::Boolean | JsonKind::Number) {
-                    tokens.insert(value.text());
+                if value.kind() == JsonKind::Number {
+                    tokens.extend(value.number_text().map(Cow::Borrowed));
+                }
+                if let Some(flag) = value.as_bool() {
+                    tokens.insert(Cow::Borrowed(if flag { "true" } else { "false" }));
                 }
                 for entry in value.members().into_iter().flatten() {
                     if let Some(name) = entry.name.as_str() {
@@ -509,8 +517,12 @@ pub(crate) fn protect_credentials(
 }
 
 /// Whether a value shown in a refusal spells one of `tokens`, in any form it can take there.
-pub(crate) fn spells(text: &str, tokens: &BTreeSet<&str>) -> bool {
-    let matches = |text: &str| tokens.iter().any(|secret| text.contains(secret));
+pub(crate) fn spells(text: &str, tokens: &BTreeSet<impl AsRef<str>>) -> bool {
+    let matches = |text: &str| {
+        tokens
+            .iter()
+            .any(|secret| text.contains(AsRef::<str>::as_ref(secret)))
+    };
     if matches(text) {
         return true;
     }
@@ -566,14 +578,14 @@ pub(crate) fn mapped<'a>(
                 .name
                 .as_str()
                 .ok_or_else(|| not_native("An input member's name holds an unpaired surrogate"))?;
-            if !taken.names.contains(name) {
+            if !taken.names.contains(&*name) {
                 return Err(refused_because(
                     "input-member-unplaced",
                     message!(
                         "The binding's member map has no slot for the input member {:?} (OA31-044).",
-                        name
+                        &*name
                     ),
-                    Remedy::input(format!("/{}", pointer_token(name))),
+                    Remedy::input(format!("/{}", pointer_token(&name))),
                 ));
             }
         }
@@ -597,8 +609,8 @@ pub(crate) fn mapped<'a>(
         if location_name == "body" {
             native.body = match Slot::read(location.value, true).ok_or_else(refused)? {
                 Slot::Member(name) => {
-                    native.body_at = Some(format!("/{}", pointer_token(name)));
-                    member(name).map(Body::Value)
+                    native.body_at = Some(format!("/{}", pointer_token(&name)));
+                    member(&name).map(Body::Value)
                 }
                 Slot::Const(value) => Some(Body::Value(value)),
                 Slot::Rest => {
@@ -611,7 +623,7 @@ pub(crate) fn mapped<'a>(
         for slot in location.value.members().ok_or_else(refused)? {
             let parameter = slot.name.as_str().ok_or_else(refused)?;
             let (supplied, origin) = match Slot::read(slot.value, false).ok_or_else(refused)? {
-                Slot::Member(name) => (member(name), ParameterInput::Member(name)),
+                Slot::Member(name) => (member(&name), ParameterInput::Member(name)),
                 Slot::Const(value) => (Some(value), ParameterInput::Constant),
                 Slot::Rest => return Err(refused()),
             };
@@ -629,15 +641,16 @@ pub(crate) fn mapped<'a>(
         let mut text = String::from("{");
         for member in input.members().ok_or_else(not_native)? {
             let name = member.name.as_str().ok_or_else(not_native)?;
-            if taken.names.contains(name) {
+            if taken.names.contains(&*name) {
                 continue;
             }
             if text.len() > 1 {
                 text.push(',');
             }
-            text.push_str(member.name.text());
+            text.push_str(&member.name.text());
             text.push(':');
-            text.push_str(member.value.text());
+            // Each member's own JSON, never a native input's whole text.
+            text.push_str(&member.value.export_json());
         }
         text.push('}');
         native.body = Some(Body::Rest(
@@ -668,7 +681,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
     let mut slots = BTreeSet::new();
     let mut body = false;
     for location in locations {
-        match location.name.as_str() {
+        match location.name.as_str().as_deref() {
             Some("body") if profile.body.is_some() => body = true,
             Some("body") => {
                 return Some((
@@ -677,6 +690,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                 ));
             }
             Some(name @ ("path" | "query" | "header" | "cookie" | "querystring")) => {
+                let name = NATIVE.iter().copied().find(|n| *n == name)?;
                 let Some(members) = location.value.members() else {
                     return shape();
                 };
@@ -684,33 +698,31 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     let Some(parameter) = slot.name.as_str() else {
                         return shape();
                     };
-                    if let Some(why) =
-                        profile.unavailable(NATIVE.iter().copied().find(|n| *n == name)?, parameter)
-                    {
+                    if let Some(why) = profile.unavailable(name, &parameter) {
                         return Some((
                             message!(
                                 "Remove the slot for the {} parameter {:?} because {}.",
                                 name,
-                                parameter,
+                                &*parameter,
                                 Message::from(why)
                             ),
                             Remedy::binding_data(format!(
                                 "/input{}",
-                                parameter_pointer(name, parameter)
+                                parameter_pointer(name, &parameter)
                             ))
                             .stated(),
                         ));
                     }
-                    if !profile.declares(name, parameter) {
+                    if !profile.declares(name, &parameter) {
                         return Some((
                             message!(
                                 "The operation declares no {} parameter {:?} for the member map's slot (OA31-054). Remove the slot.",
                                 name,
-                                parameter
+                                &*parameter
                             ),
                             Remedy::binding_data(format!(
                                 "/input{}",
-                                parameter_pointer(name, parameter)
+                                parameter_pointer(name, &parameter)
                             ))
                             .stated(),
                         ));
@@ -718,7 +730,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     slots.insert(if name == "header" {
                         (name, Cow::Owned(parameter.to_ascii_lowercase()))
                     } else {
-                        (name, Cow::Borrowed(parameter))
+                        (name, parameter)
                     });
                 }
             }
@@ -769,13 +781,14 @@ pub(crate) fn emitted(
     for (location, name, value, _) in native.into_iter().flat_map(|n| &n.parameters) {
         if *location == "querystring" {
             if profile.whole_query.is_none() {
-                occupied = Some(name);
+                occupied = Some(&**name);
                 continue;
             }
             for member in value.members().into_iter().flatten() {
                 if let Some(name) = member.name.as_str()
-                    && let Some(groups) = profile.shared_keys.get(&("querystring", name.to_owned()))
-                    && form_member_defined(member.value, profile.query_styles.get(name))
+                    && let Some(groups) =
+                        profile.shared_keys.get(&("querystring", name.to_string()))
+                    && form_member_defined(member.value, profile.query_styles.get(&*name))
                 {
                     fields.extend(groups.iter().cloned());
                 }
@@ -787,17 +800,17 @@ pub(crate) fn emitted(
             if *location == "header" {
                 name.to_ascii_lowercase()
             } else {
-                (*name).to_owned()
+                name.to_string()
             },
         );
         if let Some(groups) = profile.shared_keys.get(&slot)
-            && (!undefined(*value, profile.query_styles.get(*name))
+            && (!undefined(*value, profile.query_styles.get(&**name))
                 || profile.content.contains_key(&slot))
             && !(*location == "query"
                 && value.members().is_some()
                 && profile
                     .query_styles
-                    .get(*name)
+                    .get(&**name)
                     .is_some_and(|q| q.style == QueryKind::Form && q.explode)
                 && value
                     .get(name)
@@ -842,9 +855,9 @@ pub(crate) fn parameters(
         && native.parameters.iter().any(|p| p.0 == "querystring")
     {
         crate::form::check_choices(query.view(), false, parts, |name, choice| {
-            profile
-                .sent_body()
-                .is_some_and(|b| b.matches_part_media(data.and_then(|d| d.media), name, choice))
+            profile.sent_body().is_some_and(|b| {
+                b.matches_part_media(data.and_then(|d| d.media.as_deref()), name, choice)
+            })
         })?;
     }
     let mut input = Some(input);
@@ -857,16 +870,21 @@ pub(crate) fn parameters(
                     .flatten()
                     .map(|(field, value)| (field.to_owned(), value))
                     .collect();
+                // Each field's media choice, held for the whole call, which borrows them.
+                let choices: BTreeMap<&str, Cow<'_, str>> = fields
+                    .iter()
+                    .filter_map(|(field, _)| {
+                        let choice = part_media?.get(field)?.as_str()?;
+                        (profile.body.is_none()
+                            || profile.whole_query.as_ref()?.matches(field, &choice))
+                        .then_some((field.as_str(), choice))
+                    })
+                    .collect();
                 return crate::form::send_fields(
                     input,
                     Some(name),
                     &fields,
-                    |field| {
-                        let choice = part_media?.get(field)?.as_str()?;
-                        (profile.body.is_none()
-                            || profile.whole_query.as_ref()?.matches(field, choice))
-                        .then_some(choice)
-                    },
+                    |field| choices.get(field).map(|choice| &**choice),
                     formats,
                     true,
                 );
@@ -988,7 +1006,7 @@ pub(crate) fn constants(
         let compared = if *location == "header" {
             Cow::Owned(name.to_ascii_lowercase())
         } else {
-            Cow::Borrowed(*name)
+            Cow::Borrowed(&**name)
         };
         let required = profile
             .parameters
@@ -1055,7 +1073,7 @@ type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 /// Returns which parameters contribute something or supply empty style objects, and
 /// what the client counts of their names and values ([`Totals`]).
 fn checked<'n>(
-    native: &Native<'n>,
+    native: &'n Native<'_>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
@@ -1093,6 +1111,7 @@ fn checked<'n>(
     // shortens, so nothing past the client's own limits is built.
     let (mut target, mut fields) = (limits.target_bytes, limits.document_bytes);
     for (location, name, value, origin) in &native.parameters {
+        let name: &str = name;
         if control.is_cancelled() {
             return Err(InvocationError::cancelled().into());
         }
@@ -1136,7 +1155,7 @@ fn checked<'n>(
         let compared = if *location == "header" {
             Cow::Owned(name.to_ascii_lowercase())
         } else {
-            Cow::Borrowed(*name)
+            Cow::Borrowed(name)
         };
         let slot = (*location, compared.to_string());
         let content = profile.content.get(&slot).copied();
@@ -1150,7 +1169,7 @@ fn checked<'n>(
             && content.is_none()
             && !owned
             && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
-            && undefined(*value, profile.query_styles.get(*name))
+            && undefined(*value, profile.query_styles.get(name))
         {
             if value.kind() == JsonKind::Object {
                 values
@@ -1188,7 +1207,7 @@ fn checked<'n>(
             ));
         }
         let form_cookie =
-            *location == "cookie" && content.is_none() && !profile.raw_cookies.contains(*name);
+            *location == "cookie" && content.is_none() && !profile.raw_cookies.contains(name);
         let sole_item = form_cookie
             .then(|| value.elements())
             .flatten()
@@ -1260,10 +1279,10 @@ fn checked<'n>(
             place_value(parameter_location, name, &value);
             continue;
         }
-        if *location == "cookie" && profile.raw_cookies.contains(*name)
+        if *location == "cookie" && profile.raw_cookies.contains(name)
             || *location == "query"
-                && profile.query_formats.contains_key(*name)
-                && profile.query_styles.get(*name).is_none_or(|style| {
+                && profile.query_formats.contains_key(name)
+                && profile.query_styles.get(name).is_none_or(|style| {
                     query_accepts_kind(style.style, value.kind())
                         && (value.elements().into_iter().flatten().any(|v| {
                             matches!(
@@ -1278,7 +1297,7 @@ fn checked<'n>(
                         }))
                 })
         {
-            let value = client_value(value.text(), limits).map_err(unsendable)?;
+            let value = client_value(&value.text(), limits).map_err(unsendable)?;
             place_value(parameter_location, name, &value);
             continue;
         }
@@ -1286,12 +1305,13 @@ fn checked<'n>(
         if *location == "path"
             && profile
                 .path_styles
-                .get(*name)
+                .get(name)
                 .is_some_and(|path| path.style == Style::Simple)
-            && (value.as_str() == Some("")
+            && (value.as_str().as_deref() == Some("")
                 || value.elements().is_some_and(|items| {
                     let mut items = items.filter(|i| i.kind() != JsonKind::Null);
-                    items.next().and_then(|i| i.as_str()) == Some("") && items.next().is_none()
+                    items.next().and_then(|i| i.as_str()).as_deref() == Some("")
+                        && items.next().is_none()
                 }))
         {
             return Err(refused_because(
@@ -1306,12 +1326,12 @@ fn checked<'n>(
         // A query value holding its style's delimiter cannot be sent, and under
         // `allowReserved` its values keep the characters OA31-066 encodes encoded.
         let query = if *location == "query" {
-            profile.query_styles.get(*name).copied()
+            profile.query_styles.get(name).copied()
         } else {
             None
         };
         if let Some(query) = query
-            && let Some(why) = query_problem(*value, query, *origin, name)
+            && let Some(why) = query_problem(*value, query, origin, name)
         {
             return Err(unsendable(why));
         }
@@ -1397,8 +1417,10 @@ fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
 /// numeral within the client's numeral limit. `None` for anything else.
 pub(super) fn scalar_text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     match value.kind() {
-        JsonKind::String => value.as_str().map(Cow::Borrowed),
-        JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
+        JsonKind::String => value.as_str(),
+        JsonKind::Boolean => value
+            .as_bool()
+            .map(|flag| Cow::Borrowed(if flag { "true" } else { "false" })),
         JsonKind::Number => value.as_number()?.canonical_text(chars),
         _ => None,
     }
@@ -1418,7 +1440,7 @@ pub(super) fn scalar_text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, st
 fn query_problem(
     value: JsonRef<'_>,
     query: QueryStyle,
-    origin: ParameterInput<'_>,
+    origin: &ParameterInput<'_>,
     name: &str,
 ) -> Option<ValueProblem> {
     let style = match query.style {
@@ -1495,7 +1517,7 @@ fn query_problem(
     };
     if let Some(items) = value.elements() {
         items.enumerate().find_map(|(i, item)| {
-            let reason = delimiter(item.as_str()?, false)?;
+            let reason = delimiter(&item.as_str()?, false)?;
             Some(issue(&i.to_string(), false, reason))
         })
     } else {
@@ -1506,13 +1528,13 @@ fn query_problem(
             })
             .find_map(|member| {
                 let name = member.name.as_str()?;
-                if let Some(problem) = delimiter(name, true) {
-                    Some(issue(name, true, problem))
+                if let Some(problem) = delimiter(&name, true) {
+                    Some(issue(&name, true, problem))
                 } else {
                     Some(issue(
-                        name,
+                        &name,
                         false,
-                        delimiter(member.value.as_str()?, false)?,
+                        delimiter(&member.value.as_str()?, false)?,
                     ))
                 }
             })
@@ -1578,7 +1600,7 @@ fn canonical<'v>(
     let mut pieces = Vec::new();
     let mut append = |out: &mut String,
                       value: JsonRef<'v>,
-                      member: Option<&'v str>|
+                      member: Option<Cow<'v, str>>|
      -> Result<(), ValueProblem> {
         let nested = |message: Message| {
             if location == "query" {
@@ -1590,7 +1612,7 @@ fn canonical<'v>(
         let scalar = scalar_text(value, chars).ok_or_else(|| match value.kind() {
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
-            _ => match member {
+            _ => match member.as_deref() {
                 Some(name) => nested(message!(
                     "the object member {:?} cannot be written in its style (OA31-059)",
                     name
@@ -1599,9 +1621,9 @@ fn canonical<'v>(
             },
         })?;
         if let Some(name) = member {
-            charge(name)?;
+            charge(&name)?;
             if header {
-                pieces.push(Cow::Borrowed(name));
+                pieces.push(name);
             }
         }
         if value.kind() != JsonKind::String {
@@ -1612,7 +1634,7 @@ fn canonical<'v>(
             out.push_str(&serde_json_compat::to_string(&escaped).map_err(|_| SURROGATE)?);
         } else {
             charge(&scalar)?;
-            out.push_str(value.text());
+            out.push_str(&value.text());
         }
         if header {
             pieces.push(scalar);
@@ -1633,7 +1655,7 @@ fn canonical<'v>(
                 if i > 0 {
                     text.push(',');
                 }
-                if item.as_str().is_some_and(delimited) {
+                if item.as_str().as_deref().is_some_and(delimited) {
                     return Err(HEADER_DELIMITER.into());
                 }
                 append(&mut text, item, None)?;
@@ -1649,7 +1671,7 @@ fn canonical<'v>(
                 .collect();
             for member in &members {
                 let name = member.name.as_str().ok_or(SURROGATE)?;
-                if delimited(name) || member.value.as_str().is_some_and(delimited) {
+                if delimited(&name) || member.value.as_str().as_deref().is_some_and(delimited) {
                     return Err(HEADER_DELIMITER.into());
                 }
             }
@@ -1663,7 +1685,7 @@ fn canonical<'v>(
                 if i > 0 {
                     text.push(',');
                 }
-                text.push_str(member.name.text());
+                text.push_str(&member.name.text());
                 text.push(':');
                 let name = member.name.as_str().unwrap_or_default();
                 append(&mut text, member.value, Some(name))?;
@@ -1927,9 +1949,12 @@ mod tests {
             native
                 .parameters
                 .iter()
-                .map(|(l, n, v, _)| (l.to_string(), n.to_string(), v.text().to_owned()))
+                .map(|(l, n, v, _)| (l.to_string(), n.to_string(), v.text().into_owned()))
                 .collect(),
-            native.body.as_ref().map(|b| b.text().to_owned()),
+            native
+                .body
+                .as_ref()
+                .map(|b| b.view().export_json().into_owned()),
         )
     }
     fn p(location: &str, name: &str, value: &str) -> (String, String, String) {
@@ -1943,7 +1968,62 @@ mod tests {
         let input = JsonValue::parse_with_limits(&text, crate::admitted_json_limits()).unwrap();
         let map = JsonValue::parse(r#"{"body":"*"}"#).unwrap();
         let request = mapped(map.view(), Some(&input), &Limits::default()).unwrap();
-        assert_eq!(request.body.unwrap().text(), text);
+        let body = request.body.unwrap();
+        assert_eq!(body.view().encoded_len(), text.len());
+        assert_eq!(body.view().export_json(), text);
+    }
+
+    #[test]
+    fn a_body_from_a_native_input_is_the_selected_value_alone() {
+        // A native input with 1 MiB beside the body: the body, a member a slot names and a
+        // rest body each export only their own JSON. Keys sort as `serde_json` keeps them.
+        let blob = "u".repeat(1 << 20);
+        let input = JsonValue::from_native(&serde_json_compat::json!({
+            "a": "x", "b": [true, null], "blob": blob, "c": {"d": false}
+        }))
+        .expect("a native value");
+        let tiny = r#"{"d":false}"#;
+        let map =
+            JsonValue::parse(r#"{"body":"c","path":{"a":"a","b":"b"},"query":{"blob":"blob"}}"#)
+                .unwrap();
+        let request = mapped(map.view(), Some(&input), &Limits::default()).unwrap();
+        let body = request.body.unwrap();
+        assert_eq!(request.body_at.as_deref(), Some("/c"));
+        assert_eq!(body.view().encoded_len(), tiny.len());
+        assert_eq!(body.view().export_json(), tiny);
+
+        let map = JsonValue::parse(r#"{"query":{"blob":"blob"},"body":"*"}"#).unwrap();
+        let request = mapped(map.view(), Some(&input), &Limits::default()).unwrap();
+        let rest = r#"{"a":"x","b":[true,null],"c":{"d":false}}"#;
+        let body = request.body.unwrap();
+        assert!(matches!(body, Body::Rest(_)));
+        assert_eq!(body.view().encoded_len(), rest.len());
+        assert_eq!(body.view().export_json(), rest);
+    }
+
+    #[test]
+    fn a_body_from_a_parsed_input_keeps_its_exact_token() {
+        // Numbers, escapes and inner spacing stay as written in a selected or rest body.
+        let pad = "p".repeat(1 << 20);
+        let token =
+            r#"{"n":1.50,"e":-0E+2,"big":123456789012345678901234567890,"s":"é\/", "z":[ ]}"#;
+        let text = format!(r#"{{"pad":"{pad}","task":{token}}}"#);
+        let input = JsonValue::parse_with_limits(&text, crate::admitted_json_limits()).unwrap();
+        let map = JsonValue::parse(r#"{"query":{"pad":"pad"},"body":"task"}"#).unwrap();
+        let body = mapped(map.view(), Some(&input), &Limits::default())
+            .unwrap()
+            .body
+            .unwrap();
+        assert_eq!(body.view().encoded_len(), token.len());
+        assert_eq!(body.view().export_json(), token);
+        let map = JsonValue::parse(r#"{"query":{"pad":"pad"},"body":"*"}"#).unwrap();
+        let body = mapped(map.view(), Some(&input), &Limits::default())
+            .unwrap()
+            .body
+            .unwrap();
+        let rest = format!(r#"{{"task":{token}}}"#);
+        assert_eq!(body.view().encoded_len(), rest.len());
+        assert_eq!(body.view().export_json(), rest);
     }
 
     #[test]
@@ -2064,5 +2144,28 @@ mod tests {
         let binding = JsonValue::parse(map).unwrap();
         let array = JsonValue::parse("[]").unwrap();
         assert!(mapped(binding.view(), Some(&array), &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn native_octets_decode_and_a_parsed_unpaired_surrogate_does_not() {
+        struct Octets;
+        impl serde::Serialize for Octets {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bytes(&[0x00, 0xD8, 0xFF])
+            }
+        }
+        struct Nested;
+        impl serde::Serialize for Nested {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap as _;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("octets", &[Octets])?;
+                map.end()
+            }
+        }
+        let native = JsonValue::from_native(&Nested).unwrap();
+        assert!(decodes(native.view()));
+        let parsed = JsonValue::parse(r#"{"octets":["\ud800"]}"#).unwrap();
+        assert!(!decodes(parsed.view()));
     }
 }

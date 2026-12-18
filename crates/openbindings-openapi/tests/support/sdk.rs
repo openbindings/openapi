@@ -114,7 +114,7 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
         let mut values = vec![];
         while let Some(event) = output.next().await {
             match event {
-                OutputEvent::Output(value) => values.push(value.text().to_owned()),
+                OutputEvent::Output(value) => values.push(value.text().into_owned()),
                 OutputEvent::Complete => return (values, Ok(())),
                 OutputEvent::Error(error) => return (values, Err(error)),
                 _ => {}
@@ -180,7 +180,7 @@ pub fn empty(kind: &str, data: &str) -> ConformantDocument {
 
 /// A whole result's JSON, for assertions.
 pub fn result_json(result: &PullResult) -> Value {
-    let value: Value = serde_json_compat::from_str(result.value().value().text()).unwrap();
+    let value: Value = serde_json_compat::from_str(&result.value().value().text()).unwrap();
     for entry in value["report"]["existing"].as_array().into_iter().flatten() {
         let assured = entry["reasonCode"] == "openbindings.openapi.only-unjudged-members";
         assert_eq!(
@@ -195,7 +195,7 @@ pub fn result_json(result: &PullResult) -> Value {
 /// The challenge carried by a `CONTEXT_REQUIRED` error, as plain JSON.
 pub fn challenge(error: &InvocationError) -> Value {
     assert_eq!(error.code(), "CONTEXT_REQUIRED");
-    serde_json_compat::from_str(error.data().expect("challenge data").text()).unwrap()
+    serde_json_compat::from_str(&error.data().expect("challenge data").text()).unwrap()
 }
 
 /// The schema of each alternative a challenge offers: its `oneOf` branches, or the
@@ -375,7 +375,7 @@ impl Pulled {
     }
     /// The prospective document's exact text.
     pub fn text(&self) -> String {
-        self.document.value().text().to_owned()
+        self.document.value().text().into_owned()
     }
 }
 
@@ -434,8 +434,8 @@ pub async fn rejected<C: openbindings_kind_description::SourceChecker>(
         .await
     {
         Ok(CheckResult::Rejected(rejection)) => (
-            rejection.code().as_str().unwrap().to_owned(),
-            rejection.message().as_str().unwrap().to_owned(),
+            rejection.code().as_str().unwrap().into_owned(),
+            rejection.message().as_str().unwrap().into_owned(),
         ),
         Ok(_) => panic!("the source is accepted"),
         Err(_) => panic!("the check fails without a rejection"),
@@ -573,7 +573,8 @@ impl<T> TestCall for openbindings_openapi::OpenApi<T> {
                 )
                 .await
         });
-        let inputs: Vec<_> = input.into_iter().map(JsonValue::text).collect();
+        let texts: Vec<_> = input.into_iter().map(JsonValue::text).collect();
+        let inputs: Vec<&str> = texts.iter().map(AsRef::as_ref).collect();
         let (result, why) = diagnosed(&provider, request.clone(), &inputs).await;
         match result {
             Ok(_) => {

@@ -371,7 +371,7 @@ async fn observe(x: &Value, locator: &Value) -> Value {
         .unwrap();
         return match o.check_source(request, CancellationToken::new()).await {
             Ok(CheckResult::Rejected(r)) => {
-                let result: Value = serde_json_compat::from_str(r.value().value().text()).unwrap();
+                let result: Value = serde_json_compat::from_str(&r.value().value().text()).unwrap();
                 let r = &result["rejection"];
                 json!({"code":normal_code(r["code"].as_str().unwrap()),"message":r["message"],
                        "class":r["data"]["class"],"remedy":r["data"]["remedy"]})
@@ -396,7 +396,7 @@ async fn observe(x: &Value, locator: &Value) -> Value {
         }
         return match o.pull_source(request, CancellationToken::new()).await {
             Ok(answer) => answer.into_pulled().map_or(Value::Null, |(r, _)| {
-                let report = serde_json_compat::from_str(r.value().value().text()).unwrap();
+                let report = serde_json_compat::from_str(&r.value().value().text()).unwrap();
                 if x["offer"] == true {
                     json!({"offer":report})
                 } else {
@@ -458,7 +458,7 @@ async fn observe(x: &Value, locator: &Value) -> Value {
     if mode == "terminal" {
         return terminal.err().map_or(Value::Null, |e| {
             let mut result: Value = e.data().map_or(Value::Null, |d| {
-                serde_json_compat::from_str(d.text()).unwrap()
+                serde_json_compat::from_str(&d.text()).unwrap()
             });
             if result.is_object() {
                 result["terminal"] = json!(e.code());

@@ -153,16 +153,18 @@ async fn an_embedded_document_reaches_the_client_as_its_exact_json_text() {
             .bindings()
             .unwrap()
             .into_iter()
-            .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some("/items/{id}"))
+            .find(|b| {
+                b.data().unwrap().get("path").unwrap().as_str().as_deref() == Some("/items/{id}")
+            })
             .unwrap()
             .operation_key()
-            .to_owned();
+            .into_owned();
         let seen = Seen::default();
         let provider = OpenApi::new(options(version))
             .unwrap()
             .with_transport(host(seen.clone()));
         let invoker = sdk::operations(&provider);
-        let request = OperationRequest::operation(reloaded, &key);
+        let request = OperationRequest::operation(reloaded, key);
         let (values, outcome) = sdk::operate(&invoker, request, &[r#"{"id":"box-7"}"#]).await;
         assert_eq!(values, ["null"]);
         outcome.unwrap();
@@ -192,7 +194,7 @@ async fn document_text_and_an_embedded_object_describe_the_same_operations() {
                     .value()
                     .value()
                     .text()
-                    .to_owned()
+                    .into_owned()
             }
         };
         assert_eq!(

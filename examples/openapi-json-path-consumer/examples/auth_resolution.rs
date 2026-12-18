@@ -129,7 +129,7 @@ fn factory(
     if authenticated {
         context_bytes = context.bytes().len();
     }
-    let context_text = context.text().to_owned();
+    let context_text = context.text().into_owned();
     let source_text = text.clone();
     let oracle = Rc::new(Oracle {
         active: Cell::new(true),
@@ -157,7 +157,7 @@ fn factory(
                 supplied = supplied.server(0);
                 if let Some(body) = input.get("body") {
                     supplied = supplied.json_exact(
-                        &client::exact::Value::parse(body.text(), client::Limits::default())
+                        &client::exact::Value::parse(&*body.text(), client::Limits::default())
                             .unwrap(),
                     );
                 }
@@ -177,12 +177,12 @@ fn factory(
                             *name,
                             if *name == "Token" {
                                 client::Credential::bearer(
-                                    raw,
+                                    &*raw,
                                     vec!["https://measure.invalid".into()],
                                 )
                             } else {
                                 client::Credential::api_key(
-                                    raw,
+                                    &*raw,
                                     vec!["https://measure.invalid".into()],
                                 )
                             },
@@ -423,7 +423,9 @@ fn construct(row: &Row, phase: &str, cohort: usize, anon: bool) -> Cohort {
         let (f, context_bytes, source_text, context_text) =
             factory(row, authenticated, direct, &fixture);
         let pointer = (&*f as *const dyn FnMut() as *const ()) as usize;
-        let meta = serde_json::json!({"id":id,"constructor_rank":rank,"fixture_id":if separate {id} else {0},"input_pointer":fixture.input.bytes().as_ptr() as usize,"response_pointer":fixture.body.as_ptr() as usize,"object_pointer":pointer,"direct":direct,"authenticated":authenticated,"context_bytes":context_bytes,"source":source_text,"context":context_text});
+        // The input value's own address: an export of it may be a separate buffer each call.
+        let input_pointer = &fixture.input as *const JsonValue as usize;
+        let meta = serde_json::json!({"id":id,"constructor_rank":rank,"fixture_id":if separate {id} else {0},"input_pointer":input_pointer,"response_pointer":fixture.body.as_ptr() as usize,"object_pointer":pointer,"direct":direct,"authenticated":authenticated,"context_bytes":context_bytes,"source":source_text,"context":context_text});
         objects.push(Object {
             id,
             fixture,
@@ -438,8 +440,7 @@ fn construct(row: &Row, phase: &str, cohort: usize, anon: bool) -> Cohort {
             let shared = phase != "R" || (a < 4 && b < 4) || a == b;
             assert_eq!(Rc::ptr_eq(&objects[a].fixture, &objects[b].fixture), shared);
             assert_eq!(
-                objects[a].fixture.input.bytes().as_ptr()
-                    == objects[b].fixture.input.bytes().as_ptr(),
+                std::ptr::eq(&objects[a].fixture.input, &objects[b].fixture.input),
                 shared
             );
             assert_eq!(
@@ -658,7 +659,7 @@ fn main() {
                 }
             }
         }
-        let fixture_input = cohorts[0].1.objects[0].fixture.input.text().to_owned();
+        let fixture_input = cohorts[0].1.objects[0].fixture.input.text().into_owned();
         let fixture_response = cohorts[0].1.objects[0].fixture.body.to_string();
         let cohorts: Vec<_> = cohorts.iter().map(|(hi, h)| serialized(h, *hi)).collect();
         println!(

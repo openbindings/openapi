@@ -137,7 +137,7 @@ async fn routing_agrees_with_published_invocation_support() {
     // The known kinds even if a broken listing omitted them, and kinds outside them.
     let known: Vec<String> = invoker_listing
         .iter()
-        .map(|summary| summary.kind().as_str().unwrap().to_owned())
+        .map(|summary| summary.kind().as_str().unwrap().into_owned())
         .chain([KIND_31, KIND_30, KIND_32].map(str::to_owned))
         .chain(RETIRED.map(str::to_owned))
         .chain(["unknown.kind".to_owned()])
@@ -148,7 +148,8 @@ async fn routing_agrees_with_published_invocation_support() {
             (&provider, &provider_listing),
         ] {
             let in_listing = listing.iter().any(|summary| {
-                summary.kind().as_str() == Some(kind) && summary.supports().any(|s| s == call)
+                summary.kind().as_str().as_deref() == Some(kind.as_str())
+                    && summary.supports().any(|s| s == call)
             });
             assert_eq!(support.can_act_on(kind), in_listing, "{kind}");
         }
@@ -158,7 +159,7 @@ async fn routing_agrees_with_published_invocation_support() {
             .await
         {
             Ok(description) => {
-                assert_eq!(description.kind().as_str(), Some(kind.as_str()));
+                assert_eq!(description.kind().as_str().as_deref(), Some(kind.as_str()));
                 assert_eq!(description.invoke().is_some(), invoker.can_act_on(kind));
                 description.supports().any(|s| s == call)
             }
@@ -212,7 +213,7 @@ async fn retired_labels_are_refused_as_unknown_kinds_before_any_work() {
                 let check = CheckSourceRequest::new(kind, Some(sdk::value(data)), None).unwrap();
                 match provider.check_source(check, CancellationToken::new()).await {
                     Ok(CheckResult::Rejected(rejection)) => assert_eq!(
-                        rejection.code().as_str(),
+                        rejection.code().as_str().as_deref(),
                         Some("openbindings.openapi.unsupported-kind")
                     ),
                     _ => panic!("{kind} is checked"),
@@ -248,7 +249,7 @@ async fn the_unreleased_32_r3_label_is_not_recognized() {
         assert!(
             listing
                 .iter()
-                .all(|summary| summary.kind().as_str() != Some(RETIRED_32))
+                .all(|summary| summary.kind().as_str().as_deref() != Some(RETIRED_32))
         );
     }
     // Neither the label nor a near spelling of either 3.2 label stands for the 3.2 kind.
@@ -278,7 +279,7 @@ async fn the_unreleased_32_r3_label_is_not_recognized() {
     let check = CheckSourceRequest::new(RETIRED_32, Some(sdk::value(&data)), None).unwrap();
     match provider.check_source(check, CancellationToken::new()).await {
         Ok(CheckResult::Rejected(rejection)) => assert_eq!(
-            rejection.code().as_str(),
+            rejection.code().as_str().as_deref(),
             Some("openbindings.openapi.unsupported-kind")
         ),
         _ => panic!("{RETIRED_32} is checked"),

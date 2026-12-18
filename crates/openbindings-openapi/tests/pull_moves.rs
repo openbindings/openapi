@@ -47,7 +47,7 @@ async fn pull(document: &Value, prefix: Option<&str>) -> (Value, Value, bool) {
         .unwrap();
     (
         sdk::result_json(&result),
-        serde_json_compat::from_str(prospective.value().text()).unwrap(),
+        serde_json_compat::from_str(&prospective.value().text()).unwrap(),
         result.report().is_complete(),
     )
 }

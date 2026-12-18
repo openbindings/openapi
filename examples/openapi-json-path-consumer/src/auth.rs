@@ -54,7 +54,7 @@ pub fn source(kind: &str, text: &str) -> Source {
 /// The challenge a `CONTEXT_REQUIRED` error carries, as plain JSON.
 pub fn challenge(error: &InvocationError) -> Value {
     assert_eq!(error.code(), "CONTEXT_REQUIRED");
-    crate::wire_json::from_str(error.data().unwrap().text()).unwrap()
+    crate::wire_json::from_str(&error.data().unwrap().text()).unwrap()
 }
 /// Each alternative a challenge offers: its `oneOf` branches, or its one schema.
 pub fn alternatives(challenge: &Value) -> Vec<Value> {
@@ -161,7 +161,7 @@ pub async fn binding_call<P: BindingInvoker>(
     if outcome.is_err() {
         assert!(values.is_empty());
     }
-    outcome.map(|()| values.iter().map(|v| v.text().to_owned()).collect())
+    outcome.map(|()| values.iter().map(|v| v.text().into_owned()).collect())
 }
 pub async fn operation_call<P: BindingInvoker + CanActOnKind>(
     p: P,
@@ -184,13 +184,14 @@ pub fn offered(
 ) -> Option<String> {
     document.bindings()?.into_iter().find_map(|b| {
         let data = b.data()?;
-        (data.get("path")?.as_str() == Some(path) && data.get("method")?.as_str() == Some(method))
-            .then(|| b.key().to_owned())
+        (data.get("path")?.as_str().as_deref() == Some(path)
+            && data.get("method")?.as_str().as_deref() == Some(method))
+        .then(|| b.key().to_owned())
     })
 }
 /// Each omitted target's pointer and status, from the pull report.
 pub fn omitted(result: &openbindings_source_pull::PullResult) -> Vec<(String, String)> {
-    let report: Value = crate::wire_json::from_str(result.value().value().text()).unwrap();
+    let report: Value = crate::wire_json::from_str(&result.value().value().text()).unwrap();
     report["report"]["omitted"]
         .as_array()
         .into_iter()
@@ -249,7 +250,7 @@ pub async fn suite(v30: bool) {
             .value()
             .get("operations")
             .unwrap()
-            .get(binding.operation_key())
+            .get(&binding.operation_key())
             .unwrap()
             .to_owned();
         operations.insert(new.clone(), operation);
@@ -268,7 +269,7 @@ pub async fn suite(v30: bool) {
         .unwrap()
         .value()
         .text()
-        .to_owned();
+        .into_owned();
     for row in oracle["requests"].as_array().unwrap() {
         let names: Vec<_> = row["securitySchemes"]
             .as_array()
@@ -296,14 +297,13 @@ pub async fn suite(v30: bool) {
             (saved.as_str(), row["natural"].as_str().unwrap()),
         ] {
             let draft = conformant(doc);
-            let key = &draft
+            let binding = draft
                 .bindings()
                 .unwrap()
                 .into_iter()
-                .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some(path))
-                .unwrap()
-                .operation_key()
-                .to_owned();
+                .find(|b| b.data().unwrap().get("path").unwrap().as_str().as_deref() == Some(path))
+                .unwrap();
+            let key = &binding.operation_key();
             let seen = Rc::new(Seen::default());
             let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
             assert_eq!(
@@ -635,7 +635,7 @@ pub async fn suite(v30: bool) {
     let e = binding_call(&p, &two, "/items", "get", None, &["{}"])
         .await
         .unwrap_err();
-    let encoded = e.to_json().unwrap().text().to_owned();
+    let encoded = e.to_json().unwrap().text().into_owned();
     assert!(encoded.contains("\"server\""));
     assert!(!encoded.contains(kind));
     // The server is chosen first; no credential is asked for yet.
@@ -761,21 +761,20 @@ pub async fn suite(v30: bool) {
     );
     let (_, pulled) = pull(&OpenApi::new(o.clone()).unwrap(), s.alone("api"), "api").await;
     let saved = pulled.value().text();
-    let name = &pulled
+    let binding = pulled
         .bindings()
         .unwrap()
         .into_iter()
-        .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some("/items"))
-        .unwrap()
-        .operation_key()
-        .to_owned();
+        .find(|b| b.data().unwrap().get("path").unwrap().as_str().as_deref() == Some("/items"))
+        .unwrap();
+    let name = &binding.operation_key();
     let seen = Rc::new(Seen::default());
     assert!(
         operation_call(
             OpenApi::new(o)
                 .unwrap()
                 .with_transport(host(seen.clone(), 200, OUTPUT)),
-            saved,
+            &saved,
             name,
             &c,
             "{}"

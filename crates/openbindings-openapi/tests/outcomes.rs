@@ -930,7 +930,7 @@ async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
         let (result, why) =
             sdk::diagnosed(&provider, sdk::request(KIND_31, &data, &binding, None), &[]).await;
         assert_eq!(
-            result.unwrap_err().to_json().unwrap().bytes(),
+            &*result.unwrap_err().to_json().unwrap().bytes(),
             br#"{"code":"ERR_EXECUTION_FAILED"}"#
         );
         let why = why.unwrap();
