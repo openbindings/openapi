@@ -755,6 +755,10 @@ pub(crate) struct Profile {
     pub query_styles: BTreeMap<String, QueryStyle>,
     /// Swagger 2.0 query parameters represented by repeated pairs.
     pub repeated_queries: BTreeSet<String>,
+    /// Swagger 2.0 query parameters whose effective declaration does not set
+    /// `allowEmptyValue: true`, so a value writing a pair with an empty value refuses
+    /// (Swagger 2.0 §6.4.9).
+    pub empty_refused: BTreeSet<String>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// The request body as a call reads it, where that differs from `body`: a 3.0 multipart
@@ -867,6 +871,7 @@ impl Profile {
             + kept(self.parameter_repairs.keys().map(|(_, name)| name), 64)
             + kept(self.parameter_repairs.values(), 0)
             + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
+            + kept(&self.empty_refused, 64)
     }
 }
 impl Prepared {
@@ -2235,6 +2240,7 @@ fn profile(
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
     let mut repeated_queries = BTreeSet::new();
+    let mut empty_refused = BTreeSet::new();
     let mut raw_cookies = BTreeSet::new();
     let mut query_formats = crate::formats::Choices::new();
     let mut whole_query = None;
@@ -2268,11 +2274,18 @@ fn profile(
             shared_keys.insert((location, compared.clone()), param.api_keys.clone());
         }
         let raw = param.resolved().target;
-        if kind == Kind::Swagger20
-            && location == "query"
-            && raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
-        {
-            repeated_queries.insert(param.name().to_owned());
+        if kind == Kind::Swagger20 && location == "query" {
+            if raw.get("type").is_some_and(|v| v.as_str() == Some("array")) {
+                repeated_queries.insert(param.name().to_owned());
+            }
+            // Only an explicit `true` permits an empty value. A value of another JSON type
+            // permits nothing.
+            if !raw
+                .get("allowEmptyValue")
+                .is_some_and(|v| v.as_bool() == Some(true))
+            {
+                empty_refused.insert(param.name().to_owned());
+            }
         }
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
         let style = raw
@@ -2730,6 +2743,7 @@ fn profile(
         path_styles,
         query_styles,
         repeated_queries,
+        empty_refused,
         unavailable,
         shared_keys,
         fixed_keys,

@@ -1164,6 +1164,9 @@ fn checked<'n>(
         if owned && value.kind() == JsonKind::Null {
             continue;
         }
+        // The first empty item of a multi query without permission for one. Each item is
+        // its own pair.
+        let mut empty_item = None;
         // A supplied multi query must produce at least one pair. Do this before
         // RFC 6570 handling can silently discard an empty or all-null array.
         if *location == "query" && profile.repeated_queries.contains(name) {
@@ -1176,7 +1179,8 @@ fn checked<'n>(
             if items.peek().is_none() {
                 return Err(invalid());
             }
-            for item in items {
+            let refused = profile.empty_refused.contains(name);
+            for (index, item) in items.enumerate() {
                 if control.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
@@ -1185,6 +1189,9 @@ fn checked<'n>(
                     JsonKind::String | JsonKind::Number | JsonKind::Boolean
                 ) {
                     return Err(invalid());
+                }
+                if refused && empty_item.is_none() && empty_string(item) {
+                    empty_item = Some(index);
                 }
                 // Charge at least the name and '=' for each occurrence before the
                 // client allocates repeated pairs. It checks the final encoded URL.
@@ -1240,6 +1247,17 @@ fn checked<'n>(
                 message,
                 unsent.class,
                 remedy,
+            ));
+        }
+        if *location == "query"
+            && profile.empty_refused.contains(name)
+            && let Some(why) = empty_pair(*value, empty_item, origin, name)
+        {
+            return Err(value_problem(
+                location,
+                name,
+                why,
+                origin.remedy(location, name),
             ));
         }
         let form_cookie =
@@ -1575,6 +1593,42 @@ fn query_problem(
                 }
             })
     }
+}
+
+/// Whether a JSON value is the empty string.
+fn empty_string(value: JsonRef<'_>) -> bool {
+    value.kind() == JsonKind::String && value.as_str().is_some_and(|text| text.is_empty())
+}
+
+/// Why a Swagger 2.0 query value cannot be sent when it writes a pair with an empty value and
+/// its declaration does not set `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A scalar
+/// declaration writes one pair, which is empty for the empty string. The client refuses an
+/// array or object given to one, so only the value itself is checked here. Under `multi` each
+/// item is its own pair, and `item` is the first empty one, found where the items are
+/// checked. A null writes no pair, and a string holding any character, a space included, is
+/// not empty. `None` when no pair is empty.
+fn empty_pair(
+    value: JsonRef<'_>,
+    item: Option<usize>,
+    origin: &ParameterInput<'_>,
+    name: &str,
+) -> Option<ValueProblem> {
+    let constant = matches!(origin, ParameterInput::Constant);
+    let (lead, token) = match item {
+        Some(index) if constant => (
+            "the item in the binding's constant at ",
+            format!("/{index}"),
+        ),
+        Some(index) => ("the item at ", format!("/{index}")),
+        None if !empty_string(value) => return None,
+        None if constant => ("the binding's constant at ", String::new()),
+        None => ("the value at ", String::new()),
+    };
+    Some(ValueProblem::from(message!(
+        "{}{} is an empty string, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9)",
+        Message::from(lead),
+        format!("{}{token}", origin.query_pointer(name))
+    )))
 }
 
 /// A string value under `allowReserved` with the reserved characters OA31-066 keeps encoded

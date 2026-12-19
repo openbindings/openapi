@@ -574,7 +574,7 @@
       "version": "0.0.0",
       "declared_license": "Apache-2.0",
       "repository": "https://github.com/openbindings/openapi-client",
-      "source": "git+https://github.com/openbindings/openapi-client?rev=a773c4e53ab2afbcedf572ba2f8ee3238f4f5cad#a773c4e53ab2afbcedf572ba2f8ee3238f4f5cad",
+      "source": "git+https://github.com/openbindings/openapi-client?rev=afc7a4a57317212e3e88028a19af5992954bda60#afc7a4a57317212e3e88028a19af5992954bda60",
       "notices": [
         {
           "path": "LICENSE",
@@ -587,7 +587,7 @@
       "version": "0.0.0",
       "declared_license": "Apache-2.0",
       "repository": "https://github.com/openbindings/openapi-client",
-      "source": "git+https://github.com/openbindings/openapi-client?rev=a773c4e53ab2afbcedf572ba2f8ee3238f4f5cad#a773c4e53ab2afbcedf572ba2f8ee3238f4f5cad",
+      "source": "git+https://github.com/openbindings/openapi-client?rev=afc7a4a57317212e3e88028a19af5992954bda60#afc7a4a57317212e3e88028a19af5992954bda60",
       "notices": [
         {
           "path": "repository/LICENSE",
