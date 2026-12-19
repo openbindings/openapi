@@ -365,7 +365,7 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
                 r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
                     .to_owned(),
                 "The entry document declares a Swagger version at /swagger".to_owned(),
-                "Correct the description at the root value.".to_owned(),
+                "Use the source kind local.openapi-2.0.r3.".to_owned(),
             ),
         ] {
             assert_eq!(

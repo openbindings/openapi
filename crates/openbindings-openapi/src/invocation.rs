@@ -35,6 +35,8 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+mod read_only;
+
 /// Application-owned execution of one finite prepared request.
 ///
 /// The adapter waits for closed input, bounds request construction through
@@ -1530,6 +1532,12 @@ fn elect<'s, 'c>(
             )
         }
     };
+    if profile.missing_swagger_base {
+        return Err(needs_base_url(
+            "The Swagger description and its location do not determine the scheme and host. Supply server.baseUrl including the complete base path.",
+            "This Swagger operation needs a retrieval location or server.baseUrl with the complete base path.".into(),
+        ));
+    }
     let (server, choice) = match server::choose(&profile.servers, supplied.server, base_url)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(offered, kept) => {
@@ -1922,6 +1930,42 @@ fn prepare_request<T>(
             totals.text("Accept".len().saturating_add(accept.value().len()));
         }
         totals.check(&options.limits)?;
+        // A Swagger 2.0 `readOnly` property is never sent, so no context can repair it.
+        if let Some(body) = &native.body
+            && let Some(schema) = profile
+                .sent_body()
+                .and_then(|declared| declared.swagger_body())
+        {
+            let work = options.limits.schema_fact_work;
+            let mut walk = read_only::ReadOnly::new(&p.document, control, cancellation, work);
+            if let Some((member, declared)) = walk.member(body.view(), schema)? {
+                let place = match native.body_at.as_deref() {
+                    Some(at) => message!("The body member at {}{}", at, member),
+                    None => message!("The member at {} of the binding's literal body", member),
+                };
+                return Err(match declared {
+                    read_only::Declared::ReadOnly(declared) => classified(
+                        "body-unsendable",
+                        message!(
+                            "{} is a property its Swagger 2.0 schema declares readOnly at {:?}, which a request must not send. Leave it out.",
+                            place,
+                            declared
+                        ),
+                        crate::RefusalClass::CannotBeSent,
+                        body_place(native.body_at.as_deref(), &member),
+                    ),
+                    read_only::Declared::Unresolved(reference) => refused_because(
+                        "parameter-declaration-unusable",
+                        message!(
+                            "{} may be a readOnly property or hold one: the Swagger 2.0 body schema's reference at {:?}, which decides that, does not resolve.",
+                            place,
+                            reference
+                        ),
+                        Remedy::description(reference),
+                    ),
+                });
+            }
+        }
         // The context is admitted whole and checked before any member is used.
         let supplied = Supplied::read(
             request.context.as_ref().map(|c| c.value().value()),
@@ -2011,9 +2055,31 @@ fn prepare_request<T>(
         let template_path = dynamic_openapi_client::inspect::path_components(&data.path)
             .0
             .contains('{');
-        let election = declared
-            .filter(|_| template_path)
-            .and_then(|(server, choice)| {
+        let election = match declared.filter(|_| template_path) {
+            // Swagger 2.0 declares no `servers`: the client derives them from `schemes`,
+            // `host` and `basePath`, and the effective server is found among those. A
+            // server the client does not derive is refused, never guessed.
+            Some((server, choice))
+                if p.document.edition()
+                    == Ok(dynamic_openapi_client::inspect::Edition::Swagger20) =>
+            {
+                let index = unit
+                    .operation
+                    .servers_with_cancellation(cancellation)
+                    .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?
+                    .iter()
+                    .position(|entry| entry.url == server.url)
+                    .ok_or_else(|| {
+                        classified(
+                            "request-unbuildable",
+                            "The effective server is not one the client derives from the Swagger document.".into(),
+                            crate::RefusalClass::NotSupported,
+                            Remedy::implementation("Swagger 2.0 server election"),
+                        )
+                    })?;
+                Some((index, server, choice))
+            }
+            declared => declared.and_then(|(server, choice)| {
                 let servers = unit.operation.inspect().servers?;
                 let index = servers.elements()?.position(|entry| {
                     entry
@@ -2021,7 +2087,8 @@ fn prepare_request<T>(
                         .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
                 })?;
                 Some((index, server, choice))
-            });
+            }),
+        };
         input = if let Some((index, server, choice)) = election {
             let mut selected = input.server(index);
             for (name, value) in choice.used(server) {

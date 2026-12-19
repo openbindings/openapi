@@ -1164,6 +1164,42 @@ fn checked<'n>(
         if owned && value.kind() == JsonKind::Null {
             continue;
         }
+        // A supplied multi query must produce at least one pair. Do this before
+        // RFC 6570 handling can silently discard an empty or all-null array.
+        if *location == "query" && profile.repeated_queries.contains(name) {
+            let invalid = || {
+                value_problem(location, name,
+                "a Swagger multi query needs a nonempty array of string, number or boolean values".into(),
+                origin.remedy(location,name))
+            };
+            let mut items = value.elements().ok_or_else(invalid)?.peekable();
+            if items.peek().is_none() {
+                return Err(invalid());
+            }
+            for item in items {
+                if control.is_cancelled() {
+                    return Err(InvocationError::cancelled().into());
+                }
+                if !matches!(
+                    item.kind(),
+                    JsonKind::String | JsonKind::Number | JsonKind::Boolean
+                ) {
+                    return Err(invalid());
+                }
+                // Charge at least the name and '=' for each occurrence before the
+                // client allocates repeated pairs. It checks the final encoded URL.
+                target = target
+                    .checked_sub(name.len().saturating_add(1))
+                    .ok_or_else(|| {
+                        value_problem(
+                            location,
+                            name,
+                            crate::content::past("limits.target_bytes", limits.target_bytes),
+                            origin.remedy(location, name),
+                        )
+                    })?;
+            }
+        }
         // OA31-061 defines empty values only for the style branch.
         if *location != "querystring"
             && content.is_none()

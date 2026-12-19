@@ -2047,6 +2047,46 @@ impl<'a> Pull<'a> {
                 return Ok(Err(unassessed(reason.code, &message, &remedy)));
             }
         };
+        // A missing or withdrawn election is not authority to choose a replacement.
+        if (profile
+            .body
+            .as_ref()
+            .is_some_and(|body| body.explicit_swagger_json)
+            || profile.kind == crate::Kind::Swagger20 && data.method == "patch")
+            && let Some((code, said, remedy)) = data.request_media_problem(profile)
+        {
+            return Ok(Err(unassessed(code, &said, &remedy)));
+        }
+        // An election the target no longer declares, or declares twice alike, is the author's
+        // to change, required body or optional. Removing it, or writing pull's choice in its
+        // place, would switch the PATCH algorithm unannounced.
+        if profile.kind == crate::Kind::Swagger20
+            && data.method == "patch"
+            && let Some(media) = data.media.as_deref()
+            && let Some(body) = profile.body.as_ref()
+            && (!body.matches(media) || body.ties(media))
+        {
+            return Ok(Err(unassessed(
+                "media-unmatched",
+                &body.unchosen(Some(media)),
+                &Remedy::binding_data("/media"),
+            )));
+        }
+        // An optional body pull no longer projects is still the author's to place, never
+        // a slot for a repair to remove or a call to send under a guessed algorithm.
+        if data.media.is_none()
+            && !profile.body_required
+            && let Some(body) = profile.body.as_ref().filter(|body| body.patch_unelected)
+            && (data.expressions.input.is_some()
+                || data.input.is_some_and(|map| map.get("body").is_some()))
+        {
+            let remedy = Remedy::binding_data("/media").stated();
+            return Ok(Err(unassessed(
+                "request-media-unchosen",
+                &body.unchosen(None),
+                &remedy,
+            )));
+        }
         if let Some(row) = expression_unjudged(binding, &data.expressions) {
             // A call refuses what no input can repair, so no expression is worth keeping there.
             if let Some((code, said, remedy)) = data.unusable_because(profile) {

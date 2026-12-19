@@ -154,8 +154,20 @@ impl BindingData<'_> {
                 Remedy::binding_data("/responseMedia"),
             ));
         }
+        self.request_media_problem(profile)
+    }
+
+    pub(crate) fn request_media_problem(
+        &self,
+        profile: &crate::analysis::Profile,
+    ) -> Option<(&'static str, Message, Remedy)> {
+        // An optional Swagger PATCH body stays omissible without `media`; a call refuses a
+        // supplied one.
         if self.media.is_none()
-            && let Some(body) = profile.body.as_ref().filter(|b| b.sole_malformed)
+            && let Some(body) = profile
+                .body
+                .as_ref()
+                .filter(|b| b.sole_malformed || b.explicit_swagger_json && profile.body_required)
         {
             return Some((
                 "request-media-unchosen",
@@ -178,6 +190,20 @@ impl BindingData<'_> {
                 body.unchosen(Some(media)),
                 Remedy::binding_data("/media"),
             )),
+            Some(body)
+                if body.explicit_swagger_json
+                    && body.matches(media)
+                    && body.selection(self.media.as_deref()).is_none() =>
+            {
+                Some((
+                    "swagger-profile-unimplemented",
+                    message!(
+                        "Swagger consumes declares {:?}, but the preview can send only JSON request bodies.",
+                        media
+                    ),
+                    Remedy::implementation("the declared Swagger request media"),
+                ))
+            }
             Some(_) => None,
         }
     }
@@ -384,6 +410,22 @@ fn token(name: &str) -> bool {
 impl<'a> BindingData<'a> {
     /// Read binding data. An invalid member outranks an expression.
     pub fn for_kind(data: JsonRef<'a>, kind: crate::Kind) -> Result<Self, Unacted> {
+        if kind == crate::Kind::Swagger20 {
+            if data.get("method").and_then(|m| m.as_str()).as_deref() == Some("trace") {
+                return Err(METHOD);
+            }
+            if data
+                .get("failure")
+                .and_then(|v| v.elements())
+                .is_some_and(|mut rows| rows.any(|v| v.as_str().is_some_and(|v| v.ends_with("XX"))))
+            {
+                return Err(Unacted::member(
+                    "Swagger 2.0 status selections use exact codes",
+                    "",
+                    "failure",
+                ));
+            }
+        }
         if kind != crate::Kind::OpenApi32 {
             if data.get("additionalMethod").is_some() {
                 return Err(Unacted::member(MEMBERS, "", "additionalMethod"));

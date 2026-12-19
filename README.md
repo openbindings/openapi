@@ -2,7 +2,7 @@ The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invo
 
 The packages are unpublished. This repository depends on the SDK at
 `66da8938172255bffb37c5f169bd85c0f2575b9c` and the independent client at
-`c08784677f9107f4706c8c4d763a9578252251e7`. The SDK defines the traits.
+`a773c4e53ab2afbcedf572ba2f8ee3238f4f5cad`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
@@ -17,7 +17,7 @@ from either document carrier, including supplied-resource recovery, and the
 [minimal consumer](examples/openapi-invocation-only/) guards dependency isolation.
 
 The adapter provides the private `local.openapi-3.0.r3`, `local.openapi-3.1.r3` and `local.openapi-3.2.r4`
-kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
+kinds, and the experimental private preview `local.openapi-2.0.r3`; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
 `local.openapi-3.1.r2`, `local.openapi-3.0.r2` and unreleased `local.openapi-3.2.r3`
 labels are retired and refused. Source
 data carries the entry `document`, embedded as a JSON object or as JSON text, and an
@@ -80,6 +80,17 @@ each role, what is refused for now, budgets, security policy and pull reports; i
 [embedding](crates/openbindings-openapi/README.md#embedding) section, first, says how a
 native or Worker host binds a transport, enforces destinations, records evidence and
 answers a challenge, with an example of each host.
+
+The Swagger 2.0 preview, `local.openapi-2.0.r3` (`KIND_20`), is a partial implementation
+beside the unchanged 3.x kinds. It reads documents carrying the original `swagger` marker
+`"2.0"`, not one that also carries an `openapi` marker. It takes the same `document` and
+`location` source data, and binding data of `path` and a lowercase `method`: `get`, `put`,
+`post`, `delete`, `options`, `head` or `patch`. Destinations come from the effective
+`host`, `basePath` and `schemes`, and no origin is invented when retrieval information is
+missing. Its basic body path sends a `body` parameter as JSON under declared media.
+`formData` parameters and most non-body arrays are outside it. It claims no full Swagger 2.0
+conformance, and the totals above count the 3.x kinds only. See the guide's
+[Swagger 2.0 preview](crates/openbindings-openapi/README.md#swagger-20-preview).
 
 The incremental-auth performance check remains unresolved and deferred with
 its original budgets unchanged. The stopped measurement examples are compiled and

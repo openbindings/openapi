@@ -1037,3 +1037,1038 @@ async fn a_concrete_path_matches_only_at_its_elected_destination() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_swagger_read_only_property_is_refused_by_its_place_before_credentials() {
+    // OAS 2: a property whose Schema Object is `readOnly: true` must not be sent. The body
+    // leads the search: a recursive schema, a schema-valued `additionalProperties` and a
+    // `readOnly` beside `$ref`, which a Reference Object ignores. No supplied value is quoted,
+    // and the secured operation refuses before its credential is asked for.
+    let doc = json!({
+        "swagger": "2.0",
+        "info": {"title": "Fields", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "securityDefinitions": {"Key": {"type": "apiKey", "name": "X-Key", "in": "header"}},
+        "definitions": {
+            "Node": {"type": "object", "properties": {
+                "id": {"type": "integer", "readOnly": true},
+                "children": {"type": "array", "items": {"$ref": "#/definitions/Node"}},
+                "labels": {"type": "object", "additionalProperties": {"$ref": "#/definitions/Label"}},
+                "owner": {"$ref": "#/definitions/Owner", "readOnly": true}
+            }},
+            "Label": {"properties": {"stamp": {"type": "string", "readOnly": true}}},
+            "Owner": {"type": "object", "properties": {"name": {"type": "string"}}}
+        },
+        "paths": {"/nodes": {"post": {
+            "security": [{"Key": []}],
+            "parameters": [{"in": "body", "name": "body", "required": true,
+                "schema": {"$ref": "#/definitions/Node"}}],
+            "responses": {"204": {"description": "ok"}}
+        }}}
+    });
+    let data = sdk::source_data(&doc, None);
+    let binding = json!({"path": "/nodes", "method": "post"});
+    let context = json!({"credentials": {"https://fields.example.test": {"Key": "k"}}});
+    let secret = "s3cr3t-supplied";
+    for (body, refused) in [
+        (
+            json!({"children": [{"children": [{"id": secret}]}]}),
+            Some("/body/children/0/children/0/id"),
+        ),
+        (
+            json!({"labels": {"a": {"stamp": null}}}),
+            Some("/body/labels/a/stamp"),
+        ),
+        (
+            json!({"children": [{"children": [{"labels": {"b": {}}}]}], "extra": secret}),
+            None,
+        ),
+        (
+            json!({"owner": {"name": secret}, "labels": {"a": secret}}),
+            None,
+        ),
+        (json!({"children": secret, "id_": 1}), None),
+    ] {
+        let input = json!({"body": body}).to_string();
+        for context in [None, Some(&context)] {
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let request = sdk::request(openbindings_openapi::KIND_20, &data, &binding, context);
+            let (result, why) = sdk::diagnosed(&provider, request, &[input.as_str()]).await;
+            let case = format!("{input} with context {}", context.is_some());
+            match refused {
+                Some(pointer) => {
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                    let why = why.expect(&case);
+                    let reason = sdk::openapi(&why).refusal().map(|r| r.code().to_owned());
+                    let message = why.to_string();
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some("body-unsendable"),
+                        "{case}: {message}"
+                    );
+                    assert!(message.contains(pointer), "{case}: {message}");
+                    assert!(!message.contains(secret), "{case}: {message}");
+                    assert!(seen.borrow().is_empty(), "{case}");
+                }
+                None if context.is_some() => {
+                    assert!(result.is_ok(), "{case}: {:?}", why.map(|w| w.to_string()));
+                    assert_eq!(seen.borrow().len(), 1, "{case}");
+                }
+                None => {
+                    assert_eq!(result.unwrap_err().code(), "CONTEXT_REQUIRED", "{case}");
+                    assert!(seen.borrow().is_empty(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_swagger_concrete_path_matches_only_at_its_elected_scheme() {
+    let base = |scheme: &str| format!("{scheme}://fields.example.test/v1");
+    // The template's schemes, the one context elects among several, the concrete key's
+    // schemes and whether the expansion is sent.
+    for (template, elected, concrete, allowed) in [
+        (json!(["https"]), None, json!(["http"]), true),
+        (json!(["https"]), None, json!(["https"]), false),
+        (
+            json!(["http", "https"]),
+            Some("https"),
+            json!(["https"]),
+            false,
+        ),
+        (
+            json!(["https", "http"]),
+            Some("https"),
+            json!(["http", "https"]),
+            false,
+        ),
+        (
+            json!(["http", "https"]),
+            Some("http"),
+            json!(["https"]),
+            true,
+        ),
+    ] {
+        let doc = json!({
+            "swagger": "2.0",
+            "info": {"title": "Fields", "version": "1"},
+            "host": "fields.example.test",
+            "basePath": "/v1",
+            "paths": {
+                "/x/{id}": {"get": {
+                    "schemes": template,
+                    "parameters": [{"in": "path", "name": "id", "required": true, "type": "string"}],
+                    "responses": {"204": {"description": "ok"}}
+                }},
+                "/x/new": {"get": {"schemes": concrete, "responses": {"204": {"description": "ok"}}}}
+            }
+        });
+        let case = format!("{template} electing {elected:?} beside {concrete}");
+        let context = elected.map(|scheme| json!({"server": {"url": base(scheme)}}));
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let data = sdk::source_data(&doc, None);
+        let binding = json!({"path": "/x/{id}", "method": "get"});
+        let request = sdk::request(
+            openbindings_openapi::KIND_20,
+            &data,
+            &binding,
+            context.as_ref(),
+        );
+        let (result, why) = sdk::diagnosed(&provider, request, &[r#"{"path":{"id":"new"}}"#]).await;
+        let why = why.map(|why| {
+            let reason = sdk::openapi(&why).refusal().map(|r| r.code().to_owned());
+            (reason, why.to_string())
+        });
+        if allowed {
+            assert!(result.is_ok(), "{case}: {why:?}");
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 1, "{case}");
+            assert_eq!(
+                seen[0].target,
+                format!("{}/x/new", base(elected.unwrap_or("https"))),
+                "{case}"
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+            let (reason, message) = why.expect(&case);
+            assert_eq!(
+                reason.as_deref(),
+                Some("path-concrete-collision"),
+                "{case}: {message}"
+            );
+            assert!(seen.borrow().is_empty(), "{case}");
+        }
+    }
+}
+
+/// The error code if refused, and every request the host saw.
+async fn probe(src: &Source, path: &str, input: &str) -> (Option<String>, Vec<Wire>) {
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let result = call(&provider, src, path, "post", &[input], None).await;
+    let sent = seen.borrow().to_vec();
+    (result.err().map(|error| error.code().to_owned()), sent)
+}
+
+fn bytes<B: AsRef<[u8]>>(body: &Option<B>) -> Option<Vec<u8>> {
+    body.as_ref().map(|body| body.as_ref().to_vec())
+}
+
+/// Swagger 2.0 §6.4.18.2.1: the discriminator's value selects the named model inheriting the
+/// referenced one through `allOf`, so that model's `readOnly` property is not sent. A value
+/// naming the base, a definition that does not inherit it, or none selects nothing.
+#[tokio::test]
+async fn a_swagger_read_only_property_of_a_discriminated_subtype_is_not_sent() {
+    let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+    let pack = || json!({"type": "object", "properties": {"packSize": {"type": "integer", "readOnly": true}}});
+    let doc = json!({
+        "swagger": "2.0",
+        "info": {"title": "Pets", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "definitions": {
+            "Pet": {"type": "object", "discriminator": "petType", "required": ["petType"],
+                "properties": {"petType": {"type": "string"}}},
+            "Dog": {"allOf": [to("Pet"), pack()]},
+            "Cat": pack()
+        },
+        "paths": {"/pets": {"post": {
+            "consumes": ["application/json"],
+            "parameters": [{"in": "body", "name": "body", "required": true, "schema": to("Pet")}],
+            "responses": {"204": {"description": "ok"}}
+        }}}
+    });
+    let default = openbindings_openapi::Options::default;
+    let body = json!({"petType": "Dog", "packSize": 3});
+    let (reason, message, sent) = posted(default(), &doc, "/pets", &body).await;
+    assert_eq!(reason.as_deref(), Some("body-unsendable"), "{message}");
+    assert!(message.contains("/body/packSize"), "{message}");
+    assert_eq!(sent, 0);
+    for body in [
+        json!({"petType": "Dog"}),
+        json!({"petType": "Pet", "packSize": 3}),
+        json!({"petType": "Cat", "packSize": 3}),
+        json!({"packSize": 3}),
+    ] {
+        let (reason, message, sent) = posted(default(), &doc, "/pets", &body).await;
+        assert_eq!((reason, sent), (None, 1), "{body}: {message}");
+    }
+}
+
+/// Swagger 2.0: a selected subtype that is itself `readOnly` decides the property holding the
+/// object only when the schema that property's `properties` entry applies selects it. Selected
+/// through another `allOf` schema's `additionalProperties`, beside a schema naming the member,
+/// it declares no property; the named `readOnly` properties of either still apply.
+#[tokio::test]
+async fn a_swagger_read_only_subtype_decides_only_the_property_whose_schema_selects_it() {
+    let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+    let read_only = || json!({"type": "string", "readOnly": true});
+    let body = |schema: Value| {
+        json!({"post": {
+            "parameters": [{"in": "body", "name": "body", "required": true, "schema": schema}],
+            "responses": {"204": {"description": "ok"}}
+        }})
+    };
+    let doc = json!({
+        "swagger": "2.0",
+        "info": {"title": "Pets", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Pet": {"type": "object", "discriminator": "petType",
+                "properties": {"petType": {"type": "string"}}},
+            "Sealed": {"allOf": [to("Pet")], "readOnly": true},
+            "Tagged": {"allOf": [to("Pet"), {"properties": {"badge": read_only()}}]},
+            "Named": {"type": "object", "properties": {
+                "pet": {"type": "object", "properties": {"tag": read_only()}}
+            }},
+            "Open": {"type": "object", "additionalProperties": to("Pet")},
+            "Held": {"type": "object", "properties": {"pet": to("Pet")}}
+        },
+        "paths": {
+            "/merged": body(json!({"allOf": [to("Named"), to("Open")]})),
+            "/held": body(to("Held"))
+        }
+    });
+    let default = openbindings_openapi::Options::default;
+    let mut failures = Vec::new();
+    for (path, body, refused) in [
+        ("/merged", json!({"pet": {"petType": "Sealed"}}), None),
+        (
+            "/merged",
+            json!({"pet": {"petType": "Sealed", "tag": "t"}}),
+            Some("/body/pet/tag"),
+        ),
+        (
+            "/merged",
+            json!({"pet": {"petType": "Tagged", "badge": "b"}}),
+            Some("/body/pet/badge"),
+        ),
+        (
+            "/held",
+            json!({"pet": {"petType": "Sealed"}}),
+            Some("/body/pet"),
+        ),
+        (
+            "/held",
+            json!({"pet": {"petType": "Tagged", "badge": "b"}}),
+            Some("/body/pet/badge"),
+        ),
+        ("/held", json!({"pet": {"petType": "Tagged"}}), None),
+    ] {
+        let (reason, message, sent) = posted(default(), &doc, path, &body).await;
+        let ok = match refused {
+            Some(place) => {
+                reason.as_deref() == Some("body-unsendable") && message.contains(place) && sent == 0
+            }
+            None => reason.is_none() && sent == 1,
+        };
+        if !ok {
+            failures.push(format!(
+                "{path} {body}: got {reason:?}, {sent} sent: {message}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Swagger 2.0: a discriminator naming a definition whose inheritance runs through a
+/// reference that does not resolve, an `allOf` member or the definition itself, leaves the
+/// object undecided where that choice applies: at its first member, or at the property whose
+/// schema selects it, under an escaped name too, and never as `readOnly`. A resolved subtype,
+/// a definition that does not inherit the base, the base, an absent value and a schema with
+/// no discriminator are unaffected.
+#[tokio::test]
+async fn a_swagger_discriminated_definition_whose_inheritance_does_not_resolve_is_undecided() {
+    let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+    let pack = || json!({"type": "object", "properties": {"packSize": {"type": "integer", "readOnly": true}}});
+    let body = |schema: Value| {
+        json!({"post": {
+            "parameters": [{"in": "body", "name": "body", "required": true, "schema": schema}],
+            "responses": {"204": {"description": "ok"}}
+        }})
+    };
+    let doc = json!({
+        "swagger": "2.0",
+        "info": {"title": "Pets", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Pet": {"type": "object", "discriminator": "petType", "required": ["petType"],
+                "properties": {"petType": {"type": "string"}}},
+            "Slashed": {"type": "object", "discriminator": "pet/type", "required": ["pet/type"],
+                "properties": {"pet/type": {"type": "string"}}},
+            "Dog": {"allOf": [to("Missing")],
+                "properties": {"packSize": {"type": "integer", "readOnly": true}}},
+            "Pup": to("Missing"),
+            "Hound": {"allOf": [to("Pet"), pack()]},
+            "Cat": pack(),
+            "Held": {"type": "object", "properties": {"pet": to("Pet")}},
+            "Open": {"type": "object", "additionalProperties": to("Pet")}
+        },
+        "paths": {
+            "/pets": body(to("Pet")),
+            "/slashed": body(to("Slashed")),
+            "/held": body(to("Held")),
+            "/open": body(to("Open")),
+            "/plain": body(json!({"type": "object", "properties": {"petType": {"type": "string"}}}))
+        }
+    });
+    let unresolved = "parameter-declaration-unusable";
+    let undecided = |text: &'static str| Some((unresolved, text));
+    let default = openbindings_openapi::Options::default;
+    let mut failures = Vec::new();
+    // (target, body, the refusal's reason and a text its message holds, or none if sent)
+    for (path, body, refused) in [
+        (
+            "/pets",
+            json!({"petType": "Dog", "packSize": 3}),
+            undecided("/definitions/Dog/allOf/0"),
+        ),
+        (
+            "/pets",
+            json!({"petType": "Pup", "packSize": 3}),
+            undecided("/definitions/Pup"),
+        ),
+        (
+            "/pets",
+            json!({"petType": "Dog"}),
+            undecided("/body/petType "),
+        ),
+        (
+            "/held",
+            json!({"pet": {"petType": "Dog"}}),
+            undecided("/body/pet "),
+        ),
+        (
+            "/open",
+            json!({"x": {"petType": "Pup"}}),
+            undecided("/body/x/petType "),
+        ),
+        (
+            "/slashed",
+            json!({"pet/type": "Dog"}),
+            undecided("/body/pet~1type "),
+        ),
+        (
+            "/pets",
+            json!({"petType": "Hound", "packSize": 3}),
+            Some(("body-unsendable", "/body/packSize ")),
+        ),
+        ("/pets", json!({"petType": "Cat", "packSize": 3}), None),
+        ("/pets", json!({"petType": "Pet", "packSize": 3}), None),
+        ("/pets", json!({"petType": "Missing", "packSize": 3}), None),
+        ("/pets", json!({"packSize": 3}), None),
+        ("/held", json!({"pet": {"petType": "Cat"}}), None),
+        ("/slashed", json!({"pet/type": "Cat", "packSize": 3}), None),
+        ("/plain", json!({"petType": "Dog", "packSize": 3}), None),
+    ] {
+        let (reason, message, sent) = posted(default(), &doc, path, &body).await;
+        let ok = match refused {
+            Some((why, text)) => {
+                reason.as_deref() == Some(why)
+                    && message.contains(text)
+                    && (why != unresolved || !message.contains("declares readOnly"))
+                    && sent == 0
+            }
+            None => reason.is_none() && sent == 1,
+        };
+        if !ok {
+            failures.push(format!(
+                "{path} {body}: got {reason:?}, {sent} sent: {message}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Swagger 2.0: a Schema Object property with `readOnly: true` MUST NOT be sent in a request.
+/// A body holding one, `null` included, is not sent, wherever the schema reaches it: directly,
+/// nested, in array items, through a local `definitions` reference or `allOf`. Leaving it out
+/// sends the body as written, undeclared members and equal names elsewhere included.
+#[tokio::test]
+async fn a_swagger_read_only_property_is_not_sent_in_a_request_body() {
+    let read_only = |kind: &str| json!({"type": kind, "readOnly": true});
+    let object = |properties: Value| json!({"type": "object", "properties": properties});
+    let post = |schema: Value| {
+        json!({"post": {
+            "parameters": [
+                {"name": "id", "in": "query", "type": "string"},
+                {"name": "payload", "in": "body", "required": true, "schema": schema}
+            ],
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    let document = json!({
+        "swagger": "2.0",
+        "info": {"title": "ReadOnly", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Owner": object(json!({"id": {"type": "integer"}})),
+            "Pet": object(json!({
+                "id": read_only("integer"), "name": {"type": "string"},
+                "friend": {"$ref": "#/definitions/Owner"}
+            })),
+            "Base": object(json!({"created": read_only("string")}))
+        },
+        "paths": {
+            "/direct": post(object(json!({
+                "id": read_only("integer"), "name": {"type": "string"},
+                "owner": object(json!({"id": {"type": "integer"}}))
+            }))),
+            "/nested": post(object(json!({
+                "etag": {"type": "string"},
+                "meta": object(json!({"etag": read_only("string"), "id": {"type": "integer"}}))
+            }))),
+            "/array": post(object(json!({
+                "id": {"type": "integer"},
+                "tags": {"type": "array", "items": object(json!({
+                    "id": read_only("integer"), "label": {"type": "string"}
+                }))}
+            }))),
+            "/ref": post(json!({"$ref": "#/definitions/Pet"})),
+            "/all-of": post(json!({"allOf": [
+                {"$ref": "#/definitions/Base"},
+                object(json!({"name": {"type": "string"}, "log": object(json!({"created": {"type": "string"}}))}))
+            ]}))
+        }
+    });
+    // (target, bodies holding a read-only member, a body without one sent byte for byte)
+    let cases: [(&str, &[&str], &str); 5] = [
+        (
+            "/direct",
+            &[r#"{"id":1,"name":"a"}"#, r#"{"id":null,"name":"a"}"#],
+            r#"{"extra":{"id":5},"name":"a","owner":{"id":7}}"#,
+        ),
+        (
+            "/nested",
+            &[
+                r#"{"meta":{"etag":"x"}}"#,
+                r#"{"meta":{"etag":null,"id":1}}"#,
+            ],
+            r#"{"etag":"top","extra":{"etag":"x"},"meta":{"id":1}}"#,
+        ),
+        (
+            "/array",
+            &[
+                r#"{"tags":[{"label":"a"},{"id":2,"label":"b"}]}"#,
+                r#"{"tags":[{"id":null}]}"#,
+            ],
+            r#"{"id":3,"tags":[{"label":"a"},{"label":"b"}]}"#,
+        ),
+        (
+            "/ref",
+            &[r#"{"id":1,"name":"a"}"#, r#"{"id":null}"#],
+            r#"{"friend":{"id":2},"name":"a"}"#,
+        ),
+        (
+            "/all-of",
+            &[r#"{"created":"t","name":"a"}"#, r#"{"created":null}"#],
+            r#"{"log":{"created":"t"},"name":"a"}"#,
+        ),
+    ];
+    let src = source(openbindings_openapi::KIND_20, &document, None);
+    let mut failures = Vec::new();
+    for (path, forbidden, allowed) in cases {
+        for body in forbidden {
+            let input = format!(r#"{{"body":{body}}}"#);
+            let (code, sent) = probe(&src, path, &input).await;
+            if code.as_deref() != Some("ERR_REFUSED") || !sent.is_empty() {
+                failures.push(format!("{path} {input}: {code:?}, {} sent", sent.len()));
+            }
+        }
+        // The same names as a query parameter, an undeclared member and a member that is
+        // not read-only go as written.
+        let input = format!(r#"{{"body":{allowed},"query":{{"id":"9"}}}}"#);
+        let (code, sent) = probe(&src, path, &input).await;
+        let expected = format!("{ORIGIN}{path}?id=9");
+        let ok = code.is_none()
+            && sent.len() == 1
+            && sent[0].target == expected
+            && sent[0].header("content-type") == Some("application/json")
+            && bytes(&sent[0].body).as_deref() == Some(allowed.as_bytes());
+        if !ok {
+            let seen: Vec<_> = sent
+                .iter()
+                .map(|w| {
+                    let body = bytes(&w.body).map(|b| String::from_utf8_lossy(&b).into_owned());
+                    (
+                        w.target.clone(),
+                        w.header("content-type").map(str::to_owned),
+                        body,
+                    )
+                })
+                .collect();
+            failures.push(format!("{path} {input}: {code:?}, sent {seen:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A Swagger 2.0 document whose body schema recurses through array items, maps a member
+/// of any name to a label, and composes the label from a diamond of `allOf` references; and
+/// a second body whose two schemas include each other through `allOf`.
+fn read_only_document() -> Value {
+    let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+    let body = |schema: Value| {
+        json!({"post": {
+            "parameters": [{"in": "body", "name": "body", "required": true, "schema": schema}],
+            "responses": {"204": {"description": "ok"}}
+        }})
+    };
+    json!({
+        "swagger": "2.0",
+        "info": {"title": "ReadOnly", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Node": {"type": "object", "properties": {
+                "id": {"type": "integer", "readOnly": true},
+                "children": {"type": "array", "items": to("Node")},
+                "labels": {"type": "object", "additionalProperties": to("Label")}
+            }},
+            "Label": {"allOf": [to("Stamped"), to("Named")]},
+            "Stamped": {"allOf": [to("Base")], "properties": {"stamp": {"type": "string", "readOnly": true}}},
+            "Named": {"allOf": [to("Base")], "properties": {"name": {"type": "string"}}},
+            "Base": {"type": "object", "properties": {"kind": {"type": "string"}}},
+            "Loop": {"allOf": [to("Sealed")], "properties": {"open": {"type": "string"}}},
+            "Sealed": {"allOf": [to("Loop")], "properties": {"sealed": {"type": "string", "readOnly": true}}}
+        },
+        "paths": {"/nodes": body(to("Node")), "/looped": body(to("Loop"))}
+    })
+}
+
+/// Post `body` to `path` of `doc` with `options`: the refusal's reason, the diagnostic's
+/// message, and the number of requests the host saw.
+async fn posted(
+    options: openbindings_openapi::Options,
+    doc: &Value,
+    path: &str,
+    body: &Value,
+) -> (Option<String>, String, usize) {
+    let seen = Seen::default();
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(host(seen.clone()));
+    let data = sdk::source_data(doc, None);
+    let binding = json!({"path": path, "method": "post"});
+    let request = sdk::request(openbindings_openapi::KIND_20, &data, &binding, None);
+    let input = json!({"body": body}).to_string();
+    let (result, why) = sdk::diagnosed(&provider, request, &[input.as_str()]).await;
+    let reason = why
+        .as_ref()
+        .and_then(|why| sdk::openapi(why).refusal().map(|r| r.code().to_owned()));
+    let message = why.map(|why| why.to_string()).unwrap_or_default();
+    assert_eq!(result.is_err(), reason.is_some(), "{path}: {message}");
+    let sent = seen.borrow().len();
+    (reason, message, sent)
+}
+
+#[tokio::test]
+async fn a_swagger_read_only_search_shares_schemas_across_a_wide_and_deep_body() {
+    // One long map key holding a wide array, whose items share one schema set, and a deep
+    // chain through the recursive schema: the place found is named, and nothing sent.
+    let doc = read_only_document();
+    let default = openbindings_openapi::Options::default;
+    let long = "k".repeat(128);
+    let key = long.as_str();
+    let wide = |last: Value| {
+        let mut children: Vec<Value> = (0..256)
+            .map(|_| json!({"labels": {key: {"name": "n", "kind": "k"}}, "extra": [1, {}]}))
+            .collect();
+        children.push(json!({"labels": {key: last}}));
+        json!({"children": children})
+    };
+    let secret = "s3cr3t-supplied";
+    let body = wide(json!({"stamp": secret}));
+    let (reason, message, sent) = posted(default(), &doc, "/nodes", &body).await;
+    assert_eq!(reason.as_deref(), Some("body-unsendable"), "{message}");
+    assert!(
+        message.contains("/body/children/256/labels/kkkk"),
+        "{message}"
+    );
+    assert!(!message.contains(secret), "{message}");
+    assert_eq!(sent, 0);
+    let mut deep = json!({"id": null});
+    for _ in 0..12 {
+        deep = json!({"children": [{}, deep]});
+    }
+    let (reason, message, sent) = posted(default(), &doc, "/nodes", &deep).await;
+    let place = format!("/body{}/id", "/children/1".repeat(12));
+    assert_eq!(reason.as_deref(), Some("body-unsendable"), "{message}");
+    assert!(message.contains(&place), "{place}: {message}");
+    assert_eq!(sent, 0);
+    // The same shape without a readOnly member is sent.
+    let body = wide(json!({"kind": secret}));
+    let (reason, message, sent) = posted(default(), &doc, "/nodes", &body).await;
+    assert_eq!((reason, sent), (None, 1), "{message}");
+}
+
+#[tokio::test]
+async fn a_swagger_read_only_search_ends_an_all_of_cycle() {
+    let doc = read_only_document();
+    let default = openbindings_openapi::Options::default;
+    let body = json!({"sealed": "x"});
+    let (reason, message, sent) = posted(default(), &doc, "/looped", &body).await;
+    assert_eq!(reason.as_deref(), Some("body-unsendable"), "{message}");
+    assert!(message.contains("/body/sealed"), "{message}");
+    assert_eq!(sent, 0);
+    let body = json!({"open": "x"});
+    let (reason, message, sent) = posted(default(), &doc, "/looped", &body).await;
+    assert_eq!((reason, sent), (None, 1), "{message}");
+}
+
+#[tokio::test]
+async fn a_swagger_read_only_search_stops_at_its_work_budget() {
+    // Each item opened is charged before it is read: a body wider than the budget is refused
+    // with the budget's own reason, and a narrow one under the same budget is sent.
+    let doc = read_only_document();
+    let budget = || {
+        let mut options = openbindings_openapi::Options::default();
+        options.limits.schema_fact_work = 256;
+        options
+    };
+    let wide = json!({"children": vec![json!({}); 300]});
+    let (reason, message, sent) = posted(budget(), &doc, "/nodes", &wide).await;
+    assert_eq!(reason.as_deref(), Some("description-limit"), "{message}");
+    assert!(
+        message.contains("readOnly") && message.contains("limits.schema_fact_work"),
+        "{message}"
+    );
+    assert_eq!(sent, 0);
+    let narrow = json!({"children": [{}, {"labels": {"a": {"name": "n"}}}]});
+    let (reason, message, sent) = posted(budget(), &doc, "/nodes", &narrow).await;
+    assert_eq!((reason, sent), (None, 1), "{message}");
+}
+
+/// Swagger 2.0: a body whose schema reaches no `readOnly` property costs no schema fact work
+/// per element to inspect. Under a small budget a few thousand records go as written, beside
+/// an unreferenced definition and a sibling branch the body leaves out, each declaring one.
+#[tokio::test]
+async fn a_swagger_body_reaching_no_read_only_property_costs_no_work_per_element() {
+    /// Whether one request was sent, to the target, with the body's bytes unchanged.
+    async fn dispatch(src: &Source, path: &str, body: &str) -> Result<(), String> {
+        let mut options = openbindings_openapi::Options::default();
+        options.limits.schema_fact_work = 1024;
+        let seen = Seen::default();
+        let provider = OpenApi::new(options)
+            .unwrap()
+            .with_transport(host(seen.clone()));
+        let input = format!(r#"{{"body":{body}}}"#);
+        let result = call(&provider, src, path, "post", &[input.as_str()], None).await;
+        let sent = seen.borrow().to_vec();
+        let ok = result.is_ok()
+            && sent.len() == 1
+            && sent[0].target == format!("{ORIGIN}{path}")
+            && sent[0].header("content-type") == Some("application/json")
+            && bytes(&sent[0].body).as_deref() == Some(body.as_bytes());
+        if ok {
+            return Ok(());
+        }
+        let code = result.err().map(|error| error.code().to_owned());
+        Err(format!("{code:?}, {} sent", sent.len()))
+    }
+    let read_only =
+        || json!({"type": "object", "properties": {"stamp": {"type": "string", "readOnly": true}}});
+    let rows = json!({"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string"}}}});
+    let post = |schema: Value| {
+        json!({"post": {
+            "parameters": [{"name": "payload", "in": "body", "required": true, "schema": schema}],
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    let document = json!({
+        "swagger": "2.0",
+        "info": {"title": "ReadOnly", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {"Unused": read_only()},
+        "paths": {
+            "/rows": post(rows.clone()),
+            "/sibling": post(json!({"type": "object", "properties": {
+                "rows": rows, "meta": read_only()
+            }}))
+        }
+    });
+    let src = source(openbindings_openapi::KIND_20, &document, None);
+    let mut failures = Vec::new();
+    // A tiny control, then an array wider than the budget.
+    for count in [2, 3000] {
+        let records: Vec<_> = (0..count).map(|i| format!(r#"{{"a":"r{i}"}}"#)).collect();
+        let records = records.join(",");
+        for (path, body) in [
+            ("/rows", format!("[{records}]")),
+            ("/sibling", format!(r#"{{"rows":[{records}]}}"#)),
+        ] {
+            if let Err(why) = dispatch(&src, path, &body).await {
+                failures.push(format!("{path} with {count} records: {why}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Swagger 2.0: a local body schema reference that does not resolve, met where the body
+/// decides which of its present members are `readOnly`, leaves the body unsent: at the root,
+/// through `allOf`, at a supplied property, `null` included, and at a present array item.
+/// Where the body leaves that place out, omits an optional body, or the reference sits in a
+/// definition no body reaches, the request goes as written.
+#[tokio::test]
+async fn a_swagger_unresolved_body_reference_is_not_sent_where_it_decides_read_only() {
+    let missing = || json!({"$ref": "#/definitions/Missing"});
+    let object = |properties: Value| json!({"type": "object", "properties": properties});
+    let post = |required: bool, schema: Value| {
+        json!({"post": {
+            "parameters": [{"name": "payload", "in": "body", "required": required, "schema": schema}],
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    let name = || json!({"type": "string"});
+    let document = json!({
+        "swagger": "2.0",
+        "info": {"title": "Unresolved", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Dangling": object(json!({"next": {"$ref": "#/definitions/Nowhere"}})),
+            "Plain": object(json!({"name": name()}))
+        },
+        "paths": {
+            "/root": post(true, missing()),
+            "/all-of": post(true, json!({"allOf": [missing(), object(json!({"name": name()}))]})),
+            "/property": post(true, object(json!({"name": name(), "owner": missing()}))),
+            "/below": post(true, object(json!({
+                "name": name(), "meta": object(json!({"owner": missing()}))
+            }))),
+            "/items": post(true, object(json!({"tags": {"type": "array", "items": missing()}}))),
+            "/optional": post(false, missing()),
+            "/plain": post(true, json!({"$ref": "#/definitions/Plain"}))
+        }
+    });
+    // (target, bodies the unresolved reference decides, bodies sent byte for byte)
+    let cases: [(&str, &[&str], &[&str]); 7] = [
+        ("/root", &[r#"{"name":"a"}"#], &[]),
+        ("/all-of", &[r#"{"name":"a"}"#], &[]),
+        (
+            "/property",
+            &[r#"{"owner":{"id":1}}"#, r#"{"name":"a","owner":null}"#],
+            &[r#"{"name":"a"}"#],
+        ),
+        (
+            "/below",
+            &[r#"{"meta":{"owner":{}}}"#, r#"{"meta":{"owner":null}}"#],
+            &[r#"{"name":"a"}"#, r#"{"meta":{}}"#],
+        ),
+        (
+            "/items",
+            &[r#"{"tags":[{"id":1}]}"#],
+            &[r#"{"tags":[]}"#, "{}"],
+        ),
+        ("/optional", &[r#"{"id":1}"#], &[]),
+        ("/plain", &[], &[r#"{"name":"a"}"#]),
+    ];
+    let src = source(openbindings_openapi::KIND_20, &document, None);
+    let describe = |sent: &[Wire]| -> Vec<_> {
+        sent.iter()
+            .map(|w| {
+                let body = bytes(&w.body).map(|b| String::from_utf8_lossy(&b).into_owned());
+                (w.target.clone(), body)
+            })
+            .collect()
+    };
+    let mut failures = Vec::new();
+    for (path, refused, allowed) in cases {
+        for body in refused {
+            let input = format!(r#"{{"body":{body}}}"#);
+            let (code, sent) = probe(&src, path, &input).await;
+            if code.is_none() || !sent.is_empty() {
+                let seen = describe(&sent);
+                failures.push(format!(
+                    "{path} {input}: expected unsent, got {code:?}, sent {seen:?}"
+                ));
+            }
+        }
+        for body in allowed {
+            let input = format!(r#"{{"body":{body}}}"#);
+            let (code, sent) = probe(&src, path, &input).await;
+            let ok = code.is_none()
+                && sent.len() == 1
+                && sent[0].target == format!("{ORIGIN}{path}")
+                && bytes(&sent[0].body).as_deref() == Some(body.as_bytes());
+            if !ok {
+                let seen = describe(&sent);
+                failures.push(format!(
+                    "{path} {input}: expected as written, got {code:?}, sent {seen:?}"
+                ));
+            }
+        }
+    }
+    // An optional body left out goes without one: nothing is present for the reference to decide.
+    let (code, sent) = probe(&src, "/optional", "{}").await;
+    let ok = code.is_none()
+        && sent.len() == 1
+        && sent[0].target == format!("{ORIGIN}/optional")
+        && bytes(&sent[0].body).unwrap_or_default().is_empty();
+    if !ok {
+        let seen = describe(&sent);
+        failures.push(format!(
+            "/optional {{}}: expected no body, got {code:?}, sent {seen:?}"
+        ));
+    }
+    // The member the reference leaves undecided is named, and never said to be readOnly.
+    for (path, body, place) in [
+        ("/root", json!({"name": "a"}), "/body/name"),
+        (
+            "/property",
+            json!({"name": "a", "owner": null}),
+            "/body/owner",
+        ),
+        ("/below", json!({"meta": {"owner": {}}}), "/body/meta/owner"),
+        ("/items", json!({"tags": [{"id": 1}]}), "/body/tags/0/id"),
+    ] {
+        let options = openbindings_openapi::Options::default();
+        let (reason, message, sent) = posted(options, &document, path, &body).await;
+        let ok = reason.as_deref() == Some("parameter-declaration-unusable")
+            && message.contains(place)
+            && !message.contains("declares readOnly")
+            && sent == 0;
+        if !ok {
+            failures.push(format!(
+                "{path} {body}: got {reason:?}, {sent} sent: {message}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Swagger 2.0: under `allOf`, a member one schema names and another reaches only through
+/// `additionalProperties` takes that schema's nested `readOnly` field too, and is not sent
+/// holding it.
+#[tokio::test]
+async fn a_swagger_read_only_field_from_another_all_of_schemas_additional_properties_is_not_sent() {
+    let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+    let doc = json!({
+        "swagger": "2.0",
+        "info": {"title": "ReadOnly", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Named": {"type": "object", "properties": {
+                "meta": {"type": "object", "properties": {"note": {"type": "string"}}}
+            }},
+            "Open": {"type": "object", "additionalProperties": {"type": "object", "properties": {
+                "stamp": {"type": "string", "readOnly": true}
+            }}}
+        },
+        "paths": {"/merged": {"post": {
+            "parameters": [{"in": "body", "name": "body", "required": true,
+                "schema": {"allOf": [to("Named"), to("Open")]}}],
+            "responses": {"204": {"description": "ok"}}
+        }}}
+    });
+    let default = openbindings_openapi::Options::default;
+    for body in [
+        json!({"meta": {"stamp": "x"}}),
+        json!({"meta": {"note": "n", "stamp": null}}),
+    ] {
+        let (reason, message, sent) = posted(default(), &doc, "/merged", &body).await;
+        assert!(reason.is_some(), "{body}: not refused: {message}");
+        assert!(message.contains("/body/meta/stamp"), "{body}: {message}");
+        assert_eq!(sent, 0, "{body}: {message}");
+    }
+    let body = json!({"meta": {"note": "n"}, "other": {"note": "m"}});
+    let (reason, message, sent) = posted(default(), &doc, "/merged", &body).await;
+    assert_eq!((reason, sent), (None, 1), "{body}: {message}");
+}
+
+/// Swagger 2.0: an optional PATCH body whose `consumes` mixes a concrete JSON type with
+/// `text/plain` or another non-form concrete type, in either order, elects no algorithm. Left
+/// out, the request goes without content; supplied, it goes only under a JSON `media` the
+/// binding names, as that label, and never under another type or none. A required body and an
+/// optional POST body under the same `consumes` keep their refusals.
+#[tokio::test]
+async fn a_swagger_optional_patch_body_under_mixed_consumes_is_omissible_and_sent_only_as_elected_json()
+ {
+    let json_patch = "application/json-patch+json";
+    let mut failures = Vec::new();
+    for other in ["text/plain", "application/xml"] {
+        for consumes in [json!([json_patch, other]), json!([other, json_patch])] {
+            let operation = |required: bool| {
+                json!({
+                    "consumes": consumes,
+                    "parameters": [{"name": "payload", "in": "body", "required": required,
+                        "schema": {"type": "array"}}],
+                    "responses": {"204": {"description": "empty"}}
+                })
+            };
+            let doc = json!({
+                "swagger": "2.0",
+                "info": {"title": "Patch", "version": "1"},
+                "host": "fields.example.test",
+                "schemes": ["https"],
+                "paths": {
+                    "/optional": {"patch": operation(false), "post": operation(false)},
+                    "/required": {"patch": operation(true)}
+                }
+            });
+            let src = source(openbindings_openapi::KIND_20, &doc, None);
+            let body = r#"[{"op":"remove","path":"/a"}]"#;
+            let supplied = format!(r#"{{"body":{body}}}"#);
+            let supplied = supplied.as_str();
+            // (path, method, media, input, the Content-Type and bytes sent, or none sent)
+            let cases = [
+                ("/optional", "patch", None, "{}", Some((None, ""))),
+                ("/optional", "patch", None, supplied, None),
+                (
+                    "/optional",
+                    "patch",
+                    Some(json_patch),
+                    supplied,
+                    Some((Some(json_patch), body)),
+                ),
+                (
+                    "/optional",
+                    "patch",
+                    Some(json_patch),
+                    "{}",
+                    Some((None, "")),
+                ),
+                ("/optional", "patch", Some(other), supplied, None),
+                ("/optional", "patch", Some(other), "{}", None),
+                ("/optional", "post", None, "{}", None),
+                ("/required", "patch", None, "{}", None),
+                ("/required", "patch", None, supplied, None),
+                (
+                    "/required",
+                    "patch",
+                    Some(json_patch),
+                    supplied,
+                    Some((Some(json_patch), body)),
+                ),
+            ];
+            for (path, method, media, input, expected) in cases {
+                let mut binding = json!({"path": path, "method": method});
+                if let Some(media) = media {
+                    binding["media"] = json!(media);
+                }
+                let seen = Seen::default();
+                let provider = OpenApi::default().with_transport(host(seen.clone()));
+                let result = wire::call_bound(&provider, &src, &binding, &[input], None).await;
+                let sent = seen.borrow().to_vec();
+                let code = result.err().map(|error| error.code().to_owned());
+                let ok = match expected {
+                    Some((content_type, bytes_sent)) => {
+                        code.is_none()
+                            && sent.len() == 1
+                            && sent[0].target == format!("{ORIGIN}{path}")
+                            && sent[0].header("content-type") == content_type
+                            && bytes(&sent[0].body).unwrap_or_default() == bytes_sent.as_bytes()
+                    }
+                    None => code.as_deref() == Some("ERR_REFUSED") && sent.is_empty(),
+                };
+                if !ok {
+                    let seen: Vec<_> = sent
+                        .iter()
+                        .map(|w| {
+                            let body = bytes(&w.body).map(|b| b.len());
+                            (w.header("content-type").map(str::to_owned), body)
+                        })
+                        .collect();
+                    failures.push(format!(
+                        "{consumes} {method} {path} media {media:?} {input}: got {code:?}, sent {seen:?}"
+                    ));
+                }
+            }
+            // A pull writes no algorithm for the optional PATCH body.
+            let pulled = sdk::pulled(
+                &OpenApi::default(),
+                openbindings_openapi::KIND_20,
+                &src.data,
+            )
+            .await;
+            match sdk::binding_for(&pulled, "/optional", "patch") {
+                Some(key) => {
+                    let binding = &sdk::result_json(&pulled)["additions"]["bindings"][&key];
+                    if !binding["data"]["media"].is_null() {
+                        failures.push(format!("{consumes}: pull wrote media {binding}"));
+                    }
+                }
+                None => failures.push(format!("{consumes}: pull offered no optional PATCH")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

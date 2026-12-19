@@ -39,6 +39,7 @@ impl Kind {
     /// The OpenAPI minor version this kind reads, and the patch text it applies.
     fn versions(self) -> (&'static str, &'static str) {
         match self {
+            Self::Swagger20 => ("2.0", "2.0"),
             Self::OpenApi32 => ("3.2", "3.2.1"),
             Self::OpenApi31 => ("3.1", "3.1.2"),
             Self::OpenApi30 => ("3.0", "3.0.4"),
@@ -55,6 +56,11 @@ impl Kind {
         } else {
             ""
         };
+        if self == Self::Swagger20 {
+            return format!(
+                "Experimental Swagger 2.0 profile. A source embeds the original description or names its location. Each binding names a Paths key and a lowercase method. The client reads scheme, host and basePath, consumes and produces, and securityDefinitions from Swagger. Context supplies server choice and credentials.{base_url} Inspect pull omissions before invoking."
+            );
+        }
         let (method, locations, records) = if self == Self::OpenApi32 {
             (
                 "lowercase method or exact additionalMethod token",
@@ -93,7 +99,16 @@ impl Kind {
     /// beginning `x-`, which carry no meaning.
     fn source_data(self) -> Value {
         let (minor, _) = self.versions();
-        let version = format!("^{}\\.(0|[1-9][0-9]*)$", minor.replace('.', "\\."));
+        let marker = if self == Self::Swagger20 {
+            "swagger"
+        } else {
+            "openapi"
+        };
+        let version = if self == Self::Swagger20 {
+            r"^2\.0$".to_owned()
+        } else {
+            format!("^{}\\.(0|[1-9][0-9]*)$", minor.replace('.', "\\."))
+        };
         json!({
             "type": "object",
             "properties": {
@@ -104,8 +119,8 @@ impl Kind {
                         {
                             "title": "JSON object",
                             "type": "object",
-                            "properties": {"openapi": {"type": "string", "pattern": version}},
-                            "required": ["openapi"]
+                            "properties": {(marker): {"type": "string", "pattern": version}},
+                            "required": [marker]
                         },
                         {"title": "JSON or YAML text", "type": "string"}
                     ]
@@ -234,6 +249,11 @@ fn binding_data(kind: Kind) -> Value {
     });
     let formats = json!({"type":"object","additionalProperties":{"enum":["brackets","indices","repeat","comma"]}});
     let mut places = json!({"query":formats, "body":formats});
+    if kind == Kind::Swagger20 {
+        data["properties"]["failure"]["oneOf"][0]["items"]["pattern"] = json!("^[345][0-9]{2}$");
+        data["properties"]["method"]["enum"] =
+            json!(["get", "put", "post", "delete", "options", "head", "patch"]);
+    }
     if kind == Kind::OpenApi32 {
         data["required"] = json!(["path"]);
         data["oneOf"] = json!([{"required":["method"]}, {"required":["additionalMethod"]}]);
