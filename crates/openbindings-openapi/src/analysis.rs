@@ -730,6 +730,8 @@ pub(crate) struct Profile {
     /// The effective servers, one per distinct URL, shared
     /// with every operation whose effective list they are and charged once with it.
     pub servers: Arc<[crate::server::Server]>,
+    /// A valid Swagger declaration needs a retrieval origin or explicit base.
+    pub missing_swagger_base: bool,
     /// The fixed server defect a caller's explicit base URL can bypass.
     pub server_failure: Option<ProfileFailure>,
     /// Each location's declared parameters by name, with whether each is required. Header
@@ -751,6 +753,8 @@ pub(crate) struct Profile {
     /// Each query parameter with a style, by name: its style, whether it explodes, and
     /// whether it allows reserved characters.
     pub query_styles: BTreeMap<String, QueryStyle>,
+    /// Swagger 2.0 query parameters represented by repeated pairs.
+    pub repeated_queries: BTreeSet<String>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// The request body as a call reads it, where that differs from `body`: a 3.0 multipart
@@ -2164,14 +2168,58 @@ fn profile(
         ..ProfileFailure::said("operation-description-unavailable",
             "A security scheme needs an unavailable resource. Supply the missing security declaration.".into())
     });
+    if kind == Kind::Swagger20 {
+        let incomplete = |message: &'static str| {
+            ProfileFailure::said("swagger-profile-unimplemented", message.into())
+        };
+        if d.responses.is_empty() {
+            return Err(incomplete("Swagger 2.0 requires response declarations.").into());
+        }
+        if let Some(body) = &d.request_body
+            && (body
+                .declaration
+                .target
+                .get("in")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .as_deref()
+                != Some("body")
+                || body.media.is_empty())
+        {
+            return Err(incomplete("The Swagger preview supports JSON body parameters. Other payloads and formData remain available for inspection.").into());
+        }
+        for param in d.parameters.iter() {
+            let raw = param.resolved().target;
+            if raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
+                && !(crate::projection::place(param.location()) == "query"
+                    && raw
+                        .get("collectionFormat")
+                        .is_some_and(|v| v.as_str() == Some("multi"))
+                    && raw
+                        .get("items")
+                        .and_then(|items| items.get("type"))
+                        .is_some_and(|v| {
+                            matches!(
+                                v.as_str(),
+                                Some("string" | "number" | "boolean" | "integer")
+                            )
+                        }))
+            {
+                return Err(incomplete("The Swagger preview supports non-body arrays only as multi query parameters with primitive items.").into());
+            }
+        }
+    }
     let security = alternatives(&d, document)?;
-    let analyzed_servers = servers
-        .effective(document, operation, path_item, budget, stop.control)
-        .map_err(NoProfile::Stopped)?;
-    let (servers, server_failure) = match analyzed_servers {
-        Ok(servers) => (servers, None),
+    let analyzed_servers = if kind == Kind::Swagger20 {
+        servers.swagger(document, operation, budget, stop.control, stop.cancellation)
+    } else {
+        servers.effective(document, operation, path_item, budget, stop.control)
+    }
+    .map_err(NoProfile::Stopped)?;
+    let (servers, server_failure, missing_swagger_base) = match analyzed_servers {
+        Ok(None) => (Arc::from([]), None, true),
+        Ok(Some(servers)) => (servers, None, false),
         Err(failure) if failure.code == crate::server::URL_UNUSABLE => {
-            (Arc::from([]), Some(failure))
+            (Arc::from([]), Some(failure), false)
         }
         Err(failure) => return Err(NoProfile::Unsupported(failure)),
     };
@@ -2186,6 +2234,7 @@ fn profile(
     let mut content = BTreeMap::new();
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
+    let mut repeated_queries = BTreeSet::new();
     let mut raw_cookies = BTreeSet::new();
     let mut query_formats = crate::formats::Choices::new();
     let mut whole_query = None;
@@ -2219,6 +2268,12 @@ fn profile(
             shared_keys.insert((location, compared.clone()), param.api_keys.clone());
         }
         let raw = param.resolved().target;
+        if kind == Kind::Swagger20
+            && location == "query"
+            && raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
+        {
+            repeated_queries.insert(param.name().to_owned());
+        }
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
         let style = raw
             .get("style")
@@ -2636,8 +2691,15 @@ fn profile(
         }
         _ => None,
     };
-    let responses = crate::media::ResponseMedia::read(&d, kind)
+    let responses = crate::media::ResponseMedia::read(&d, document, kind, operation)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
+    if responses.missing_swagger_media() {
+        return Err(ProfileFailure::said(
+            "swagger-profile-unimplemented",
+            "This preview needs explicit produces media for a Swagger response schema.".into(),
+        )
+        .into());
+    }
     let distinct = if let Some(failure) = &security_failure {
         let indices = crate::security::unambiguous(&d);
         if !indices.iter().any(|&i| !security[i].defective) {
@@ -2658,6 +2720,7 @@ fn profile(
         sent_body,
         responses,
         servers,
+        missing_swagger_base,
         server_failure,
         parameters,
         header_names,
@@ -2666,6 +2729,7 @@ fn profile(
         content,
         path_styles,
         query_styles,
+        repeated_queries,
         unavailable,
         shared_keys,
         fixed_keys,

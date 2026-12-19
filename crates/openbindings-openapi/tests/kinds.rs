@@ -1,4 +1,4 @@
-//! The three private kinds' labels and the retired labels, which every role refuses exactly
+//! The private kinds' labels and the retired labels, which every role refuses exactly
 //! as it refuses any other unknown kind, before reading input.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -16,7 +16,7 @@ use openbindings_kind_description::{
     CHECK_SOURCE, CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
     KindError, SourceCheckerExt,
 };
-use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -107,7 +107,7 @@ async fn the_labels_name_their_current_revisions() {
         ),
     ] {
         let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
-        assert_eq!(kinds, [KIND_31, KIND_30, KIND_32]);
+        assert_eq!(kinds, [KIND_31, KIND_30, KIND_32, KIND_20]);
         for summary in &listed {
             let supports: Vec<_> = summary.supports().map(|s| s.as_str().unwrap()).collect();
             let mut expected = vec![pull, CHECK_SOURCE];
@@ -117,7 +117,7 @@ async fn the_labels_name_their_current_revisions() {
             assert_eq!(supports, expected);
         }
     }
-    for kind in [KIND_31, KIND_30, KIND_32] {
+    for kind in [KIND_31, KIND_30, KIND_32, KIND_20] {
         assert!(!provider.can_act_on(kind));
         assert!(invoker.can_act_on(kind));
     }

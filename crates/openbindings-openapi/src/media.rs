@@ -226,6 +226,7 @@ fn accept_field(ranges: std::collections::BTreeSet<String>) -> Option<String> {
 /// Canonical response media by Responses Object key. Empty content is kept so an
 /// exact response with no media still takes precedence over a range or default.
 pub(crate) struct ResponseMedia {
+    swagger: Option<SwaggerProduces>,
     all: Option<String>,
     /// Whether the 3.2 kind writes the field itself: it left out a declared key it cannot
     /// read, or keeps an event stream a 2xx reads, which the client's field leaves out
@@ -233,13 +234,93 @@ pub(crate) struct ResponseMedia {
     narrowed: bool,
     keys: std::collections::BTreeMap<String, Vec<String>>,
 }
+// The same list applies to every response with a schema. Do not copy
+// the list for every status, or reparse it for each response.
+struct SwaggerProduces {
+    statuses: std::collections::BTreeSet<String>,
+    ranges: Vec<String>,
+}
+fn swagger_body(code: u16) -> bool {
+    (200..600).contains(&code) && !matches!(code, 204 | 205 | 304)
+}
 impl ResponseMedia {
+    pub fn missing_swagger_media(&self) -> bool {
+        self.swagger
+            .as_ref()
+            .is_some_and(|s| !s.statuses.is_empty() && s.ranges.is_empty())
+    }
+    // Full inspection repeats the operation list on every response. Retain
+    // only media that can actually contribute to a success body. Preserve
+    // exact entries for precedence and for header-only mappings.
+    pub fn project_success_media(
+        &self,
+        description: &mut dynamic_openapi_client::inspect::EffectiveOperationDescription,
+    ) {
+        let Some(shared) = &self.swagger else { return };
+        for r in &mut description.responses {
+            if !shared.statuses.contains(&r.status)
+                || r.status == "default"
+                    && !(200..300).any(|code| self.effective_status(code) == Some(&r.status))
+            {
+                r.media.clear();
+            }
+        }
+    }
+
     pub fn read(
         d: &dynamic_openapi_client::inspect::NegotiationDescription,
+        document: &dynamic_openapi_client::Document,
         kind: crate::Kind,
+        operation: &dynamic_openapi_client::Operation,
     ) -> Result<Self, Message> {
         let mut keys = std::collections::BTreeMap::new();
         let mut all = std::collections::BTreeSet::new();
+        if kind == crate::Kind::Swagger20 {
+            let mut statuses = std::collections::BTreeSet::new();
+            let head = operation.method() == dynamic_openapi_client::inspect::Method::Head;
+            for (status, declaration) in &d.responses {
+                // A bodyless exact declaration still shadows default.
+                keys.insert(status.clone(), Vec::new());
+                // Keep schema presence distinct from absence, even in a malformed
+                // description. A non-object schema does not establish an empty body.
+                if !head
+                    && declaration.target.get("schema").is_some()
+                    && (status == "default" || status.parse().is_ok_and(swagger_body))
+                {
+                    statuses.insert(status.clone());
+                }
+            }
+            if statuses.contains("default")
+                && !(200..600).any(|n| swagger_body(n) && !keys.contains_key(&n.to_string()))
+            {
+                statuses.remove("default");
+            }
+            if !statuses.is_empty() {
+                let produces = operation
+                    .value()
+                    .get("produces")
+                    .or_else(|| document.root().get("produces"));
+                for key in produces
+                    .as_ref()
+                    .and_then(Value::elements)
+                    .into_iter()
+                    .flatten()
+                {
+                    let key = key.as_str().and_then(Self::key).ok_or_else(|| {
+                        Message::from("Swagger produces contains an unusable media type.")
+                    })?;
+                    all.insert(key);
+                }
+            }
+            let ranges = all.iter().cloned().collect();
+            // The client writes Swagger's Accept from produces, so the field stays its own.
+            return Ok(Self {
+                all: accept_field(all),
+                swagger: Some(SwaggerProduces { statuses, ranges }),
+                narrowed: false,
+                keys,
+            });
+        }
         let mut narrowed = false;
         // The declarations a final 2xx with content dispatches to: its exact code's, else
         // `2XX`, else `default`. A 204 or 205 carries no content.
@@ -297,6 +378,7 @@ impl ResponseMedia {
         let all = accept_field(all);
         Ok(Self {
             all,
+            swagger: None,
             narrowed,
             keys,
         })
@@ -315,21 +397,34 @@ impl ResponseMedia {
         let canonical = media.canonical();
         crate::analysis::field_value(&canonical).then_some(canonical)
     }
+    fn effective_status(&self, code: u16) -> Option<&String> {
+        if self.swagger.is_some() && !swagger_body(code) {
+            return None;
+        }
+        let exact = code.to_string();
+        let class = format!("{}XX", code / 100);
+        [exact.as_str(), &class, "default"]
+            .into_iter()
+            .find_map(|key| self.keys.get_key_value(key).map(|(k, _)| k))
+    }
     fn covering(&self, statuses: impl Iterator<Item = u16>) -> std::collections::BTreeSet<&str> {
         let mut declarations = std::collections::BTreeSet::new();
         for code in statuses {
-            let exact = code.to_string();
-            let class = format!("{}XX", code / 100);
-            if let Some((key, _)) = [exact.as_str(), &class, "default"]
-                .into_iter()
-                .find_map(|key| self.keys.get_key_value(key))
-            {
+            if let Some(key) = self.effective_status(code) {
                 declarations.insert(key);
             }
         }
+        if let Some(shared) = &self.swagger {
+            return if declarations.iter().any(|s| shared.statuses.contains(*s)) {
+                shared.ranges.iter().map(String::as_str).collect()
+            } else {
+                Default::default()
+            };
+        }
         declarations
             .into_iter()
-            .flat_map(|key| self.keys[key].iter().map(String::as_str))
+            .flat_map(|key| &self.keys[key])
+            .map(String::as_str)
             .collect()
     }
     /// The most specific declaration for this status and received media, the binding's
@@ -395,7 +490,12 @@ impl ResponseMedia {
     }
     pub fn retained_bytes(&self) -> usize {
         use crate::analysis::kept;
-        kept(&self.all, 0) + kept(self.keys.keys(), 64) + kept(self.keys.values().flatten(), 24)
+        kept(&self.all, 0)
+            + self.swagger.as_ref().map_or(0, |shared| {
+                kept(&shared.statuses, 64) + kept(&shared.ranges, 24)
+            })
+            + kept(self.keys.keys(), 64)
+            + kept(self.keys.values().flatten(), 24)
     }
 }
 
@@ -446,6 +546,12 @@ pub(crate) struct RequestMedia {
     keys: Vec<Key>,
     body_pointer: String,
     pub(crate) sole_malformed: bool,
+    /// The Swagger preview can send the declared JSON alternatives only by election.
+    pub(crate) explicit_swagger_json: bool,
+    /// A Swagger PATCH body declares several algorithms, or a sole range, and none is
+    /// elected without `media`, whether or not the body is required. Pull never chooses
+    /// one by order, nor `application/json` for a range.
+    pub(crate) patch_unelected: bool,
     /// A key is not a media type or range, carries `boundary` or repeats another, so no
     /// body can be sent.
     unusable: bool,
@@ -470,12 +576,47 @@ impl RequestMedia {
         }
         // The declared keys as written, the Request Body Object's `content` member names in
         // order, of which the client describes those its media parser reads.
+        let swagger =
+            reader.document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
         let content = body.declaration.target.get("content");
         let written: Vec<&str> = match content.as_ref().and_then(Value::members) {
             Some(members) => members.map(|(name, _)| name).collect(),
             None => body.media.iter().map(|m| m.media_type.as_str()).collect(),
         };
         let mut media = Self::from_keys(written.into_iter(), control)?;
+        if swagger {
+            let patch = operation.method() == dynamic_openapi_client::inspect::Method::Patch;
+            // A stray 3.x content object never enables mixed consumes support.
+            // Preserve the preview's existing checks for hybrid descriptions.
+            if content.is_some() {
+                if body.media.iter().any(|m| {
+                    !(body.media.len() == 1 && m.media_type == "*/*"
+                        || Media::parse(&m.media_type).is_some_and(|m| m.json()))
+                }) {
+                    return Ok(Err("swagger-profile-unimplemented"));
+                }
+            } else if !media.unreadable_keys.is_empty() {
+                return Ok(Err("swagger-profile-unimplemented"));
+            } else if !(media.keys.len() == 1 && media.keys[0].written == "*/*"
+                || patch && media.sole_application_range())
+                && media.keys.iter().any(|k| !k.media.json())
+            {
+                // Effective consumes is authoritative. The preview only writes JSON,
+                // and support for one codec is not permission to choose it.
+                if media.unusable
+                    || !body.required
+                    || !media.keys.iter().any(|k| k.media.json())
+                    || media.keys.iter().any(|k| {
+                        !k.media.concrete() || matches!(k.media.row(), Row::Form | Row::Multipart)
+                    })
+                {
+                    return Ok(Err("swagger-profile-unimplemented"));
+                }
+                media.explicit_swagger_json = true;
+            } else if patch {
+                media.hold_patch_election(body.required);
+            }
+        }
         media.body_pointer = body.declaration.target.location().pointer;
         media.openapi30 = reader.openapi30;
         media.binary_format_default = !reader.openapi30
@@ -504,6 +645,14 @@ impl RequestMedia {
             }
         }
         media.unusable |= next != body.media.len();
+        // A stray content object listing consumes in its order is read as consumes and
+        // elects no PATCH algorithm either; in any other order the body is unusable.
+        if swagger
+            && content.is_some()
+            && operation.method() == dynamic_openapi_client::inspect::Method::Patch
+        {
+            media.hold_patch_election(body.required);
+        }
         // With no declared key, content cannot be sent. An optional body still leaves
         // the operation a request without content (OA31-023, OA31-033, OA31-055).
         if media.keys.is_empty() && media.unreadable_keys.len() == 1 {
@@ -622,6 +771,27 @@ impl RequestMedia {
         }
         Ok(Ok(media))
     }
+    /// Pull must not choose a Swagger PATCH algorithm by declaration order. An optional
+    /// body stays omissible, and a supplied one still needs the binding's media. Under a
+    /// sole `*/*` or `application/*` the election is matched as any other, not held to JSON.
+    fn hold_patch_election(&mut self, required: bool) {
+        if !self.unusable
+            && match self.keys.as_slice() {
+                // A sole range admits algorithms but chooses none of them.
+                [only] => !only.media.concrete(),
+                keys => keys.len() > 1 && self.elect_key(None).is_none(),
+            }
+        {
+            self.patch_unelected = true;
+            self.explicit_swagger_json = required && self.keys.len() > 1;
+        }
+    }
+    /// Whether the keys are one `application/*` with no parameter, and nothing else.
+    fn sole_application_range(&self) -> bool {
+        self.unreadable_keys.is_empty()
+            && matches!(self.keys.as_slice(), [only] if only.media.essence() == "application/*"
+                && only.media.parameters().next().is_none())
+    }
     /// The keys as read, with whether one makes the body unusable: a key that is not a media
     /// type or range, a defective one, or one equal to another. Equal keys are found by
     /// sorting the keys by [`Media::identity`], in `n log n` comparisons, never by comparing
@@ -664,6 +834,8 @@ impl RequestMedia {
             keys,
             body_pointer: String::new(),
             sole_malformed: false,
+            explicit_swagger_json: false,
+            patch_unelected: false,
             unreadable_keys,
             unusable,
             openapi30: false,
@@ -1064,6 +1236,19 @@ impl RequestMedia {
     /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
     pub fn unchosen(&self, media: Option<&str>) -> Message {
         let keys = self.keys();
+        if self.explicit_swagger_json && media.is_none() {
+            let choices = Message::list(
+                self.keys
+                    .iter()
+                    .filter(|k| k.media.json())
+                    .map(|k| &k.written),
+            );
+            return message!(
+                "Swagger consumes declares {}. Set the binding's media to one of the supported JSON types {}.",
+                keys,
+                choices
+            );
+        }
         if self.keys.is_empty() && self.unreadable_keys.is_empty() {
             return "The request body declares no media type (OA31-033).".into();
         }
@@ -1141,6 +1326,11 @@ impl RequestMedia {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
+    /// Whether a concrete `media` matches two declared keys equally specifically, which
+    /// leaves no key to send it under (OA31-033).
+    pub fn ties(&self, media: &str) -> bool {
+        Media::parse(media).is_some_and(|m| m.concrete() && self.applicable(&m).is_err())
+    }
     /// A UTF-8 selector for the same text declaration, when that key permits it.
     pub fn utf8_text(&self, media: Option<&str>, sent: &Media) -> Option<String> {
         if sent.row() != Row::Text || sent.parameter("charset") == Some("utf-8") {
@@ -1177,9 +1367,13 @@ impl RequestMedia {
         match media {
             Some(media) => {
                 let parsed = Media::parse(media)?;
+                if self.explicit_swagger_json && !parsed.json() {
+                    return None;
+                }
                 let key = self.applicable(&parsed).ok()??;
                 Some((media.trim_matches([' ', '\t']), key))
             }
+            None if self.explicit_swagger_json || self.patch_unelected => None,
             None => {
                 let eligible = || {
                     self.keys
@@ -1352,7 +1546,7 @@ impl RequestMedia {
         control: &dyn WorkControl,
         skipped: &std::collections::BTreeSet<usize>,
     ) -> Result<Option<(Option<String>, usize, Row)>, Error> {
-        if self.sole_malformed {
+        if self.sole_malformed || self.explicit_swagger_json || self.patch_unelected {
             return Ok(None);
         }
         if let Some((sent, index)) = self.elect_key(None)
@@ -1657,6 +1851,52 @@ mod tests {
             profiles.sent(Some("application/ld+json; profile=\"https://a.test/p\"")),
             Some("application/ld+json; profile=\"https://a.test/p\"")
         );
+    }
+
+    #[test]
+    fn a_held_patch_election_under_application_range_matches_as_under_any_range() {
+        for required in [true, false] {
+            let mut range = media(&["application/*"]);
+            range.hold_patch_election(required);
+            let mut any = media(&["*/*"]);
+            any.hold_patch_election(required);
+            for held in [&range, &any] {
+                assert!(
+                    held.patch_unelected && !held.explicit_swagger_json,
+                    "{required}"
+                );
+                // Nothing is chosen without an election, `application/json` included.
+                assert_eq!(held.sent(None), None);
+            }
+            // A concrete type inside both ranges is sent as elected under either, JSON or not.
+            for elected in ["application/merge-patch+json", "application/xml"] {
+                assert_eq!(range.sent(Some(elected)), Some(elected), "{elected}");
+                assert_eq!(any.sent(Some(elected)), Some(elected), "{elected}");
+            }
+            // A type outside `application/*` matches nothing there, UTF-8 text included.
+            for outside in ["text/plain; charset=utf-8", "text/json"] {
+                assert!(!range.matches(outside), "{outside}");
+                assert_eq!(range.sent(Some(outside)), None, "{outside}");
+                assert!(any.matches(outside), "{outside}");
+            }
+            // A range names no concrete type, and is no binding's media (OA31-024).
+            for wildcard in ["application/*", "*/*"] {
+                assert!(
+                    !range.matches(wildcard) && !any.matches(wildcard),
+                    "{wildcard}"
+                );
+                assert!(!valid(wildcard), "{wildcard}");
+            }
+        }
+        // Only the sole unparameterized `application/*` is the range so read.
+        assert!(media(&["application/*"]).sole_application_range());
+        for keys in [
+            &["application/*; v=1"][..],
+            &["*/*"],
+            &["application/*", "application/json"],
+        ] {
+            assert!(!media(keys).sole_application_range(), "{keys:?}");
+        }
     }
 
     #[test]

@@ -398,8 +398,9 @@ impl Server {
 }
 
 /// One list's servers, shared by the operations whose effective list it is, or why none
-/// of them can be used.
-pub(crate) type Analyzed = Result<Arc<[Server]>, crate::analysis::ProfileFailure>;
+/// of them can be used. Ok(None) means a Swagger operation needs a
+/// caller-supplied base because its description has no retrieval origin.
+pub(crate) type Analyzed = Result<Option<Arc<[Server]>>, crate::analysis::ProfileFailure>;
 /// The effective server lists of one prepared source, each analyzed once and shared by
 /// every operation whose effective list it is.
 pub(crate) struct Lists {
@@ -433,6 +434,61 @@ impl Lists {
             #[cfg(test)]
             examined: 0,
         }
+    }
+    /// Swagger declares scheme choices separately from host and basePath.
+    /// Use the client's effective declarations, then apply the common host controls.
+    pub fn swagger(
+        &mut self,
+        document: &Document,
+        operation: &Operation,
+        budget: &mut usize,
+        control: &dyn WorkControl,
+        cancellation: &dynamic_openapi_client::Cancellation,
+    ) -> Result<Analyzed, Error> {
+        let root = document.root();
+        let declaring = operation.value().get("schemes").unwrap_or(root.clone());
+        let key = identity(&declaring);
+        if let Some(cached) = self.analyzed.get(&key) {
+            return Ok(cached.clone());
+        }
+        let list = operation.servers_with_cancellation(cancellation);
+        check(control)?;
+        let list = match list {
+            Ok(list) => list,
+            Err(issue)
+                if issue.code() == dynamic_openapi_client::diagnostics::Code::MissingBase =>
+            {
+                // No effective destination exists yet. Never synthesize one.
+                self.analyzed.insert(key, Ok(None));
+                return Ok(Ok(None));
+            }
+            Err(issue) => {
+                if let Some(error) = crate::analysis::stopped(&issue, "description-limit") {
+                    return Err(error);
+                }
+                let failure: Analyzed = Err("server-profile-unimplemented".into());
+                self.analyzed.insert(key, failure.clone());
+                return Ok(failure);
+            }
+        };
+        let mut declarations = Vec::new();
+        for server in list {
+            check(control)?;
+            if server.url.contains(['{', '}', '\\']) {
+                let failure: Analyzed = Err("server-profile-unimplemented".into());
+                self.analyzed.insert(key, failure.clone());
+                return Ok(failure);
+            }
+            declarations.push(Declaration {
+                url: server.url,
+                url_pointer: "/host".to_owned(),
+                variables: None,
+                description: None,
+            });
+        }
+        let result = self.analyze(document, &root, &declarations, budget, control)?;
+        self.analyzed.insert(key, result.clone());
+        Ok(result)
     }
     /// The effective servers in election order, one entry per distinct URL. Two
     /// declarations of one URL with different variables cannot be told apart by a choice,
@@ -629,7 +685,7 @@ impl Lists {
             if servers.iter().any(|s| s.usable || s.needs_base)
                 || (excluded && self.caller_base_url)
             {
-                Ok(Arc::from(servers))
+                Ok(Some(Arc::from(servers)))
             } else if excluded {
                 let at = declaring.location().pointer.clone();
                 Err(crate::analysis::ProfileFailure {

@@ -267,7 +267,7 @@ impl Side {
         }
     }
     fn keeps_flagged(self, kind: Kind) -> bool {
-        self == Self::Request && kind != Kind::OpenApi30
+        self == Self::Request && !kind.draft4_subset()
     }
     fn index(self) -> usize {
         self as usize
@@ -536,6 +536,35 @@ enum OutputMedia<'a> {
     Common(&'a Media),
 }
 
+impl Kind {
+    fn schema_base(self) -> &'static str {
+        if self == Self::Swagger20 {
+            "/definitions/"
+        } else {
+            "/components/schemas/"
+        }
+    }
+}
+// The profile already filtered Swagger media by method, status and schema presence.
+fn entries<'a>(
+    kind: Kind,
+    response: &'a ResponseDescription,
+    content: Option<&'a Value>,
+) -> impl Iterator<Item = (&'a str, Value)> + 'a {
+    let native = kind == Kind::Swagger20;
+    content
+        .filter(|_| !native)
+        .and_then(Value::members)
+        .into_iter()
+        .flatten()
+        .chain(
+            response
+                .media
+                .iter()
+                .take(if native { response.media.len() } else { 0 })
+                .map(|m| (m.media_type.as_str(), response.declaration.target.clone())),
+        )
+}
 struct ResponseFields {
     schema: Option<Value>,
     item_schema: Option<Value>,
@@ -810,14 +839,21 @@ impl<'a> Projector<'a> {
         // the key grammar is its own key, and then the others, made to fit, claim theirs in
         // the order of their pointers, so neither depends on document order.
         let root = document.entry_resource().root();
-        let components = root.get("components").and_then(|c| c.get("schemas"));
+        let components = if prepared.kind == Kind::Swagger20 {
+            root.get("definitions")
+        } else {
+            root.get("components").and_then(|c| c.get("schemas"))
+        };
         let mut names: Vec<&str> = components
             .iter()
             .flat_map(|c| c.members().into_iter().flatten().map(|(name, _)| name))
             .collect();
         names.sort_by_key(|name| (base_name(name) != *name, escape(name)));
         for name in names {
-            let identity = (entry, format!("/components/schemas/{}", escape(name)));
+            let identity = (
+                entry,
+                format!("{}{}", prepared.kind.schema_base(), escape(name)),
+            );
             let key = projector.claim(&base_name(name), (identity.clone(), None));
             projector.bases.insert(identity, key);
         }
@@ -859,7 +895,7 @@ impl<'a> Projector<'a> {
             if self.resources[identity.0].id() == entry
                 && identity
                     .1
-                    .strip_prefix("/components/schemas/")
+                    .strip_prefix(self.kind.schema_base())
                     .is_some_and(|key| !key.contains('/'))
                 && let Ok(handle) = self.resources[identity.0].schema_at(&identity.1)
             {
@@ -874,7 +910,7 @@ impl<'a> Projector<'a> {
             .filter_map(|(name, ((resource, pointer), _))| {
                 (self.resources[resource].id() == entry
                     && pointer
-                        .strip_prefix("/components/schemas/")
+                        .strip_prefix(self.kind.schema_base())
                         .is_some_and(|key| !key.contains('/')))
                 .then_some(name)
             })
@@ -1069,7 +1105,7 @@ impl<'a> Projector<'a> {
         let (mut value, mut resource) = (value.clone(), resource);
         for _ in 0..32 {
             let reference = value.get("$ref").is_some();
-            let siblings_count = !(self.kind == Kind::OpenApi30 && reference);
+            let siblings_count = !(self.kind.draft4_subset() && reference);
             if siblings_count && value.get(side.flag()).and_then(|v| v.as_bool()) == Some(true) {
                 return Ok(true);
             }
@@ -1095,7 +1131,7 @@ impl<'a> Projector<'a> {
         side: Side,
     ) -> Result<BTreeSet<String>, Error> {
         let mut changed = BTreeSet::new();
-        if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
+        if self.kind.draft4_subset() && value.get("$ref").is_some() {
             return Ok(changed);
         }
         // A 3.1 request changes only required readOnly properties.
@@ -1165,7 +1201,7 @@ impl<'a> Projector<'a> {
         {
             found.push((self.identity(&target), target));
         }
-        if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
+        if self.kind.draft4_subset() && value.get("$ref").is_some() {
             return Ok(());
         }
         for side in [Side::Request, Side::Response] {
@@ -1460,15 +1496,16 @@ impl<'a> Projector<'a> {
             None
         };
         // An OpenAPI 3.0 Reference Object's siblings are ignored.
-        if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
+        if self.kind.draft4_subset() && value.get("$ref").is_some() {
             return Ok(match written {
                 Some(reference) => J::obj(vec![("$ref", J::Str(reference))]),
                 None => J::any(),
             });
         }
         let removed = self.changed_properties(value, resource, side)?;
-        let thirty = self.kind == Kind::OpenApi30;
-        let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
+        let thirty = self.kind.draft4_subset();
+        let nullable = self.kind == Kind::OpenApi30
+            && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
         let example = value.get("example");
         let mut members: Vec<(String, J)> = Vec::new();
         let conditional_lost = !thirty && self.keyword_loss(value, "if", resource)?;
@@ -1483,6 +1520,16 @@ impl<'a> Projector<'a> {
         let mut conjuncts = Vec::new();
         for (name, member) in value.members().into_iter().flatten() {
             self.charge(name.len())?;
+            if self.kind == Kind::Swagger20
+                && (matches!(
+                    name,
+                    "oneOf" | "anyOf" | "not" | "writeOnly" | "nullable" | "deprecated"
+                ) || name == "required"
+                    && member.as_bool().is_some()
+                    && value.get("in").is_some())
+            {
+                continue;
+            }
             if thirty && !OAS30.contains(&name) && !name.starts_with("x-") {
                 continue;
             }
@@ -1692,13 +1739,13 @@ impl<'a> Projector<'a> {
     /// Whether a schema's `member` is a keyword with a value its dialect does not admit,
     /// which pull cannot read.
     fn malformed(&self, name: &str, member: &Value) -> bool {
-        let thirty = self.kind == Kind::OpenApi30;
+        let thirty = self.kind.draft4_subset();
         !(thirty && !OAS30.contains(&name)) && !admitted(name, member, thirty)
     }
 
     /// Whether a schema leaves out a keyword of its own that bears on `reach`.
     fn leaves_out(&self, schema: &Value, reach: Reach) -> bool {
-        let thirty = self.kind == Kind::OpenApi30;
+        let thirty = self.kind.draft4_subset();
         let uncarried = |name: &str, member: &Value| match name {
             "pattern" => member
                 .as_str()
@@ -1793,7 +1840,7 @@ impl<'a> Projector<'a> {
                     _ => spread.push(at),
                 }
             }
-            if !(reference && self.kind == Kind::OpenApi30) {
+            if !(reference && self.kind.draft4_subset()) {
                 if self.leaves_out(&value, reach) {
                     spread.push(at);
                 }
@@ -1854,8 +1901,8 @@ impl<'a> Projector<'a> {
                 return Ok(None);
             }
             let reference = value.get("$ref").is_some();
-            if !(self.kind == Kind::OpenApi30 && reference) {
-                if self.kind != Kind::OpenApi30
+            if !(self.kind.draft4_subset() && reference) {
+                if !self.kind.draft4_subset()
                     && let Some(constant) = value.get("const")
                 {
                     return self.constant(&handle, &constant).map(Some);
@@ -1919,7 +1966,7 @@ impl<'a> Projector<'a> {
         binding: Option<&crate::binding::BindingData<'_>>,
         response: Option<&Media>,
     ) -> Result<Result<Projection, Omission>, Error> {
-        let d = match unit.operation.describe_with_cancellation(self.cancellation) {
+        let mut d = match unit.operation.describe_with_cancellation(self.cancellation) {
             Ok(d) => d,
             Err(diagnostic) => {
                 return match analysis::stopped(&diagnostic, "description-limit") {
@@ -1935,6 +1982,7 @@ impl<'a> Projector<'a> {
                 };
             }
         };
+        profile.responses.project_success_media(&mut d);
         let mut losses = BTreeSet::new();
         if unit
             .operation
@@ -2223,7 +2271,7 @@ impl<'a> Projector<'a> {
                             } => (nullable, Some(nullable_items)),
                             _ => continue,
                         };
-                        if self.kind != Kind::OpenApi30 {
+                        if !self.kind.draft4_subset() {
                             for property in roots
                                 .iter()
                                 .filter_map(|root| root.get("properties")?.get(name))
@@ -2654,13 +2702,13 @@ impl<'a> Projector<'a> {
                 _ => return Ok(Some(value)),
             }
             let reference = value.get("$ref").is_some();
-            let thirty_reference = self.kind == Kind::OpenApi30 && reference;
+            let thirty_reference = self.kind.draft4_subset() && reference;
             for (name, member) in value.members().into_iter().flatten() {
                 let said = match name {
                     "$ref" => false,
                     _ if thirty_reference => false,
                     "type" => member.as_str() != Some("string"),
-                    "nullable" if self.kind == Kind::OpenApi30 => member.as_bool() != Some(false),
+                    "nullable" if self.kind.draft4_subset() => member.as_bool() != Some(false),
                     _ => !ANNOTATIONS.contains(&name) && !name.starts_with("x-"),
                 };
                 if said {
@@ -2753,7 +2801,7 @@ impl<'a> Projector<'a> {
                 && (value
                     .get("type")
                     .is_some_and(|t| t.as_str() == Some("array"))
-                    || self.kind != Kind::OpenApi30
+                    || !self.kind.draft4_subset()
                         && crate::form::property_type(Some(&value)).as_deref() == Some("array"))
                 && self.excludes_all(&items, &SCALARS)?
             {
@@ -2863,10 +2911,10 @@ impl<'a> Projector<'a> {
                 && (values != Values::EmptyObject || v.members().is_some_and(|m| m.len() == 0))
         };
         let mut excludes = false;
-        if !(self.kind == Kind::OpenApi30 && reference) {
+        if !(self.kind.draft4_subset() && reference) {
             excludes = schema.as_bool() == Some(false)
                 || schema.get("type").is_some_and(|ty| {
-                    !(self.kind == Kind::OpenApi30
+                    !(self.kind.draft4_subset()
                         && name == "null"
                         && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
                         && ty.as_str() != Some(name)
@@ -2886,9 +2934,8 @@ impl<'a> Projector<'a> {
                     v.elements()
                         .is_some_and(|mut items| items.all(|i| !matches(&i)))
                 })
-                || self.kind != Kind::OpenApi30
-                    && schema.get("const").is_some_and(|v| !matches(&v))
-                || self.kind != Kind::OpenApi30
+                || !self.kind.draft4_subset() && schema.get("const").is_some_and(|v| !matches(&v))
+                || !self.kind.draft4_subset()
                     && values == Values::OctetNull
                     && schema
                         .get("not")
@@ -2921,7 +2968,7 @@ impl<'a> Projector<'a> {
             }
         }
         if !excludes
-            && (reference || self.kind != Kind::OpenApi30 && schema.get("$dynamicRef").is_some())
+            && (reference || !self.kind.draft4_subset() && schema.get("$dynamicRef").is_some())
             && let Some(target) = self.target(&handle)?
         {
             excludes = self.excludes_within(&target.authored(), values, active, work)?;
@@ -3182,6 +3229,24 @@ impl<'a> Projector<'a> {
                 Some(constant) => Err(constant),
                 None => {
                     let mut schema = match &description {
+                        // Swagger non-body parameters carry constraints inline.
+                        // They are parameter positions, without schema handles.
+                        Some(description) if self.kind == Kind::Swagger20 => {
+                            let id = description.value.source_context().id;
+                            let resource = self
+                                .resources
+                                .iter()
+                                .position(|r| r.root().source_context().id == id)
+                                .ok_or_else(|| Error::over_results("pull-result-limit"))?;
+                            self.emit(
+                                &description.value,
+                                resource,
+                                Side::Request,
+                                &mut own,
+                                0,
+                                false,
+                            )?
+                        }
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
                         }
@@ -3475,11 +3540,8 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let content = response.declaration.target.get("content");
-            let entries = || {
-                content
-                    .iter()
-                    .flat_map(|v| v.members().into_iter().flatten())
-            };
+            let kind = self.kind;
+            let entries = || entries(kind, response, content.as_ref());
             // Whatever representation the service sends, a documented 2xx declaring only
             // concrete record sequences or event streams gives one-item arrays. Another key, a
             // range or the default response leaves that open.
@@ -3705,10 +3767,10 @@ impl<'a> Projector<'a> {
             check(self.control)?;
             let value = handle.authored();
             let reference = value.get("$ref").is_some();
-            if !(reference && self.kind == Kind::OpenApi30)
+            if !(reference && self.kind.draft4_subset())
                 && let Some(ty) = value.get("type")
             {
-                let listed = ty.elements().filter(|_| self.kind != Kind::OpenApi30);
+                let listed = ty.elements().filter(|_| !self.kind.draft4_subset());
                 let listed: Option<Vec<_>> = listed.map(Iterator::collect);
                 let names = listed.unwrap_or_else(|| vec![ty]);
                 let mut typed = names
@@ -3763,13 +3825,16 @@ impl<'a> Projector<'a> {
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
             }
-            let Some(content) = response.declaration.target.get("content") else {
-                continue;
+            let content = response.declaration.target.get("content");
+            let entries = entries(self.kind, response, content.as_ref());
+            has_alternatives |= if self.kind == Kind::Swagger20 {
+                response.media.len() > 1
+            } else {
+                content
+                    .as_ref()
+                    .and_then(Value::members)
+                    .is_some_and(|e| e.len() > 1)
             };
-            let Some(entries) = content.members() else {
-                continue;
-            };
-            has_alternatives |= entries.len() > 1;
             for (key, fields) in response_fields(self.kind, response, entries) {
                 let Some(media) = Media::parse(key) else {
                     malformed_success |= response.status != "default";
@@ -3927,7 +3992,7 @@ fn whole_sequence_constraint(schema: &Value, carried: bool) -> bool {
 fn subschemas(value: &Value, kind: Kind) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     for (name, member) in value.members().into_iter().flatten() {
-        if kind == Kind::OpenApi30 && !OAS30.contains(&name) {
+        if kind.draft4_subset() && !OAS30.contains(&name) {
             continue;
         }
         if SCHEMA_KEYWORDS.contains(&name) {

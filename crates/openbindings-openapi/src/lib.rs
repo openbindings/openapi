@@ -1,8 +1,9 @@
 //! OpenAPI kind description, source checking, source pull and finite invocation.
 //!
 //! This optional adapter implements three private kinds, [`KIND_32`], [`KIND_31`] and
-//! [`KIND_30`] for OpenAPI 3.2, 3.1 and 3.0 descriptions. Their meaning is documented in the
-//! package README; they are not a published binding standard.
+//! [`KIND_30`] for OpenAPI 3.2, 3.1 and 3.0 descriptions, and the experimental [`KIND_20`]
+//! for Swagger 2.0 descriptions. Their meaning is documented in the package README; they are
+//! not a published binding standard.
 //! The `openbindings` crate remains unaware of OpenAPI, transport and operation effects.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -68,6 +69,8 @@ use std::{
 pub use stop::{Refusal, RefusalClass};
 pub use yaml::check_description_yaml;
 
+/// Experimental native Swagger 2.0 profile.
+pub const KIND_20: &str = "local.openapi-2.0.r3";
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
 pub const KIND_31: &str = "local.openapi-3.1.r3";
@@ -92,15 +95,25 @@ pub const CODE_RESPONSE: &str = "openbindings.openapi.response";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Swagger20,
     OpenApi32,
     OpenApi31,
     OpenApi30,
 }
 impl Kind {
-    const ALL: [Self; 3] = [Self::OpenApi31, Self::OpenApi30, Self::OpenApi32];
+    const ALL: [Self; 4] = [
+        Self::OpenApi31,
+        Self::OpenApi30,
+        Self::OpenApi32,
+        Self::Swagger20,
+    ];
+    fn draft4_subset(self) -> bool {
+        matches!(self, Self::OpenApi30 | Self::Swagger20)
+    }
     /// Only the exact current labels; a retired label is as unknown as any other.
     fn from_label(label: &str) -> Option<Self> {
         match label {
+            KIND_20 => Some(Self::Swagger20),
             KIND_32 => Some(Self::OpenApi32),
             KIND_31 => Some(Self::OpenApi31),
             KIND_30 => Some(Self::OpenApi30),
@@ -109,6 +122,7 @@ impl Kind {
     }
     fn label(self) -> &'static str {
         match self {
+            Self::Swagger20 => KIND_20,
             Self::OpenApi32 => KIND_32,
             Self::OpenApi31 => KIND_31,
             Self::OpenApi30 => KIND_30,
@@ -116,6 +130,7 @@ impl Kind {
     }
     fn edition(self) -> dynamic_openapi_client::inspect::Edition {
         match self {
+            Self::Swagger20 => dynamic_openapi_client::inspect::Edition::Swagger20,
             Self::OpenApi32 => dynamic_openapi_client::inspect::Edition::OpenApi32,
             Self::OpenApi31 => dynamic_openapi_client::inspect::Edition::OpenApi31,
             Self::OpenApi30 => dynamic_openapi_client::inspect::Edition::OpenApi30,
@@ -219,10 +234,10 @@ impl Default for Options {
     }
 }
 
-/// The kind named by a JSON description's `openapi` field: [`KIND_32`] for
-/// `3.2.x`, [`KIND_31`] for `3.1.x`, [`KIND_30`] for `3.0.x`. `None` for any other version, a Swagger 2.0 document,
-/// a missing or malformed `openapi` field, and text that is not one JSON object.
-/// A version is three dot-separated
+/// The kind named by a JSON description's version marker: [`KIND_32`] for
+/// `3.2.x`, [`KIND_31`] for `3.1.x`, [`KIND_30`] for `3.0.x`, or [`KIND_20`] for Swagger 2.0. `None` for any other version,
+/// a missing, ambiguous or malformed marker, and text that is not one JSON object.
+/// A 3.x version is three dot-separated
 /// decimal numbers without leading zeros, as the client reads it.
 pub fn kind_for(document: &str) -> Option<&'static str> {
     let document = JsonValue::parse(document).ok()?;
@@ -231,8 +246,9 @@ pub fn kind_for(document: &str) -> Option<&'static str> {
 
 /// Recognize the edition of JSON the host has already admitted.
 pub fn kind_for_value(document: openbindings::JsonRef<'_>) -> Option<&'static str> {
-    if document.get("swagger").is_some() {
-        return None;
+    if let Some(version) = document.get("swagger") {
+        return (document.get("openapi").is_none() && version.as_str().as_deref() == Some("2.0"))
+            .then_some(KIND_20);
     }
     let version = document.get("openapi")?.as_str()?;
     let parts: Vec<&str> = version.split('.').collect();
@@ -957,7 +973,9 @@ mod cache_tests {
             (r#"{"openapi":"3.1.02"}"#, None),
             (r#"{"openapi":"3.1.x"}"#, None),
             (r#"{"openapi":3.1}"#, None),
-            (r#"{"swagger":"2.0"}"#, None),
+            (r#"{"swagger":"2.0"}"#, Some(KIND_20)),
+            (r#"{"swagger":2.0}"#, None),
+            (r#"{"swagger":"2.0.0"}"#, None),
             (r#"{"swagger":"2.0","openapi":"3.1.0"}"#, None),
             (r#"{"info":{}}"#, None),
             ("openapi: 3.1.0\n", None),

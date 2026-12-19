@@ -30,6 +30,13 @@ pub(super) enum Identity {
 
 /// Reserve exact and template matches first. An operationId can claim only a
 /// remaining target whose offer would use the absent binding's own key.
+///
+/// The claim also needs a projection, or an omission the binding's own data decides.
+/// A form omission with authored part media is one. A Swagger body that only the
+/// binding's media can elect is another: its omission says no election was made, not
+/// that the target is someone else's. Judgment then reports the missing or undeclared
+/// election at `/media` and proposes nothing, and an election the target declares is
+/// projected and judged as a move. No other omission is evidence of the same target.
 pub(super) fn match_bindings(
     request: &PullRequest,
     key_prefix: &str,
@@ -86,7 +93,18 @@ pub(super) fn match_bindings(
                                 code: super::FORM_CONTENT_TYPE,
                                 ..
                             }))
-                        ))
+                        )
+                    || matches!(
+                        projections[index],
+                        Some(Err(crate::projection::Omission {
+                            code: "request-media-unchosen",
+                            ..
+                        }))
+                    ) && unit
+                        .pull_profile()
+                        .ok()
+                        .and_then(|profile| profile.body.as_ref())
+                        .is_some_and(|body| body.explicit_swagger_json))
                 && unit.operation.id().as_deref() == Some(id)
             {
                 **target = Bound::Target(index, Identity::OperationId);

@@ -1037,3 +1037,83 @@ async fn a_concrete_path_matches_only_at_its_elected_destination() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_swagger_concrete_path_matches_only_at_its_elected_scheme() {
+    let base = |scheme: &str| format!("{scheme}://fields.example.test/v1");
+    // The template's schemes, the one context elects among several, the concrete key's
+    // schemes and whether the expansion is sent.
+    for (template, elected, concrete, allowed) in [
+        (json!(["https"]), None, json!(["http"]), true),
+        (json!(["https"]), None, json!(["https"]), false),
+        (
+            json!(["http", "https"]),
+            Some("https"),
+            json!(["https"]),
+            false,
+        ),
+        (
+            json!(["https", "http"]),
+            Some("https"),
+            json!(["http", "https"]),
+            false,
+        ),
+        (
+            json!(["http", "https"]),
+            Some("http"),
+            json!(["https"]),
+            true,
+        ),
+    ] {
+        let doc = json!({
+            "swagger": "2.0",
+            "info": {"title": "Fields", "version": "1"},
+            "host": "fields.example.test",
+            "basePath": "/v1",
+            "paths": {
+                "/x/{id}": {"get": {
+                    "schemes": template,
+                    "parameters": [{"in": "path", "name": "id", "required": true, "type": "string"}],
+                    "responses": {"204": {"description": "ok"}}
+                }},
+                "/x/new": {"get": {"schemes": concrete, "responses": {"204": {"description": "ok"}}}}
+            }
+        });
+        let case = format!("{template} electing {elected:?} beside {concrete}");
+        let context = elected.map(|scheme| json!({"server": {"url": base(scheme)}}));
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let data = sdk::source_data(&doc, None);
+        let binding = json!({"path": "/x/{id}", "method": "get"});
+        let request = sdk::request(
+            openbindings_openapi::KIND_20,
+            &data,
+            &binding,
+            context.as_ref(),
+        );
+        let (result, why) = sdk::diagnosed(&provider, request, &[r#"{"path":{"id":"new"}}"#]).await;
+        let why = why.map(|why| {
+            let reason = sdk::openapi(&why).refusal().map(|r| r.code().to_owned());
+            (reason, why.to_string())
+        });
+        if allowed {
+            assert!(result.is_ok(), "{case}: {why:?}");
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 1, "{case}");
+            assert_eq!(
+                seen[0].target,
+                format!("{}/x/new", base(elected.unwrap_or("https"))),
+                "{case}"
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+            let (reason, message) = why.expect(&case);
+            assert_eq!(
+                reason.as_deref(),
+                Some("path-concrete-collision"),
+                "{case}: {message}"
+            );
+            assert!(seen.borrow().is_empty(), "{case}");
+        }
+    }
+}

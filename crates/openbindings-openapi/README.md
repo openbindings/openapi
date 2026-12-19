@@ -1,7 +1,7 @@
 # OpenAPI adapter
 
 The OpenAPI kind adapter implements kind description, source pull and binding invocation
-for three private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
+for three private kinds and an experimental private preview kind. Its `OpenApi<T>` provider also implements the kind descriptor's
 `checkSource` operation.
 
 | Source kind | Documents | Exported constant | Main fixture version |
@@ -9,6 +9,7 @@ for three private kinds. Its `OpenApi<T>` provider also implements the kind desc
 | `local.openapi-3.2.r4` | `openapi` 3.2.x, read under OpenAPI 3.2.1; [sequence records](#32-sequence-records) | `KIND_32` | 3.2.1 |
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
+| `local.openapi-2.0.r3` | `swagger` `"2.0"`; an experimental partial [preview](#swagger-20-preview) | `KIND_20` | — |
 
 The unreleased `local.openapi-3.2.r3` label is retired: every role refuses it as an
 unknown kind ([roles and kinds](#roles-and-kinds)).
@@ -244,6 +245,7 @@ The table lists the refusal codes and the facts each message explains.
 | `server-unusable` | The server context names and why it cannot be used |
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
+| `swagger-profile-unimplemented` | The declared Swagger 2.0 feature that the experimental profile of this implementation cannot realize |
 | `target-absent` | The binding's path and its method or additional method, or the Path Item reference that does not lead to one |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
@@ -1449,6 +1451,94 @@ one JSON number whereas `[1]` lacks a positional array. Each supplied
 position needs a concrete JSON, plain text or octet-stream media type.
 Further nesting, extra required part headers, top-level positional requests
 and decoding multipart responses are outside this profile.
+
+## Swagger 2.0 preview
+
+`local.openapi-2.0.r3` (`KIND_20`) is an experimental private preview for Swagger 2.0
+descriptions, and a partial implementation. The 3.x kinds are unchanged by it, and so are
+their [servers](#servers) and [security](#security-selection) rules. It follows no
+published binding standard, and the conformance totals above count the 3.x kinds only:
+no full Swagger 2.0 conformance is claimed.
+
+- **Documents.** The entry document carries the original `swagger` marker, the string
+  `"2.0"`. A document that also carries an `openapi` marker is not read under this kind.
+- **Source and binding data.** Source data is the `document` and optional `location` of
+  [source data](#source-data). Binding data names an exact Paths key at `path` and a
+  lowercase `method`: `get`, `put`, `post`, `delete`, `options`, `head` or `patch` only.
+  An array `failure` lists exact status codes, such as `"404"`, and holds no ranges.
+  An `input` member map places input members in parameter and `body` slots, as in
+  [the native request](#the-native-request).
+- **Destinations.** The destination comes from the effective `host`, `basePath` and
+  `schemes`. When the document leaves one to the retrieval information and that is
+  missing, no origin is invented. Server selection, which the host authorizes in its
+  transport, stays separate from credential custody: credentials stay keyed by the
+  destination's canonical origin ([embedding](#embedding)).
+- **Media.** Request and response media come from the effective `consumes` and
+  `produces`, where an operation's own list overrides the document's. The basic supported
+  body path is a `body` parameter sent as JSON under a declared media type. When the
+  effective `consumes` offers only a range such as `application/*`, a supplied body needs a
+  concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
+  value. Electing `application/xml` uses the raw codec, which sends octets that already are
+  XML and never converts a JSON object to XML. Not every media type is covered.
+- **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
+  `consumes` lists several patch algorithms, such as `application/json-patch+json` and
+  `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
+  absent. When a pull refreshes the binding, it never silently substitutes another
+  algorithm for the elected one.
+- **Outside this preview.** `formData` parameters, and arrays outside the body other than
+  query arrays of primitive items under `collectionFormat: multi`, are outside this initial
+  preview. Not every security definition is covered.
+
+A source:
+
+```json
+{
+  "kind": "local.openapi-2.0.r3",
+  "data": {
+    "document": {
+      "swagger": "2.0",
+      "info": {"title": "Parcels", "version": "1"},
+      "host": "api.example",
+      "basePath": "/v1",
+      "schemes": ["https"],
+      "consumes": ["application/json"],
+      "produces": ["application/json"],
+      "paths": {
+        "/parcels/{parcelId}": {
+          "put": {
+            "parameters": [
+              {"name": "parcelId", "in": "path", "required": true, "type": "string"},
+              {"name": "parcel", "in": "body", "required": true, "schema": {"type": "object"}}
+            ],
+            "responses": {"200": {"description": "Updated"}, "404": {"description": "Not found"}}
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Binding data that maps `id` to `path.parcelId` and `parcel` to the required body:
+
+```json
+{
+  "path": "/parcels/{parcelId}",
+  "method": "put",
+  "input": {"path": {"parcelId": "id"}, "body": "parcel"},
+  "failure": ["404"]
+}
+```
+
+This input:
+
+```json
+{"id": "box-7", "parcel": {"label": "Fragile", "weight": 2}}
+```
+
+sends `PUT https://api.example/v1/parcels/box-7` with `Content-Type: application/json` and
+the body `{"label":"Fragile","weight":2}`. No schema is evaluated, so `parcel` is sent
+without validation against the body parameter's schema.
 
 ## Invocation details
 

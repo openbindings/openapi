@@ -1530,6 +1530,12 @@ fn elect<'s, 'c>(
             )
         }
     };
+    if profile.missing_swagger_base {
+        return Err(needs_base_url(
+            "The Swagger description and its location do not determine the scheme and host. Supply server.baseUrl including the complete base path.",
+            "This Swagger operation needs a retrieval location or server.baseUrl with the complete base path.".into(),
+        ));
+    }
     let (server, choice) = match server::choose(&profile.servers, supplied.server, base_url)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(offered, kept) => {
@@ -2011,9 +2017,31 @@ fn prepare_request<T>(
         let template_path = dynamic_openapi_client::inspect::path_components(&data.path)
             .0
             .contains('{');
-        let election = declared
-            .filter(|_| template_path)
-            .and_then(|(server, choice)| {
+        let election = match declared.filter(|_| template_path) {
+            // Swagger 2.0 declares no `servers`: the client derives them from `schemes`,
+            // `host` and `basePath`, and the effective server is found among those. A
+            // server the client does not derive is refused, never guessed.
+            Some((server, choice))
+                if p.document.edition()
+                    == Ok(dynamic_openapi_client::inspect::Edition::Swagger20) =>
+            {
+                let index = unit
+                    .operation
+                    .servers_with_cancellation(cancellation)
+                    .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?
+                    .iter()
+                    .position(|entry| entry.url == server.url)
+                    .ok_or_else(|| {
+                        classified(
+                            "request-unbuildable",
+                            "The effective server is not one the client derives from the Swagger document.".into(),
+                            crate::RefusalClass::NotSupported,
+                            Remedy::implementation("Swagger 2.0 server election"),
+                        )
+                    })?;
+                Some((index, server, choice))
+            }
+            declared => declared.and_then(|(server, choice)| {
                 let servers = unit.operation.inspect().servers?;
                 let index = servers.elements()?.position(|entry| {
                     entry
@@ -2021,7 +2049,8 @@ fn prepare_request<T>(
                         .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
                 })?;
                 Some((index, server, choice))
-            });
+            }),
+        };
         input = if let Some((index, server, choice)) = election {
             let mut selected = input.server(index);
             for (name, value) in choice.used(server) {
