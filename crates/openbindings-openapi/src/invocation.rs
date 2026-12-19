@@ -1433,6 +1433,39 @@ impl PreparedSource {
             self.prepared.clone()
         }))
     }
+    /// The canonical media type the declaration establishes for the PATCH body of one of the
+    /// bindings when its data names no `media`. A call may still be unable to send it.
+    /// `None` when the binding names `media`, its target is not a PATCH or has no request
+    /// body, no type is elected, or the binding or source cannot be read. The answer follows
+    /// from the declaration alone and says nothing of a call's input, which may leave an
+    /// optional body out.
+    pub fn elected_patch_media(&self, binding: &str) -> Option<String> {
+        self.unnamed_profile(binding)?.automatic_patch_media()
+    }
+    /// Whether the declaration leaves the format of one of the bindings' PATCH body, required
+    /// or optional, to its `media`, which its data does not name. A call that supplies the
+    /// body is refused. A call that leaves an optional body out still works, and a required
+    /// body refuses every call. `false` also when this cannot be told, as for a binding or
+    /// source that cannot be read.
+    pub fn patch_media_open(&self, binding: &str) -> bool {
+        self.unnamed_profile(binding)
+            .is_some_and(analysis::Profile::patch_format_open)
+    }
+    /// The profile of one of the bindings' targets, when its data names no `media`.
+    fn unnamed_profile(&self, binding: &str) -> Option<&analysis::Profile> {
+        let document = self.source.document();
+        let binding = document
+            .binding(binding)
+            .filter(|binding| binding.source_key() == self.source.key())?;
+        let p = self.prepared.as_ref().ok()?;
+        let data = binding.value().get("data")?;
+        let data = BindingData::for_kind(data, p.graph.kind).ok()?;
+        if data.media.is_some() {
+            return None;
+        }
+        let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
+        unit.profile.as_ref().ok()
+    }
 }
 
 fn predicted(result: Result<(), Stop>) -> Result<Preflight, InvocationError> {

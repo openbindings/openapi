@@ -161,13 +161,14 @@ impl BindingData<'_> {
         &self,
         profile: &crate::analysis::Profile,
     ) -> Option<(&'static str, Message, Remedy)> {
-        // An optional Swagger PATCH body stays omissible without `media`; a call refuses a
-        // supplied one.
+        // A required body whose format only `media` can choose refuses before input, and so
+        // does any other method's body under a sole malformed key. An optional PATCH body stays
+        // omissible without `media`, and a call refuses a supplied one.
         if self.media.is_none()
-            && let Some(body) = profile
-                .body
-                .as_ref()
-                .filter(|b| b.sole_malformed || b.explicit_swagger_json && profile.body_required)
+            && let Some(body) = profile.body.as_ref().filter(|b| {
+                b.sole_malformed && !b.patch()
+                    || (b.explicit_swagger_json || b.patch_unelected) && profile.body_required
+            })
         {
             return Some((
                 "request-media-unchosen",

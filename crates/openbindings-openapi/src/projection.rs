@@ -2122,7 +2122,12 @@ impl<'a> Projector<'a> {
                     remedy,
                 }));
             }
-            if requested.sole_malformed && binding.and_then(|b| b.media.as_deref()).is_none() {
+            // An optional PATCH body under a sole malformed key is left out, as for any other
+            // PATCH format left open.
+            if requested.sole_malformed
+                && (profile.body_required || !requested.patch())
+                && binding.and_then(|b| b.media.as_deref()).is_none()
+            {
                 return Ok(Err(Omission {
                     code: "request-media-unchosen",
                     message: Some(requested.unchosen(None).to_string()),
@@ -2156,6 +2161,16 @@ impl<'a> Projector<'a> {
                     (
                         crate::pull::CHARSET_UNSENDABLE,
                         crate::Remedy::description(format!("{pointer}/content")),
+                    )
+                } else if requested.patch_unelected
+                    && !requested.all_media_unreadable()
+                    && binding.and_then(|b| b.media.as_deref()).is_none()
+                {
+                    // Only the author can choose among PATCH formats, whatever this
+                    // implementation can send under each.
+                    (
+                        "request-media-unchosen",
+                        crate::Remedy::binding_data("/media").stated(),
                     )
                 } else if requested.unreadable() {
                     (
@@ -2221,11 +2236,14 @@ impl<'a> Projector<'a> {
                 }
                 part_choices = std::mem::take(&mut form.choices);
             }
-            // The chosen key's schema, from the client's description of the keys it reads.
+            // The chosen key's schema, from the client's description of the keys it reads, or
+            // the Swagger body parameter's own for a PATCH body without consumes.
             let schema = requested
                 .described(index)
                 .and_then(|at| declared.media.get(at))
-                .and_then(|m| m.schema.as_ref());
+                .and_then(|m| m.schema.as_ref())
+                .map(|schema| &schema.value)
+                .or_else(|| requested.unrestricted_schema(index));
             let mut own = Emit::default();
             // The caller supplies the RFC 9264 JSON model, even though the
             // request carries text. Resolve the actual medium for ranges too.
@@ -2245,6 +2263,13 @@ impl<'a> Projector<'a> {
                         if non_object_forms {
                             let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
                             Some((said.to_owned(), None))
+                        } else if requested.patch_unelected
+                            && !requested.all_media_unreadable()
+                            && binding.and_then(|b| b.media.as_deref()).is_none()
+                        {
+                            // The body is left out for want of the author's election.
+                            let remedy = crate::Remedy::binding_data("/media").stated();
+                            Some((requested.unchosen(None).to_string(), Some(remedy)))
                         } else {
                             requested
                                 .form_unprojected(written.as_deref(), parts)
@@ -2254,13 +2279,11 @@ impl<'a> Projector<'a> {
                     losses.insert(BODY_LOSS);
                     None
                 }
-                (Row::Json, Some(schema), _) => {
-                    Some(self.root(&schema.value, Side::Request, &mut own)?)
-                }
+                (Row::Json, Some(schema), _) => Some(self.root(schema, Side::Request, &mut own)?),
                 (Row::Form | Row::Multipart, Some(schema), Some(mut form)) => {
                     let roots = requested
                         .roots(index)
-                        .unwrap_or(std::slice::from_ref(&schema.value));
+                        .unwrap_or(std::slice::from_ref(schema));
                     for (name, member) in &mut form.members {
                         use crate::form::Projected;
                         let (nullable, mut nullable_items) = match member {
@@ -2313,12 +2336,8 @@ impl<'a> Projector<'a> {
                             Some(remedy),
                         ));
                     }
-                    let mut projected = self.form_root(
-                        &schema.value,
-                        requested.roots(index),
-                        &form.members,
-                        &mut own,
-                    )?;
+                    let mut projected =
+                        self.form_root(schema, requested.roots(index), &form.members, &mut own)?;
                     if requested.form_all_types(index) {
                         match &mut projected {
                             J::Bool(true) => projected = J::obj(vec![("type", J::str("object"))]),
@@ -2339,11 +2358,11 @@ impl<'a> Projector<'a> {
                 // more than that is left out, and disclosed.
                 (Row::Text, schema, _) => {
                     if let Some(schema) = schema {
-                        if self.excludes(&schema.value, Values::String)? {
+                        if self.excludes(schema, Values::String)? {
                             let message = "The body is sent as a string, which the declared schema excludes (OA31-073).";
                             self.charge(message.len())?;
                             notes.push(("text-body-type", message.into(), None));
-                        } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
+                        } else if let Some(keyword) = self.non_string_constraint(schema)? {
                             own.omit(&keyword);
                         }
                     }
