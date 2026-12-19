@@ -1368,8 +1368,14 @@ The adapter checks URL validity and scheme downgrades before the redirect limit.
 
 ### Context
 
-The kinds read three members of the context object an attempt supplies, with no kind
-prefix, and give no meaning to any other member, the earlier `configuration` included:
+In this adapter, binding context is an object an attempt can supply with information for
+the selected binding beyond the document's declarations and the operation's input and
+output values. Some requests require binding context to proceed and others need none. A
+request can require a server choice, a security choice or credentials, and a security
+choice can be required when no credential is. An attempt whose context leaves out what its
+request requires ends with a challenge unless the request is refused first. The kinds read
+three members of the object, with no kind prefix, and give no meaning to any other member,
+the earlier `configuration` included:
 
 ```json
 {
