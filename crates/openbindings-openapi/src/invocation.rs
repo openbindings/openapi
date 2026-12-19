@@ -35,6 +35,8 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+mod read_only;
+
 /// Application-owned execution of one finite prepared request.
 ///
 /// The adapter waits for closed input, bounds request construction through
@@ -1928,6 +1930,42 @@ fn prepare_request<T>(
             totals.text("Accept".len().saturating_add(accept.value().len()));
         }
         totals.check(&options.limits)?;
+        // A Swagger 2.0 `readOnly` property is never sent, so no context can repair it.
+        if let Some(body) = &native.body
+            && let Some(schema) = profile
+                .sent_body()
+                .and_then(|declared| declared.swagger_body())
+        {
+            let work = options.limits.schema_fact_work;
+            let mut walk = read_only::ReadOnly::new(&p.document, control, cancellation, work);
+            if let Some((member, declared)) = walk.member(body.view(), schema)? {
+                let place = match native.body_at.as_deref() {
+                    Some(at) => message!("The body member at {}{}", at, member),
+                    None => message!("The member at {} of the binding's literal body", member),
+                };
+                return Err(match declared {
+                    read_only::Declared::ReadOnly(declared) => classified(
+                        "body-unsendable",
+                        message!(
+                            "{} is a property its Swagger 2.0 schema declares readOnly at {:?}, which a request must not send. Leave it out.",
+                            place,
+                            declared
+                        ),
+                        crate::RefusalClass::CannotBeSent,
+                        body_place(native.body_at.as_deref(), &member),
+                    ),
+                    read_only::Declared::Unresolved(reference) => refused_because(
+                        "parameter-declaration-unusable",
+                        message!(
+                            "{} may be a readOnly property or hold one: the Swagger 2.0 body schema's reference at {:?}, which decides that, does not resolve.",
+                            place,
+                            reference
+                        ),
+                        Remedy::description(reference),
+                    ),
+                });
+            }
+        }
         // The context is admitted whole and checked before any member is used.
         let supplied = Supplied::read(
             request.context.as_ref().map(|c| c.value().value()),

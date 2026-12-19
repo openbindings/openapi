@@ -198,7 +198,7 @@ The table lists the refusal codes and the facts each message explains.
 | `binding-data-invalid` | The binding data's member at fault and what the kind admits there (OA31-024), or a member map this implementation cannot read |
 | `body-required-absent` | That the required request body is not given (OA31-055) |
 | `body-undeclared` | That a body, or a member map's constant body, is given for an operation declaring none (OA31-055) |
-| `body-unsendable` | Where the body or the form member at fault is in the input value, the media type, and the one cause: a JSON type the row does not admit (OA31-073), text the charset cannot carry (OA31-074), a string that is not canonical Base64, a string with an unpaired surrogate (OA31-053), a form member's schema or Encoding Object the client refuses, or a client limit and its bound |
+| `body-unsendable` | Where the body or the form member at fault is in the input value, the media type, and the one cause: a JSON type the row does not admit (OA31-073), text the charset cannot carry (OA31-074), a string that is not canonical Base64, a string with an unpaired surrogate (OA31-053), a form member's schema or Encoding Object the client refuses, a client limit and its bound, or a supplied Swagger 2.0 body property its schema proves `readOnly`, which is refused, never silently discarded |
 | `caller-base-url-refused` | That this host accepts no base URL of the caller's own |
 | `challenge-limit` | That the challenge the call needs does not fit within `Options.result_bytes` |
 | `context-credentials-invalid` | What context `credentials` must be (OA31-126, OA31-127) |
@@ -210,6 +210,7 @@ The table lists the refusal codes and the facts each message explains.
 | `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
 | `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
 | `credentials-origin-invalid` | Which entry of context `credentials` has a key that is not a canonical origin (OA31-129), without the key |
+| `description-limit` | The Swagger 2.0 body schema whose reading needs more work than `limits.schema_fact_work`, before any request |
 | `expression-declined` | The binding member whose expression the evaluator declines, and why (OA31-052) |
 | `expression-failed` | The binding member whose expression failed (OA31-052) |
 | `expression-limit` | The binding member whose expression needs more steps, nesting or memory than the evaluator allows (OA31-052) |
@@ -222,6 +223,7 @@ The table lists the refusal codes and the facts each message explains.
 | `input-not-native` | The input member, by JSON Pointer, that is not the native request's shape (OA31-053) |
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
+| `parameter-declaration-unusable` | The unresolved Swagger 2.0 request schema reference needed to check supplied members for `readOnly`; it proves no violation |
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
 | `parameter-required-absent` | The required parameter given no value, or given an empty object, which sends nothing under a style (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
@@ -277,7 +279,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
-| `limits.schema_fact_work` | 500,000 | The steps the adapter takes to read one form body's schema, and separately the client's work reading a form's schemas in one call. In OpenAPI 3.2 the client's work includes compiling each `patternProperties` pattern and matching member names; a pattern with a lookaround or a backreference refuses the call whatever this limit is | `description-limit`; a call is refused |
+| `limits.schema_fact_work` | 500,000 | The steps the adapter takes to read one form body's schema, and separately the client's work reading a form's schemas in one call. In OpenAPI 3.2 the client's work includes compiling each `patternProperties` pattern and matching member names; a pattern with a lookaround or a backreference refuses the call whatever this limit is. Under Swagger 2.0 it also bounds the adapter's pre-dispatch `readOnly` check of a body's supplied properties | `description-limit`; a call is refused |
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
@@ -1484,10 +1486,48 @@ no full Swagger 2.0 conformance is claimed.
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
   absent. When a pull refreshes the binding, it never silently substitutes another
-  algorithm for the elected one.
+  algorithm for the elected one. When an optional PATCH body's effective `consumes` mixes a
+  concrete JSON type with `text/plain` or another concrete type that is not a form, in
+  either order, nothing elects an algorithm, and a pull writes no `media`. Left out, the
+  body is not sent and the request goes without content or `Content-Type`, with no `media`
+  or with the JSON one. Supplied, it is sent only when the binding's `media` names the JSON
+  type, as that `Content-Type`. Without `media` it is refused. A `media` naming the other
+  type refuses the call whether or not the body is supplied. A required body under the same
+  `consumes` still needs the JSON `media`, and an optional POST body keeps its refusal.
+  This rule covers the Swagger 2.0 preview only.
+- **`readOnly`.** Before any request, once the input is mapped, the call checks only the
+  body properties supplied against the body schema's `readOnly`. A supplied property the
+  schema proves `readOnly` refuses (`body-unsendable`) and is never silently discarded. A
+  schema reference the check needs that does not resolve refuses
+  (`parameter-declaration-unusable`) without proving a violation, and work past
+  `limits.schema_fact_work` refuses (`description-limit`). This is not general validation.
 - **Outside this preview.** `formData` parameters, and arrays outside the body other than
   query arrays of primitive items under `collectionFormat: multi`, are outside this initial
   preview. Not every security definition is covered.
+
+The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
+`properties`, schema-valued `additionalProperties`, `items`, `allOf` and local references.
+A `$ref` stands for its target alone, so a `readOnly` beside it does not count. A
+`discriminator` also selects a subtype (Swagger 2.0 §6.4.18.2.1). The selected subtype is
+the member of the entry document's `definitions` whose name exactly equals the string the
+discriminating property holds in the body object, and it must inherit the discriminating
+schema through `allOf` and references. A value that names the base itself, names a
+definition that does not inherit it, is not a string, or is absent selects nothing. A
+named definition that inherits it through no resolved schema, but through `allOf` or
+references reaches a reference that does not resolve, may inherit it there: that reference
+is selected in the definition's place and decides the object as an unresolved reference
+applying to it does, refusing (`parameter-declaration-unusable`) without ever proving the
+definition's own `readOnly` properties. Only the definition a value names is looked up.
+Discriminators of a selected subtype select in turn. `readOnly` counts only on a schema a
+`properties` entry applies, so a supplied member is refused when such a schema proves it
+`readOnly`, under a selected subtype included. A selected subtype whose own root is
+`readOnly`, or does not resolve, decides the property holding the object only when the
+schema of that property's `properties` entry selects it. Through `additionalProperties` it
+decides nothing, just as a `readOnly` there declares nothing. No other keyword is read, and
+no value is validated. `definitions` in other resources are never searched. Each
+discriminating property is read once per object, and each step of reading the schemas and
+the body counts against `limits.schema_fact_work`. A document whose schemas or body need
+more refuses with `description-limit`, before any request.
 
 A source:
 
@@ -1537,7 +1577,7 @@ This input:
 ```
 
 sends `PUT https://api.example/v1/parcels/box-7` with `Content-Type: application/json` and
-the body `{"label":"Fragile","weight":2}`. No schema is evaluated, so `parcel` is sent
+the body `{"label":"Fragile","weight":2}`. Beyond the `readOnly` check, `parcel` is sent
 without validation against the body parameter's schema.
 
 ## Invocation details

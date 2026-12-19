@@ -560,6 +560,9 @@ pub(crate) struct RequestMedia {
     openapi30: bool,
     openapi32: bool,
     binary_format_default: bool,
+    /// The Swagger 2.0 body parameter's Schema Object as authored, one for every media key,
+    /// which a call reads for `readOnly` properties. `None` under 3.x.
+    swagger_body: Option<Value>,
 }
 impl RequestMedia {
     /// Read the request media and prepare the schema facts a form writer needs.
@@ -604,7 +607,7 @@ impl RequestMedia {
                 // Effective consumes is authoritative. The preview only writes JSON,
                 // and support for one codec is not permission to choose it.
                 if media.unusable
-                    || !body.required
+                    || !(body.required || patch)
                     || !media.keys.iter().any(|k| k.media.json())
                     || media.keys.iter().any(|k| {
                         !k.media.concrete() || matches!(k.media.row(), Row::Form | Row::Multipart)
@@ -613,9 +616,14 @@ impl RequestMedia {
                     return Ok(Err("swagger-profile-unimplemented"));
                 }
                 media.explicit_swagger_json = true;
+                // An optional PATCH body elects no algorithm: it stays omissible, and a
+                // supplied one is sent only under a JSON `media` the binding names.
+                media.patch_unelected = patch && !body.required;
             } else if patch {
                 media.hold_patch_election(body.required);
             }
+            let schema = body.media.iter().find_map(|m| m.schema.as_ref());
+            media.swagger_body = schema.map(|schema| schema.value.clone());
         }
         media.body_pointer = body.declaration.target.location().pointer;
         media.openapi30 = reader.openapi30;
@@ -841,6 +849,7 @@ impl RequestMedia {
             openapi30: false,
             openapi32: false,
             binary_format_default: false,
+            swagger_body: None,
         })
     }
     /// Whether a call's reading ([`crate::form_schema::Reader::part_types`]) can differ from
@@ -1417,6 +1426,10 @@ impl RequestMedia {
     pub fn elect<'a>(&'a self, media: Option<&'a str>) -> Option<(&'a str, Form<'a>)> {
         let (sent, index) = self.elect_key(media)?;
         Some((sent, self.form(index)))
+    }
+    /// The authored Swagger 2.0 body Schema Object, whichever key is elected; `None` under 3.x.
+    pub fn swagger_body(&self) -> Option<&Value> {
+        self.swagger_body.as_ref()
     }
     /// The key at `index` as a form body reads it.
     fn form(&self, index: usize) -> Form<'_> {

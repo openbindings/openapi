@@ -6192,8 +6192,8 @@ async fn swagger_mixed_consumes_keeps_server_and_form_checks() {
         .unwrap_err();
     assert!(sdk::base_url_offered(&sdk::challenge(&e)));
     assert!(seen.borrow().is_empty());
+    // An optional body under the same election is sent; see the test below.
     for param in [
-        json!({"name":"body","in":"body","schema":{}}),
         json!({"name":"body","in":"body","required":true,"schema":{},"content":{"application/merge-patch+json":{}}}),
         json!({"name":"x","in":"formData","type":"string","required":true}),
     ] {
@@ -6206,6 +6206,163 @@ async fn swagger_mixed_consumes_keeps_server_and_form_checks() {
                 .is_err()
         );
         assert!(seen.borrow().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_election() {
+    use openbindings_openapi::KIND_20;
+    let yaml = "application/apply-patch+yaml";
+    let target = "https://updates.example/v2/items";
+    let payload = json!({"nested":{"exact":9007199254740993u64}});
+    let input = json!({"payload":payload}).to_string();
+    let sent_body = payload.to_string();
+    let unelected = json!({"method":"patch","path":"/items","input":{"body":"payload"}});
+    let mut elected = unelected.clone();
+    elected["media"] = json!(MERGE);
+    for choices in [json!([MERGE, yaml]), json!([yaml, MERGE])] {
+        let api = optional(patch_api(choices.clone()));
+        let source = sdk::source_data(&api, None);
+        let request = |binding: &Value| sdk::request(KIND_20, &source, binding, None);
+        // The author's explicit JSON election sends exactly that type and payload, once.
+        let (ok, why, sent) = outcome(request(&elected), &input).await;
+        assert!(ok && sent.len() == 1, "{choices}: {why} {sent:?}");
+        assert_eq!(sent[0].method, "PATCH", "{choices}");
+        assert_eq!(sent[0].target, target, "{choices}");
+        assert_eq!(sent[0].header("content-type"), Some(MERGE), "{choices}");
+        assert_eq!(sent[0].text(), Some(sent_body.as_str()), "{choices}");
+        // An absent optional body is sent bodiless, without a content type.
+        let (ok, why, sent) = outcome(request(&elected), "{}").await;
+        assert!(ok && sent.len() == 1, "{choices}: {why} {sent:?}");
+        assert_eq!(sent[0].method, "PATCH", "{choices}");
+        assert_eq!(sent[0].target, target, "{choices}");
+        assert_eq!(sent[0].body, None, "{choices}");
+        assert_eq!(sent[0].header("content-type"), None, "{choices}");
+        // Without an election a supplied body is refused, never sent by order; a call
+        // without one is sent once, bodiless.
+        let (ok, why, sent) = outcome(request(&unelected), &input).await;
+        assert!(!ok && sent.is_empty(), "{choices}: {why} {sent:?}");
+        assert_eq!(why, "request-media-unchosen", "{choices}");
+        let (ok, why, sent) = outcome(request(&unelected), "{}").await;
+        assert!(ok && sent.len() == 1, "{choices}: {why} {sent:?}");
+        assert_eq!(sent[0].method, "PATCH", "{choices}");
+        assert_eq!(sent[0].target, target, "{choices}");
+        assert_eq!(sent[0].body, None, "{choices}");
+        assert_eq!(sent[0].header("content-type"), None, "{choices}");
+        // Elections nothing can be sent under send no body. A declared type the preview
+        // cannot send refuses every call; an undeclared one leaves an optional body
+        // omissible and refuses a supplied one as unchosen, not unmatched.
+        for (media, code, bodiless) in [
+            (yaml, "swagger-profile-unimplemented", false),
+            ("application/other+json", "request-media-unchosen", true),
+        ] {
+            let mut choice = unelected.clone();
+            choice["media"] = json!(media);
+            let encoded = json!({"payload":"e30="}).to_string();
+            let (ok, why, sent) = outcome(request(&choice), &encoded).await;
+            assert!(!ok && sent.is_empty(), "{choices} {media}: {why} {sent:?}");
+            assert_eq!(why, code, "{choices} {media}");
+            let (ok, why, sent) = outcome(request(&choice), "{}").await;
+            if bodiless {
+                assert!(ok && sent.len() == 1, "{choices} {media}: {why} {sent:?}");
+                assert_eq!(sent[0].method, "PATCH", "{choices} {media}");
+                assert_eq!(sent[0].target, target, "{choices} {media}");
+                assert_eq!(sent[0].body, None, "{choices} {media}");
+                assert_eq!(sent[0].header("content-type"), None, "{choices} {media}");
+            } else {
+                assert!(!ok && sent.is_empty(), "{choices} {media}: {why} {sent:?}");
+                assert_eq!(why, code, "{choices} {media}");
+            }
+        }
+        // A missing host still challenges for a base URL before anything is sent.
+        let mut hostless = api.clone();
+        hostless.as_object_mut().unwrap().remove("host");
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+        let req = sdk::request(KIND_20, &sdk::source_data(&hostless, None), &elected, None);
+        let e = sdk::values(&provider, req, &[&input]).await.unwrap_err();
+        assert!(sdk::base_url_offered(&sdk::challenge(&e)), "{choices}");
+        assert!(seen.borrow().is_empty(), "{choices}");
+        // A pull never elects on the author's behalf. The target stays discoverable, its
+        // optional body offered under no type.
+        let fresh = pulled(KIND_20, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        assert!(
+            fresh.document.operation("patchItem").is_some(),
+            "{choices}: {}",
+            offer.result
+        );
+        let offered = offer.data("patchItem").clone();
+        assert!(offered.is_object(), "{choices}: {}", offer.result);
+        assert!(offered.get("media").is_none(), "{choices}: {offered}");
+        assert!(
+            offered["input"].get("body").is_none(),
+            "{choices}: {offered}"
+        );
+    }
+    // Refresh keeps the authored election through reordered choices and supplies none.
+    let generated = adopted(KIND_20, &optional(patch_api(json!([MERGE]))).to_string()).await;
+    let pinned = with_body_slot(&with_data(&generated, "media", json!(MERGE)));
+    let bare = with_body_slot(&generated);
+    for choices in [json!([MERGE, yaml]), json!([yaml, MERGE])] {
+        let api = optional(patch_api(choices.clone()));
+        let held = described(&pinned, &api);
+        assert_current(&held).await;
+        let (ok, why, sent) = outcome(BindingRequest::new(held, PATCH_KEY), &input).await;
+        assert!(ok && sent.len() == 1, "{choices}: {why} {sent:?}");
+        assert_eq!(sent[0].target, target, "{choices}");
+        assert_eq!(sent[0].header("content-type"), Some(MERGE), "{choices}");
+        assert_eq!(sent[0].text(), Some(sent_body.as_str()), "{choices}");
+        let held = described(&bare, &api);
+        assert_held_unproposed(&held, "request-media-unchosen").await;
+        assert!(held_data(&held).get("media").is_none(), "{choices}");
+        assert_body_unsent(&held, &input).await;
+    }
+    // Once the election is gone it is held for its author, never exchanged or dropped. Pull
+    // reports it unmatched, while a call refuses only a supplied body, as unchosen, and
+    // sends an absent one bodiless. Consumes the preview cannot send refuses every call.
+    for (withdrawn, unmatched) in [
+        (json!([STRATEGIC, yaml]), true),
+        (json!(["application/other+json", yaml]), true),
+        (json!([yaml]), false),
+    ] {
+        let held = described(&pinned, &optional(patch_api(withdrawn.clone())));
+        if unmatched {
+            assert_held_unproposed(&held, "media-unmatched").await;
+        } else {
+            let (checked, after) = report(held.clone()).await;
+            let row = entry(&checked, PATCH_KEY);
+            assert_ne!(row["status"], "current", "{withdrawn}: {row}");
+            assert_ne!(
+                row["reasonCode"], "openbindings.openapi.media-unmatched",
+                "{withdrawn}: {row}"
+            );
+            assert!(
+                row.get("proposal").is_none() || row["proposal"]["data"]["media"] == MERGE,
+                "{withdrawn}: {row}"
+            );
+            assert_eq!(held_data(&after.document)["media"], MERGE, "{withdrawn}");
+        }
+        assert_eq!(held_data(&held)["media"], MERGE, "{withdrawn}");
+        let refusal = if unmatched {
+            "request-media-unchosen"
+        } else {
+            "swagger-profile-unimplemented"
+        };
+        let (ok, why, sent) = outcome(BindingRequest::new(held.clone(), PATCH_KEY), &input).await;
+        assert!(!ok && sent.is_empty(), "{withdrawn}: {why} {sent:?}");
+        assert_eq!(why, refusal, "{withdrawn}");
+        let (ok, why, sent) = outcome(BindingRequest::new(held, PATCH_KEY), "{}").await;
+        if unmatched {
+            assert!(ok && sent.len() == 1, "{withdrawn}: {why} {sent:?}");
+            assert_eq!(sent[0].method, "PATCH", "{withdrawn}");
+            assert_eq!(sent[0].target, target, "{withdrawn}");
+            assert_eq!(sent[0].body, None, "{withdrawn}");
+            assert_eq!(sent[0].header("content-type"), None, "{withdrawn}");
+        } else {
+            assert!(!ok && sent.is_empty(), "{withdrawn}: {why} {sent:?}");
+            assert_eq!(why, refusal, "{withdrawn}");
+        }
     }
 }
 
