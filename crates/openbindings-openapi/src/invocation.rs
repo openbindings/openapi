@@ -35,7 +35,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-mod read_only;
+pub(crate) mod read_only;
 
 /// Application-owned execution of one finite prepared request.
 ///

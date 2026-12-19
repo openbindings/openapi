@@ -9,6 +9,7 @@
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
 mod contracts;
+mod discriminator;
 mod generated;
 mod renames;
 mod targets;
@@ -840,6 +841,8 @@ struct Round {
     /// The directional result for bindings sharing the same old and proposed contract, by
     /// the members left unjudged.
     classified: Memo<(Slots, Vec<String>), Result<Change, Error>>,
+    /// The discriminator notices of each target's request body, by its position.
+    discriminators: Memo<usize, Result<Vec<Row>, Error>>,
     /// The relocated keys a report entry relies on: each is added, or listed in `existing`
     /// when the document already has an entry under it.
     reached: BTreeSet<String>,
@@ -1200,6 +1203,15 @@ impl<'a> Pull<'a> {
         }
         projection::closure(keys, &self.relocated)
     }
+    /// The authoring notices of the discriminators target `index`'s request body reaches,
+    /// read once a round ([`discriminator::notices`]).
+    fn discriminator_notices(&self, index: usize) -> Result<Vec<Row>, Error> {
+        once(&self.round.discriminators, index, || {
+            let unit = &self.prepared.units[index];
+            let work = self.options.limits.schema_fact_work;
+            discriminator::notices(self.prepared, unit, work, self.control)
+        })
+    }
 
     /// Discover direct correspondence before any unordered branch or missing
     /// operation slot asks for it, independent of binding order.
@@ -1356,6 +1368,7 @@ impl<'a> Pull<'a> {
                 }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
+                    let described = self.discriminator_notices(index)?;
                     let projection = binding_projections
                         .get(binding.key())
                         .copied()
@@ -1421,6 +1434,7 @@ impl<'a> Pull<'a> {
                     if unit.deprecated() {
                         notices.push(deprecation_notice(unit, true));
                     }
+                    notices.extend(described);
                     if let Some(Ok(projection)) = &self.projections[index] {
                         let held = binding.data();
                         let effective = proposed
@@ -3403,8 +3417,12 @@ impl<'a> Pull<'a> {
             ("binding", J::str(&binding_key)),
             ("operation", J::str(&realized)),
         ]);
+        let mut notices = self.discriminator_notices(index)?;
         if unit.deprecated() {
-            entry.insert("notices", rows(vec![deprecation_notice(unit, false)]));
+            notices.insert(0, deprecation_notice(unit, false));
+        }
+        if !notices.is_empty() {
+            entry.insert("notices", rows(notices));
         }
         if reused {
             entry.insert("reused", J::Bool(true));

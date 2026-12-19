@@ -1568,7 +1568,7 @@ no full Swagger 2.0 conformance is claimed.
   preview. Not every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
-`properties`, schema-valued `additionalProperties`, `items`, `allOf` and local references.
+`properties`, schema-valued `additionalProperties`, `items`, `allOf` and references.
 A `$ref` stands for its target alone, so a `readOnly` beside it does not count. A
 `discriminator` also selects a subtype (Swagger 2.0 §6.4.18.2.1). The selected subtype is
 the member of the entry document's `definitions` whose name exactly equals the string the
@@ -1590,6 +1590,26 @@ no value is validated. `definitions` in other resources are never searched. Each
 discriminating property is read once per object, and each step of reading the schemas and
 the body counts against `limits.schema_fact_work`. A document whose schemas or body need
 more refuses with `description-limit`, before any request.
+
+A pull reads the same schemas and reports two kinds of authoring notice on the added or
+existing entry of each target whose request body reaches them. Neither changes a status, a
+proposal or a call. `discriminator-not-required` names a discriminating schema whose own
+`required` does not list its discriminator, a description defect under Swagger 2.0
+§6.4.18.1. Its remedy names the schema when the entry document holds it. As recovery, a
+call still reads a supplied value. Only a value naming an inheriting definition of the
+entry document selects a subtype, and that definition's `readOnly` members are still
+refused. A call never supplies a missing value and never removes a member.
+`discriminator-name-shared` names a definition name that the entry document and the
+resource declaring a reached discriminator both define, when the entry document's
+definition inherits the discriminating schema and that resource's definition is that
+schema or inherits it. Its `details.entryDefinition` and `details.otherDefinition` give
+both pointers, and it says that a value of the name selects the entry document's
+definition. Swagger 2.0 does not say which definition an unqualified name means. Reading
+it in the entry document follows OpenAPI 3.2.0 §4.1.2.3 and appendix G.3 as later
+precedent. Each name gets one such notice, and two definitions whose references reach the
+same schema get none. Only the declaring resources' definitions of names the entry
+document also defines are read. A body schema the check cannot read within
+`limits.schema_fact_work` gets no notice.
 
 A source:
 

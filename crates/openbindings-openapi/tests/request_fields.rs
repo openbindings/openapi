@@ -1449,6 +1449,275 @@ async fn a_swagger_discriminated_definition_whose_inheritance_does_not_resolve_i
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Post `body` to `path` of `doc` under default options with `resources` supplied, the entry
+/// document at `location` when one is given, and check the outcome. Nothing is fetched.
+/// `refused` names a definition and a property its second `allOf` member declares
+/// `readOnly`. The post is then a `body-unsendable` refusal naming the body member and that
+/// declaration, with nothing sent. Without it, one request goes to the target carrying the
+/// body unchanged.
+async fn check_post(
+    resources: Vec<openbindings_openapi::ResourceInput>,
+    location: Option<&str>,
+    doc: &Value,
+    path: &str,
+    body: &Value,
+    refused: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let mut options = openbindings_openapi::Options::default();
+    options.resources = resources;
+    let seen = Seen::default();
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(host(seen.clone()));
+    let data = sdk::source_data(doc, location);
+    let binding = json!({"path": path, "method": "post"});
+    let request = sdk::request(openbindings_openapi::KIND_20, &data, &binding, None);
+    let input = json!({"body": body}).to_string();
+    let (result, why) = sdk::diagnosed(&provider, request, &[input.as_str()]).await;
+    let reason = why
+        .as_ref()
+        .and_then(|why| sdk::openapi(why).refusal().map(|r| r.code().to_owned()));
+    let message = why.map(|why| why.to_string()).unwrap_or_default();
+    let sent = seen.borrow().to_vec();
+    let ok = match refused {
+        Some((definition, property)) => {
+            let place = format!("/body/{property} ");
+            let declared = format!("/definitions/{definition}/allOf/1/properties/{property}");
+            result.is_err()
+                && reason.as_deref() == Some("body-unsendable")
+                && message.contains(&place)
+                && message.contains(&declared)
+                && sent.is_empty()
+        }
+        None => {
+            let received = sent
+                .first()
+                .and_then(|wire| bytes(&wire.body))
+                .and_then(|body| String::from_utf8(body).ok())
+                .and_then(|text| serde_json_compat::from_str::<Value>(&text).ok());
+            result.is_ok()
+                && sent.len() == 1
+                && sent[0].target == format!("{ORIGIN}{path}")
+                && sent[0].header("content-type") == Some("application/json")
+                && received.as_ref() == Some(body)
+        }
+    };
+    if ok {
+        return Ok(());
+    }
+    let bodies: Vec<_> = sent
+        .iter()
+        .map(|wire| bytes(&wire.body).map(|b| String::from_utf8_lossy(&b).into_owned()))
+        .collect();
+    Err(format!(
+        "{path} {body}: got {reason:?}, sent {bodies:?}: {message}"
+    ))
+}
+
+/// Swagger 2.0 §6.4.18.2.1 for a description split across resources. A discriminator declared
+/// in a supplied resource takes its value as the name of a definition in the entry document,
+/// and selects that definition when it inherits the declaring `Pet`. The entry's `Dog`
+/// inheriting it then decides, and the resource's own `Dog` is never searched, whether or not
+/// the entry has a `Dog`. An entry `Dog` inheriting the entry's own `Pet` of the same name is
+/// no subtype of the resource's. A value naming no definition, an absent value and a schema
+/// with no discriminator select nothing. Selection within the entry document is a control.
+#[tokio::test]
+async fn a_swagger_discriminator_from_another_resource_selects_by_the_entry_definitions() {
+    /// What the entry document's own `Dog` inherits.
+    #[derive(Clone, Copy, Debug)]
+    enum Dog {
+        /// The resource's `Pet`.
+        Inherits,
+        /// A `Pet` of the entry's own, beside the resource's of the same name.
+        Local,
+        /// The entry has no `Dog`.
+        Absent,
+    }
+    const ENTRY: &str = "https://descriptions.example.invalid/pets/root.json";
+    const PETS: &str = "https://descriptions.example.invalid/pets/pets.json";
+    let pet = format!("{PETS}#/definitions/Pet");
+    let base = json!({"type": "object", "discriminator": "petType", "required": ["petType"],
+        "properties": {"petType": {"type": "string"}}});
+    let resource = json!({
+        "swagger": "2.0",
+        "info": {"title": "Pet models", "version": "1"},
+        "paths": {},
+        "definitions": {
+            "Pet": base.clone(),
+            "Dog": {"allOf": [{"$ref": "#/definitions/Pet"},
+                {"properties": {"packSize": {"type": "integer", "readOnly": true}}}]}
+        }
+    });
+    let body = |schema: Value| {
+        json!({"post": {
+            "parameters": [{"in": "body", "name": "body", "required": true, "schema": schema}],
+            "responses": {"204": {"description": "ok"}}
+        }})
+    };
+    let entry = |dog: Dog| {
+        let badge = json!({"properties": {"badge": {"type": "integer", "readOnly": true}}});
+        let mut definitions = json!({
+            "Animal": {"type": "object", "discriminator": "kind", "required": ["kind"],
+                "properties": {"kind": {"type": "string"}}},
+            "Lion": {"allOf": [{"$ref": "#/definitions/Animal"},
+                {"properties": {"mane": {"type": "integer", "readOnly": true}}}]}
+        });
+        let mut paths = json!({
+            "/pets": body(json!({"$ref": pet.as_str()})),
+            "/animals": body(json!({"$ref": "#/definitions/Animal"})),
+            "/plain": body(json!({"type": "object", "properties": {"petType": {"type": "string"}}}))
+        });
+        match dog {
+            Dog::Inherits => {
+                definitions["Dog"] = json!({"allOf": [{"$ref": pet.as_str()}, badge]});
+            }
+            Dog::Local => {
+                definitions["Pet"] = base.clone();
+                definitions["Dog"] = json!({"allOf": [{"$ref": "#/definitions/Pet"}, badge]});
+                paths["/local"] = body(json!({"$ref": "#/definitions/Pet"}));
+            }
+            Dog::Absent => {}
+        }
+        json!({
+            "swagger": "2.0",
+            "info": {"title": "Pets", "version": "1"},
+            "host": "fields.example.test",
+            "schemes": ["https"],
+            "consumes": ["application/json"],
+            "definitions": definitions,
+            "paths": paths
+        })
+    };
+    let resources = || {
+        let bytes = resource.to_string().into_bytes();
+        vec![openbindings_openapi::ResourceInput::at(PETS, bytes).unwrap()]
+    };
+    let packed = || json!({"petType": "Dog", "packSize": 3});
+    let badged = || json!({"petType": "Dog", "badge": 3});
+    let mut failures = Vec::new();
+    // (what the entry's own `Dog` inherits, target, body, then the definition and property of
+    // the expected refusal, none if sent)
+    for (dog, path, body, refused) in [
+        (Dog::Inherits, "/pets", packed(), None),
+        (Dog::Inherits, "/pets", badged(), Some(("Dog", "badge"))),
+        (Dog::Inherits, "/pets", json!({"petType": "Dog"}), None),
+        (Dog::Absent, "/pets", packed(), None),
+        (Dog::Absent, "/pets", json!({"petType": "Dog"}), None),
+        (Dog::Local, "/pets", packed(), None),
+        (Dog::Local, "/pets", badged(), None),
+        (Dog::Local, "/local", badged(), Some(("Dog", "badge"))),
+        (
+            Dog::Inherits,
+            "/pets",
+            json!({"petType": "Bird", "packSize": 3}),
+            None,
+        ),
+        (Dog::Inherits, "/pets", json!({"badge": 3}), None),
+        (
+            Dog::Inherits,
+            "/animals",
+            json!({"kind": "Lion", "mane": 1}),
+            Some(("Lion", "mane")),
+        ),
+        (Dog::Inherits, "/animals", json!({"kind": "Lion"}), None),
+        (
+            Dog::Inherits,
+            "/plain",
+            json!({"petType": "Dog", "packSize": 3, "badge": 3}),
+            None,
+        ),
+    ] {
+        let doc = entry(dog);
+        let outcome = check_post(resources(), Some(ENTRY), &doc, path, &body, refused).await;
+        if let Err(failure) = outcome {
+            failures.push(format!("entry Dog {dog:?} {failure}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Swagger 2.0 §6.4.18.1 requires a `discriminator` to be listed in its schema's `required`.
+/// A base whose `required` is absent, is empty or lists other names is a description defect.
+/// A supplied value naming a definition that inherits the base still selects it, so that
+/// definition's `readOnly` property is refused. A value naming the subtype alone, a definition
+/// that does not inherit the base and an absent value are sent as written.
+#[tokio::test]
+async fn a_swagger_discriminator_selects_whether_or_not_required_lists_it() {
+    let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+    let pack = || json!({"type": "object", "properties": {"packSize": {"type": "integer", "readOnly": true}}});
+    let base = |required: Option<Value>| {
+        let mut base = json!({"type": "object", "discriminator": "petType",
+            "properties": {"petType": {"type": "string"}}});
+        if let Some(required) = required {
+            base["required"] = required;
+        }
+        base
+    };
+    let body = |schema: Value| {
+        json!({"post": {
+            "parameters": [{"in": "body", "name": "body", "required": true, "schema": schema}],
+            "responses": {"204": {"description": "ok"}}
+        }})
+    };
+    let doc = json!({
+        "swagger": "2.0",
+        "info": {"title": "Pets", "version": "1"},
+        "host": "fields.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "definitions": {
+            "Listed": base(Some(json!(["petType"]))),
+            "Unlisted": base(None),
+            "Empty": base(Some(json!([]))),
+            "Other": base(Some(json!(["name"]))),
+            "ListedDog": {"allOf": [to("Listed"), pack()]},
+            "UnlistedDog": {"allOf": [to("Unlisted"), pack()]},
+            "EmptyDog": {"allOf": [to("Empty"), pack()]},
+            "OtherDog": {"allOf": [to("Other"), pack()]},
+            "Cat": pack()
+        },
+        "paths": {
+            "/listed": body(to("Listed")),
+            "/unlisted": body(to("Unlisted")),
+            "/empty": body(to("Empty")),
+            "/other": body(to("Other"))
+        }
+    });
+    let mut failures = Vec::new();
+    // (target, body, then the definition and property of the expected refusal, none if sent)
+    for (path, body, refused) in [
+        (
+            "/listed",
+            json!({"petType": "ListedDog", "packSize": 3}),
+            Some(("ListedDog", "packSize")),
+        ),
+        (
+            "/unlisted",
+            json!({"petType": "UnlistedDog", "packSize": 3}),
+            Some(("UnlistedDog", "packSize")),
+        ),
+        (
+            "/empty",
+            json!({"petType": "EmptyDog", "packSize": 3}),
+            Some(("EmptyDog", "packSize")),
+        ),
+        (
+            "/other",
+            json!({"name": "n", "petType": "OtherDog", "packSize": 3}),
+            Some(("OtherDog", "packSize")),
+        ),
+        ("/unlisted", json!({"petType": "UnlistedDog"}), None),
+        ("/unlisted", json!({"petType": "Cat", "packSize": 3}), None),
+        ("/unlisted", json!({"packSize": 3}), None),
+    ] {
+        let outcome = check_post(Vec::new(), None, &doc, path, &body, refused).await;
+        if let Err(failure) = outcome {
+            failures.push(failure);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Swagger 2.0: a Schema Object property with `readOnly: true` MUST NOT be sent in a request.
 /// A body holding one, `null` included, is not sent, wherever the schema reaches it: directly,
 /// nested, in array items, through a local `definitions` reference or `allOf`. Leaving it out

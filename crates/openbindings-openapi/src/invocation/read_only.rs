@@ -26,6 +26,9 @@
 //! Each site's first such reference is found once for the whole graph, and only the definition
 //! a value names is looked up: its reference is selected in its place, so it decides the
 //! object as an unresolved reference applying there does, and never proves a `readOnly`.
+//!
+//! A pull reads the same graph for authoring notices ([`ReadOnly::discriminators`]) and
+//! changes nothing a call reads.
 use crate::stop::{Stop, refused_because};
 use crate::{Remedy, analysis, request};
 use dynamic_openapi_client::{
@@ -34,7 +37,11 @@ use dynamic_openapi_client::{
 };
 use openbindings::{JsonKind, JsonRef};
 use openbindings_invocation::{CancellationToken, InvocationError};
-use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 /// How one schema site applies with another.
 #[derive(Clone, Copy, PartialEq)]
@@ -67,7 +74,7 @@ struct Site {
 }
 
 /// What a schema applying at a body member declares of it.
-pub(super) enum Declared {
+pub(crate) enum Declared {
     /// A `readOnly` property, at this pointer.
     ReadOnly(String),
     /// Perhaps a `readOnly` property, or a member holding one: the reference at this pointer
@@ -81,7 +88,35 @@ enum Token<'b> {
     Index(usize),
 }
 
-pub(super) struct ReadOnly<'a> {
+/// What a pull reports of the discriminators a body schema reaches, in the order it reaches
+/// them.
+#[derive(Default)]
+pub(crate) struct Discriminators {
+    pub unlisted: Vec<Unlisted>,
+    pub shared: Vec<Shared>,
+}
+
+/// A discriminating schema whose own `required` does not list its discriminator.
+pub(crate) struct Unlisted {
+    /// The schema's pointer within its own resource.
+    pub at: String,
+    /// Whether that resource is the entry document.
+    pub entry: bool,
+    /// The property the discriminator names.
+    pub property: Rc<str>,
+}
+
+/// A name that the entry document and the resource declaring a discriminator both define,
+/// each definition the discriminating schema or inheriting it.
+pub(crate) struct Shared {
+    pub name: String,
+    /// The pointer of the entry document's definition, which a value of the name selects.
+    pub entry: String,
+    /// The pointer of the declaring resource's definition.
+    pub other: String,
+}
+
+pub(crate) struct ReadOnly<'a> {
     document: &'a Document,
     control: &'a CancellationToken,
     cancellation: &'a Cancellation,
@@ -262,38 +297,8 @@ impl<'a> ReadOnly<'a> {
         let mut named = false;
         let mut at = 0;
         loop {
-            while at < self.sites.len() {
-                let schema = self.sites[at].schema.clone();
-                if schema.get("$ref").is_some() {
-                    self.sites[at].reference = true;
-                    match self.target(&schema)? {
-                        Some(target) => self.edge(at, &target, Edge::Same)?,
-                        None => self.sites[at].unresolved = true,
-                    }
-                } else {
-                    self.sites[at].flagged =
-                        schema.get("readOnly").and_then(|v| v.as_bool()) == Some(true);
-                    self.sites[at].discriminator = schema
-                        .get("discriminator")
-                        .and_then(|d| d.as_str().map(Rc::from));
-                    let all = schema.get("allOf");
-                    for member in all.iter().flat_map(|a| a.elements().into_iter().flatten()) {
-                        self.edge(at, &member, Edge::Same)?;
-                    }
-                    let properties = schema.get("properties");
-                    let properties = properties
-                        .iter()
-                        .flat_map(|p| p.members().into_iter().flatten());
-                    for (_, property) in properties {
-                        self.edge(at, &property, Edge::Property)?;
-                    }
-                    let below = [schema.get("additionalProperties"), schema.get("items")];
-                    for child in below.into_iter().flatten() {
-                        self.edge(at, &child, Edge::Other)?;
-                    }
-                }
-                at += 1;
-            }
+            self.scan(at)?;
+            at = self.sites.len();
             // A discriminator selects among the document's named definitions, so once one is
             // met each definition is read too, to find those inheriting it.
             if named || self.sites.iter().all(|site| site.discriminator.is_none()) {
@@ -317,9 +322,202 @@ impl<'a> ReadOnly<'a> {
         Ok(root)
     }
 
+    /// Read the edges of each site from `at` on, the sites they add included.
+    fn scan(&mut self, mut at: usize) -> Result<(), Stop> {
+        while at < self.sites.len() {
+            let schema = self.sites[at].schema.clone();
+            if schema.get("$ref").is_some() {
+                self.sites[at].reference = true;
+                match self.target(&schema)? {
+                    Some(target) => self.edge(at, &target, Edge::Same)?,
+                    None => self.sites[at].unresolved = true,
+                }
+            } else {
+                self.sites[at].flagged =
+                    schema.get("readOnly").and_then(|v| v.as_bool()) == Some(true);
+                self.sites[at].discriminator = schema
+                    .get("discriminator")
+                    .and_then(|d| d.as_str().map(Rc::from));
+                let all = schema.get("allOf");
+                for member in all.iter().flat_map(|a| a.elements().into_iter().flatten()) {
+                    self.edge(at, &member, Edge::Same)?;
+                }
+                let properties = schema.get("properties");
+                let properties = properties
+                    .iter()
+                    .flat_map(|p| p.members().into_iter().flatten());
+                for (_, property) in properties {
+                    self.edge(at, &property, Edge::Property)?;
+                }
+                let below = [schema.get("additionalProperties"), schema.get("items")];
+                for child in below.into_iter().flatten() {
+                    self.edge(at, &child, Edge::Other)?;
+                }
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+
+    /// The discriminators the body schema reaches through every edge, selected subtypes
+    /// included, that their own schema's `required` does not list, and each name that the
+    /// entry document and the resource declaring a reached discriminator both define, where
+    /// the entry document's definition inherits the discriminating schema and that
+    /// resource's definition is it or inherits it. Only the declaring resources' definitions
+    /// of names the entry document also defines are read, and every step, each resource and
+    /// pointer written included, counts against the same budget.
+    pub(crate) fn discriminators(&mut self, schema: &Value) -> Result<Discriminators, Stop> {
+        let mut found = Discriminators::default();
+        let Some(root) = self.read(schema)? else {
+            return Ok(found);
+        };
+        if self.sites.iter().all(|site| site.discriminator.is_none()) {
+            return Ok(found);
+        }
+        self.step(self.edges.len())?;
+        let mut forward: Vec<(usize, usize)> = (self.edges.iter())
+            .map(|&(to, from, _)| (from, to))
+            .collect();
+        forward.sort_unstable();
+        self.generation += 1;
+        let mut bases = Vec::new();
+        let mut pending = vec![root];
+        while let Some(at) = pending.pop() {
+            if std::mem::replace(&mut self.seen[at], self.generation) == self.generation {
+                continue;
+            }
+            if self.sites[at].discriminator.is_some() {
+                bases.push(at);
+            }
+            let start = forward.partition_point(|&(from, _)| from < at);
+            let end = forward.partition_point(|&(from, _)| from <= at);
+            self.step(1 + end - start)?;
+            pending.extend(forward[start..end].iter().map(|&(_, to)| to));
+        }
+        bases.sort_unstable();
+        let entry = self.document.root().source_context().id;
+        let mut declaring = BTreeSet::new();
+        for &base in &bases {
+            let schema = self.sites[base].schema.clone();
+            let id = schema.source_context().id;
+            if id != entry {
+                declaring.insert(id);
+            }
+            let property = self.sites[base]
+                .discriminator
+                .clone()
+                .expect("a discriminator");
+            let mut required = false;
+            let names = schema.get("required");
+            for name in names
+                .iter()
+                .flat_map(|n| n.elements().into_iter().flatten())
+            {
+                self.step(1)?;
+                if name.as_str() == Some(&*property) {
+                    required = true;
+                    break;
+                }
+            }
+            if !required {
+                let at = schema.location().pointer;
+                self.step(at.len() + property.len())?;
+                found.unlisted.push(Unlisted {
+                    at,
+                    entry: id == entry,
+                    property,
+                });
+            }
+        }
+        let Some(definitions) = self.definitions.clone().filter(|_| !declaring.is_empty()) else {
+            return Ok(found);
+        };
+        let mut named = BTreeMap::new();
+        for (name, definition) in definitions.members().into_iter().flatten() {
+            self.step(1)?;
+            if let Some(site) = self.find(&definition) {
+                named.insert(name, site);
+            }
+        }
+        // Each declaring resource's definitions of those names, with the entry document's
+        // definition of the same name.
+        let start = self.sites.len();
+        let mut others = BTreeMap::new();
+        let document = self.document;
+        for resource in document.resources() {
+            self.step(1)?;
+            let resource = resource.root();
+            if !declaring.contains(&resource.source_context().id) {
+                continue;
+            }
+            let members = resource.get("definitions");
+            let members = members
+                .iter()
+                .flat_map(|d| d.members().into_iter().flatten());
+            for (name, definition) in members {
+                self.step(1)?;
+                if let Some(&selected) = named.get(name)
+                    && let Some(other) = self.site(&definition)?
+                {
+                    others.insert(other, (name.to_owned(), selected));
+                }
+            }
+        }
+        if others.is_empty() {
+            return Ok(found);
+        }
+        self.scan(start)?;
+        self.step(self.edges.len())?;
+        self.edges.sort_unstable_by_key(|&(to, ..)| to);
+        let mut reported = BTreeSet::new();
+        for base in bases {
+            let site = &self.sites[base];
+            let id = site.schema.source_context().id;
+            if site.subtypes.is_empty() || id == entry {
+                continue;
+            }
+            // Only a definition of the resource declaring this discriminator.
+            let wanted = |site: &Site, at: usize| {
+                others.contains_key(&at) && site.schema.source_context().id == id
+            };
+            for other in self.inheriting(base, wanted)? {
+                let (name, selected) = &others[&other];
+                // Two definitions whose references reach one schema define it once.
+                if reported.contains(name.as_str())
+                    || self.sites[base].subtypes.binary_search(selected).is_err()
+                    || self.resolved(*selected)? == self.resolved(other)?
+                {
+                    continue;
+                }
+                let entry_at = self.sites[*selected].schema.location().pointer;
+                let other_at = self.sites[other].schema.location().pointer;
+                self.step(name.len() + entry_at.len() + other_at.len())?;
+                reported.insert(name.as_str());
+                found.shared.push(Shared {
+                    name: name.clone(),
+                    entry: entry_at,
+                    other: other_at,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// The site a chain of resolved references from `at` ends at, `at` itself for any other.
+    fn resolved(&mut self, mut at: usize) -> Result<usize, Stop> {
+        for _ in 0..self.sites.len() {
+            let site = &self.sites[at];
+            let Some(&target) = site.same.first().filter(|_| site.reference) else {
+                break;
+            };
+            at = target;
+            self.step(1)?;
+        }
+        Ok(at)
+    }
+
     /// Give each discriminating site the definitions other than itself that apply with it to
-    /// the same instance, found by following `Same` edges backwards from it, and an edge
-    /// from each.
+    /// the same instance ([`Self::inheriting`]), and an edge from each.
     fn subtypes(&mut self) -> Result<(), Stop> {
         self.edges.sort_unstable_by_key(|&(to, ..)| to);
         let mut found = Vec::new();
@@ -327,23 +525,7 @@ impl<'a> ReadOnly<'a> {
             if self.sites[base].discriminator.is_none() {
                 continue;
             }
-            self.generation += 1;
-            let mut subtypes = Vec::new();
-            let mut pending = vec![base];
-            while let Some(to) = pending.pop() {
-                if std::mem::replace(&mut self.seen[to], self.generation) == self.generation {
-                    continue;
-                }
-                if to != base && self.sites[to].definition {
-                    subtypes.push(to);
-                }
-                self.step(1 + sources(&self.edges, to).len())?;
-                let same = sources(&self.edges, to)
-                    .iter()
-                    .filter(|&&(.., e)| e == Edge::Same);
-                pending.extend(same.map(|&(_, from, _)| from));
-            }
-            subtypes.sort_unstable();
+            let subtypes = self.inheriting(base, |site, at| at != base && site.definition)?;
             found.extend(
                 subtypes
                     .iter()
@@ -353,6 +535,34 @@ impl<'a> ReadOnly<'a> {
         }
         self.edges.extend(found);
         Ok(())
+    }
+
+    /// The sites `wanted` keeps among `base` and those applying it to their instance, found
+    /// by following `Same` edges backwards from it, ascending. The edges are sorted by their
+    /// target.
+    fn inheriting(
+        &mut self,
+        base: usize,
+        wanted: impl Fn(&Site, usize) -> bool,
+    ) -> Result<Vec<usize>, Stop> {
+        self.generation += 1;
+        let mut found = Vec::new();
+        let mut pending = vec![base];
+        while let Some(to) = pending.pop() {
+            if std::mem::replace(&mut self.seen[to], self.generation) == self.generation {
+                continue;
+            }
+            if wanted(&self.sites[to], to) {
+                found.push(to);
+            }
+            self.step(1 + sources(&self.edges, to).len())?;
+            let same = sources(&self.edges, to)
+                .iter()
+                .filter(|&&(.., e)| e == Edge::Same);
+            pending.extend(same.map(|&(_, from, _)| from));
+        }
+        found.sort_unstable();
+        Ok(found)
     }
 
     /// The site of an object schema, added when first seen, after one step.
