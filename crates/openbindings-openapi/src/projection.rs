@@ -3238,14 +3238,19 @@ impl<'a> Projector<'a> {
                                 .iter()
                                 .position(|r| r.root().source_context().id == id)
                                 .ok_or_else(|| Error::over_results("pull-result-limit"))?;
-                            self.emit(
+                            let mut schema = self.emit(
                                 &description.value,
                                 resource,
                                 Side::Request,
                                 &mut own,
                                 0,
                                 false,
-                            )?
+                            )?;
+                            let empty_refused = profile.empty_refused.contains(param.name());
+                            if location == "query" && empty_refused {
+                                nonempty(&mut schema);
+                            }
+                            schema
                         }
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
@@ -4150,6 +4155,36 @@ fn binary_schema(nullable: bool) -> J {
         ("type", type_name("string", nullable)),
         ("contentEncoding", J::str("base64")),
     ])
+}
+
+/// A Swagger 2.0 query member's schema that rules out the empty string, as a call does
+/// without `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A schema admitting strings gains
+/// `minLength: 1` unless a greater `minLength` is already there, and so do the items of an
+/// array. The preview admits a query array only under `multi`, where each item is its own
+/// pair. A schema admitting no string keeps its own constraints alone.
+fn nonempty(schema: &mut J) {
+    let J::Obj(members) = schema else {
+        return;
+    };
+    let admits = |name: &str| match members.iter().find(|(key, _)| key == "type") {
+        None => true,
+        Some((_, J::Str(declared))) => declared == name,
+        Some((_, J::Arr(types))) => types.contains(&J::str(name)),
+        Some(_) => false,
+    };
+    let (array, string) = (admits("array"), admits("string"));
+    if array && let Some((_, items)) = members.iter_mut().find(|(key, _)| key == "items") {
+        nonempty(items);
+    }
+    if !string {
+        return;
+    }
+    // A `minLength` written here is a nonnegative integer its dialect admits.
+    match members.iter_mut().find(|(key, _)| key == "minLength") {
+        Some((_, J::Raw(token))) if token.parse::<f64>().is_ok_and(|n| n >= 1.0) => {}
+        Some((_, bound)) => *bound = J::Raw("1".into()),
+        None => members.push(("minLength".into(), J::Raw("1".into()))),
+    }
 }
 
 /// A parameter's description and deprecation, as annotations on its member's schema.

@@ -228,7 +228,7 @@ The table lists the refusal codes and the facts each message explains.
 | `parameter-required-absent` | The required parameter given no value, or given an empty object, which sends nothing under a style (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
 | `parameter-unsendable` | The parameter whose value cannot be sent and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
-| `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
+| `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059). Under the Swagger 2.0 preview, an empty query value without `allowEmptyValue: true` and where it is in the input |
 | `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
@@ -1507,6 +1507,25 @@ no full Swagger 2.0 conformance is claimed.
   schema reference the check needs that does not resolve refuses
   (`parameter-declaration-unusable`) without proving a violation, and work past
   `limits.schema_fact_work` refuses (`description-limit`). This is not general validation.
+- **Empty query values.** A query parameter sends an empty value, `name=`, only when its
+  effective declaration sets `allowEmptyValue: true` (Swagger 2.0 §6.4.9). An operation's
+  declaration overrides the Path Item's in both directions. Without that permission, or
+  with `false` or a value that is not a boolean, a supplied empty string refuses before any
+  request (`parameter-value-unsendable`), and the message names the parameter and where
+  the empty string is in the input. Under `collectionFormat: multi` each item is its own
+  pair, so `["", "x"]` needs the permission too. A scalar declaration takes one scalar,
+  and an array or object given to one keeps its earlier refusal with or without the
+  permission. A member map's empty constant refuses every call, and a preflight refuses it
+  too. An omitted optional parameter stays omitted, a missing required one still refuses
+  (`parameter-required-absent`), `null` and `[]` keep their earlier handling, and a space,
+  `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema,
+  or on its items under `multi`, keeps a larger `minLength`, and leaves `type`, `format`
+  and `enum` as declared. A schema admitting no string, such as an `integer` one, is
+  unchanged. A later pull reports a changed permission as a stale input. A call through a
+  binding pulled before this rule already refuses an unpermitted empty value. The next pull
+  reports that binding `stale` with a `breaking` change, proposes the input with
+  `minLength: 1`, and leaves the binding data as it is. Path and header parameters ignore
+  `allowEmptyValue`.
 - **Outside this preview.** `formData` parameters, and arrays outside the body other than
   query arrays of primitive items under `collectionFormat: multi`, are outside this initial
   preview. Not every security definition is covered.
