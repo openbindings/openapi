@@ -6140,8 +6140,25 @@ async fn swagger_mixed_consumes_preserves_overrides_and_independent_projections(
             .contains("media-unmatched"),
         "{checked}"
     );
+    // An empty operation list clears the document's, so the explicit type is sent as written.
+    let unelected = json!({"method":"patch","path":"/items","input":{"body":"payload"}});
+    let mut binding = unelected.clone();
+    binding["media"] = json!(json_type);
+    api["paths"]["/items"]["patch"]["consumes"] = json!([]);
+    let source = sdk::source_data(&api, None);
+    let request = sdk::request(KIND_20, &source, &binding, None);
+    let (ok, why, sent) = outcome(request, r#"{"payload":{"value":1}}"#).await;
+    assert!(ok && sent.len() == 1, "{why} {sent:?}");
+    assert_eq!(sent[0].method, "PATCH");
+    assert_eq!(sent[0].target, "https://updates.example/v2/items");
+    assert_eq!(sent[0].header("content-type"), Some(json_type));
+    assert_eq!(sent[0].text(), Some(r#"{"value":1}"#));
+    // Without media the body is refused before anything is sent.
+    let request = sdk::request(KIND_20, &source, &unelected, None);
+    let (ok, why, sent) = outcome(request, r#"{"payload":{"value":1}}"#).await;
+    assert!(!ok && sent.is_empty(), "{why} {sent:?}");
+    assert_eq!(why, "request-media-unchosen");
     for invalid in [
-        json!([]),
         json!([json_type, "invalid", yaml]),
         json!([json_type, 7]),
         json!([json_type, json_type, yaml]),
@@ -6150,8 +6167,6 @@ async fn swagger_mixed_consumes_preserves_overrides_and_independent_projections(
         json!([json_type, "multipart/form-data"]),
     ] {
         api["paths"]["/items"]["patch"]["consumes"] = invalid;
-        let binding =
-            json!({"method":"patch","path":"/items","media":json_type,"input":{"body":"payload"}});
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
         let request = sdk::request(KIND_20, &sdk::source_data(&api, None), &binding, None);
@@ -7536,6 +7551,359 @@ async fn observed_patch_range_codecs() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The 3.x kinds, each with a version it reads.
+const EDITIONS: [(&str, &str); 3] = [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")];
+
+/// A 3.x PATCH of `/items` whose request body declares `content`.
+fn openapi_patch(version: &str, content: Value, required: bool) -> Value {
+    json!({"openapi":version,"info":{"title":"Patches","version":"1"},
+    "servers":[{"url":"https://updates.example/v2"}],
+    "paths":{"/items":{"patch":{"operationId":"patchItem",
+        "requestBody":{"required":required,"content":content},
+        "responses":{"204":{"description":"done"}}}}},
+    "components":{"schemas":{"Operations":{"type":"array"}}}})
+}
+
+#[tokio::test]
+async fn openapi_patch_formats_left_open_need_the_authors_media() {
+    let operations = json!([{"op":"remove","path":"/a"}]);
+    let array = || json!({"schema":{"type":"array"}});
+    let object = || json!({"schema":{"type":"object"}});
+    // Each declaration leaves the format open, with an election it admits.
+    let open = [
+        (json!({(JSON_PATCH): array(), "text/plain": {}}), JSON_PATCH),
+        (json!({"text/plain": {}, (JSON_PATCH): array()}), JSON_PATCH),
+        (
+            json!({(JSON_PATCH): array(), (MERGE): object()}),
+            JSON_PATCH,
+        ),
+        (
+            json!({(MERGE): object(), (JSON_PATCH): array()}),
+            JSON_PATCH,
+        ),
+        (json!({"*/*": {}}), JSON_PATCH),
+        (json!({"application/*": {}}), JSON_PATCH),
+        // A range beside a format admits another, sent under the range.
+        (json!({(JSON_PATCH): array(), "*/*": {}}), MERGE),
+        // JSON aliases with distinct schemas are two formats.
+        (
+            json!({"application/json": object(), "text/json": array()}),
+            "text/json",
+        ),
+        // An alternative this implementation cannot send still leaves the choice open.
+        (
+            json!({(JSON_PATCH): array(), "multipart/mixed": {}}),
+            JSON_PATCH,
+        ),
+        (
+            json!({(JSON_PATCH): array(), "application/x*y": {}}),
+            JSON_PATCH,
+        ),
+    ];
+    let unelected = json!({"method":"patch","path":"/items","input":{"body":"payload"}});
+    for (kind, version) in EDITIONS {
+        for (content, elected) in &open {
+            for required in [true, false] {
+                let case = format!("{version} {content} required={required}");
+                let api = openapi_patch(version, content.clone(), required);
+                let source = sdk::source_data(&api, None);
+                let payload = if *elected == MERGE {
+                    json!({"a":1})
+                } else {
+                    operations.clone()
+                };
+                let input = json!({ "payload": payload }).to_string();
+                let mut chosen = unelected.clone();
+                chosen["media"] = json!(elected);
+                // Without media a supplied body is never sent under a guessed format.
+                let request = sdk::request(kind, &source, &unelected, None);
+                let (ok, why, sent) = outcome(request, &input).await;
+                assert!(!ok && sent.is_empty(), "{case}: {why} {sent:?}");
+                assert_eq!(why, "request-media-unchosen", "{case}");
+                // The author's election is exactly what is sent.
+                let request = sdk::request(kind, &source, &chosen, None);
+                let (ok, why, sent) = outcome(request, &input).await;
+                assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+                assert_eq!(sent[0].method, "PATCH", "{case}");
+                assert_eq!(sent[0].target, "https://updates.example/v2/items", "{case}");
+                assert_eq!(sent[0].header("content-type"), Some(*elected), "{case}");
+                assert_eq!(sent[0].text(), Some(payload.to_string().as_str()), "{case}");
+                let fresh = pulled(kind, &api.to_string()).await;
+                let request = sdk::request(kind, &source, &unelected, None);
+                let (ok, why, sent) = outcome(request, "{}").await;
+                if required {
+                    // Before input, and a pull reports the target for want of an election.
+                    assert!(!ok && sent.is_empty(), "{case}: {why} {sent:?}");
+                    assert_eq!(why, "request-media-unchosen", "{case}");
+                    assert!(sdk::added(&fresh.result).is_empty(), "{case}");
+                    assert_eq!(
+                        sdk::omissions(&fresh.result)[0].2,
+                        "openbindings.openapi.request-media-unchosen",
+                        "{case}"
+                    );
+                    let result = sdk::result_json(&fresh.result);
+                    let note = result["report"]["omitted"][0].to_string();
+                    assert!(
+                        note.contains("/media") && note.contains("PATCH"),
+                        "{case}: {note}"
+                    );
+                    continue;
+                }
+                // An optional body left out goes without content or Content-Type.
+                assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+                assert_eq!(sent[0].body, None, "{case}");
+                assert_eq!(sent[0].header("content-type"), None, "{case}");
+                // A pull offers the target without the body and says why, writing no media.
+                let offer = Offer::new(&fresh);
+                assert!(fresh.document.operation("patchItem").is_some(), "{case}");
+                let data = offer.data("patchItem");
+                assert!(data.get("media").is_none(), "{case}: {data}");
+                assert!(data["input"].get("body").is_none(), "{case}: {data}");
+                let said = offer.loss_entries("patchItem").iter().any(|loss| {
+                    loss["reasonCode"] == "openbindings.openapi.request-body-not-sendable"
+                        && loss.to_string().contains("PATCH")
+                });
+                assert!(said, "{case}: {}", offer.result);
+                assert_bodiless_sent(&fresh.document, "{}").await;
+                // A body slot without media is the author's to complete.
+                let slotted = with_data(&fresh.document, "input", json!({"body":"payload"}));
+                assert_held_unproposed(&slotted, "request-media-unchosen").await;
+                assert_body_unsent(&slotted, &input).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn openapi_patch_aliases_of_one_schema_send_application_json_without_media() {
+    let shared = || json!({"schema":{"$ref":"#/components/schemas/Operations"}});
+    let input = json!({"payload":[{"op":"remove","path":"/a"}]}).to_string();
+    for (kind, version) in EDITIONS {
+        for (content, sent_as) in [
+            (
+                json!({"application/json": shared(), "text/json": shared()}),
+                "application/json",
+            ),
+            (
+                json!({"text/json": shared(), "application/json": shared()}),
+                "application/json",
+            ),
+            // The same schema written differently, and `charset=utf-8`, which JSON always is.
+            (
+                json!({"text/json": {"schema": {"type":"array","title":"Ops"}},
+                    "application/json; charset=utf-8": {"schema": {"title":"Ops","type":"array"}}}),
+                "application/json; charset=utf-8",
+            ),
+            (json!({(MERGE): {"schema": {"type":"object"}}}), MERGE),
+        ] {
+            for required in [true, false] {
+                let case = format!("{version} {content} required={required}");
+                let api = openapi_patch(version, content.clone(), required);
+                let fresh = pulled(kind, &api.to_string()).await;
+                assert_eq!(sdk::added(&fresh.result).len(), 1, "{case}");
+                let data = Offer::new(&fresh).data("patchItem").clone();
+                assert!(data.get("media").is_none(), "{case}: {data}");
+                let body = if sent_as == MERGE {
+                    r#"{"payload":{"a":1}}"#
+                } else {
+                    input.as_str()
+                };
+                let answer = reply(204, None, "");
+                let (wire, _) = run(&fresh.document, "patchItem", body, None, answer).await;
+                assert_eq!(wire.method, "PATCH", "{case}");
+                assert_eq!(wire.header("content-type"), Some(sent_as), "{case}");
+                assert_current(&fresh.document).await;
+            }
+        }
+        // Other methods keep the election OA31-033 makes.
+        let mut post = openapi_patch(version, json!({(JSON_PATCH): {}, "text/plain": {}}), true);
+        let item = post["paths"]["/items"].as_object_mut().unwrap();
+        let operation = item.remove("patch").unwrap();
+        item.insert("post".into(), operation);
+        let binding = json!({"method":"post","path":"/items","input":{"body":"payload"}});
+        let request = sdk::request(kind, &sdk::source_data(&post, None), &binding, None);
+        let (ok, why, sent) = outcome(request, &input).await;
+        assert!(ok && sent.len() == 1, "{version} POST: {why} {sent:?}");
+        assert_eq!(
+            sent[0].header("content-type"),
+            Some(JSON_PATCH),
+            "{version} POST"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openapi_patch_refresh_keeps_an_election_and_never_supplies_one() {
+    let input = json!({"payload":{"a":1}}).to_string();
+    for (kind, version) in EDITIONS {
+        for required in [true, false] {
+            let api = |content: Value| openapi_patch(version, content, required);
+            // A sole declared format is elected without media, so pull writes none.
+            let generated = adopted(kind, &api(json!({(MERGE): {}})).to_string()).await;
+            assert!(held_data(&generated).get("media").is_none(), "{version}");
+            let slot = json!({"body":"payload"});
+            let elected = with_data(&generated, "media", json!(MERGE));
+            let pinned = with_data(&elected, "input", slot.clone());
+            let bare = with_data(&generated, "input", slot);
+            for content in [
+                json!({(MERGE): {}, (JSON_PATCH): {}}),
+                json!({(JSON_PATCH): {}, (MERGE): {}}),
+                json!({"*/*": {}}),
+                json!({(JSON_PATCH): {}, "*/*": {}}),
+            ] {
+                let case = format!("{version} {content} required={required}");
+                // A still declared election stays, and is exactly what is sent.
+                let held = described(&pinned, &api(content.clone()));
+                assert_current(&held).await;
+                let (ok, why, sent) = outcome(BindingRequest::new(held, PATCH_KEY), &input).await;
+                assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+                assert_eq!(sent[0].header("content-type"), Some(MERGE), "{case}");
+                assert_eq!(sent[0].text(), Some(r#"{"a":1}"#), "{case}");
+                // A binding without one is never given pull's choice.
+                let held = described(&bare, &api(content));
+                assert_held_unproposed(&held, "request-media-unchosen").await;
+                assert!(held_data(&held).get("media").is_none(), "{case}");
+                assert_body_unsent(&held, &input).await;
+            }
+            // A withdrawn election is reported for its author, neither removed nor exchanged.
+            for withdrawn in [
+                json!({(STRATEGIC): {}}),
+                json!({(STRATEGIC): {}, (JSON_PATCH): {}}),
+            ] {
+                let case = format!("{version} {withdrawn} required={required}");
+                let held = described(&pinned, &api(withdrawn));
+                let row = assert_held_unproposed(&held, "media-unmatched").await;
+                assert!(row.to_string().contains(MERGE), "{case}: {row}");
+                assert_eq!(held_data(&held)["media"], MERGE, "{case}");
+                assert_body_unsent(&held, &input).await;
+                if !required {
+                    assert_bodiless_sent(&held, "{}").await;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn openapi_patch_under_a_sole_malformed_key_needs_media_only_for_a_body() {
+    let input = json!({"payload":{"a":1}}).to_string();
+    let unelected = json!({"method":"patch","path":"/items","input":{"body":"payload"}});
+    let mut elected = unelected.clone();
+    elected["media"] = json!(MERGE);
+    for (kind, version) in EDITIONS {
+        for required in [true, false] {
+            let case = format!("{version} required={required}");
+            let api = openapi_patch(version, json!({"json": {}}), required);
+            let source = sdk::source_data(&api, None);
+            // Without media a supplied body is never sent.
+            let request = sdk::request(kind, &source, &unelected, None);
+            let (ok, why, sent) = outcome(request, &input).await;
+            assert!(!ok && sent.is_empty(), "{case}: {why} {sent:?}");
+            assert_eq!(why, "request-media-unchosen", "{case}");
+            // An explicit valid media is exactly what is sent.
+            let request = sdk::request(kind, &source, &elected, None);
+            let (ok, why, sent) = outcome(request, &input).await;
+            assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+            assert_eq!(sent[0].method, "PATCH", "{case}");
+            assert_eq!(sent[0].header("content-type"), Some(MERGE), "{case}");
+            assert_eq!(sent[0].text(), Some(r#"{"a":1}"#), "{case}");
+            let request = sdk::request(kind, &source, &unelected, None);
+            let (ok, why, sent) = outcome(request, "{}").await;
+            let fresh = pulled(kind, &api.to_string()).await;
+            if required {
+                // Before input, and a pull omits the target for want of media.
+                assert!(!ok && sent.is_empty(), "{case}: {why} {sent:?}");
+                assert_eq!(why, "request-media-unchosen", "{case}");
+                assert!(sdk::added(&fresh.result).is_empty(), "{case}");
+                assert_eq!(
+                    sdk::omissions(&fresh.result)[0].2,
+                    "openbindings.openapi.request-media-unchosen",
+                    "{case}"
+                );
+                continue;
+            }
+            // An optional body left out goes without content or Content-Type.
+            assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+            assert_eq!(sent[0].body, None, "{case}");
+            assert_eq!(sent[0].header("content-type"), None, "{case}");
+            // A pull offers the target without the body and says why, writing no media.
+            let offer = Offer::new(&fresh);
+            assert!(fresh.document.operation("patchItem").is_some(), "{case}");
+            let data = offer.data("patchItem");
+            assert!(data.get("media").is_none(), "{case}: {data}");
+            assert!(data["input"].get("body").is_none(), "{case}: {data}");
+            let said = offer.loss_entries("patchItem").iter().any(|loss| {
+                loss["reasonCode"] == "openbindings.openapi.request-body-not-sendable"
+                    && loss.to_string().contains("malformed")
+            });
+            assert!(said, "{case}: {}", offer.result);
+            assert_current(&fresh.document).await;
+            assert_bodiless_sent(&fresh.document, "{}").await;
+            // A body slot without media is the author's to complete.
+            let slotted = with_data(&fresh.document, "input", json!({"body":"payload"}));
+            assert_held_unproposed(&slotted, "request-media-unchosen").await;
+            assert!(held_data(&slotted).get("media").is_none(), "{case}");
+            assert_body_unsent(&slotted, &input).await;
+            assert_bodiless_sent(&slotted, "{}").await;
+            // An explicit election realizes the body the pull left out. Refresh proposes only
+            // the input that body adds, keeps the binding data as written and still reports
+            // the malformed key.
+            let pinned = with_data(&slotted, "media", json!(MERGE));
+            let (checked, after) = report(pinned.clone()).await;
+            let row = entry(&checked, PATCH_KEY);
+            assert_eq!(row["status"], "stale", "{case}: {row}");
+            assert_eq!(row["change"], "dangerous", "{case}: {row}");
+            assert_eq!(
+                row["message"], "The operation's input adds \"/properties/payload\".",
+                "{case}: {row}"
+            );
+            assert_eq!(
+                row["proposal"],
+                json!({"input": {"type":"object","properties":{"payload":{}},
+                    "additionalProperties":false}}),
+                "{case}: {row}"
+            );
+            assert_eq!(held_data(&after.document), held_data(&pinned), "{case}");
+            assert_eq!(held_data(&pinned)["media"], MERGE, "{case}");
+            assert!(
+                checked.to_string().contains("content-key-ignored"),
+                "{case}: {checked}"
+            );
+            // With that input taken the election is current and is what is sent.
+            let taken = edit(
+                &pinned,
+                &[Edit::set(
+                    &["operations", "patchItem", "input"],
+                    value(&row["proposal"]["input"]),
+                )],
+            );
+            assert_current(&taken).await;
+            let request = BindingRequest::new(taken.clone(), PATCH_KEY);
+            let (ok, why, sent) = outcome(request, &input).await;
+            assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+            assert_eq!(sent[0].header("content-type"), Some(MERGE), "{case}");
+            assert_eq!(sent[0].text(), Some(r#"{"a":1}"#), "{case}");
+            assert_bodiless_sent(&taken, "{}").await;
+        }
+        // Another method keeps its refusal before input, with or without a body.
+        let mut post = openapi_patch(version, json!({"json": {}}), false);
+        let item = post["paths"]["/items"].as_object_mut().unwrap();
+        let operation = item.remove("patch").unwrap();
+        item.insert("post".into(), operation);
+        let binding = json!({"method":"post","path":"/items","input":{"body":"payload"}});
+        let source = sdk::source_data(&post, None);
+        for body in ["{}", input.as_str()] {
+            let request = sdk::request(kind, &source, &binding, None);
+            let (ok, why, sent) = outcome(request, body).await;
+            assert!(
+                !ok && sent.is_empty(),
+                "{version} POST {body}: {why} {sent:?}"
+            );
+            assert_eq!(why, "request-media-unchosen", "{version} POST {body}");
         }
     }
 }

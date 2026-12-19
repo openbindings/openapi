@@ -2051,19 +2051,17 @@ impl<'a> Pull<'a> {
         if (profile
             .body
             .as_ref()
-            .is_some_and(|body| body.explicit_swagger_json)
+            .is_some_and(|body| body.explicit_swagger_json || body.patch())
             || profile.kind == crate::Kind::Swagger20 && data.method == "patch")
             && let Some((code, said, remedy)) = data.request_media_problem(profile)
         {
             return Ok(Err(unassessed(code, &said, &remedy)));
         }
         // An election the target no longer declares, or declares twice alike, is the author's
-        // to change, required body or optional. Removing it, or writing pull's choice in its
-        // place, would switch the PATCH algorithm unannounced.
-        if profile.kind == crate::Kind::Swagger20
-            && data.method == "patch"
-            && let Some(media) = data.media.as_deref()
-            && let Some(body) = profile.body.as_ref()
+        // to change, required body or optional, in every kind. Removing it, or writing pull's
+        // choice in its place, would switch the PATCH format unannounced.
+        if let Some(media) = data.media.as_deref()
+            && let Some(body) = profile.body.as_ref().filter(|body| body.patch())
             && (!body.matches(media) || body.ties(media))
         {
             return Ok(Err(unassessed(

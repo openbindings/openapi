@@ -781,6 +781,11 @@ impl Profile {
     pub(crate) fn sent_body(&self) -> Option<&crate::media::RequestMedia> {
         self.sent_body.as_ref().or(self.body.as_ref())
     }
+    /// The media type a call sends a PATCH body as when the binding names no `media`
+    /// ([`crate::media::RequestMedia::automatic_patch_media`]).
+    pub(crate) fn automatic_patch_media(&self) -> Option<String> {
+        self.sent_body()?.automatic_patch_media()
+    }
     /// partMedia is keyed by member name only. A shared choice must work
     /// in every form that takes it, even when the caller omits the field.
     pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
@@ -2180,6 +2185,7 @@ fn profile(
         if d.responses.is_empty() {
             return Err(incomplete("Swagger 2.0 requires response declarations.").into());
         }
+        // A PATCH body without consumes is read as a sole `*/*` ([`crate::media`]).
         if let Some(body) = &d.request_body
             && (body
                 .declaration
@@ -2188,7 +2194,10 @@ fn profile(
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .as_deref()
                 != Some("body")
-                || body.media.is_empty())
+                || body.media.is_empty()
+                    && !(body.media_unrestricted
+                        && operation.method() == Method::Patch
+                        && body.declaration.target.get("content").is_none()))
         {
             return Err(incomplete("The Swagger preview supports JSON body parameters. Other payloads and formData remain available for inspection.").into());
         }

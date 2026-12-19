@@ -908,7 +908,8 @@ A first-response 401 can ask again while a credential can still change.
 ### Request media
 
 Pull reports each malformed request or response content key. Well-formed siblings
-remain usable. A sole malformed request key needs an explicit concrete `media`.
+remain usable. A sole malformed request key needs an explicit concrete `media`. An
+optional PATCH body under it can still be left out without one, as below.
 For a form field whose `contentType` needs a choice, pull selects the first
 listed concrete type that can write it. A range-only declaration needs a
 matching choice in `partMedia`. Encoded multipart text carries the declared
@@ -926,6 +927,28 @@ before any request. So `[application/vnd.acme+json, */*]` sends
 `application/vnd.acme+json`, `[*/*]` sends `application/json`, `[application/json,
 text/json]` sends `application/json`, `[text/json, text/plain]` sends `text/json`, and
 `[text/plain, */*]` and `[application/json, model/gltf+json]` need `media`.
+
+A PATCH body follows a stricter rule in every kind, since its media type names the patch
+format. Without `media` it is sent only under a sole concrete key, or, when every key is
+`application/json` or `text/json` with the same schema and the same parameters,
+`charset=utf-8` aside, under one of them, `application/json` before `text/json`, then
+the key with fewer parameters, in any declaration order. Any other declaration needs `media`, whether or not this implementation can send each key.
+So `[*/*]`, `[application/*]`, a sole malformed key such as `[json]`,
+`[application/json-patch+json, text/plain]`,
+`[application/json-patch+json, application/merge-patch+json]` and
+`[application/json-patch+json, */*]` need `media`, and so do `application/json` and
+`text/json` keys with different schemas. A binding's `media` applies the most specific
+matching key as usual, a range included. Without that `media`, a call with a required
+body refuses before input (`request-media-unchosen`). A call with an optional body left
+out goes without content or `Content-Type`, and one that supplies the body is refused.
+A pull writes no `media` for a PATCH body. It omits a required body's target as
+`request-media-unchosen` and offers an optional body's target without the body, saying
+why. On refresh it keeps an election that still matches and reports one the target no
+longer matches, or matches twice alike, as `media-unmatched` with no proposal. It never
+writes its own choice in place of either. An author who adds the body slot and `media` to
+an offered optional body realizes a body the operation's input lacks. With the description
+otherwise unchanged, refresh reports the binding `stale` and proposes only the input with
+that body member, leaving the binding data as written.
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
 matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
@@ -1483,11 +1506,12 @@ no full Swagger 2.0 conformance is claimed.
   destination's canonical origin ([embedding](#embedding)).
 - **Media.** Request and response media come from the effective `consumes` and
   `produces`, where an operation's own list overrides the document's. The basic supported
-  body path is a `body` parameter sent as JSON under a declared media type. When the
-  effective `consumes` offers only a range such as `application/*`, a supplied body needs a
-  concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
-  value. Electing `application/xml` uses the raw codec, which sends octets that already are
-  XML and never converts a JSON object to XML. Not every media type is covered.
+  body path is a `body` parameter sent as JSON under a declared media type. When a PATCH
+  body's effective `consumes` offers only a range such as `application/*`, a supplied body
+  needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
+  value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
+  octets already are XML, and they are sent as they are. No JSON object is converted to
+  XML. Not every media type is covered.
 - **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
@@ -1500,7 +1524,14 @@ no full Swagger 2.0 conformance is claimed.
   type, as that `Content-Type`. Without `media` it is refused. A `media` naming the other
   type refuses the call whether or not the body is supplied. A required body under the same
   `consumes` still needs the JSON `media`, and an optional POST body keeps its refusal.
-  This rule covers the Swagger 2.0 preview only.
+  This mixed `consumes` rule covers the Swagger 2.0 preview only. Within the preview's
+  media limits the other PATCH rules follow [request media](#request-media), so
+  `[application/json, text/json]` sends `application/json`, the two sharing the body
+  parameter's schema. When the effective `consumes` is absent or empty, a PATCH body
+  follows the rule for a sole `*/*`. A supplied body needs a concrete `media`, which is
+  sent as written, and an optional body can be left out. A pull explains the missing
+  media, and a refresh keeps an explicit `media`. Other methods keep the
+  `swagger-profile-unimplemented` refusal.
 - **`readOnly`.** Before any request, once the input is mapped, the call checks only the
   body properties supplied against the body schema's `readOnly`. A supplied property the
   schema proves `readOnly` refuses (`body-unsendable`) and is never silently discarded. A
