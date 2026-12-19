@@ -1549,14 +1549,20 @@ impl RequestMedia {
         let (sent, index) = self.elect_key(media)?;
         Some((sent, self.form(index)))
     }
-    /// The canonical media type a PATCH body is sent as without `media`, as
-    /// [`Self::elect_key`] elects it. `None` for another method, or when no type is elected.
+    /// The canonical media type the declaration establishes for a PATCH body without
+    /// `media`, as [`Self::elect_key`] elects it. A call may still be unable to send it.
+    /// `None` for another method, or when no type is elected.
     pub fn automatic_patch_media(&self) -> Option<String> {
         if !self.patch {
             return None;
         }
         let (sent, _) = self.elect_key(None)?;
         Some(Media::parse(sent)?.canonical())
+    }
+    /// Whether the declaration leaves a PATCH body's format to the binding's `media`. No
+    /// type is elected without `media`, and the body is usable. `false` for another method.
+    pub fn patch_format_open(&self) -> bool {
+        self.patch && self.patch_unelected && !self.unusable
     }
     /// The authored Swagger 2.0 body Schema Object, whichever key is elected; `None` under 3.x.
     pub fn swagger_body(&self) -> Option<&Value> {
@@ -2106,6 +2112,13 @@ mod tests {
             let body = patch(keys, true);
             assert_eq!(body.sent(None), sent, "{keys:?}");
             assert_eq!(body.patch_unelected, sent.is_none(), "{keys:?}");
+            // An election and an open format exclude each other.
+            assert_eq!(body.patch_format_open(), sent.is_none(), "{keys:?}");
+            assert_eq!(
+                body.automatic_patch_media().is_some(),
+                sent.is_some(),
+                "{keys:?}"
+            );
             // Pull writes no media either way, and chooses nothing for an open format.
             let chosen = body.choose(&Running, &Default::default());
             let written = match sent {
@@ -2138,6 +2151,9 @@ mod tests {
                 "{keys:?}"
             );
         }
+        // An unusable body leaves no format open, and neither does another method.
+        assert!(!patch(&["application/json", "Application/JSON"], true).patch_format_open());
+        assert!(!media(&[json_patch, merge]).patch_format_open());
         // Other methods keep the OA31-033 election.
         assert_eq!(
             media(&[json_patch, "text/plain"]).sent(None),
