@@ -3183,9 +3183,11 @@ impl<'a> Projector<'a> {
             }
             let quoted = crate::stop::quoted(param.name());
             let mut said = Vec::new();
-            if let Some(range) = declaration
-                .get("content")
-                .and_then(|content| Some(content.members()?.next()?.0.to_owned()))
+            // A parameter whose content the profile does not read has no representation.
+            if profile.content.contains_key(&slot)
+                && let Some(range) = declaration
+                    .get("content")
+                    .and_then(|content| Some(content.members()?.next()?.0.to_owned()))
                 && crate::media::Media::parse(&range).is_some_and(|m| m.text_range())
             {
                 said.push((

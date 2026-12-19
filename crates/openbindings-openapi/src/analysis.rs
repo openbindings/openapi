@@ -2289,8 +2289,16 @@ fn profile(
             shared_keys.insert((location, compared.clone()), param.api_keys.clone());
         }
         let raw = param.resolved().target;
+        // Past the preview's check above, a Swagger 2.0 query array is a `multi` one, which
+        // sends each item as its own pair. Swagger 2.0 defines no `style`, `explode`,
+        // `allowReserved` or `content`, and the client reads none of them for it, so the
+        // profile reads them only for other parameters.
+        let multi = kind == Kind::Swagger20
+            && location == "query"
+            && raw.get("type").is_some_and(|v| v.as_str() == Some("array"));
+        let styling = |key: &str| raw.get(key).filter(|_| !multi);
         if kind == Kind::Swagger20 && location == "query" {
-            if raw.get("type").is_some_and(|v| v.as_str() == Some("array")) {
+            if multi {
                 repeated_queries.insert(param.name().to_owned());
             }
             // Only an explicit `true` permits an empty value. A value of another JSON type
@@ -2303,8 +2311,7 @@ fn profile(
             }
         }
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
-        let style = raw
-            .get("style")
+        let style = styling("style")
             .map(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| {
                 Some(
@@ -2488,7 +2495,7 @@ fn profile(
                 }
             }
             whole_query = Some(form);
-        } else if let Some(declared) = raw.get("content") {
+        } else if let Some(declared) = styling("content") {
             if json_query {
                 let authored = declared
                     .members()
@@ -2595,13 +2602,11 @@ fn profile(
                 Remedy::description(format!("{}/style", raw.location().pointer)),
             ));
         }
-        let explode = raw.get("explode").and_then(|v| v.as_bool());
+        let explode = styling("explode").and_then(|v| v.as_bool());
         // `allowReserved` applies to query parameters only (OA31-065); elsewhere it changes
         // nothing.
-        if location == "query" && raw.get("content").is_none() {
-            let reserved = raw
-                .get("allowReserved")
-                .is_some_and(|v| v.as_bool() == Some(true));
+        if location == "query" && styling("content").is_none() {
+            let reserved = styling("allowReserved").is_some_and(|v| v.as_bool() == Some(true));
             let query = QueryStyle::read(style.as_deref(), explode, reserved);
             if query.style == QueryKind::DeepObject && name.contains(['[', ']']) {
                 if param.required() {

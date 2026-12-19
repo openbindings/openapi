@@ -1557,6 +1557,12 @@ no full Swagger 2.0 conformance is claimed.
   reports that binding `stale` with a `breaking` change, proposes the input with
   `minLength: 1`, and leaves the binding data as it is. Path and header parameters ignore
   `allowEmptyValue`.
+- **OpenAPI 3.x keys under `multi`.** A query array under `collectionFormat: multi` sends
+  one pair per item, each item percent-encoded once as data. Any `style`, `explode`,
+  `allowReserved` or `content` the declaration also holds is left unread. Swagger 2.0
+  defines none of these keys, and the client reads none of them there. The checks of
+  the items and of `allowEmptyValue` still apply, a malformed Swagger declaration keeps
+  its refusal, and a pull projects the array as it does without those keys.
 - **Outside this preview.** `formData` parameters, and arrays outside the body other than
   query arrays of primitive items under `collectionFormat: multi`, are outside this initial
   preview. Not every security definition is covered.
