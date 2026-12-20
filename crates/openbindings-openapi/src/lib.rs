@@ -56,6 +56,7 @@ pub use dynamic_openapi_client::{
     transport,
 };
 pub use invocation::{InvocationFuture, Preflight, PreparedSource, Transport, TransportReport};
+pub use media::RequestMediaElection;
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use remedy::Remedy;

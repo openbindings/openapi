@@ -786,3 +786,83 @@ kinds! {
     openapi_31: KIND_31, "3.1.2";
     openapi_32: KIND_32, "3.2.0";
 }
+
+#[test]
+fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
+    use openbindings_invocation::CancellationToken;
+    use openbindings_openapi::RequestMediaElection::{Format, Open};
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let provider = OpenApi::default();
+        let snapshot = |api: &Value, method: &str, media: Option<&str>| {
+            let document = sdk::document(
+                kind,
+                Some(&sdk::source_data(api, None)),
+                Some(&binding(method, media).to_string()),
+            );
+            let prepared = provider.prepare_source(
+                document.source(sdk::SOURCE).unwrap(),
+                &CancellationToken::new(),
+            );
+            assert_eq!(prepared.implicit_request_media("missing"), None);
+            let result = prepared.implicit_request_media(sdk::BINDING);
+            let legacy = if method == "patch" {
+                result.as_ref()
+            } else {
+                None
+            };
+            assert_eq!(
+                prepared.patch_media_open(sdk::BINDING),
+                legacy == Some(&Open)
+            );
+            assert_eq!(
+                prepared.elected_patch_media(sdk::BINDING).as_ref(),
+                match legacy {
+                    Some(Format(media)) => Some(media),
+                    _ => None,
+                }
+            );
+            result
+        };
+        for method in ["post", "put"] {
+            let mut api = description(version, method, &["*/*"], false);
+            assert_eq!(snapshot(&api, method, None), Some(Format(JSON.into())));
+            assert_eq!(snapshot(&api, method, Some(JSON)), None);
+            let operation = &mut api["paths"]["/items"][method];
+            if kind == KIND_20 {
+                operation["parameters"][0]["schema"] = json!({"type":"string"});
+            } else {
+                operation["requestBody"]["content"]["*/*"]["schema"] = json!({"type":"string"});
+            }
+            assert_eq!(snapshot(&api, method, None), Some(Open));
+            assert_eq!(snapshot(&api, method, Some(JSON)), None);
+            let replacement = description(version, method, &["Application/Vnd.Acme+Json"], true);
+            assert_eq!(
+                snapshot(&replacement, method, None),
+                Some(Format("application/vnd.acme+json".into()))
+            );
+            let mut empty = replacement;
+            empty["paths"]["/items"][method] = json!({"responses":{"204":{"description":"empty"}}});
+            assert_eq!(snapshot(&empty, method, None), None);
+        }
+        let patch = description(version, "patch", &["*/*"], false);
+        assert_eq!(snapshot(&patch, "patch", None), Some(Open));
+        assert_eq!(snapshot(&patch, "patch", Some(MERGE)), None);
+        let elected = description(version, "patch", &[MERGE_SPELLED], true);
+        assert_eq!(
+            snapshot(&elected, "patch", None),
+            Some(Format(MERGE.into()))
+        );
+        let delete = description(version, "delete", &[JSON], true);
+        assert_eq!(snapshot(&delete, "delete", None), None);
+        if kind == KIND_20 {
+            // This edition's non-PATCH preview has no usable profile for this range.
+            let unavailable = description(version, "put", &["application/*"], true);
+            assert_eq!(snapshot(&unavailable, "put", None), None);
+        }
+    }
+}

@@ -620,6 +620,16 @@ enum WildcardHold {
     Unresolved,
 }
 
+/// How a supplied request body would be represented without an explicit binding
+/// `media`. See [`crate::PreparedSource::implicit_request_media`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestMediaElection {
+    /// A canonical media type. This describes the selection, not codec support.
+    Format(String),
+    /// The binding author must choose the format before sending content.
+    Open,
+}
+
 /// A declared request body's media keys.
 pub(crate) struct RequestMedia {
     keys: Vec<Key>,
@@ -1667,15 +1677,21 @@ impl RequestMedia {
         let (sent, index) = self.elect_key(media)?;
         Some((sent, self.form(index)))
     }
-    /// The canonical media type the declaration establishes for a PATCH body without
-    /// `media`, as [`Self::elect_key`] elects it. A call may still be unable to send it.
-    /// `None` for another method, or when no type is elected.
-    pub fn automatic_patch_media(&self) -> Option<String> {
-        if !self.patch {
-            return None;
+    /// Use the same selector as dispatch, including the final most-specific key.
+    pub fn implicit_election(&self) -> Option<RequestMediaElection> {
+        match self.elect_key(None) {
+            Some((sent, index)) if self.patch || self.keys[index].excluded.is_none() => Some(
+                RequestMediaElection::Format(Media::parse(sent)?.canonical()),
+            ),
+            None if self.patch_format_open()
+                || (!self.patch
+                    && !self.unusable
+                    && self.keys.iter().any(|key| key.excluded.is_none())) =>
+            {
+                Some(RequestMediaElection::Open)
+            }
+            _ => None,
         }
-        let (sent, _) = self.elect_key(None)?;
-        Some(Media::parse(sent)?.canonical())
     }
     /// Whether the declaration leaves a PATCH body's format to the binding's `media`. No
     /// type is elected without `media`, and the body is usable. `false` for another method.
@@ -1972,7 +1988,10 @@ pub(crate) fn sequential(media: &MediaType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPARED, KEYS, Media, RequestMedia, ResponseMedia, accept_field, valid};
+    use super::{
+        COMPARED, KEYS, Media, RequestMedia, RequestMediaElection, ResponseMedia, accept_field,
+        valid,
+    };
 
     #[test]
     fn many_parameters_are_read_and_matched_in_linear_work() {
@@ -2233,7 +2252,10 @@ mod tests {
             // An election and an open format exclude each other.
             assert_eq!(body.patch_format_open(), sent.is_none(), "{keys:?}");
             assert_eq!(
-                body.automatic_patch_media().is_some(),
+                matches!(
+                    body.implicit_election(),
+                    Some(RequestMediaElection::Format(_))
+                ),
                 sent.is_some(),
                 "{keys:?}"
             );

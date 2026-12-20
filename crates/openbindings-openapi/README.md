@@ -68,6 +68,14 @@ serving several sources keeps one provider for each and owns that map and its ev
 Each use compares the source's whole data with the cached one's. To judge many bindings of
 one source, `prepare_source(source, &cancellation)` reads it once, and the returned
 `PreparedSource` answers `preflight_details` for each binding key.
+
+To compare two source snapshots, call `implicit_request_media(binding_key)`
+on each prepared source. For a POST, PUT or PATCH body without a binding
+`media`, `RequestMediaElection::Format` carries the canonical type and
+`Open` means the author needs to choose. `None` means no comparison is
+available, including for an explicit selection or unavailable profile. This
+inspection predicts neither the presence of a body nor successful dispatch.
+
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. So is each
 [JSONata expression](#jsonata-expressions) a binding carries. `kind_for(text)` picks
