@@ -8,6 +8,8 @@
 //! chooses an origin and supplies its credential. The GET and the PATCH are separate
 //! tests, so one failing leaves the other's evidence. The synthetic counterpart runs as
 //! ordinary tests; the unmodified publisher original runs, ignored, from the file at `KUBE`.
+//! Beside them, a small description checks that preflight refuses a constant body giving a
+//! `readOnly` member as every call does, before any request or credential challenge.
 //! Every failure names its stage, the refusal's code, class, remedy and reason, and what
 //! was sent, with the credential redacted.
 #[path = "support/sdk.rs"]
@@ -21,8 +23,8 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings_invocation::{BindingRequest, InvocationError};
-use openbindings_openapi::{KIND_20, OpenApi, Preflight};
+use openbindings_invocation::{BindingRequest, CancellationToken, InvocationError};
+use openbindings_openapi::{KIND_20, KIND_31, OpenApi, Options, Preflight, Refusal, RefusalClass};
 use serde_json_compat::{Value, json};
 use std::{pin::Pin, sync::Arc};
 use wire::{Seen, Wire};
@@ -538,4 +540,323 @@ async fn the_kubernetes_original_get_is_sent_through_its_pulled_binding() {
 #[ignore = "requires the unmodified Kubernetes Swagger 2.0 description at KUBE"]
 async fn the_kubernetes_original_patch_is_sent_only_under_its_chosen_media() {
     patch(&original()).await;
+}
+
+/// The origin [`notes`] declares.
+const NOTES: &str = "https://notes.example.test";
+/// The API key [`notes`] asks for at [`NOTES`].
+const KEY: &str = "notes-key";
+/// A value a binding writes for a `readOnly` member, which no reason shows.
+const WRITTEN: &str = "written-member-value";
+
+/// A secured POST whose JSON body is a `Note` with a `readOnly` `id`, or the `Pinned` subtype
+/// its `kind` selects, which adds a `readOnly` `pin`, with an optional `draft` query.
+fn notes() -> Value {
+    let note = json!({"$ref": "#/definitions/Note"});
+    let pin = json!({"properties": {"pin": {"type": "string", "readOnly": true}}});
+    json!({
+        "swagger": "2.0",
+        "info": {"title": "Notes", "version": "1"},
+        "host": "notes.example.test",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "produces": ["application/json"],
+        "securityDefinitions": {"Key": {"type": "apiKey", "name": "X-Key", "in": "header"}},
+        "security": [{"Key": []}],
+        "definitions": {
+            "Note": {"type": "object", "discriminator": "kind", "required": ["kind"],
+                "properties": {
+                    "kind": {"type": "string"},
+                    "id": {"type": "string", "readOnly": true},
+                    "text": {"type": "string"}
+                }},
+            "Pinned": {"allOf": [note, pin]}
+        },
+        "paths": {"/notes": {"post": {
+            "parameters": [
+                {"in": "body", "name": "note", "required": true, "schema": note},
+                {"in": "query", "name": "draft", "type": "string"}
+            ],
+            "responses": {"200": {"description": "OK", "schema": {"type": "object"}}}
+        }}}
+    })
+}
+
+/// The request for a binding of the POST at `/notes` in the `kind` description `api`, with
+/// the member map `input`.
+fn post(kind: &str, api: &Value, input: &Value, context: Option<&Value>) -> BindingRequest {
+    let binding = json!({"path": "/notes", "method": "post", "input": input});
+    sdk::request(kind, &source(&api.to_string()), &binding, context)
+}
+
+/// The request for a binding of the POST in [`notes`] with the member map `input`.
+fn note(input: &Value, context: Option<&Value>) -> BindingRequest {
+    post(KIND_20, &notes(), input, context)
+}
+
+/// The credential [`notes`] asks for.
+fn keyed() -> Value {
+    json!({"credentials": {NOTES: {"Key": KEY}}})
+}
+
+/// The refusal of a call under `options` that ended `ERR_REFUSED` and sent nothing.
+async fn refused(stage: &str, options: Options, request: BindingRequest, input: &str) -> Refusal {
+    let seen = Seen::default();
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(recorder(seen.clone()));
+    let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+    let sent: Vec<String> = seen.borrow().iter().map(shown).collect();
+    let error = result.as_ref().err().map(InvocationError::code);
+    let listed = sent.join("; ");
+    assert_eq!(error, Some("ERR_REFUSED"), "{stage}: sent [{listed}]");
+    assert!(sent.is_empty(), "{stage}: sent [{listed}]");
+    let why = why.unwrap_or_else(|| panic!("{stage}: no reason reported"));
+    let refusal = sdk::openapi(&why).refusal();
+    refusal.unwrap_or_else(|| panic!("{stage}: {why}")).clone()
+}
+
+/// Check that `why` refuses the body member at `member` as `readOnly` at `declared`, with
+/// its remedy at `remedy`, and shows no value written for it.
+fn read_only(stage: &str, why: &Refusal, member: &str, declared: &str, remedy: (&str, &str)) {
+    let message = why.to_string();
+    assert_eq!(why.code(), "body-unsendable", "{stage}: {message}");
+    let cannot = Some(RefusalClass::CannotBeSent);
+    assert_eq!(why.class(), cannot, "{stage}: {message}");
+    let action = (why.remedy().kind(), why.remedy().target());
+    assert_eq!(action, remedy, "{stage}: {message}");
+    assert!(message.contains(member), "{stage}: {message}");
+    assert!(message.contains("readOnly"), "{stage}: {message}");
+    assert!(message.contains(declared), "{stage}: {message}");
+    assert!(!message.contains(WRITTEN), "{stage}: shows the value");
+}
+
+/// A constant body giving a `readOnly` member, declared by the body's model or by the
+/// subtype its constant `kind` selects, is in every call, so every call refuses it. Preflight
+/// predicts that refusal, with or without the credential, as the same reason, and neither
+/// sends a request nor asks for the credential. A query beside the body, constant or taken
+/// from input, leaves the body as it is, and a source read once predicts the same refusal.
+/// The reason names the member's place in the binding data and the declaring schema, never
+/// the written value.
+#[tokio::test]
+async fn a_swagger_constant_body_with_a_read_only_member_is_refused_by_preflight_as_by_a_call() {
+    let credential = keyed();
+    let control = CancellationToken::new();
+    for (constant, member, declared) in [
+        (
+            json!({"kind": "Note", "id": WRITTEN, "text": "t"}),
+            "/id",
+            "/definitions/Note/properties/id",
+        ),
+        (
+            json!({"kind": "Pinned", "text": "t", "pin": WRITTEN}),
+            "/pin",
+            "/definitions/Pinned/allOf/1/properties/pin",
+        ),
+    ] {
+        let alone = json!({"body": {"const": constant}});
+        let beside = json!({"body": {"const": constant}, "query": {"draft": {"const": "d"}}});
+        let taking = json!({"body": {"const": constant}, "query": {"draft": "draft"}});
+        let place = format!("/input/body/const{member}");
+        let remedy = ("bindingData", place.as_str());
+        let literal = format!("{member} of the binding's literal body");
+        for (map, input, given) in [
+            ("alone", &alone, "{}"),
+            ("beside a constant query", &beside, "{}"),
+            ("beside an input query", &taking, r#"{"draft":"yes"}"#),
+        ] {
+            for context in [None, Some(&credential)] {
+                let stage = format!("constant {member} {map} with context {}", context.is_some());
+                let preflight = sdk::checked_preflight(&OpenApi::default(), &note(input, context));
+                let preflight = preflight.unwrap();
+                let Preflight::Refused(predicted_why) = &preflight else {
+                    panic!("{stage}: preflight {}", predicted(&preflight));
+                };
+                let call = refused(&stage, Options::default(), note(input, context), given).await;
+                for why in [predicted_why, &call] {
+                    read_only(&stage, why, &literal, declared, remedy);
+                }
+                assert_eq!(predicted_why.to_string(), call.to_string(), "{stage}");
+            }
+            let stage = format!("constant {member} {map} through a prepared source");
+            let source = note(input, None).interface.source(sdk::SOURCE).unwrap();
+            let prepared = OpenApi::default().prepare_source(source, &control);
+            let preflight = prepared.preflight_details(sdk::BINDING, &control).unwrap();
+            let Preflight::Refused(why) = &preflight else {
+                panic!("{stage}: {}", predicted(&preflight));
+            };
+            read_only(&stage, why, &literal, declared, remedy);
+        }
+    }
+}
+
+/// Controls for the constant `readOnly` check. A constant body with no `readOnly` member, under
+/// a `kind` that selects no subtype, is predicted to need the credential, then ready, alone
+/// or beside an input query, and is sent as written once the credential is supplied.
+/// Preflight reads no body taking input, so a `readOnly` member from input or through the rest
+/// slot is predicted as before. The call refuses each by its place before asking for the
+/// credential. An OpenAPI 3.1 body has no Swagger body schema, so a constant one with a
+/// `readOnly` member is predicted as before.
+#[tokio::test]
+async fn a_swagger_valid_constant_body_is_sent_and_a_body_taking_input_is_checked_by_the_call() {
+    let credential = keyed();
+    let constant = json!({"kind": "Note", "text": "t"});
+    let input = json!({"body": {"const": constant}});
+    let taking = json!({"body": {"const": constant}, "query": {"draft": "draft"}});
+    let from_input = json!({"body": "note"});
+    let note_input = json!({"note": {"kind": "Note", "id": WRITTEN, "text": "t"}});
+    let note_input = note_input.to_string();
+    let rest = json!({"body": "*"});
+    let rest_input = json!({"kind": "Note", "id": WRITTEN, "text": "t"}).to_string();
+    let swagger = notes();
+    let openapi = json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Notes", "version": "1"},
+        "servers": [{"url": NOTES}],
+        "components": {"securitySchemes": {
+            "Key": {"type": "apiKey", "name": "X-Key", "in": "header"}
+        }},
+        "security": [{"Key": []}],
+        "paths": {"/notes": {"post": {
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "readOnly": true}}
+            }}}},
+            "responses": {"200": {"description": "OK"}}
+        }}}
+    });
+    let stored = json!({"body": {"const": {"id": WRITTEN}}});
+    for (kind, api, map) in [
+        (KIND_20, &swagger, &input),
+        (KIND_20, &swagger, &taking),
+        (KIND_20, &swagger, &from_input),
+        (KIND_20, &swagger, &rest),
+        (KIND_31, &openapi, &stored),
+    ] {
+        for context in [None, Some(&credential)] {
+            let stage = format!(
+                "preflight of {kind} {map} with context {}",
+                context.is_some()
+            );
+            let request = post(kind, api, map, context);
+            let preflight = sdk::checked_preflight(&OpenApi::default(), &request);
+            let preflight = preflight.unwrap();
+            let expected = matches!(
+                (context, &preflight),
+                (None, Preflight::Challenge(_)) | (Some(_), Preflight::Ready)
+            );
+            assert!(expected, "{stage}: {}", predicted(&preflight));
+        }
+    }
+
+    let stage = |context: &str| format!("valid constant body {context}");
+    let before = dispatch(stage("without context"), note(&input, None), "{}").await;
+    let need = before.challenge();
+    assert_eq!(
+        sdk::credential_origin(&need["schema"]).as_deref(),
+        Some(NOTES),
+        "{need}"
+    );
+    for (map, given, query) in [
+        (&input, "{}", ""),
+        (&taking, r#"{"draft":"yes"}"#, "?draft=yes"),
+    ] {
+        let at = stage(&format!("{map} with the credential"));
+        let done = dispatch(at, note(map, Some(&credential)), given).await;
+        let wire = done.one();
+        let explain = done.explain();
+        assert_eq!(wire.method, "POST", "{explain}");
+        assert_eq!(wire.target, format!("{NOTES}/notes{query}"), "{explain}");
+        assert_eq!(wire.header("x-key"), Some(KEY), "{explain}");
+        assert_eq!(
+            wire.header("content-type"),
+            Some("application/json"),
+            "{explain}"
+        );
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(constant.to_string().as_str()),
+            "{explain}"
+        );
+    }
+
+    let declared = "/definitions/Note/properties/id";
+    for (map, given, at, remedy) in [
+        (
+            &from_input,
+            note_input.as_str(),
+            "The body member at /note/id",
+            ("input", "/note/id"),
+        ),
+        (
+            &rest,
+            rest_input.as_str(),
+            "The body member at /id",
+            ("input", "/id"),
+        ),
+    ] {
+        for context in [None, Some(&credential)] {
+            let stage = format!("call of {map} with context {}", context.is_some());
+            let why = refused(&stage, Options::default(), note(map, context), given).await;
+            read_only(&stage, &why, at, declared, remedy);
+        }
+    }
+}
+
+/// The walk's other outcomes reach preflight for a constant body as they reach the call. A
+/// reference that does not resolve and decides a constant member, and a budget too small for
+/// the walk, refuse both with the same reason, which shows no value. A cancelled preflight of
+/// a source read once ends cancelled.
+#[tokio::test]
+async fn a_swagger_constant_body_meets_the_read_only_walk_outcomes_in_preflight() {
+    let mut unresolved = notes();
+    unresolved["definitions"]["Note"]["properties"]["owner"] =
+        json!({"$ref": "#/definitions/Missing"});
+    let owner = json!({"body": {"const": {"kind": "Note", "text": "t", "owner": WRITTEN}}});
+    let swagger = notes();
+    let id = json!({"body": {"const": {"kind": "Note", "id": WRITTEN, "text": "t"}}});
+    let mut small = Options::default();
+    small.limits.schema_fact_work = 4;
+    for (stage, options, api, input, code, reason) in [
+        (
+            "an unresolved reference",
+            Options::default(),
+            &unresolved,
+            &owner,
+            "parameter-declaration-unusable",
+            "does not resolve",
+        ),
+        (
+            "a small budget",
+            small,
+            &swagger,
+            &id,
+            "description-limit",
+            "Checking the body for readOnly properties",
+        ),
+    ] {
+        let provider = OpenApi::new(options.clone()).unwrap();
+        let preflight = sdk::checked_preflight(&provider, &post(KIND_20, api, input, None));
+        let preflight = preflight.unwrap();
+        let Preflight::Refused(predicted_why) = &preflight else {
+            panic!("{stage}: preflight {}", predicted(&preflight));
+        };
+        let call = refused(stage, options, post(KIND_20, api, input, None), "{}").await;
+        let message = call.to_string();
+        for why in [predicted_why, &call] {
+            assert_eq!(why.code(), code, "{stage}: {why}");
+        }
+        assert_eq!(predicted_why.to_string(), message, "{stage}");
+        assert!(message.contains(reason), "{stage}: {message}");
+        assert!(!message.contains(WRITTEN), "{stage}: shows the value");
+    }
+    let live = CancellationToken::new();
+    let source = note(&id, None).interface.source(sdk::SOURCE).unwrap();
+    let prepared = OpenApi::default().prepare_source(source, &live);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error = prepared
+        .preflight_details(sdk::BINDING, &cancelled)
+        .unwrap_err();
+    assert_eq!(error.code(), InvocationError::cancelled().code());
 }
