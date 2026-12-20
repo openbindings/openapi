@@ -1,7 +1,7 @@
 //! Replays the refusal audit fixtures through the public carrier for each cause.
 #[path = "support/sdk.rs"]
 mod sdk;
-use openbindings_invocation::{BindingRequest, CancellationToken};
+use openbindings_invocation::{BindingRequest, CancellationToken, InvocationError};
 use openbindings_kind_description::{
     CheckFailure, CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
     KindError, SourceCheckerExt,
@@ -11,6 +11,7 @@ use openbindings_openapi::{
     ResourceInput, Transport, TransportReport, diagnostics::Code, transport::*,
 };
 use openbindings_source_pull::{PullError, PullFailure, PullRequest, SourcePullerExt};
+use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -625,4 +626,57 @@ async fn each_catalogued_cause_names_the_action() {
         "missing cases for catalog rows {catalog:?}"
     );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// A source the adapter cannot admit stops a preflight, a prepared source's preflight and a
+// call alike. Each stops with the admission's own refusal while it is live, and as cancelled
+// once it is not.
+fn oversized() -> (OpenApi, BindingRequest) {
+    let api = json!({"openapi":"3.1.1","info":{"title":"Health","version":"1"},
+        "servers":[{"url":"https://api.example"}],
+        "paths":{"/health":{"get":{"responses":{"204":{"description":"ok"}}}}}});
+    let binding = json!({"path":"/health","method":"get"});
+    let data = sdk::source_data(&api, None);
+    let request = sdk::request(openbindings_openapi::KIND_31, &data, &binding, None);
+    let mut options = Options::default();
+    options.source_bytes = 16;
+    (OpenApi::new(options).unwrap(), request)
+}
+
+#[tokio::test]
+async fn an_unadmitted_source_refuses_with_its_own_code_on_every_path() {
+    let (provider, request) = oversized();
+    let live = CancellationToken::new();
+    let Ok(Preflight::Refused(refusal)) = sdk::checked_preflight(&provider, &request) else {
+        panic!("the preflight is refused");
+    };
+    assert_eq!(refusal.code(), "source-limit");
+    let source = request.interface.source(sdk::SOURCE).unwrap();
+    let prepared = provider.prepare_source(source, &live);
+    assert_eq!(prepared.error().unwrap().code(), "source-limit");
+    let Ok(Preflight::Refused(refusal)) = prepared.preflight_details(sdk::BINDING, &live) else {
+        panic!("the prepared source's preflight is refused");
+    };
+    assert_eq!(refusal.code(), "source-limit");
+    match provider.call_result(&request, None).await {
+        Ok(Call::Refused(refusal)) => assert_eq!(refusal.code(), "source-limit"),
+        other => panic!("the call is refused, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_cancelled_judgment_of_an_unadmitted_source_refuses_nothing() {
+    let (provider, request) = oversized();
+    let source = request.interface.source(sdk::SOURCE).unwrap();
+    // Read while live, so the source's own refusal is kept for the later judgment.
+    let prepared = provider.prepare_source(source, &CancellationToken::new());
+    assert_eq!(prepared.error().unwrap().code(), "source-limit");
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    // The binding has no expressions, so admission checks no cancellation and the kept
+    // refusal reaches the cancelled judgment.
+    let error = prepared
+        .preflight_details(sdk::BINDING, &cancelled)
+        .unwrap_err();
+    assert_eq!(error.code(), InvocationError::cancelled().code());
 }

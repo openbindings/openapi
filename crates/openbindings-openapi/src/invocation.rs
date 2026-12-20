@@ -9,7 +9,7 @@ use crate::{
     redirect, request, response,
     sealed::Slot,
     security, server,
-    stop::{Refusal, Stop, classified, refused_because},
+    stop::{Refusal, Stop, classified, denied, refused_because},
 };
 use crate::{Message, Remedy};
 use dynamic_openapi_client::{
@@ -1699,10 +1699,7 @@ fn bound<'d>(
         method.as_deref().unwrap_or(""),
         data.get("additionalMethod").is_some(),
     );
-    let p = prepare(&source, Some(target)).map_err(|error| match error.refusal() {
-        Some(refusal) if !control.is_cancelled() => Stop::Refused(refusal),
-        _ => InvocationError::cancelled().into(),
-    })?;
+    let p = prepare(&source, Some(target)).map_err(|error| denied(&error, control))?;
     let data = BindingData::for_kind(data, p.graph.kind).map_err(unacted_refusal)?;
     let target = p.selected_unit(&data.path, &data.method, data.additional);
     if data.additional

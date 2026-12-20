@@ -7,7 +7,7 @@
 //! completion, a context challenge, cancellation or an absent binding, is its portable
 //! error as it is.
 use crate::{Message, Remedy};
-use openbindings_invocation::InvocationError;
+use openbindings_invocation::{CancellationToken, InvocationError};
 
 /// A host-side refusal class from OA31-135.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +152,15 @@ impl Refusal {
     }
 }
 
+/// The stop of a call that a source admission or description budget denied with `error`:
+/// the error's refusal, or cancellation once the call is cancelled or when the error is one.
+pub(crate) fn denied(error: &crate::Error, control: &CancellationToken) -> Stop {
+    match error.refusal() {
+        Some(refusal) if !control.is_cancelled() => Stop::Refused(refusal),
+        _ => InvocationError::cancelled().into(),
+    }
+}
+
 /// Record a class for a reason shared by refusals with different causes.
 pub(crate) fn classified(
     reason: &'static str,
@@ -192,3 +201,39 @@ impl From<Stop> for InvocationError {
 #[cfg(test)]
 #[path = "../tests/support/refusal_codes.rs"]
 mod refusal_codes;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_denied_source_refuses_only_a_live_call() {
+        use crate::diagnostics::Code;
+        // A budget error of the kind `bound()` passes on, and the error `ReadOnly::target`
+        // makes of a client limit.
+        let control = CancellationToken::new();
+        let cancelled = InvocationError::cancelled();
+        let limited = [
+            crate::Error::over_results("result-limit"),
+            crate::analysis::stopped(&crate::Diagnostic::new(Code::Limit), "description-limit")
+                .expect("the client limit stops the analysis"),
+        ];
+        for (error, code) in limited.iter().zip(["result-limit", "description-limit"]) {
+            let Stop::Refused(refusal) = denied(error, &control) else {
+                panic!("a live call is refused");
+            };
+            assert_eq!(refusal.code(), code);
+        }
+        let Stop::Ended(error) = denied(&crate::Error::cancelled(), &control) else {
+            panic!("a cancelled analysis refuses nothing");
+        };
+        assert_eq!(error.code(), cancelled.code());
+        control.cancel();
+        for error in &limited {
+            let Stop::Ended(error) = denied(error, &control) else {
+                panic!("a cancelled call refuses nothing");
+            };
+            assert_eq!(error.code(), cancelled.code());
+        }
+    }
+}

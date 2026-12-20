@@ -29,7 +29,7 @@
 //!
 //! A pull reads the same graph for authoring notices ([`ReadOnly::discriminators`]) and
 //! changes nothing a call reads.
-use crate::stop::{Stop, refused_because};
+use crate::stop::{Stop, denied, refused_because};
 use crate::{Remedy, analysis, request};
 use dynamic_openapi_client::{
     Cancellation, Document,
@@ -794,10 +794,7 @@ impl<'a> ReadOnly<'a> {
         match edge.resolve_static_with_cancellation(self.cancellation) {
             Ok(resolved) => Ok(Some(resolved.target().authored())),
             Err(diagnostic) => match analysis::stopped(&diagnostic, "description-limit") {
-                Some(error) => Err(match error.refusal() {
-                    Some(refusal) if !self.control.is_cancelled() => Stop::Refused(refusal),
-                    _ => InvocationError::cancelled().into(),
-                }),
+                Some(error) => Err(denied(&error, self.control)),
                 None => Ok(None),
             },
         }
@@ -865,4 +862,54 @@ fn pointer(trail: &[(Option<usize>, Token<'_>)], mut at: Option<usize>, name: &s
         .rev()
         .map(|token| format!("/{token}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kind, Options};
+    use serde_json_compat::json;
+
+    #[test]
+    fn a_cancelled_resolution_ends_the_walk_as_cancelled() {
+        let to = |name: &str| json!({"$ref": format!("#/definitions/{name}")});
+        let api = json!({
+            "swagger": "2.0",
+            "info": {"title": "ReadOnly", "version": "1"},
+            "host": "fields.example.test",
+            "schemes": ["https"],
+            "consumes": ["application/json"],
+            "definitions": {
+                "Item": {"type": "object", "properties": {
+                    "id": {"type": "integer", "readOnly": true}
+                }},
+                "Alias": to("Item")
+            },
+            "paths": {"/items": {"post": {
+                "parameters": [
+                    {"in": "body", "name": "body", "required": true, "schema": to("Alias")}
+                ],
+                "responses": {"204": {"description": "ok"}}
+            }}}
+        });
+        let data = crate::json(&json!({"document": api.to_string()})).unwrap();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let live = Cancellation::default();
+        let prepared =
+            analysis::prepare(Kind::Swagger20, &data, &Options::default(), &never, &live).unwrap();
+        let reference = (prepared.document.root().get("definitions"))
+            .and_then(|definitions| definitions.get("Alias"))
+            .unwrap();
+        let control = CancellationToken::new();
+        let walk = ReadOnly::new(&prepared.document, &control, &live, usize::MAX);
+        assert!(matches!(walk.target(&reference), Ok(Some(_))));
+        // Client cancellation is not an unresolved reference.
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        let walk = ReadOnly::new(&prepared.document, &control, &cancelled, usize::MAX);
+        let Err(Stop::Ended(error)) = walk.target(&reference) else {
+            panic!("a cancelled resolution ends the walk");
+        };
+        assert_eq!(error.code(), InvocationError::cancelled().code());
+    }
 }
