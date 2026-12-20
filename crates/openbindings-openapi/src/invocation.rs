@@ -1804,6 +1804,22 @@ fn preflight(
     // refuses them all.
     let (emitted, mut totals) =
         constant_defects(&data, &p, profile, profile.sent_body(), options, control)?;
+    // A member map whose body is a constant gives every call the same body, whatever its
+    // parameter slots take. A call checks that body for Swagger 2.0 `readOnly` members before
+    // it reads context, so a member it refuses refuses every call. A body taking input is
+    // checked only in the call.
+    if let Some(map) = data.input
+        && profile.sent_body().and_then(|b| b.swagger_body()).is_some()
+        && let Some(crate::binding::Slot::Const(value)) = map
+            .get("body")
+            .and_then(|s| crate::binding::Slot::read(s, true))
+    {
+        let body = request::Body::Value(value);
+        let (client, relay) = crate::relay(control);
+        let found = read_only_member(&p, profile, &body, None, options, control, &client);
+        drop(relay);
+        found?;
+    }
     let supplied = Supplied::read(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
@@ -1961,40 +1977,16 @@ fn prepare_request<T>(
         }
         totals.check(&options.limits)?;
         // A Swagger 2.0 `readOnly` property is never sent, so no context can repair it.
-        if let Some(body) = &native.body
-            && let Some(schema) = profile
-                .sent_body()
-                .and_then(|declared| declared.swagger_body())
-        {
-            let work = options.limits.schema_fact_work;
-            let mut walk = read_only::ReadOnly::new(&p.document, control, cancellation, work);
-            if let Some((member, declared)) = walk.member(body.view(), schema)? {
-                let place = match native.body_at.as_deref() {
-                    Some(at) => message!("The body member at {}{}", at, member),
-                    None => message!("The member at {} of the binding's literal body", member),
-                };
-                return Err(match declared {
-                    read_only::Declared::ReadOnly(declared) => classified(
-                        "body-unsendable",
-                        message!(
-                            "{} is a property its Swagger 2.0 schema declares readOnly at {:?}, which a request must not send. Leave it out.",
-                            place,
-                            declared
-                        ),
-                        crate::RefusalClass::CannotBeSent,
-                        body_place(native.body_at.as_deref(), &member),
-                    ),
-                    read_only::Declared::Unresolved(reference) => refused_because(
-                        "parameter-declaration-unusable",
-                        message!(
-                            "{} may be a readOnly property or hold one: the Swagger 2.0 body schema's reference at {:?}, which decides that, does not resolve.",
-                            place,
-                            reference
-                        ),
-                        Remedy::description(reference),
-                    ),
-                });
-            }
+        if let Some(body) = &native.body {
+            read_only_member(
+                &p,
+                profile,
+                body,
+                native.body_at.as_deref(),
+                options,
+                control,
+                cancellation,
+            )?;
         }
         // The context is admitted whole and checked before any member is used.
         let supplied = Supplied::read(
@@ -2206,6 +2198,56 @@ fn prepare_request<T>(
             reauthentication,
         },
     ))
+}
+
+/// The refusal of a Swagger 2.0 body that gives a member its schema declares `readOnly`, or
+/// one a reference that does not resolve leaves undecided ([`read_only::ReadOnly::member`]).
+/// `at` is where the body is in the input value, `None` for a literal of the binding.
+fn read_only_member(
+    p: &analysis::Prepared,
+    profile: &analysis::Profile,
+    body: &request::Body<'_>,
+    at: Option<&str>,
+    options: &crate::Options,
+    control: &CancellationToken,
+    cancellation: &Cancellation,
+) -> Result<(), Stop> {
+    let Some(schema) = profile
+        .sent_body()
+        .and_then(|declared| declared.swagger_body())
+    else {
+        return Ok(());
+    };
+    let work = options.limits.schema_fact_work;
+    let mut walk = read_only::ReadOnly::new(&p.document, control, cancellation, work);
+    let Some((member, declared)) = walk.member(body.view(), schema)? else {
+        return Ok(());
+    };
+    let place = match at {
+        Some(at) => message!("The body member at {}{}", at, member),
+        None => message!("The member at {} of the binding's literal body", member),
+    };
+    Err(match declared {
+        read_only::Declared::ReadOnly(declared) => classified(
+            "body-unsendable",
+            message!(
+                "{} is a property its Swagger 2.0 schema declares readOnly at {:?}, which a request must not send. Leave it out.",
+                place,
+                declared
+            ),
+            crate::RefusalClass::CannotBeSent,
+            body_place(at, &member),
+        ),
+        read_only::Declared::Unresolved(reference) => refused_because(
+            "parameter-declaration-unusable",
+            message!(
+                "{} may be a readOnly property or hold one: the Swagger 2.0 body schema's reference at {:?}, which decides that, does not resolve.",
+                place,
+                reference
+            ),
+            Remedy::description(reference),
+        ),
+    })
 }
 
 /// A body's content under the media type chosen, by the content table's first row that
