@@ -119,6 +119,45 @@ fn each_limit_is_named() {
 }
 
 #[test]
+fn a_call_after_each_kind_of_fault_is_unaffected() {
+    let big = r#"{"n": 9007199254740993}"#;
+    let after = |fault: &str| {
+        let status = JsonValue::string(fault).unwrap();
+        let copied = evaluate(
+            r#"{"n": n, "status": $status}"#,
+            Some(&json(big)),
+            &[("status", &status)],
+        )
+        .map(|v| v.map(|v| v.text().into_owned()));
+        let expected = format!(r#"{{"n":9007199254740993,"status":"{fault}"}}"#);
+        assert_eq!(copied, Ok(Some(expected)), "after {fault}");
+    };
+    assert_eq!(check(""), Err(Error::Syntax));
+    after("syntax");
+    assert_eq!(alone("1/0"), Err(Error::Failed));
+    after("failure");
+    assert_eq!(
+        over("n = 1", big),
+        Err(Error::Declined(
+            "it cannot tell whether a number it reads is copied or computed"
+        ))
+    );
+    after("refusal");
+    let nested = "[".repeat(200) + &"]".repeat(200);
+    assert_eq!(over("1", &nested), Err(Error::Limit(Limit::Depth)));
+    after("depth");
+    // Doubling a text 23 times needs more memory than an instance has.
+    let doubled = "($d := function($s, $n){$n = 0 ? $s : $d($s & $s, $n - 1)}; $d('a', 23))";
+    assert_eq!(alone(doubled), Err(Error::Limit(Limit::Memory)));
+    after("memory");
+    assert_eq!(
+        alone("($down := function($n){$n = 0 ? 0 : $down($n - 1)}; $down(10000000))"),
+        Err(Error::Limit(Limit::Work))
+    );
+    after("work");
+}
+
+#[test]
 fn a_clock_is_read_where_there_is_one() {
     let now = alone("$millis()").unwrap().unwrap();
     assert!(now.parse::<u64>().unwrap() > 1_700_000_000_000);
