@@ -12,6 +12,9 @@
 //! is used, a single `*/*` or `application/*` resolves to `application/json`, and among several keys
 //! exactly one concrete JSON type (`application/json`, `text/json` or any `+json` subtype)
 //! is used, a `text/json` key not counting beside an `application/json` key (OA31-033).
+//! Under a sole `*/*`, a POST or PUT with a declared string body needs explicit
+//! media to distinguish raw text from a JSON string. Binary declarations likewise
+//! leave JSON versus raw bytes open, including under `application/*`.
 //! A PATCH body in any kind is sent without `media` only under a sole concrete key, or,
 //! when every key is `application/json` or `text/json` with one schema and the same
 //! parameters, `charset=utf-8` aside, under one of them, `application/json` first. A range,
@@ -567,6 +570,66 @@ pub(crate) struct Form<'a> {
     pub adapter_framed: bool,
 }
 
+/// Decide from the body declaration, never a particular input's runtime type.
+/// Text is an alternative under */* only. A raw binary body can also be a
+/// different representation from a JSON string under application/*.
+fn wildcard_ambiguous(
+    roots: &[Value],
+    range: &str,
+    json_schema: bool,
+    control: &dyn WorkControl,
+) -> Result<bool, Error> {
+    let mut typed = false;
+    let mut binary = false;
+    let mut media = false;
+    let mut encoded = false;
+    for root in roots {
+        crate::check(control)?;
+        if let Some(ty) = root.get("type") {
+            // Each type restriction applies to the same body. An object or
+            // other non-string type rules out the string representation.
+            let mut string = ty.as_str() == Some("string");
+            if json_schema && let Some(types) = ty.elements() {
+                for name in types {
+                    crate::check(control)?;
+                    string |= name.as_str() == Some("string");
+                }
+            }
+            if !string {
+                return Ok(false);
+            }
+            typed = true;
+        }
+        binary |= root
+            .get("format")
+            .is_some_and(|v| v.as_str() == Some("binary"));
+        if json_schema {
+            encoded |= root.get("contentEncoding").is_some();
+            media |= root.get("contentMediaType").is_some_and(|v| {
+                v.as_str().and_then(Media::parse).is_some_and(|m| {
+                    m.concrete() && !m.json() && (range == "*/*" || m.kind() == "application")
+                })
+            });
+        }
+    }
+    Ok(typed && range == "*/*" || !encoded && (binary || !typed && media))
+}
+
+enum WildcardHold {
+    Ambiguous,
+    Unresolved,
+}
+
+/// How a supplied request body would be represented without an explicit binding
+/// `media`. See [`crate::PreparedSource::implicit_request_media`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestMediaElection {
+    /// A canonical media type. This describes the selection, not codec support.
+    Format(String),
+    /// The binding author must choose the format before sending content.
+    Open,
+}
+
 /// A declared request body's media keys.
 pub(crate) struct RequestMedia {
     keys: Vec<Key>,
@@ -578,6 +641,9 @@ pub(crate) struct RequestMedia {
     /// is elected without `media`, whether or not the body is required. Pull never chooses one by order or by
     /// what this implementation can send, nor `application/json` for a range.
     pub(crate) patch_unelected: bool,
+    /// A POST or PUT under a sole wildcard admits representations with different
+    /// effects for a declared string or binary body. Only the author can choose.
+    wildcard_hold: Option<WildcardHold>,
     /// Whether the operation is a PATCH, whose election without `media` follows its own rule.
     patch: bool,
     /// The `application/json` or `text/json` key a PATCH body is sent under without `media`
@@ -817,6 +883,38 @@ impl RequestMedia {
                 budget,
             )?;
         }
+        use dynamic_openapi_client::inspect::Method;
+        if matches!(operation.method(), Method::Post | Method::Put)
+            && let Some((range, index)) = media.wildcard_json()
+            && let Some(schema) = media
+                .described(index)
+                .and_then(|i| body.media[i].schema.as_ref())
+        {
+            let value = &schema.value;
+            // The applicable key can differ from the first declared one. Form
+            // inspection need not have succeeded for us to read the root.
+            let resolved;
+            let roots = if value.get("$ref").is_some() || value.get("allOf").is_some() {
+                resolved = reader.body_roots(value, swagger)?;
+                resolved.as_deref()
+            } else {
+                Some(std::slice::from_ref(value))
+            };
+            media.wildcard_hold = match roots {
+                None => Some(WildcardHold::Unresolved),
+                Some(roots)
+                    if wildcard_ambiguous(
+                        roots,
+                        range,
+                        !swagger && !reader.openapi30,
+                        control,
+                    )? =>
+                {
+                    Some(WildcardHold::Ambiguous)
+                }
+                Some(_) => None,
+            };
+        }
         // A QUERY needs a representation even when the Request Body Object is optional.
         // An open range or a sole malformed key can still admit an explicit media election.
         if required
@@ -887,6 +985,27 @@ impl RequestMedia {
         })?;
         Some(index)
     }
+    pub(crate) fn wildcard_unelected(&self) -> bool {
+        self.wildcard_hold.is_some()
+    }
+
+    pub(crate) fn needs_election(&self) -> bool {
+        self.patch_unelected || self.wildcard_unelected()
+    }
+
+    /// Disclose the convention only when it is the actual election without media.
+    pub(crate) fn wildcard_json(&self) -> Option<(&str, usize)> {
+        // The elected key need not be first. A malformed key or an excluded
+        // representation beside a range is not itself an eligible alternative.
+        let (sent, index) = self.elect_key(None)?;
+        let key = &self.keys[index];
+        (sent == "application/json"
+            && key.excluded.is_none()
+            && matches!(key.media.essence(), "*/*" | "application/*")
+            && key.media.parameters().next().is_none())
+        .then_some((key.media.essence(), index))
+    }
+
     /// Whether the keys are one `application/*` with no parameter, and nothing else.
     fn sole_application_range(&self) -> bool {
         self.unreadable_keys.is_empty()
@@ -937,6 +1056,7 @@ impl RequestMedia {
             sole_malformed: false,
             explicit_swagger_json: false,
             patch_unelected: false,
+            wildcard_hold: None,
             patch: false,
             patch_alias: None,
             swagger: false,
@@ -1394,6 +1514,14 @@ impl RequestMedia {
             None if self.unrestricted => {
                 "Swagger consumes names no media type for the PATCH request body, so the binding's media must name a concrete type.".into()
             }
+            None if matches!(self.wildcard_hold, Some(WildcardHold::Unresolved)) => message!(
+                "The body schema reference under {} could not be resolved to determine a representation. Check the reference or name a concrete request type in the binding's media.",
+                keys
+            ),
+            None if self.wildcard_unelected() => message!(
+                "The declared request body under {} can have different wire representations. Name a concrete type in the binding's media to choose how to send it.",
+                keys
+            ),
             None if self.patch_unelected => message!(
                 "The PATCH request body declares {}, and no single patch format follows from the declaration, so the binding's media must name a concrete type.",
                 keys
@@ -1490,7 +1618,7 @@ impl RequestMedia {
                 let key = self.applicable(&parsed).ok()??;
                 Some((media.trim_matches([' ', '\t']), key))
             }
-            None if self.explicit_swagger_json || self.patch_unelected => None,
+            None if self.explicit_swagger_json || self.needs_election() => None,
             // A PATCH body takes a sole concrete key, or the JSON alias of one schema.
             None if self.patch => match self.keys.as_slice() {
                 [only]
@@ -1549,15 +1677,21 @@ impl RequestMedia {
         let (sent, index) = self.elect_key(media)?;
         Some((sent, self.form(index)))
     }
-    /// The canonical media type the declaration establishes for a PATCH body without
-    /// `media`, as [`Self::elect_key`] elects it. A call may still be unable to send it.
-    /// `None` for another method, or when no type is elected.
-    pub fn automatic_patch_media(&self) -> Option<String> {
-        if !self.patch {
-            return None;
+    /// Use the same selector as dispatch, including the final most-specific key.
+    pub fn implicit_election(&self) -> Option<RequestMediaElection> {
+        match self.elect_key(None) {
+            Some((sent, index)) if self.patch || self.keys[index].excluded.is_none() => Some(
+                RequestMediaElection::Format(Media::parse(sent)?.canonical()),
+            ),
+            None if self.patch_format_open()
+                || (!self.patch
+                    && !self.unusable
+                    && self.keys.iter().any(|key| key.excluded.is_none())) =>
+            {
+                Some(RequestMediaElection::Open)
+            }
+            _ => None,
         }
-        let (sent, _) = self.elect_key(None)?;
-        Some(Media::parse(sent)?.canonical())
     }
     /// Whether the declaration leaves a PATCH body's format to the binding's `media`. No
     /// type is elected without `media`, and the body is usable. `false` for another method.
@@ -1704,7 +1838,7 @@ impl RequestMedia {
         control: &dyn WorkControl,
         skipped: &std::collections::BTreeSet<usize>,
     ) -> Result<Option<(Option<String>, usize, Row)>, Error> {
-        if self.sole_malformed || self.explicit_swagger_json || self.patch_unelected {
+        if self.sole_malformed || self.explicit_swagger_json || self.needs_election() {
             return Ok(None);
         }
         if let Some((sent, index)) = self.elect_key(None)
@@ -1854,7 +1988,10 @@ pub(crate) fn sequential(media: &MediaType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPARED, KEYS, Media, RequestMedia, ResponseMedia, accept_field, valid};
+    use super::{
+        COMPARED, KEYS, Media, RequestMedia, RequestMediaElection, ResponseMedia, accept_field,
+        valid,
+    };
 
     #[test]
     fn many_parameters_are_read_and_matched_in_linear_work() {
@@ -2115,7 +2252,10 @@ mod tests {
             // An election and an open format exclude each other.
             assert_eq!(body.patch_format_open(), sent.is_none(), "{keys:?}");
             assert_eq!(
-                body.automatic_patch_media().is_some(),
+                matches!(
+                    body.implicit_election(),
+                    Some(RequestMediaElection::Format(_))
+                ),
                 sent.is_some(),
                 "{keys:?}"
             );

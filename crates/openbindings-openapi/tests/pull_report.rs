@@ -1809,13 +1809,13 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
         json!({"type": "object", "properties": {"payload": {"type": "string"}, "version": {"type": "string"}},
             "required": ["version", "payload"], "additionalProperties": false})
     );
-    // A `media` no declared key matches makes the binding unusable, so pull's data
-    // replaces it.
+    // Only the author may replace a withdrawn media election.
     let unmatched = edit(&document, &[media("putNoteText.api", "application/json")]);
     let (result, _) = report(unmatched).await;
     let put = entry(&result, "putNoteText.api");
-    assert_eq!(put["status"], "stale");
-    assert!(put["proposal"]["data"].get("media").is_none());
+    assert_eq!(put["status"], "unassessed");
+    assert_eq!(put["reasonCode"], "openbindings.openapi.media-unmatched");
+    assert!(put.get("proposal").is_none());
 }
 
 #[tokio::test]

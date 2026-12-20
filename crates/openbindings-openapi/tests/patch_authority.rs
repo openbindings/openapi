@@ -632,6 +632,100 @@ async fn other_methods(kind: &str, version: &str) {
     }
 }
 
+/// POST and PUT under PD-7. An implicit JSON representation must not replace an
+/// explicit choice, or survive an edit which leaves JSON versus text open.
+async fn wildcard_refresh(kind: &str, version: &str) {
+    const VENDOR: &str = "application/vnd.notes+json";
+    for required in [false, true] {
+        let authored = |api: &Value, media| {
+            sdk::document(
+                kind,
+                Some(&sdk::source_data(api, None)),
+                Some(&binding("put", media).to_string()),
+            )
+        };
+        let case = format!("{version} PUT required={required}");
+        let mut api = description(version, "put", &["*/*"], required);
+        let set_schema = |api: &mut Value, schema: Value| {
+            let put = &mut api["paths"]["/items"]["put"];
+            if kind == KIND_20 {
+                put["parameters"][0]["schema"] = schema;
+            } else {
+                put["requestBody"]["content"]["*/*"]["schema"] = schema;
+            }
+        };
+        set_schema(&mut api, json!({"type":"string"}));
+        let pulled = pull(kind, &api).await;
+        assert_eq!(pulled.targets(), 1);
+        let fresh = sdk::result_json(&pulled.result);
+        if required {
+            let omitted = &fresh["report"]["omitted"][0];
+            assert_eq!(omitted["reasonCode"], UNCHOSEN_REASON, "{case}: {omitted}");
+            assert!(omitted.to_string().contains("/media"));
+        } else {
+            let added = &fresh["report"]["added"][0];
+            let data = &fresh["additions"]["bindings"][added["binding"].as_str().unwrap()]["data"];
+            assert!(data["input"].get("body").is_none(), "{case}: {data}");
+            assert!(added.to_string().contains("/media"), "{case}: {added}");
+        }
+        let (check, _) = repull(authored(&api, None)).await;
+        let open = existing(&check);
+        assert_eq!(open["reasonCode"], UNCHOSEN_REASON, "{case}: {open}");
+        assert!(open.get("proposal").is_none(), "{case}: {open}");
+
+        let explicit = authored(&api, Some(VENDOR));
+        let (check, _) = repull(explicit.clone()).await;
+        let row = existing(&check);
+        assert_ne!(row["reasonCode"], UNCHOSEN_REASON, "{case}: {row}");
+        assert!(keeps(row, &explicit, VENDOR), "{case}: {row}");
+        assert!(!row.to_string().contains("wildcard-request-json"));
+        call(kind, &api, &binding("put", Some(VENDOR)), &input(r#""x""#))
+            .await
+            .sent(&case, "put", Some(VENDOR), Some(r#""x""#));
+
+        let withdrawn = description(version, "put", &[JSON], required);
+        // A now-redundant but still valid election remains the author's to keep.
+        let selected = "Application/JSON";
+        let equivalent = authored(&withdrawn, Some(selected));
+        let (check, _) = repull(equivalent.clone()).await;
+        let row = existing(&check);
+        assert_ne!(row["reasonCode"], UNMATCHED_REASON, "{case}: {row}");
+        assert!(keeps(row, &equivalent, selected), "{case}: {row}");
+
+        let (check, _) = repull(authored(&withdrawn, Some(VENDOR))).await;
+        let row = existing(&check);
+        assert_eq!(row["reasonCode"], UNMATCHED_REASON, "{case}: {row}");
+        assert!(row.get("proposal").is_none(), "{case}: {row}");
+        let bound = binding("put", Some(VENDOR));
+        call(kind, &withdrawn, &bound, &input(MERGE_DOC))
+            .await
+            .refused(&case);
+        if !required {
+            call(kind, &withdrawn, &bound, "{}")
+                .await
+                .sent(&case, "put", None, None);
+        }
+
+        set_schema(&mut api, json!({"$ref":"#/missing"}));
+        let (check, _) = repull(authored(&api, None)).await;
+        let row = existing(&check);
+        assert_eq!(row["reasonCode"], UNCHOSEN_REASON, "{case}: {row}");
+        assert!(
+            row.to_string().contains("could not be resolved"),
+            "{case}: {row}"
+        );
+        let bound = binding("put", None);
+        call(kind, &api, &bound, &input(MERGE_DOC))
+            .await
+            .refused(&case);
+        if !required {
+            call(kind, &api, &bound, "{}")
+                .await
+                .sent(&case, "put", None, None);
+        }
+    }
+}
+
 /// One test per check and kind.
 macro_rules! kinds {
     ($($module:ident: $kind:expr, $version:literal;)*) => {$(
@@ -674,6 +768,11 @@ macro_rules! kinds {
             }
 
             #[tokio::test]
+            async fn a_wildcard_put_respects_authority_on_refresh() {
+                wildcard_refresh($kind, $version).await;
+            }
+
+            #[tokio::test]
             async fn other_methods_keep_their_media_rules() {
                 other_methods($kind, $version).await;
             }
@@ -686,4 +785,84 @@ kinds! {
     openapi_30: KIND_30, "3.0.4";
     openapi_31: KIND_31, "3.1.2";
     openapi_32: KIND_32, "3.2.0";
+}
+
+#[test]
+fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
+    use openbindings_invocation::CancellationToken;
+    use openbindings_openapi::RequestMediaElection::{Format, Open};
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let provider = OpenApi::default();
+        let snapshot = |api: &Value, method: &str, media: Option<&str>| {
+            let document = sdk::document(
+                kind,
+                Some(&sdk::source_data(api, None)),
+                Some(&binding(method, media).to_string()),
+            );
+            let prepared = provider.prepare_source(
+                document.source(sdk::SOURCE).unwrap(),
+                &CancellationToken::new(),
+            );
+            assert_eq!(prepared.implicit_request_media("missing"), None);
+            let result = prepared.implicit_request_media(sdk::BINDING);
+            let legacy = if method == "patch" {
+                result.as_ref()
+            } else {
+                None
+            };
+            assert_eq!(
+                prepared.patch_media_open(sdk::BINDING),
+                legacy == Some(&Open)
+            );
+            assert_eq!(
+                prepared.elected_patch_media(sdk::BINDING).as_ref(),
+                match legacy {
+                    Some(Format(media)) => Some(media),
+                    _ => None,
+                }
+            );
+            result
+        };
+        for method in ["post", "put"] {
+            let mut api = description(version, method, &["*/*"], false);
+            assert_eq!(snapshot(&api, method, None), Some(Format(JSON.into())));
+            assert_eq!(snapshot(&api, method, Some(JSON)), None);
+            let operation = &mut api["paths"]["/items"][method];
+            if kind == KIND_20 {
+                operation["parameters"][0]["schema"] = json!({"type":"string"});
+            } else {
+                operation["requestBody"]["content"]["*/*"]["schema"] = json!({"type":"string"});
+            }
+            assert_eq!(snapshot(&api, method, None), Some(Open));
+            assert_eq!(snapshot(&api, method, Some(JSON)), None);
+            let replacement = description(version, method, &["Application/Vnd.Acme+Json"], true);
+            assert_eq!(
+                snapshot(&replacement, method, None),
+                Some(Format("application/vnd.acme+json".into()))
+            );
+            let mut empty = replacement;
+            empty["paths"]["/items"][method] = json!({"responses":{"204":{"description":"empty"}}});
+            assert_eq!(snapshot(&empty, method, None), None);
+        }
+        let patch = description(version, "patch", &["*/*"], false);
+        assert_eq!(snapshot(&patch, "patch", None), Some(Open));
+        assert_eq!(snapshot(&patch, "patch", Some(MERGE)), None);
+        let elected = description(version, "patch", &[MERGE_SPELLED], true);
+        assert_eq!(
+            snapshot(&elected, "patch", None),
+            Some(Format(MERGE.into()))
+        );
+        let delete = description(version, "delete", &[JSON], true);
+        assert_eq!(snapshot(&delete, "delete", None), None);
+        if kind == KIND_20 {
+            // This edition's non-PATCH preview has no usable profile for this range.
+            let unavailable = description(version, "put", &["application/*"], true);
+            assert_eq!(snapshot(&unavailable, "put", None), None);
+        }
+    }
 }

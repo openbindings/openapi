@@ -427,6 +427,42 @@ impl Reader<'_> {
             .map_err(Issue::from)
     }
 
+    /// Follow static references and allOf for a wildcard body, never properties,
+    /// alternative schemas or discriminator branches.
+    /// A missing target is distinct from an absent schema. No form inference
+    /// is required, and every step shares the same work budget.
+    pub fn body_roots(&self, value: &Value, swagger: bool) -> Result<Option<Vec<Value>>, Error> {
+        let mut work = self.limits.schema_fact_work;
+        let mut read = || -> Result<Vec<Value>, Issue> {
+            let mut roots = self.reference_chain(value, Position::Body, &mut work, swagger)?;
+            let mut seen = BTreeSet::new();
+            let mut at = 0;
+            while at < roots.len() {
+                let part = &roots[at];
+                at += 1;
+                if !seen.insert((part.source_context().id, part.location().start)) {
+                    continue;
+                }
+                if let Some(group) = part.get("allOf") {
+                    for child in group.elements().ok_or(DEFECT)? {
+                        roots.extend(self.reference_chain(
+                            &child,
+                            Position::Body,
+                            &mut work,
+                            swagger,
+                        )?);
+                    }
+                }
+            }
+            Ok(roots)
+        };
+        match read() {
+            Ok(roots) => Ok(Some(roots)),
+            Err(Issue::Stopped(error)) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// A 3.0 Reference Object contributes only its target. In 3.1 all the schema
     /// objects along the chain contribute, with each edge interpreted at its own site.
     fn chain(
@@ -435,6 +471,17 @@ impl Reader<'_> {
         position: Position,
         work: &mut usize,
     ) -> Result<Vec<Value>, Issue> {
+        self.reference_chain(value, position, work, false)
+    }
+
+    fn reference_chain(
+        &self,
+        value: &Value,
+        position: Position,
+        work: &mut usize,
+        swagger: bool,
+    ) -> Result<Vec<Value>, Issue> {
+        let reference_object = self.openapi30 || swagger;
         let mut value = value.clone();
         let mut seen = BTreeSet::new();
         let mut parts = Vec::new();
@@ -450,7 +497,7 @@ impl Reader<'_> {
                     maximum.saturating_add(1),
                 )
             })?;
-            if !self.openapi30 {
+            if !reference_object {
                 if position != Position::Body {
                     check_child_dialect(&value)?;
                 }
@@ -499,7 +546,7 @@ impl Reader<'_> {
             let resolved = edge
                 .resolve_static_with_cancellation(self.cancellation)
                 .map_err(|diagnostic| {
-                    if self.openapi30
+                    if reference_object
                         || analysis::stopped(&diagnostic, "description-limit").is_some()
                     {
                         return diagnostic.into();
@@ -526,8 +573,10 @@ impl Reader<'_> {
                     SchemaIssue::issue(reason, class, message, remedy)
                 })?;
             let target = resolved.target();
-            self.profile(target.profile(), &target.authored(), position, true)?;
-            if !self.openapi30 && value.members().is_some_and(|m| m.len() > 1) {
+            if !swagger {
+                self.profile(target.profile(), &target.authored(), position, true)?;
+            }
+            if !reference_object && value.members().is_some_and(|m| m.len() > 1) {
                 parts.push(value);
             }
             value = target.authored();

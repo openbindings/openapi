@@ -11,7 +11,7 @@ use crate::{
     security, server,
     stop::{Refusal, Stop, classified, denied, refused_because},
 };
-use crate::{Message, Remedy};
+use crate::{Message, Remedy, RequestMediaElection};
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     exact::Value,
@@ -1433,6 +1433,15 @@ impl PreparedSource {
             self.prepared.clone()
         }))
     }
+    /// Inspect a POST, PUT or PATCH request format before and after a source change.
+    /// This looks only at the declaration and kind rules. An optional body can be
+    /// omitted, and an elected format does not establish that a call will succeed.
+    ///
+    /// Returns `None` for an explicit `media`, another method, no body, an unreadable
+    /// binding, source or target, or a declaration with no comparable election.
+    pub fn implicit_request_media(&self, binding: &str) -> Option<RequestMediaElection> {
+        self.unnamed_body(binding)?.implicit_election()
+    }
     /// The canonical media type the declaration establishes for the PATCH body of one of the
     /// bindings when its data names no `media`. A call may still be unable to send it.
     /// `None` when the binding names `media`, its target is not a PATCH or has no request
@@ -1440,7 +1449,11 @@ impl PreparedSource {
     /// from the declaration alone and says nothing of a call's input, which may leave an
     /// optional body out.
     pub fn elected_patch_media(&self, binding: &str) -> Option<String> {
-        self.unnamed_profile(binding)?.automatic_patch_media()
+        let body = self.unnamed_body(binding).filter(|body| body.patch())?;
+        match body.implicit_election()? {
+            RequestMediaElection::Format(media) => Some(media),
+            RequestMediaElection::Open => None,
+        }
     }
     /// Whether the declaration leaves the format of one of the bindings' PATCH body, required
     /// or optional, to its `media`, which its data does not name. A call that supplies the
@@ -1448,11 +1461,11 @@ impl PreparedSource {
     /// body refuses every call. `false` also when this cannot be told, as for a binding or
     /// source that cannot be read.
     pub fn patch_media_open(&self, binding: &str) -> bool {
-        self.unnamed_profile(binding)
-            .is_some_and(analysis::Profile::patch_format_open)
+        self.unnamed_body(binding)
+            .is_some_and(crate::media::RequestMedia::patch_format_open)
     }
-    /// The profile of one of the bindings' targets, when its data names no `media`.
-    fn unnamed_profile(&self, binding: &str) -> Option<&analysis::Profile> {
+    /// The request body on the invocation path when the binding names no `media`.
+    fn unnamed_body(&self, binding: &str) -> Option<&crate::media::RequestMedia> {
         let document = self.source.document();
         let binding = document
             .binding(binding)
@@ -1464,7 +1477,13 @@ impl PreparedSource {
             return None;
         }
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
-        unit.profile.as_ref().ok()
+        if !matches!(
+            unit.operation.method(),
+            Method::Post | Method::Put | Method::Patch
+        ) {
+            return None;
+        }
+        unit.profile.as_ref().ok()?.sent_body()
     }
 }
 

@@ -781,17 +781,6 @@ impl Profile {
     pub(crate) fn sent_body(&self) -> Option<&crate::media::RequestMedia> {
         self.sent_body.as_ref().or(self.body.as_ref())
     }
-    /// The media type the declaration establishes for a PATCH body when the binding names
-    /// no `media` ([`crate::media::RequestMedia::automatic_patch_media`]).
-    pub(crate) fn automatic_patch_media(&self) -> Option<String> {
-        self.sent_body()?.automatic_patch_media()
-    }
-    /// Whether the declaration leaves the format of a PATCH body, required or optional, to
-    /// the binding's `media` ([`crate::media::RequestMedia::patch_format_open`]).
-    pub(crate) fn patch_format_open(&self) -> bool {
-        self.sent_body()
-            .is_some_and(crate::media::RequestMedia::patch_format_open)
-    }
     /// partMedia is keyed by member name only. A shared choice must work
     /// in every form that takes it, even when the caller omits the field.
     pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {

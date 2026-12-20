@@ -2155,7 +2155,7 @@ async fn a_changed_constant_is_classified_on_its_own() {
 }
 
 #[tokio::test]
-async fn a_repair_of_an_authored_binding_leaves_it_usable() {
+async fn removing_the_body_and_its_media_requires_an_author_edit() {
     // An authored member map with a body slot and `media`, for a target that has since
     // lost its request body.
     let api = json!({
@@ -2185,20 +2185,27 @@ async fn a_repair_of_an_authored_binding_leaves_it_usable() {
     );
     let (result, _) = report(document.clone()).await;
     let update = entry(&result, "update.api");
-    assert_eq!(update["status"], "stale", "{result}");
-    assert_eq!(update["change"], "breaking");
-    // The body goes, and with it the media type no declared key now matches.
-    let proposed = &update["proposal"]["data"];
-    assert_eq!(
-        proposed,
-        &json!({"path": "/pets/{petId}", "method": "post", "input": {"path": {"petId": "custom"}}})
+    // A binding-only proposal can be included in a bulk apply even when the
+    // source considers it breaking. Do not offer to erase the authored slots.
+    assert_eq!(update["status"], "unassessed", "{result}");
+    assert_eq!(update["reasonCode"], "openbindings.openapi.media-unmatched");
+    assert_eq!(update["details"]["remedy"]["target"], "/media");
+    assert!(
+        update["message"]
+            .as_str()
+            .unwrap()
+            .contains("no request body")
     );
-    // Applied, the binding runs.
+    assert!(update.get("proposal").is_none());
+
+    // The author explicitly opts into the new bodyless request.
+    let authored =
+        json!({"path": "/pets/{petId}", "method": "post", "input": {"path": {"petId": "custom"}}});
     let applied = edit(
         &document,
         &[Edit::set(
             &["bindings", "update.api", "data"],
-            value(proposed),
+            value(&authored),
         )],
     );
     let (wire, values) = run(
@@ -2281,13 +2288,17 @@ async fn adapted_responses_and_native_inputs_are_the_authors() {
         "openbindings.openapi.output-adapted"
     );
     let native = entry(&result, "native");
-    assert_eq!(native["status"], "stale");
-    assert_eq!(native["change"], "dangerous");
-    // The declarations choose the media themselves, so `media` goes.
-    assert_eq!(
-        native["proposal"]["data"],
-        json!({"path": "/repos/{owner}/{repo}/issues/{issue_number}/lock", "method": "put"})
+    // A replacement would use a different encoder for the same native input.
+    assert_eq!(native["status"], "unassessed", "{native}");
+    assert_eq!(native["reasonCode"], "openbindings.openapi.media-unmatched");
+    assert_eq!(native["details"]["remedy"]["target"], "/media");
+    assert!(
+        native["message"]
+            .as_str()
+            .unwrap()
+            .contains("application/xml")
     );
+    assert!(native.get("proposal").is_none());
 }
 
 #[tokio::test]

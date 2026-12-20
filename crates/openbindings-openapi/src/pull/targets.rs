@@ -104,7 +104,9 @@ pub(super) fn match_bindings(
                         .pull_profile()
                         .ok()
                         .and_then(|profile| profile.body.as_ref())
-                        .is_some_and(|body| body.explicit_swagger_json))
+                        .is_some_and(|body| {
+                            body.explicit_swagger_json || body.wildcard_unelected()
+                        }))
                 && unit.operation.id().as_deref() == Some(id)
             {
                 **target = Bound::Target(index, Identity::OperationId);

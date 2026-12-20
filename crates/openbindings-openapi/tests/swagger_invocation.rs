@@ -860,3 +860,98 @@ async fn a_swagger_constant_body_meets_the_read_only_walk_outcomes_in_preflight(
         .unwrap_err();
     assert_eq!(error.code(), InvocationError::cancelled().code());
 }
+
+const COLLECTION: &str = "/api/v1/namespaces/{namespace}/configmaps";
+const WILDCARD_NOTE: &str = "openbindings.openapi.wildcard-request-json";
+
+/// Exercise actual generated bindings. The response election and request-body
+/// convention are independent despite both using application/json on the wire.
+async fn wildcard_writes(data: &str, refresh: bool) {
+    let pulled = pull(data).await;
+    let report = sdk::result_json(&pulled.result);
+    let checked = if refresh {
+        let again = sdk::pull_document(&OpenApi::default(), pulled.document.clone(), sdk::SOURCE)
+            .await
+            .unwrap();
+        assert!(sdk::added(&again.result).is_empty());
+        Some(sdk::result_json(&again.result))
+    } else {
+        None
+    };
+    for (method, path, resource, parameter) in [
+        ("post", COLLECTION, "/api/v1/namespaces/test/configmaps", ""),
+        ("put", PATH, RESOURCE, r#""name":"local","#),
+    ] {
+        let key =
+            sdk::binding_for(&pulled.result, path, method).expect("a projected wildcard write");
+        let binding = &report["additions"]["bindings"][key.as_str()];
+        assert!(binding["data"].get("media").is_none(), "{binding}");
+        let added = report["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["binding"] == key)
+            .unwrap();
+        let notes = added["lossy"].as_array().unwrap();
+        let note = notes
+            .iter()
+            .find(|n| n["reasonCode"] == WILDCARD_NOTE)
+            .unwrap();
+        assert_eq!(
+            note["details"],
+            json!({"range":"*/*","media":"application/json"})
+        );
+        if let Some(checked) = checked.as_ref() {
+            let row = checked["report"]["existing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["binding"] == key)
+                .unwrap();
+            assert_eq!(row["status"], "current", "{row}");
+            assert!(row.get("proposal").is_none(), "{row}");
+            let kept = row["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["code"] == WILDCARD_NOTE)
+                .unwrap();
+            assert_eq!(kept["details"], note["details"]);
+            assert_eq!(kept["message"], note["message"]);
+        }
+        let input = format!(r#"{{{parameter}"namespace":"test","payload":{CONFIG_MAP}}}"#);
+        let done = dispatch(
+            format!("{method} through {key}"),
+            BindingRequest::new(pulled.document.clone(), key).with_context(sdk::context(&chosen())),
+            &input,
+        )
+        .await;
+        let wire = done.one();
+        done.authorized(wire);
+        assert_eq!(wire.method, method.to_uppercase());
+        assert_eq!(wire.target, format!("{BASE}{resource}"));
+        assert_eq!(wire.header("content-type"), Some("application/json"));
+        assert_eq!(wire.header("accept"), Some("application/json"));
+        assert_eq!(wire.body.as_deref(), Some(CONFIG_MAP));
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_write_uses_json_without_pinning_the_convention_on_pull_or_refresh() {
+    let mut api = synthetic();
+    let mut operation = api["paths"][PATH]["get"].clone();
+    operation["parameters"] = json!([{"name":"body","in":"body","required":true,
+        "schema":{"$ref":"#/definitions/io.k8s.api.core.v1.ConfigMap"}}]);
+    operation["operationId"] = json!("replaceConfigMap");
+    api["paths"][PATH]["put"] = operation.clone();
+    operation["operationId"] = json!("createConfigMap");
+    api["paths"][COLLECTION] =
+        json!({"post":operation,"parameters":[api["paths"][PATH]["parameters"][1]]});
+    wildcard_writes(&source(&api.to_string()), true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the unmodified Kubernetes Swagger 2.0 description at KUBE"]
+async fn the_kubernetes_original_post_and_put_are_sent_through_their_pulled_bindings() {
+    wildcard_writes(&original(), false).await;
+}
