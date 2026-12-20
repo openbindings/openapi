@@ -12,10 +12,14 @@ TEST = ["cargo", "test", "--offline", "--locked", "-p", "openbindings-openapi",
 SHOW = ["--", "--nocapture"]
 
 
+def once(text, anchor, name):
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Review the test overlay for {name} before replay")
+
+
 def before(path, anchor, extra):
     text = path.read_text(encoding="utf-8")
-    if text.count(anchor) != 1:
-        raise SystemExit(f"Review the test overlay for {path.name} before replay")
+    once(text, anchor, path.name)
     path.write_text(text.replace(anchor, extra + anchor), encoding="utf-8")
 
 
@@ -33,17 +37,19 @@ def replay(root):
     wire = guest / "src/wire.rs"
     # Apply the same zero-step budget as syntax admission, this time to
     # evaluation with the original input and bindings. Keep the guest intact.
-    before(wire, "    request(expression, &members)", r'''
-    members.push((r#","limits":"#, r#"{"steps":0}"#));
+    budget = 'Part::Text(r#","limits":{"steps":0}"#)'
+    once(wire.read_text(encoding="utf-8"), f"request(expression, &[{budget}])", wire.name)
+    push = f"\n    members.push({budget});"
+    before(wire, "    request(expression, &members)", push + r'''
     eprintln!("bounded: evaluation {}", if variables.is_empty() { "input" } else { "output" });
 ''')
     before(wire, '    if let Some(error) = response.get("error") {', '''
     let code = response.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_str());
-    eprintln!("bounded: guest {}", code.unwrap_or("no error"));
+    eprintln!("bounded: guest {}", code.as_deref().unwrap_or("no error"));
 ''')
     runner = root / "crates/openbindings-openapi/tests/conformance.rs"
     before(runner, "    let sent = host.sent.borrow().clone();", '''
-    if string(vector, "id") == Some("S037") {
+    if string(vector, "id").as_deref() == Some("S037") {
         let diagnostic = control.diagnostic().unwrap();
         let why = diagnostic.downcast_ref::<OpenApiDiagnostic>().unwrap();
         assert_eq!(why.response_reason().unwrap().code(), "expression-limit");
@@ -51,8 +57,9 @@ def replay(root):
         assert!(host.replies.borrow().is_empty());
     }
 ''')
+    fixture = Path(__file__).with_name("bounded_evaluation.rs").read_text(encoding="utf-8")
     with runner.open("a", encoding="utf-8") as dst:
-        dst.write(Path(__file__).with_name("bounded_evaluation.rs").read_text(encoding="utf-8"))
+        dst.write(fixture)
     command = TEST + [f"--features=openbindings-jsonata/{tag}"] + SHOW + ["--exact", "bounded_evaluation"]
     result = run(command, cwd=root, stdout=PIPE, stderr=STDOUT, text=True)
     print(result.stdout, flush=True)

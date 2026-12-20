@@ -11,14 +11,14 @@ async fn bounded_evaluation() {
             else {
                 continue;
             };
-            let id = string(row, "id").unwrap();
-            seen.push(id.to_owned());
+            let id = string(row, "id").unwrap().into_owned();
+            seen.push(id.clone());
             eprintln!("bounded: {id} {stage}");
             let run = invoke(row).await.unwrap();
             assert!(run.values.is_empty());
             assert_eq!(run.profile_refusal, None);
             let code = run.terminal.as_ref().unwrap_err().code().to_owned();
-            match (id, stage) {
+            match (id.as_str(), &*stage) {
                 ("Q140", "input") => {
                     request_class(row, &run).unwrap();
                     assert_eq!(code, "ERR_REFUSED");
