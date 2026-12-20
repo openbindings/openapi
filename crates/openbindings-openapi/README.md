@@ -363,7 +363,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 575 vectors give 564 passes and 9 refusals, with 2 known differences,
+the 3.1 corpus's 579 vectors give 568 passes and 9 refusals, with 2 known differences,
 the 3.2 delta corpus's 243 vectors give 241 passes and 2 refusals,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
@@ -916,17 +916,38 @@ matching choice in `partMedia`. Encoded multipart text carries the declared
 `Content-Transfer-Encoding`. Pull names that header and the field.
 
 When a body is supplied without `media`, its media is the operation's one declared key:
-a concrete key is sent as written, and a single `*/*` or `application/*` resolves to
-`application/json`. With several keys, it is the one concrete JSON type when there is
+a concrete key is sent as written, and a single `*/*` or `application/*` normally resolves to
+`application/json` subject to the POST, PUT and PATCH rules below. With several keys, it is the one concrete JSON type when there is
 exactly one. A concrete key contains no `*`. The JSON types are
 `application/json`, `text/json`, or a `+json` subtype, whatever its
 top-level type, so `model/gltf+json` counts. A `text/json` key does not count beside an
 `application/json` key, parameters aside, since ASP.NET Core declares the two for one
 representation (OA31-033). Otherwise no body is sent without `media`: the call refuses
 before any request. So `[application/vnd.acme+json, */*]` sends
-`application/vnd.acme+json`, `[*/*]` sends `application/json`, `[application/json,
+`application/vnd.acme+json`, `[*/*]` with an object body sends `application/json`, `[application/json,
 text/json]` sends `application/json`, `[text/json, text/plain]` sends `text/json`, and
 `[text/plain, */*]` and `[application/json, model/gltf+json]` need `media`.
+
+For POST and PUT, the adapter inspects the body schema under the sole eligible
+wildcard, including static references and `allOf` at the root. It does not inspect
+properties, choose a branch of `oneOf` or `anyOf`, or infer a format from an input
+value. An absent schema still allows JSON. An unresolved root reference needs a
+choice. A type constraint excluding strings keeps the JSON convention. Otherwise,
+supply a concrete `media` when any of these conditions apply.
+
+- Under `*/*`, the body declares `type: string` or a 3.1 or 3.2 type list including
+  `string`. The text `hello` and the JSON string `"hello"` have different wire bytes.
+- The body declares `format: binary` without an applicable `contentEncoding`.
+- A 3.1 or 3.2 body with neither type nor content encoding names a concrete
+  non-JSON `contentMediaType` within the range.
+
+When the convention applies, pull leaves `media` absent and reports
+`openbindings.openapi.wildcard-request-json` with the range and selected request
+type. The choice of response media is separate. Where a choice is needed, pull
+explains it and withholds the required body's binding or the optional body's
+slot. An omitted optional body sends no content or `Content-Type`. On refresh,
+a withdrawn POST or PUT election is reported as `media-unmatched` without a
+proposal to remove it or choose another type.
 
 A PATCH body follows a stricter rule in every kind, since its media type names the patch
 format. Without `media` it is sent only under a sole concrete key, or, when every key is
@@ -1506,7 +1527,12 @@ no full Swagger 2.0 conformance is claimed.
   destination's canonical origin ([embedding](#embedding)).
 - **Media.** Request and response media come from the effective `consumes` and
   `produces`, where an operation's own list overrides the document's. The basic supported
-  body path is a `body` parameter sent as JSON under a declared media type. When a PATCH
+  body path is a `body` parameter sent as JSON under a declared media type.
+  The POST and PUT [request media](#request-media) convention applies to
+  `consumes: ["*/*"]`. For those methods the preview still refuses absent or
+  empty effective `consumes` and a sole `application/*`. It treats `text/json`
+  as JSON even outside PATCH, where the Swagger draft uses character media.
+  When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
   needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
@@ -2114,7 +2140,8 @@ that no parameter slot names.
 
 The binding data is `{path, method, input}`, `input` being the member map that places
 each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "payload"}`, with
-`{"const": ...}` for a constant slot and `{}` when the target takes nothing. `media` is
+`{"const": ...}` for a constant slot and `{}` when the target takes nothing. Except where
+the [request media](#request-media) rules reserve the choice to the author, `media` is
 written only when the kinds' media rules would not choose a request media type: then the
 first concrete declared key that can be sent, a JSON type before a form-urlencoded,
 multipart, text or any other type, passing over a form no body is offered under and text

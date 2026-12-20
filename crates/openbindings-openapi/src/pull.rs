@@ -1441,6 +1441,11 @@ impl<'a> Pull<'a> {
                             .as_ref()
                             .map(JsonValue::view)
                             .or_else(|| held.as_ref().map(JsonValue::view));
+                        if let Some(data) = held.as_ref()
+                            && let Some(note) = wildcard_request_notice("code", unit, data.view())
+                        {
+                            notices.push(note);
+                        }
                         if let Ok(profile) = unit.pull_profile()
                             && let Some(map) = effective.and_then(|data| data.get("input"))
                             && map.kind() == JsonKind::Object
@@ -2062,10 +2067,10 @@ impl<'a> Pull<'a> {
             }
         };
         // A missing or withdrawn election is not authority to choose a replacement.
-        if (profile
-            .body
-            .as_ref()
-            .is_some_and(|body| body.explicit_swagger_json || body.patch())
+        let post_or_put = matches!(data.method.as_ref(), "post" | "put");
+        if (profile.body.as_ref().is_some_and(|body| {
+            body.explicit_swagger_json || body.patch() || body.wildcard_unelected()
+        }) || post_or_put && data.media.is_some()
             || profile.kind == crate::Kind::Swagger20 && data.method == "patch")
             && let Some((code, said, remedy)) = data.request_media_problem(profile)
         {
@@ -2073,9 +2078,12 @@ impl<'a> Pull<'a> {
         }
         // An election the target no longer declares, or declares twice alike, is the author's
         // to change, required body or optional, in every kind. Removing it, or writing pull's
-        // choice in its place, would switch the PATCH format unannounced.
+        // choice in its place, would switch the request format unannounced.
         if let Some(media) = data.media.as_deref()
-            && let Some(body) = profile.body.as_ref().filter(|body| body.patch())
+            && let Some(body) = profile
+                .body
+                .as_ref()
+                .filter(|body| body.patch() || post_or_put)
             && (!body.matches(media) || body.ties(media))
         {
             return Ok(Err(unassessed(
@@ -2088,7 +2096,7 @@ impl<'a> Pull<'a> {
         // a slot for a repair to remove or a call to send under a guessed algorithm.
         if data.media.is_none()
             && !profile.body_required
-            && let Some(body) = profile.body.as_ref().filter(|body| body.patch_unelected)
+            && let Some(body) = profile.body.as_ref().filter(|body| body.needs_election())
             && (data.expressions.input.is_some()
                 || data.input.is_some_and(|map| map.get("body").is_some()))
         {
@@ -3469,6 +3477,9 @@ impl<'a> Pull<'a> {
         }
         for note in &projection.input_notes {
             entries.push(input_notice(note, data, FIELD));
+        }
+        if let Some(note) = wildcard_request_notice(FIELD, unit, data) {
+            entries.push(note);
         }
         if let Some((message, remedy)) = &projection.request_media_note {
             entries.push(notice(
@@ -5596,6 +5607,37 @@ fn notice<'r>(
         row.insert("details", details.into());
     }
     row
+}
+
+/// A convention is not a binding author's election. Never write it into binding
+/// data or confuse it with the choice of a success response representation.
+fn wildcard_request_notice(
+    field: &'static str,
+    unit: &analysis::Unit,
+    data: JsonRef<'_>,
+) -> Option<Row> {
+    use dynamic_openapi_client::inspect::Method;
+    if !matches!(unit.operation.method(), Method::Post | Method::Put)
+        || data.get("media").is_some()
+        || data
+            .get("input")
+            .is_some_and(|map| map.kind() == JsonKind::Object && map.get("body").is_none())
+    {
+        return None;
+    }
+    let (range, _) = unit.pull_profile().ok()?.body.as_ref()?.wildcard_json()?;
+    Some(notice(
+        field,
+        "wildcard-request-json",
+        &format!(
+            "The kind uses application/json for a supplied request body under the declared range {range:?} when the binding omits media."
+        ),
+        None,
+        Row::from([
+            ("range", J::str(range)),
+            ("media", J::str("application/json")),
+        ]),
+    ))
 }
 
 fn input_notice(note: &projection::InputNote, data: JsonRef<'_>, field: &'static str) -> Row {

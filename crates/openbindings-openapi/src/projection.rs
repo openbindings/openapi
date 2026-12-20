@@ -2162,11 +2162,11 @@ impl<'a> Projector<'a> {
                         crate::pull::CHARSET_UNSENDABLE,
                         crate::Remedy::description(format!("{pointer}/content")),
                     )
-                } else if requested.patch_unelected
+                } else if requested.needs_election()
                     && !requested.all_media_unreadable()
                     && binding.and_then(|b| b.media.as_deref()).is_none()
                 {
-                    // Only the author can choose among PATCH formats, whatever this
+                    // Only the author can choose among ambiguous formats, whatever this
                     // implementation can send under each.
                     (
                         "request-media-unchosen",
@@ -2263,7 +2263,7 @@ impl<'a> Projector<'a> {
                         if non_object_forms {
                             let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
                             Some((said.to_owned(), None))
-                        } else if requested.patch_unelected
+                        } else if requested.needs_election()
                             && !requested.all_media_unreadable()
                             && binding.and_then(|b| b.media.as_deref()).is_none()
                         {

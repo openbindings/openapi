@@ -632,6 +632,100 @@ async fn other_methods(kind: &str, version: &str) {
     }
 }
 
+/// POST and PUT under PD-7. An implicit JSON representation must not replace an
+/// explicit choice, or survive an edit which leaves JSON versus text open.
+async fn wildcard_refresh(kind: &str, version: &str) {
+    const VENDOR: &str = "application/vnd.notes+json";
+    for required in [false, true] {
+        let authored = |api: &Value, media| {
+            sdk::document(
+                kind,
+                Some(&sdk::source_data(api, None)),
+                Some(&binding("put", media).to_string()),
+            )
+        };
+        let case = format!("{version} PUT required={required}");
+        let mut api = description(version, "put", &["*/*"], required);
+        let set_schema = |api: &mut Value, schema: Value| {
+            let put = &mut api["paths"]["/items"]["put"];
+            if kind == KIND_20 {
+                put["parameters"][0]["schema"] = schema;
+            } else {
+                put["requestBody"]["content"]["*/*"]["schema"] = schema;
+            }
+        };
+        set_schema(&mut api, json!({"type":"string"}));
+        let pulled = pull(kind, &api).await;
+        assert_eq!(pulled.targets(), 1);
+        let fresh = sdk::result_json(&pulled.result);
+        if required {
+            let omitted = &fresh["report"]["omitted"][0];
+            assert_eq!(omitted["reasonCode"], UNCHOSEN_REASON, "{case}: {omitted}");
+            assert!(omitted.to_string().contains("/media"));
+        } else {
+            let added = &fresh["report"]["added"][0];
+            let data = &fresh["additions"]["bindings"][added["binding"].as_str().unwrap()]["data"];
+            assert!(data["input"].get("body").is_none(), "{case}: {data}");
+            assert!(added.to_string().contains("/media"), "{case}: {added}");
+        }
+        let (check, _) = repull(authored(&api, None)).await;
+        let open = existing(&check);
+        assert_eq!(open["reasonCode"], UNCHOSEN_REASON, "{case}: {open}");
+        assert!(open.get("proposal").is_none(), "{case}: {open}");
+
+        let explicit = authored(&api, Some(VENDOR));
+        let (check, _) = repull(explicit.clone()).await;
+        let row = existing(&check);
+        assert_ne!(row["reasonCode"], UNCHOSEN_REASON, "{case}: {row}");
+        assert!(keeps(row, &explicit, VENDOR), "{case}: {row}");
+        assert!(!row.to_string().contains("wildcard-request-json"));
+        call(kind, &api, &binding("put", Some(VENDOR)), &input(r#""x""#))
+            .await
+            .sent(&case, "put", Some(VENDOR), Some(r#""x""#));
+
+        let withdrawn = description(version, "put", &[JSON], required);
+        // A now-redundant but still valid election remains the author's to keep.
+        let selected = "Application/JSON";
+        let equivalent = authored(&withdrawn, Some(selected));
+        let (check, _) = repull(equivalent.clone()).await;
+        let row = existing(&check);
+        assert_ne!(row["reasonCode"], UNMATCHED_REASON, "{case}: {row}");
+        assert!(keeps(row, &equivalent, selected), "{case}: {row}");
+
+        let (check, _) = repull(authored(&withdrawn, Some(VENDOR))).await;
+        let row = existing(&check);
+        assert_eq!(row["reasonCode"], UNMATCHED_REASON, "{case}: {row}");
+        assert!(row.get("proposal").is_none(), "{case}: {row}");
+        let bound = binding("put", Some(VENDOR));
+        call(kind, &withdrawn, &bound, &input(MERGE_DOC))
+            .await
+            .refused(&case);
+        if !required {
+            call(kind, &withdrawn, &bound, "{}")
+                .await
+                .sent(&case, "put", None, None);
+        }
+
+        set_schema(&mut api, json!({"$ref":"#/missing"}));
+        let (check, _) = repull(authored(&api, None)).await;
+        let row = existing(&check);
+        assert_eq!(row["reasonCode"], UNCHOSEN_REASON, "{case}: {row}");
+        assert!(
+            row.to_string().contains("could not be resolved"),
+            "{case}: {row}"
+        );
+        let bound = binding("put", None);
+        call(kind, &api, &bound, &input(MERGE_DOC))
+            .await
+            .refused(&case);
+        if !required {
+            call(kind, &api, &bound, "{}")
+                .await
+                .sent(&case, "put", None, None);
+        }
+    }
+}
+
 /// One test per check and kind.
 macro_rules! kinds {
     ($($module:ident: $kind:expr, $version:literal;)*) => {$(
@@ -671,6 +765,11 @@ macro_rules! kinds {
             #[tokio::test]
             async fn refresh_keeps_an_explicit_media_and_reports_a_withdrawn_one() {
                 refresh_held($kind, $version).await;
+            }
+
+            #[tokio::test]
+            async fn a_wildcard_put_respects_authority_on_refresh() {
+                wildcard_refresh($kind, $version).await;
             }
 
             #[tokio::test]

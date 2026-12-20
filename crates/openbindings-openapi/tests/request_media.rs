@@ -2664,3 +2664,173 @@ async fn misplaced_form_schema_dialect_is_a_document_defect() {
         "{message}"
     );
 }
+
+/// The decision follows the declared value, before receiving an input. In particular
+/// a null, an empty string and an absent body must not select the same wire request.
+#[tokio::test]
+async fn a_wildcard_string_body_needs_an_author_choice_only_when_sent() {
+    use openbindings_openapi::{KIND_20, KIND_32};
+    for (kind, version) in [(KIND_20, "2.0"), KINDS[0], KINDS[1], (KIND_32, "3.2.0")] {
+        let mut shapes = vec![
+            json!({"type":"string"}),
+            json!({"type":"string","format":"binary"}),
+            json!({"allOf":[{"type":"string"}]}),
+        ];
+        if matches!(kind, KIND_31 | KIND_32) {
+            shapes.push(json!({"type":["string","null"]}));
+        }
+        for shape in shapes {
+            for reference in [false, true] {
+                let schema = if !reference {
+                    shape.clone()
+                } else if kind == KIND_20 {
+                    json!({"$ref":"#/definitions/Text"})
+                } else {
+                    json!({"$ref":"#/components/schemas/Text"})
+                };
+                let api = if kind == KIND_20 {
+                    json!({
+                        "swagger":"2.0","info":{"title":"Send","version":"1"},
+                        "host":"media.example.test","schemes":["https"],
+                        "definitions":{"Text":shape},
+                        "consumes":["*/*"],
+                        "paths":{"/send":{"post":{
+                            "parameters":[{"name":"body","in":"body","schema":schema}],
+                            "responses":{"204":{"description":"empty"}}
+                        }}}
+                    })
+                } else {
+                    json!({
+                        "openapi":version,"info":{"title":"Send","version":"1"},
+                        "servers":[{"url":"https://media.example.test"}],
+                        "components":{"schemas":{"Text":shape}},
+                        "paths":{"/send":{"post":{
+                            "requestBody":{"content":{"*/*":{"schema":schema}}},
+                            "responses":{"204":{"description":"empty"}}
+                        }}}
+                    })
+                };
+                let src = source(kind, &api, None);
+                let case = format!("{version} {shape} reference={reference}");
+                let absent = send(&src, "/send", "post", None, "{}").await.unwrap();
+                assert_eq!(absent.header("content-type"), None, "{case}");
+                assert!(absent.body.is_none(), "{case}");
+                for value in [r#""""#, "null"] {
+                    let supplied = format!(r#"{{"body":{value}}}"#);
+                    let refusal = send(&src, "/send", "post", None, &supplied).await;
+                    assert!(refusal.is_err(), "sent without election: {case} {value}");
+                    let wire = send(&src, "/send", "post", Some("application/json"), &supplied)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        wire.header("content-type"),
+                        Some("application/json"),
+                        "{case}"
+                    );
+                    assert_eq!(wire.body.as_deref(), Some(value), "{case}");
+                }
+                if kind != KIND_20 {
+                    let text = send(
+                        &src,
+                        "/send",
+                        "post",
+                        Some("text/plain"),
+                        r#"{"body":"message"}"#,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(text.header("content-type"), Some("text/plain"), "{case}");
+                    assert_eq!(text.body.as_deref(), Some("message"), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn application_range_cannot_mean_plain_text_but_can_mean_raw_octets() {
+    for (kind, version) in [KINDS[0], KINDS[1], (openbindings_openapi::KIND_32, "3.2.0")] {
+        let mut api = document(version);
+        let schema = &mut api["paths"]["/application"]["post"]["requestBody"]["content"]["application/*"]
+            ["schema"];
+        *schema = json!({"type":"string"});
+        let src = source(kind, &api, None);
+        let input = r#"{"body":"YQ=="}"#;
+        let wire = send(&src, "/application", "post", None, input)
+            .await
+            .unwrap();
+        assert_eq!(wire.body.as_deref(), Some(r#""YQ==""#));
+        api["paths"]["/application"]["post"]["requestBody"]["content"]["application/*"]["schema"]
+            ["format"] = json!("binary");
+        let src = source(kind, &api, None);
+        assert!(
+            send(&src, "/application", "post", None, input)
+                .await
+                .is_err()
+        );
+        let wire = send(
+            &src,
+            "/application",
+            "post",
+            Some("application/octet-stream"),
+            input,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire.body.as_deref(), Some("a"));
+    }
+}
+
+#[tokio::test]
+async fn wildcard_ambiguity_uses_the_applicable_key_and_its_body_schema() {
+    use openbindings_openapi::KIND_32;
+    for (kind, version) in [KINDS[0], KINDS[1], (KIND_32, "3.2.0")] {
+        let mut api = document(version);
+        for other in ["bad", "application/x-ndjson"] {
+            if other != "bad" && kind != KIND_32 {
+                continue;
+            }
+            let mut cases = vec![
+                (json!({"allOf":[{"type":"string"}]}), true),
+                (
+                    json!({"type":"object","properties":{"foo":{"type":"string"}}}),
+                    false,
+                ),
+                (json!({"type":"object","format":"binary"}), false),
+            ];
+            if kind != KIND_30 {
+                cases.extend([
+                    (json!({"contentMediaType":"image/png"}), true),
+                    (
+                        json!({"contentMediaType":"image/png","contentEncoding":"base64"}),
+                        false,
+                    ),
+                    (json!({"contentMediaType":"application/json"}), false),
+                    (
+                        json!({"allOf":[{"type":["object","string"]},{"type":"object"}]}),
+                        false,
+                    ),
+                ]);
+            }
+            for (shape, hold) in cases {
+                api["paths"]["/any"]["post"]["requestBody"]["content"] = json!({
+                    other: {"schema":{"type":"object"}},
+                    "*/*":{"schema":shape}
+                });
+                let src = source(kind, &api, None);
+                let call = send(&src, "/any", "post", None, r#"{"body":{}}"#).await;
+                assert_eq!(call.is_err(), hold, "{version} {other} {shape}: {call:?}");
+                let wire = send(
+                    &src,
+                    "/any",
+                    "post",
+                    Some("application/json"),
+                    r#"{"body":{}}"#,
+                )
+                .await
+                .unwrap();
+                assert_eq!(wire.header("content-type"), Some("application/json"));
+            }
+        }
+    }
+}
