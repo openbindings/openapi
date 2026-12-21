@@ -2520,8 +2520,23 @@ that field `required` and the response view holds it. With `"*"` the content's s
 stands beside the header members: alone when there are none and it admits only objects,
 otherwise under `allOf` with an object of them, which needs every success response to
 declare content and the content's schema to provably admit those members and declare none
-of them. `failure` maps other responses to values pull does not project, so beside it an
-output is judged only when it equals what the 2xx gives.
+of them. Pull projects the success response separately from responses selected
+by `failure`. With that selection, an output differing from the success projection
+remains unassessed.
+
+For an OpenAPI 3.x binding still at its exact target, pull also checks selected
+failure statuses that can deliver a body. It can prove a type conflict when the
+response declares only `application/json` and both schemas directly specify
+string, boolean, integer or number with at most supported annotations. A selected
+404 allowing integers conflicts with an operation promising strings, even if
+the 200 response still supplies strings.
+
+Such a binding becomes `unassessed` with `failure-output-conflict` if it would
+otherwise be current or carry `judgedPartsCurrent`. Any earlier uncertainty
+about unjudged members remains in a notice. Other findings and proposals stand
+with the conflict in a separate notice. When the check lacks sufficient evidence,
+`failure-output-indeterminate` is a notice only. A current row alone does not
+establish compatibility of all selected responses.
 
 A keyword pull reads and cannot write, such as a `pattern`, stops no judgment: pull compares
 and proposes what a fresh pull writes. A proposal that leaves one out is at least `dangerous`.
@@ -2560,7 +2575,7 @@ resolved using the description's base. The reference remains eligible after bund
 when the operation still carries it directly. If the binding data and input are current,
 the report says `only-unjudged-members` and names the URI. Pull can see changes to the
 reference or the response around it. The external file's contents are beyond what it
-can see. A binding reported with this reason carries `judgedPartsCurrent: true`.
+can see. A binding with this primary reason carries `judgedPartsCurrent: true`.
 Every part pull judged is current. The entry stays unassessed and the report
 incomplete. Other reasons give no such assurance.
 

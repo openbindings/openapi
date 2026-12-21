@@ -452,6 +452,40 @@ impl InputNote {
     }
 }
 
+pub(crate) fn simple_scalar(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "string" => Some(("string", r#"{"type":"string"}"#)),
+        "integer" => Some(("integer", r#"{"type":"integer"}"#)),
+        "number" => Some(("number", r#"{"type":"number"}"#)),
+        "boolean" => Some(("boolean", r#"{"type":"boolean"}"#)),
+        _ => None,
+    }
+}
+/// Exact subset used for the failure-output proof. Keep the member-count
+/// bound tied to this list. In particular, neither format nor a dialect
+/// declaration is evidence for dropping a possible assertion.
+pub(crate) const SCALAR_FIELDS: &[&str] = &[
+    "type",
+    "title",
+    "description",
+    "examples",
+    "default",
+    "deprecated",
+    "$comment",
+];
+
+/// Supplementary facts for a selected non-success response, independent of
+/// which success representation the binding asks for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FailureBody {
+    Empty,
+    Scalar {
+        name: &'static str,
+        schema: &'static str,
+    },
+    Unknown(&'static str),
+}
+
 /// What a pull offers for one target.
 pub(crate) struct Projection {
     /// Fresh pull omitted the selector because every success representation projects alike.
@@ -756,6 +790,8 @@ const SIMPLE_TYPES: [&str; 7] = [
 /// Projects the targets of one prepared source. Relocated schemas are shared by every
 /// target it projects.
 pub(crate) struct Projector<'a> {
+    pub selection_left: usize,
+    pub response_facts: Option<Box<[(String, FailureBody)]>>,
     kind: Kind,
     /// The prepared source's document, which resolves the references a response's headers
     /// hold.
@@ -811,6 +847,8 @@ impl<'a> Projector<'a> {
             .position(|r| r.id() == entry_id)
             .unwrap_or_default();
         let mut projector = Self {
+            selection_left: 0,
+            response_facts: None,
             kind: prepared.kind,
             document: document.clone(),
             resources,
@@ -1958,6 +1996,54 @@ impl<'a> Projector<'a> {
         Ok(J::Shared(text))
     }
 
+    fn promoted_body(&self, response: &ResponseDescription) -> FailureBody {
+        use FailureBody::*;
+        let Some(content) = response.declaration.target.get("content") else {
+            return Empty;
+        };
+        if content.members().is_some_and(|items| items.len() == 0) {
+            return Empty;
+        }
+        let Some((key, media)) = content
+            .members()
+            .filter(|items| items.len() == 1)
+            .and_then(|mut items| items.next())
+        else {
+            return Unknown("no single representation");
+        };
+        if !key.eq_ignore_ascii_case("application/json")
+            || media.get("$ref").is_some()
+            || media.get("itemSchema").is_some()
+        {
+            return Unknown("unsupported representation");
+        }
+        let Some(schema) = media.get("schema") else {
+            return Unknown("missing schema");
+        };
+        if schema.get("$ref").is_some() || schema.get("$dynamicRef").is_some() {
+            return Unknown("referenced schema");
+        }
+        if !schema.members().is_some_and(|mut fields| {
+            fields.len() <= SCALAR_FIELDS.len() + 1
+                && fields.all(|(name, _)| {
+                    (SCALAR_FIELDS.contains(&name) || name == "example")
+                        && (self.kind != Kind::OpenApi30 || OAS30.contains(&name))
+                })
+        }) {
+            return Unknown("unsupported schema shape");
+        }
+        if !self.handle(&schema).is_some_and(|h| h.keywords_supported()) {
+            return Unknown("schema dialect or location unavailable");
+        }
+        let Some(ty) = schema.get("type") else {
+            return Unknown("missing type");
+        };
+        match ty.as_str().and_then(simple_scalar) {
+            Some((name, schema)) => Scalar { name, schema },
+            None => Unknown("unsupported type"),
+        }
+    }
+
     /// What a pull offers for `unit`, or why this implementation cannot offer it.
     pub fn project(
         &mut self,
@@ -1981,6 +2067,31 @@ impl<'a> Projector<'a> {
                     ))),
                 };
             }
+        };
+        // Extract once during the ordinary descriptor walk. This separate allowance
+        // never reduces the existing projection or rename budget.
+        self.response_facts = if binding.is_none()
+            && response.is_none()
+            && self.kind != Kind::Swagger20
+            && self.selection_left > 0
+        {
+            let mut facts = Vec::new();
+            for r in &d.responses {
+                check(self.control)?;
+                if !matches!(r.status.as_bytes(), [b'3'..=b'5', _, _] | b"default") {
+                    continue;
+                }
+                let Some(left) = self.selection_left.checked_sub(128) else {
+                    self.selection_left = 0;
+                    break;
+                };
+                self.selection_left = left;
+                facts.push((r.status.clone(), self.promoted_body(r)));
+            }
+            facts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            Some(facts.into_boxed_slice())
+        } else {
+            None
         };
         profile.responses.project_success_media(&mut d);
         let mut losses = BTreeSet::new();

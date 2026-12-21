@@ -426,7 +426,7 @@ impl ResponseMedia {
         let canonical = media.canonical();
         crate::analysis::field_value(&canonical).then_some(canonical)
     }
-    fn effective_status(&self, code: u16) -> Option<&String> {
+    pub(crate) fn effective_status(&self, code: u16) -> Option<&String> {
         if self.swagger.is_some() && !swagger_body(code) {
             return None;
         }
