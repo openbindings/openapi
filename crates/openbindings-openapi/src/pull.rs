@@ -4920,6 +4920,15 @@ fn generated_but(
                 let Some(name) = slot.name.as_str() else {
                     return false;
                 };
+                // Pull never writes a slot for a Swagger 2.0 `Content-Type` parameter, so a
+                // map holding one is the author's, kept for review and not rewritten, whether
+                // or not the source still declares the parameter.
+                if profile.kind == crate::Kind::Swagger20
+                    && location == "header"
+                    && name.eq_ignore_ascii_case("content-type")
+                {
+                    return false;
+                }
                 if slot.value.kind() == JsonKind::Object {
                     return slot.value.get("const").is_some()
                         && match projected_slot(projected, &location, &name) {
@@ -5595,7 +5604,7 @@ fn parameter_notice(
     let ruled = matches!(
         parameter.rule,
         Some("OA31-063" | "OA31-074" | "OA31-104" | "OA31-108" | "OA31-109")
-    );
+    ) || parameter.rule == Some(analysis::UNSENT_GENERATED_CONTENT_TYPE.rule);
     let code = if constant {
         projection::CONSTANT_LOSS
     } else {
@@ -5761,6 +5770,100 @@ mod tests {
             .unwrap()
             .conformant()
             .unwrap()
+    }
+
+    /// A Swagger 2.0 `Content-Type` header slot is never pull's, even once the source withdraws
+    /// the parameter and the slot reads like one pull would write, while the same map under
+    /// OpenAPI 3.1 and another withdrawn Swagger header still read as pull's. Asked again, the
+    /// answer is the same.
+    #[test]
+    fn a_withdrawn_swagger_content_type_slot_stays_the_authors() {
+        let swagger = r#"{"document":{"swagger":"2.0","info":{"title":"Notes","version":"1"},"host":"notes.example.test","schemes":["https"],"paths":{"/notes":{"post":{"parameters":[{"name":"note","in":"body","schema":{"type":"object"}}],"consumes":["application/json"],"responses":{"204":{"description":"empty"}}}}}}}"#;
+        let openapi = r#"{"document":{"openapi":"3.1.2","info":{"title":"Notes","version":"1"},"servers":[{"url":"https://notes.example.test"}],"paths":{"/notes":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object"}}}},"responses":{"204":{"description":"empty"}}}}}}}"#;
+        let options = crate::Options::default();
+        let cancellation = crate::Cancellation::default();
+        for (kind, label, source, maps) in [
+            (
+                crate::Kind::Swagger20,
+                "2.0",
+                swagger,
+                [
+                    (
+                        r#"{"header":{"Content-Type":"Content-Type"},"body":"payload"}"#,
+                        false,
+                    ),
+                    (r#"{"header":{"content-TYPE":"content-TYPE"}}"#, false),
+                    (
+                        r#"{"header":{"Content-Type":"header_Content-Type"}}"#,
+                        false,
+                    ),
+                    (
+                        r#"{"header":{"Content-Type":{"const":"application/json"}}}"#,
+                        false,
+                    ),
+                    (r#"{"header":{"X-Trace":"X-Trace"},"body":"payload"}"#, true),
+                ],
+            ),
+            (
+                crate::Kind::OpenApi31,
+                "3.1",
+                openapi,
+                [
+                    (
+                        r#"{"header":{"Content-Type":"Content-Type"},"body":"payload"}"#,
+                        true,
+                    ),
+                    (r#"{"header":{"content-TYPE":"content-TYPE"}}"#, true),
+                    (r#"{"header":{"Content-Type":"header_Content-Type"}}"#, true),
+                    (
+                        r#"{"header":{"Content-Type":{"const":"application/json"}}}"#,
+                        true,
+                    ),
+                    (r#"{"header":{"X-Trace":"X-Trace"},"body":"payload"}"#, true),
+                ],
+            ),
+        ] {
+            let source = JsonValue::parse(source).unwrap();
+            let prepared = analysis::prepare(
+                kind,
+                &source,
+                &options,
+                &openbindings::NeverCancelled,
+                &cancellation,
+            )
+            .unwrap();
+            let unit = &prepared.units[0];
+            let profile = unit.pull_profile().unwrap();
+            assert!(!profile.declares("header", "Content-Type"), "{label}");
+            let mut projector = Projector::new(
+                &prepared,
+                &openbindings::NeverCancelled,
+                &cancellation,
+                options.result_bytes,
+                &options.limits,
+            );
+            let projection = projector
+                .project(unit, profile, None, None)
+                .unwrap()
+                .unwrap_or_else(|_| panic!("{label}: the target projects"));
+            for (map, generated) in maps {
+                let map = JsonValue::parse(map).unwrap();
+                for round in 1..=2 {
+                    assert_eq!(
+                        generated_map(map.view(), &projection, profile),
+                        generated,
+                        "{label} {} round {round}",
+                        map.text()
+                    );
+                    assert_eq!(
+                        generated_but(map.view(), &projection, profile, true),
+                        generated,
+                        "{label} {} renamed, round {round}",
+                        map.text()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

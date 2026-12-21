@@ -11,8 +11,12 @@
 //! pull that keeps every target, the client used directly, and the refusals, security and
 //! cancellation around the rule. Preflight refuses only a conflict every call meets. Where
 //! the draft leaves an answer open, a test checks only what every answer keeps: nothing
-//! outside the `enum` is sent. Every call drives a real provider over the recording host,
-//! so what would reach the wire is observed and nothing leaves the process.
+//! outside the `enum` is sent. The parameter itself takes no value: any present one a call
+//! gives, natively, through a member map or as a constant, null and empty values included, is
+//! refused before any request with or without a body, only a member left out is an omission, a required
+//! one leaves its target unsupported, and a pull leaves it out of the input it proposes while
+//! keeping an authored slot for review. Every call drives a real provider over the recording
+//! host, so what would reach the wire is observed and nothing leaves the process.
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
@@ -920,4 +924,453 @@ fn the_client_used_directly_still_writes_the_declared_json_type() {
         .map(|h| String::from_utf8(h.value().to_vec()).unwrap())
         .collect();
     assert_eq!(labels, [JSON]);
+}
+
+/// The refusal of a value given for the `Content-Type` header parameter.
+const UNSENDABLE: &str = "parameter-unsendable";
+/// The refusal, and pull omission, of a target whose `Content-Type` parameter is required.
+const REQUIRED: &str = "header-parameter-unusable";
+/// The rule the adapter cites for both.
+const RULE: &str = "openapi-2.0 §5";
+
+/// Native input giving the header `name` the value `value`, beside [`PAYLOAD`] when `body`.
+fn supplying(name: &str, value: Value, body: bool) -> String {
+    let mut input = json!({"header": {name: value}});
+    if body {
+        input["body"] = json!({"text": "t"});
+    }
+    input.to_string()
+}
+
+/// Present values the reserved parameter refuses: the type the adapter writes, another, a
+/// zero-length one, and the null, empty array, empty object and array of null that RFC 6570
+/// would leave undefined. A present null supplies JSON null and an empty array is one empty
+/// value (openapi-2.0 §4.1, §5), so none of them is an omission.
+fn present_values() -> [Value; 7] {
+    [
+        json!(JSON),
+        json!(TAR),
+        json!(""),
+        Value::Null,
+        json!([]),
+        json!({}),
+        json!([null]),
+    ]
+}
+
+/// Whether a refusal for the reserved parameter says why in the words the adapter uses.
+fn reserved(why: &Refusal) -> bool {
+    why.to_string()
+        .contains("Content-Type is reserved and generated only for a body")
+}
+
+/// Any present value for the `Content-Type` header parameter is refused before any request,
+/// with or without a body: whatever the declaration's case and the key's, whatever the value,
+/// null and empty ones included, and whether an `enum` lists it or there is none. Only a
+/// member left out supplies nothing, and that call is sent with the generated field alone.
+#[tokio::test]
+async fn a_supplied_content_type_is_refused_before_transport_with_or_without_a_body() {
+    for name in ["Content-Type", "content-type", "CONTENT-TYPE"] {
+        for members in [json!({}), json!({"enum": [JSON, TAR]})] {
+            let api = declared(header(name, members.clone()));
+            let call = || request(KIND_20, &api, &native(), None);
+            for key in ["Content-Type", "content-type", "cONTENT-tYPE"] {
+                for value in present_values() {
+                    for body in [true, false] {
+                        let stage = format!("{name} {members} given {key}: {value}, body {body}");
+                        let done =
+                            attempt(stage, call(), &supplying(key, value.clone(), body)).await;
+                        done.refused_with(UNSENDABLE);
+                        assert!(reserved(done.refused()), "{}", done.explain());
+                    }
+                }
+            }
+            let stage = format!("{name} {members} left out");
+            attempt(&stage, call(), &with_body(&native())).await.json();
+            attempt(
+                format!("{stage} with an empty header object"),
+                call(),
+                r#"{"header":{}}"#,
+            )
+            .await
+            .bodyless();
+            attempt(format!("{stage} without a body"), call(), OMITTED)
+                .await
+                .bodyless();
+        }
+    }
+}
+
+/// A member map placing an input member as the header is usable as written: a call giving
+/// that member any present value, null and empty ones included, is refused before any
+/// request with or without a body, and only one leaving it out is sent with the generated
+/// field alone. Preflight cannot know whether a call gives it, so it is ready.
+#[tokio::test]
+async fn a_mapped_content_type_header_is_refused_only_when_a_call_gives_it() {
+    let api = declared(listed(&[JSON]));
+    for slot in ["Content-Type", "content-TYPE"] {
+        let binding = json!({"path": PATH, "method": "post",
+            "input": {"header": {slot: "ct"}, "body": "payload"}});
+        let call = || request(KIND_20, &api, &binding, None);
+        let found = sdk::checked_preflight(&OpenApi::default(), &call()).unwrap();
+        assert!(matches!(found, Preflight::Ready), "{slot}: {found:?}");
+        for value in present_values() {
+            for input in [
+                json!({"ct": value.clone()}),
+                json!({"ct": value.clone(), "payload": {"text": "t"}}),
+            ] {
+                let done =
+                    attempt(format!("{slot} given {input}"), call(), &input.to_string()).await;
+                done.refused_with(UNSENDABLE);
+                assert!(reserved(done.refused()), "{}", done.explain());
+            }
+        }
+        let payload = format!(r#"{{"payload":{PAYLOAD}}}"#);
+        attempt(format!("{slot} left out"), call(), &payload)
+            .await
+            .json();
+        attempt(format!("{slot} and the body left out"), call(), OMITTED)
+            .await
+            .bodyless();
+    }
+}
+
+/// A member map's constant for the header is in every call, so preflight refuses the binding
+/// as each call does, whatever the call supplies. A constant null or empty value is present
+/// as any other.
+#[tokio::test]
+async fn a_constant_content_type_header_is_refused_by_preflight_and_every_call() {
+    let api = declared(listed(&[JSON]));
+    for value in present_values() {
+        let binding = json!({"path": PATH, "method": "post",
+            "input": {"header": {"Content-Type": {"const": value.clone()}}, "body": "payload"}});
+        let call = || request(KIND_20, &api, &binding, None);
+        let found = sdk::checked_preflight(&OpenApi::default(), &call()).unwrap();
+        let Preflight::Refused(predicted) = &found else {
+            panic!("constant {value}: preflight {found:?}");
+        };
+        assert_eq!(predicted.code(), UNSENDABLE, "constant {value}");
+        assert!(reserved(predicted), "constant {value}: {predicted}");
+        for input in [OMITTED.to_owned(), format!(r#"{{"payload":{PAYLOAD}}}"#)] {
+            attempt(format!("constant {value} with {input}"), call(), &input)
+                .await
+                .refused_with(UNSENDABLE);
+        }
+    }
+}
+
+/// A present body is never an omission, however little it holds: JSON null, an empty string
+/// and an empty object each go with the generated field and meet the enum, while a body left
+/// out goes with neither field nor content.
+#[tokio::test]
+async fn an_empty_present_body_gets_the_generated_field_and_an_omitted_one_none() {
+    let listing = declared(listed(&[JSON]));
+    let excluding = declared(listed(&[TAR]));
+    for (value, written) in [
+        (Value::Null, "null"),
+        (json!(""), r#""""#),
+        (json!({}), "{}"),
+    ] {
+        let input = json!({"body": value}).to_string();
+        let done = attempt(
+            format!("a listing enum with {input}"),
+            request(KIND_20, &listing, &native(), None),
+            &input,
+        )
+        .await;
+        let wire = done.one();
+        assert_eq!(
+            wire.header("content-type"),
+            Some(JSON),
+            "{}",
+            done.explain()
+        );
+        assert_eq!(wire.body.as_deref(), Some(written), "{}", done.explain());
+        attempt(
+            format!("an excluding enum with {input}"),
+            request(KIND_20, &excluding, &native(), None),
+            &input,
+        )
+        .await
+        .conflict(&[&[PARAMETER], &[CONSUMES]]);
+    }
+    for api in [&listing, &excluding] {
+        attempt(
+            "a body left out",
+            request(KIND_20, api, &native(), None),
+            OMITTED,
+        )
+        .await
+        .bodyless();
+    }
+}
+
+/// A required `Content-Type` parameter can be neither supplied nor satisfied by the generated
+/// field, so its target is unsupported: preflight and every call are refused with no request,
+/// whatever the input. A pull still discovers the target and reports it omitted under the
+/// rule, beside a usable operation of the same description.
+#[tokio::test]
+async fn a_required_content_type_parameter_leaves_its_target_unsupported_but_discovered() {
+    for name in ["Content-Type", "content-type"] {
+        let required = header(name, json!({"required": true, "enum": [JSON]}));
+        for body_required in [false, true] {
+            let mut api = swagger(body_required, Some(json!([JSON])), Some(required.clone()));
+            api["paths"]["/health"] =
+                json!({"get": {"responses": {"204": {"description": "empty"}}}});
+            let stage = format!("{name}, body required {body_required}");
+            let call = || request(KIND_20, &api, &native(), None);
+            let found = sdk::checked_preflight(&OpenApi::default(), &call()).unwrap();
+            let Preflight::Refused(predicted) = &found else {
+                panic!("{stage}: preflight {found:?}");
+            };
+            assert_eq!(predicted.code(), REQUIRED, "{stage}");
+            for input in [
+                with_body(&native()),
+                OMITTED.to_owned(),
+                supplying(name, json!(JSON), true),
+                supplying(name, json!(JSON), false),
+            ] {
+                attempt(format!("{stage} with {input}"), call(), &input)
+                    .await
+                    .refused_with(REQUIRED);
+            }
+            let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &sdk::source_data(&api, None))
+                .await
+                .unwrap_or_else(|_| panic!("{stage}: the pull completes"));
+            assert_eq!(pulled.targets(), 2, "{stage}");
+            assert!(
+                sdk::binding_for(&pulled.result, PATH, "post").is_none(),
+                "{stage}"
+            );
+            assert!(
+                sdk::binding_for(&pulled.result, "/health", "get").is_some(),
+                "{stage}"
+            );
+            let result = sdk::result_json(&pulled.result);
+            let qualified = format!("openbindings.openapi.{REQUIRED}");
+            let omitted = result["report"]["omitted"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                omitted
+                    .iter()
+                    .any(|row| row["reasonCode"] == qualified.as_str() && row["rule"] == RULE),
+                "{stage}: {result}"
+            );
+        }
+    }
+}
+
+/// Whether a report row discloses that the input leaves the `Content-Type` header parameter
+/// out under [`RULE`], under either spelling of a notice's code.
+fn drops_content_type(row: &Value) -> bool {
+    let code = "openbindings.openapi.parameter-not-sendable";
+    row.as_object().into_iter().flatten().any(|(_, notes)| {
+        notes.as_array().into_iter().flatten().any(|note| {
+            (note["reasonCode"] == code || note["code"] == code)
+                && note["details"]["in"] == "header"
+                && note["details"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("content-type"))
+                && note["details"]["rule"] == RULE
+        })
+    })
+}
+
+/// A pull proposes no input member or slot for the parameter, whatever it declares, and says
+/// it left the parameter out in the added row and again in the bound row of the next pull.
+/// The proposed binding sends a body with the generated field, and no body without one.
+#[tokio::test]
+async fn a_pull_leaves_the_content_type_parameter_out_and_says_so_each_time() {
+    for content_type in [
+        listed(&[JSON]),
+        header("content-type", json!({})),
+        defaulted(TAR),
+    ] {
+        let stage = content_type.to_string();
+        let api = declared(content_type);
+        let fresh = sdk::pull_new(&OpenApi::default(), KIND_20, &sdk::source_data(&api, None))
+            .await
+            .unwrap_or_else(|_| panic!("{stage}: the pull completes"));
+        let key = sdk::binding_for(&fresh.result, PATH, "post")
+            .unwrap_or_else(|| panic!("{stage}: the POST is proposed"));
+        let first = sdk::result_json(&fresh.result);
+        let additions = first["additions"].to_string().to_ascii_lowercase();
+        assert!(!additions.contains("content-type"), "{stage}: {additions}");
+        assert!(
+            drops_content_type(row(&first, "added", &key)),
+            "{stage}, fresh: {first}"
+        );
+        let again = sdk::pull_document(&OpenApi::default(), fresh.document.clone(), sdk::SOURCE)
+            .await
+            .unwrap_or_else(|_| panic!("{stage}: the second pull completes"));
+        let second = sdk::result_json(&again.result);
+        assert!(
+            drops_content_type(row(&second, "existing", &key)),
+            "{stage}, again: {second}"
+        );
+        let call = || BindingRequest::new(fresh.document.clone(), key.clone());
+        let payload = format!(r#"{{"payload":{PAYLOAD}}}"#);
+        attempt(format!("{stage} through {key}"), call(), &payload)
+            .await
+            .json();
+        attempt(
+            format!("{stage} through {key} without a body"),
+            call(),
+            OMITTED,
+        )
+        .await
+        .bodyless();
+    }
+}
+
+/// An authored member map slot for the parameter is the author's to remove: each pull keeps
+/// the binding bound and reports the parameter left out again, and the slot still refuses a
+/// call that gives it a value, null included, while a call leaving it out is sent.
+#[tokio::test]
+async fn an_authored_content_type_slot_is_kept_for_review_and_reported_on_every_pull() {
+    let api = declared(listed(&[JSON]));
+    for member in ["Content-Type", "ct"] {
+        let authored = json!({"path": PATH, "method": "post",
+            "input": {"header": {"Content-Type": member}, "body": "payload"}});
+        let mut document = request(KIND_20, &api, &authored, None).interface;
+        for round in 1..=2 {
+            let stage = format!("slot {member:?}, pull {round}");
+            let pulled = sdk::pull_document(&OpenApi::default(), document, sdk::SOURCE)
+                .await
+                .unwrap_or_else(|_| panic!("{stage}: the pull completes"));
+            let result = sdk::result_json(&pulled.result);
+            assert!(
+                drops_content_type(row(&result, "existing", sdk::BINDING)),
+                "{stage}: {result}"
+            );
+            document = pulled.document;
+            let call = || BindingRequest::new(document.clone(), sdk::BINDING);
+            for value in [json!(JSON), Value::Null] {
+                let given = json!({member: value, "payload": {"text": "t"}}).to_string();
+                attempt(format!("{stage} given the member {value}"), call(), &given)
+                    .await
+                    .refused_with(UNSENDABLE);
+            }
+            let payload = format!(r#"{{"payload":{PAYLOAD}}}"#);
+            attempt(format!("{stage} left out"), call(), &payload)
+                .await
+                .json();
+        }
+    }
+}
+
+/// A slot left from a pull before the rule, `header.Content-Type: "Content-Type"`, reads like
+/// one pull writes, but once the source withdraws the optional parameter no profile entry
+/// marks it. It is still the author's: no pull, first or repeated, takes the binding for
+/// current, and any change it proposes is held as dangerous for review.
+#[tokio::test]
+async fn a_withdrawn_content_type_slot_is_reviewed_on_every_pull() {
+    let api = swagger(false, Some(json!([JSON])), None);
+    for slot in ["Content-Type", "content-type"] {
+        for input in [
+            json!({"header": {slot: slot}, "body": "payload"}),
+            json!({"header": {slot: slot}}),
+        ] {
+            let held = json!({"path": PATH, "method": "post", "input": input});
+            let mut document = request(KIND_20, &api, &held, None).interface;
+            for round in 1..=3 {
+                let stage = format!("{input}, pull {round}");
+                let pulled = sdk::pull_document(&OpenApi::default(), document, sdk::SOURCE)
+                    .await
+                    .unwrap_or_else(|_| panic!("{stage}: the pull completes"));
+                let result = sdk::result_json(&pulled.result);
+                let existing = row(&result, "existing", sdk::BINDING);
+                assert_ne!(existing["status"], "current", "{stage}: {result}");
+                if existing["status"] == "stale" {
+                    assert_eq!(existing["change"], "dangerous", "{stage}: {result}");
+                }
+                document = pulled.document;
+            }
+        }
+    }
+}
+
+/// A credential the description places in `Content-Type` makes only its own alternative
+/// unusable: the other is chosen, preflight is ready, and the generated field is the one
+/// `Content-Type` sent. Alone, that alternative sends nothing.
+#[tokio::test]
+async fn a_content_type_credential_leaves_the_other_alternative_usable() {
+    let mut api = declared(listed(&[JSON]));
+    api["securityDefinitions"] = json!({
+        "Typed": {"type": "apiKey", "name": "Content-Type", "in": "header"},
+        "Key": {"type": "apiKey", "name": "X-Key", "in": "header"}
+    });
+    api["security"] = json!([{"Typed": []}, {"Key": []}]);
+    let credential = json!({"credentials": {ORIGIN: {"Key": KEY}}});
+    let call = |api: &Value| request(KIND_20, api, &native(), Some(&credential));
+    let found = sdk::checked_preflight(&OpenApi::default(), &call(&api)).unwrap();
+    assert!(matches!(found, Preflight::Ready), "{found:?}");
+    let done = attempt("the other alternative", call(&api), &with_body(&native())).await;
+    let wire = done.json();
+    assert_eq!(wire.header("x-key"), Some(KEY), "{}", done.explain());
+    let labels = wire.headers.iter().filter(|(n, _)| n == "content-type");
+    assert_eq!(labels.count(), 1, "{}", done.explain());
+    let bare = attempt("the other alternative without a body", call(&api), OMITTED).await;
+    assert_eq!(
+        bare.bodyless().header("x-key"),
+        Some(KEY),
+        "{}",
+        bare.explain()
+    );
+    let mut only = api.clone();
+    only["security"] = json!([{"Typed": []}]);
+    attempt("that alternative alone", call(&only), &with_body(&native()))
+        .await
+        .unsent();
+}
+
+/// Controls the rule leaves alone: another Swagger header parameter beside it still takes a
+/// value with or without a body, and under OpenAPI 3.x, which ignores a `Content-Type` header
+/// parameter (OA31-032), a required one leaves the target ready and its media sent.
+#[tokio::test]
+async fn other_headers_and_openapi_3_are_unaffected() {
+    let mut api = declared(listed(&[JSON]));
+    api["paths"][PATH]["post"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(header("X-Trace", json!({})));
+    for body in [true, false] {
+        let input = supplying("X-Trace", json!("t1"), body);
+        let done = attempt(
+            format!("X-Trace, body {body}"),
+            request(KIND_20, &api, &native(), None),
+            &input,
+        )
+        .await;
+        let wire = if body { done.json() } else { done.bodyless() };
+        assert_eq!(wire.header("x-trace"), Some("t1"), "{}", done.explain());
+    }
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let api = json!({
+            "openapi": version,
+            "info": {"title": "Notes", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "paths": {PATH: {"post": {
+                "parameters": [{"name": "Content-Type", "in": "header", "required": true,
+                    "schema": {"type": "string", "enum": [TAR]}}],
+                "requestBody": {"content": {JSON: {"schema": {"type": "object"}}}},
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let call = || request(kind, &api, &native(), None);
+        let found = sdk::checked_preflight(&OpenApi::default(), &call()).unwrap();
+        assert!(matches!(found, Preflight::Ready), "{version}: {found:?}");
+        attempt(format!("{version} required"), call(), &with_body(&native()))
+            .await
+            .json();
+        attempt(
+            format!("{version} required without a body"),
+            call(),
+            OMITTED,
+        )
+        .await
+        .bodyless();
+    }
 }

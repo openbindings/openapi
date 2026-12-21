@@ -247,21 +247,18 @@ pub(crate) fn foreseeable(sent: &str) -> Option<Generated<'_>> {
 
 /// Check the field a call generates for its body, `generated`, before any context is read.
 /// Nothing is checked when the target declares no optional `Content-Type` parameter, as no
-/// 3.x target does, or when the request gives that parameter a value: then the field is not
-/// generated, and the client refuses a supplied one beside content. Returns whether the
-/// client's framing leaves the exact field to be judged after preparation ([`after_framing`]).
+/// 3.x target does. A call that gives that parameter any present value, null included, never
+/// reaches this check: the parameter check has refused it, with or without a body. Returns
+/// whether the client's framing leaves the exact field to be judged after preparation
+/// ([`after_framing`]).
 pub(crate) fn before_context(
     profile: &crate::analysis::Profile,
-    native: &crate::request::Native<'_>,
     generated: Generated<'_>,
     media: Option<&str>,
 ) -> Result<bool, Stop> {
     let Some(declared) = &profile.content_type else {
         return Ok(false);
     };
-    if native.gives_header("content-type") {
-        return Ok(false);
-    }
     if let Some(conflict) = declared.judge(generated) {
         let keys = profile.sent_body().map(|b| b.keys()).unwrap_or_default();
         return Err(declared.refusal(&conflict, generated, media, keys, profile.body_required));
@@ -300,8 +297,8 @@ pub(crate) fn after_framing(
 
 /// The refusal every call of a binding meets when the body every call sends, a required one
 /// or one the member map gives as a constant, has a field foreseen to conflict. No input
-/// helps: a call either leaves the field generated, or supplies the parameter, which the
-/// client refuses beside content. `None` whenever that is not known without input.
+/// helps: a call either leaves the field generated, or supplies the parameter, which is
+/// refused whatever the body. `None` whenever that is not known without input.
 pub(crate) fn foreseen(
     profile: &crate::analysis::Profile,
     data: &crate::binding::BindingData<'_>,
@@ -576,14 +573,22 @@ mod tests {
         let own = header("Content-Type", json!({"enum": ["application/json"]}));
         let required = header("Content-Type", json!({"required": true}));
         let query = json!({"in": "query", "name": "Content-Type", "type": "string", "enum": ["x"]});
+        // A required one is neither supplied nor satisfied by a generated field, so its target
+        // is unsupported.
+        let prepared = swagger(json!([body.clone(), required]), json!([]));
+        let (_, unit) = prepared.unit("/a", "post").unwrap();
+        let failure = unit.profile.as_ref().err().unwrap();
+        assert_eq!(failure.code, "header-parameter-unusable");
+        assert_eq!(
+            failure.rule,
+            Some(analysis::UNSENT_GENERATED_CONTENT_TYPE.rule)
+        );
         // The operation's parameters, the Path Item's, and the keyword a JSON body breaks.
         let cases = [
             // Inherited from the Path Item, in another case.
             (json!([body]), json!([tar]), Some("enum")),
             // The operation's overrides the Path Item's whatever its case.
             (json!([body, own]), json!([tar]), None),
-            // A required one is the caller's to supply; a generated field never satisfies it.
-            (json!([body, required]), json!([]), None),
             // A query parameter of that name is another parameter.
             (json!([body, query]), json!([]), None),
         ];
@@ -598,23 +603,22 @@ mod tests {
                 .as_ref()
                 .and_then(|d| keyword(d, generated));
             assert_eq!(found.as_deref(), expected, "case {index}");
-            let checked = |input: &str| {
-                let input = JsonValue::parse(input).unwrap();
-                let limits = Default::default();
-                let native = crate::request::identity(Some(&input), &limits, Kind::Swagger20);
-                before_context(profile, &native.unwrap(), generated, None).map_err(|_| ())
-            };
-            // An omitted or undefined parameter leaves the field generated and judged.
-            for omitted in [r#"{}"#, r#"{"header":{"Content-Type":null}}"#] {
-                assert_eq!(
-                    checked(omitted).is_err(),
-                    expected.is_some(),
-                    "case {index}"
-                );
-            }
-            // A supplied one never chooses the format; the client refuses it beside content.
-            let supplied = r#"{"header":{"CONTENT-TYPE":"application/x-tar"}}"#;
-            assert_eq!(checked(supplied), Ok(false), "case {index}");
+            // Only an omitted parameter reaches this check, which judges the generated field.
+            // A present one, null included, never chooses the format: the parameter check
+            // refuses it, with or without a body, before this check is reached.
+            assert_eq!(
+                before_context(profile, generated, None).is_err(),
+                expected.is_some(),
+                "case {index}"
+            );
+            let unsent = profile
+                .unsendable
+                .get(&("header", "content-type".to_owned()));
+            assert_eq!(
+                unsent == Some(&analysis::UNSENT_GENERATED_CONTENT_TYPE),
+                index < 2,
+                "case {index}"
+            );
         }
     }
 
@@ -638,11 +642,12 @@ mod tests {
             let (_, unit) = prepared.unit("/a", "post").unwrap();
             assert!(unit.profile.is_err());
         }
-        // An operation's required one replaces a Path Item's optional one, which leaves no
-        // generated field to judge.
+        // An operation's required one replaces a Path Item's optional one, and no generated
+        // field satisfies it, so the target is unsupported.
         let prepared = swagger(json!([body, required]), json!([tar]));
         let (_, unit) = prepared.unit("/a", "post").unwrap();
-        assert!(unit.profile.as_ref().unwrap().content_type.is_none());
+        let failure = unit.profile.as_ref().err().unwrap();
+        assert_eq!(failure.code, "header-parameter-unusable");
     }
 
     #[test]

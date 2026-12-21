@@ -2,6 +2,16 @@
 
 ## Working draft
 
+- Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
+  adapter generates it only for a body that is present, and checks it against
+  the constraints it can prove an optional `Content-Type` parameter places on
+  that body. The adapter cannot satisfy a required `Content-Type` parameter.
+  A supplied value is refused, including a literal `null` or an empty value.
+  Leave the header out of request mappings. If the body is also absent, the
+  adapter sends no `Content-Type`. Pull no longer offers the header as an
+  input. It keeps existing authored mappings for review, including when the
+  service description later withdraws the parameter.
+
 - Build OpenAPI 3.2 Accept headers from resolved Response Object keys even
   when a response media reference is broken. Pull still needs the media
   declarations to project the operation. It now retains schema constraints

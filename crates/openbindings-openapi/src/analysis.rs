@@ -316,6 +316,14 @@ pub(crate) const UNSENT_OWN_HEADER: Unsent = Unsent {
     rule: "OA31-104",
     why: "only the request itself sets that field (OA31-104)",
 };
+/// A Swagger 2.0 header parameter named `Content-Type`, ignoring case: the adapter alone
+/// generates that field for a body, so no present value, null, `[]` and `{}` included,
+/// supplies or satisfies it (openapi-2.0 §4.1, §5).
+pub(crate) const UNSENT_GENERATED_CONTENT_TYPE: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
+    rule: "openapi-2.0 §5",
+    why: "Content-Type is reserved and generated only for a body (openapi-2.0 §5)",
+};
 pub(crate) const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-071",
@@ -2377,11 +2385,28 @@ fn profile(
                     },
                 ));
             }
+            // Swagger 2.0's `Content-Type` is the adapter's to generate: a required one is
+            // never satisfied, and an optional one only constrains the generated field.
+            let generated = kind == Kind::Swagger20 && lower == "content-type";
+            if generated && required {
+                return Err(ProfileFailure::unsent(
+                    "header-parameter-unusable",
+                    UNSENT_GENERATED_CONTENT_TYPE,
+                    crate::RefusalClass::Unusable,
+                    message!(
+                        "The required header parameter {:?} cannot be sent: ",
+                        param.name()
+                    ),
+                    raw.location().pointer,
+                ));
+            }
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
             }
             if supplied {
                 unsent(("header", lower.clone()), UNSENT_OWN_HEADER);
+            } else if generated {
+                unsent(("header", lower.clone()), UNSENT_GENERATED_CONTENT_TYPE);
             } else if unsendable_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
             } else if !token(&lower) {
