@@ -343,15 +343,6 @@ impl<'a> Native<'a> {
         }
     }
 
-    /// Whether the request gives the header `lower`, compared ignoring ASCII case, a value that
-    /// contributes a field. An undefined value contributes nothing ([`checked`]); a Swagger
-    /// 2.0 header has no `content` that would make it defined.
-    pub(crate) fn gives_header(&self, lower: &str) -> bool {
-        self.parameters.iter().any(|(at, name, value, _)| {
-            *at == "header" && name.eq_ignore_ascii_case(lower) && !undefined(*value, None)
-        })
-    }
-
     fn required_input(&self, location: &str, name: &str) -> Remedy {
         let slot = self
             .input_map
@@ -1103,7 +1094,8 @@ type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 /// Each of the native request's parameters checked and serialized in turn, given to `place`
 /// in its location with the exact value the client takes, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
-/// empty array and an empty object are undefined in the style branch and contribute nothing; a value with a
+/// empty array and an empty object are undefined in the style branch and contribute nothing,
+/// except for Swagger 2.0's reserved `Content-Type`, which refuses any present value; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
 /// Returns which parameters contribute something or supply empty style objects, and
@@ -1243,11 +1235,14 @@ fn checked<'n>(
                     })?;
             }
         }
-        // OA31-061 defines empty values only for the style branch.
+        // OA31-061 defines empty values only for the style branch. Swagger 2.0's reserved
+        // `Content-Type` takes no present value, so null, `[]` and `{}` are refused below as
+        // any other; only a member left out supplies nothing (openapi-2.0 §4.1, §5).
         if *location != "querystring"
             && content.is_none()
             && !owned
             && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
+            && unsent != Some(&crate::analysis::UNSENT_GENERATED_CONTENT_TYPE)
             && undefined(*value, profile.query_styles.get(name))
         {
             if value.kind() == JsonKind::Object {

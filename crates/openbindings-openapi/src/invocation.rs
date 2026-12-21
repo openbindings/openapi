@@ -2165,7 +2165,7 @@ fn prepare_request<T>(
                     Generated::Exact(media)
                 };
                 let media = data.media.as_deref();
-                crate::content_type::before_context(profile, &native, generated, media)?
+                crate::content_type::before_context(profile, generated, media)?
             }
             None => false,
         };
