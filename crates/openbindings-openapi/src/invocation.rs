@@ -1859,6 +1859,41 @@ fn preflight(
         options,
         control,
     );
+    // When the literal path and chosen base might already be too large,
+    // ask the client to check that fixed portion before predicting readiness.
+    // A request can supply additional parameters. It cannot shorten this path.
+    // Leave challenges and earlier, inconclusive builder errors alone.
+    if selected.is_ok()
+        && profile.shared_keys.is_empty()
+        && !profile.parameters.contains_key("querystring")
+        && elected
+            .destination
+            .base
+            .len()
+            .saturating_add(data.path.len())
+            > options.limits.target_bytes
+        && !data.path.contains(['{', '?', '#'])
+    {
+        use crate::diagnostics::{Code, DiagnosticContext, DiagnosticReason, LimitKind};
+        let (cancel, _relay) = crate::relay(control);
+        let native = request::identity(None, &options.limits, profile.kind)?;
+        let input = unit.operation.request().cancellation(cancel.clone());
+        let probe =
+            at_destination(input, &p, unit, &data.path, &native, &elected, &cancel)?.prepare();
+        if control.is_cancelled() {
+            return Err(InvocationError::cancelled().into());
+        }
+        if let Err(error) = probe
+            && error.code() == Code::Limit
+            && matches!(error.context(), Some(DiagnosticContext::PreparedRequest))
+            && matches!(
+                error.reason(),
+                Some(DiagnosticReason::Limit { kind: LimitKind::TargetBytes, actual, maximum, .. }) if actual > maximum
+            )
+        {
+            return Err(unbuildable(&error, &native, &data.path));
+        }
+    }
     // Preserve server challenges and security refusals. A call checks the
     // selected target before it asks for missing credentials.
     if p.kind == Kind::Swagger20

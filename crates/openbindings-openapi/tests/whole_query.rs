@@ -573,3 +573,64 @@ async fn occupied_query_only_offers_viable_alternatives_and_preserves_explicit_c
     check(&error);
     assert_eq!(seen.borrow().len(), 1);
 }
+
+#[tokio::test]
+async fn occupancy_can_change_the_challenge() {
+    use openbindings_openapi::{Options, Preflight};
+    let mut api = json_with_key();
+    api["components"]["securitySchemes"]["header"] =
+        json!({"type":"apiKey","in":"header","name":"X-Key"});
+    api["security"] = json!([{"key":[]},{"header":[]},{"key":[],"header":[]}]);
+    api["servers"] =
+        json!([{"url":"https://example.test/{p}","variables":{"p":{"default":"longdestination"}}}]);
+    let src = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let mut options = Options::default();
+    options.limits.target_bytes = 40;
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get"});
+    let explicit = json!({"security":["key"],"credentials":{"https://example.test":{"key":"query-value","header":"header-value"}}});
+    let req = sdk::request(KIND_32, &src.data, &data, Some(&explicit));
+    assert!(matches!(
+        sdk::checked_preflight(&provider, &req).unwrap(),
+        Preflight::Ready
+    ));
+    let err = wire::call_bound(&provider, &src, &data, &[JSON_NULL], Some(&explicit))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "CONTEXT_REQUIRED");
+    let challenge = sdk::challenge(&err);
+    let choices = sdk::alternatives(&challenge);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(sdk::selected(&choices[0]), ["header"]);
+    assert!(seen.borrow().is_empty());
+    let reply = json!({"server":{"variables":{"p":"x"}},"security":["header"],"credentials":{"https://example.test":{"header":"header-value"}}});
+    let proof = sdk::conformant(
+        &json!({"openbindings":"0.2.0","operations":{"verify":{"input":challenge["schema"]}}})
+            .to_string(),
+    );
+    let check = proof
+        .operation("verify")
+        .unwrap()
+        .input()
+        .unwrap()
+        .prepare(
+            &openbindings_json_schema_evaluator::DefaultEvaluator::new(),
+            &openbindings::ExternalSchemas::default(),
+        )
+        .unwrap();
+    let answer = openbindings::JsonValue::parse(reply.to_string()).unwrap();
+    assert!(matches!(
+        check.evaluate(&answer),
+        openbindings::ValueOutcome::Satisfies
+    ));
+    wire::call_bound(&provider, &src, &data, &[JSON_NULL], Some(&reply))
+        .await
+        .unwrap();
+    let sent = seen.borrow();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].target, "https://example.test/x/sales?null");
+    assert_eq!(sent[0].header("x-key"), Some("header-value"));
+}
