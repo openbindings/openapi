@@ -5,7 +5,8 @@ Imported from SDK commit `78724ae`, full revision
 [openbindings/sdk](https://github.com/openbindings/sdk).
 This repository receives one clean source import, with no filtered history.
 Historical adapter evidence and development records are archived outside both
-product repositories. At import, all adapter `src/` and test `.rs` files and all fixture bytes were identical.
+product repositories. At import, the adapter crate's Rust source files, Rust
+tests and fixtures matched the SDK byte for byte.
 The stopped measurement examples remain sources, compiled but never executed by CI.
 
 The root development manifest, CI workflow, shared qualification helper and
@@ -316,7 +317,7 @@ migrated consumers remain byte-identical to that import. On 2026-10-24 the
 `wire-oracle.json` were removed from it: no test read them, and the maintained tests
 state and check the same exchanges themselves.
 
-| Imported file | SDK source at the pinned commit | Disposition |
+| Imported file | SDK source at import (`78724ae`) | Disposition |
 | --- | --- | --- |
 | `.gitattributes` | `.gitattributes` | rewritten: Retain the CRUD fixture byte-preservation rule. |
 | `.gitignore` | `.gitignore` | rewritten: Ignore this repository's build, Node and Python generated files. |
@@ -419,7 +420,7 @@ state and check the same exchanges themselves.
 | `examples/openapi-json-path-consumer/src/crud.rs` | `examples/openapi-json-path-consumer/src/crud.rs` | identical |
 | `examples/openapi-json-path-consumer/src/lib.rs` | `examples/openapi-json-path-consumer/src/lib.rs` | identical |
 | `examples/openapi-json-path-consumer/src/wasm.rs` | `examples/openapi-json-path-consumer/src/wasm.rs` | identical |
-| `examples/openapi-json-path-consumer/tests/consumer.rs` | `examples/openapi-json-path-consumer/tests/consumer.rs` | identical |
+| `examples/openapi-json-path-consumer/tests/consumer.rs` | `examples/openapi-json-path-consumer/tests/consumer.rs` | Added a lock to serialize two tests that share process-global owner counters. |
 | `examples/openapi-json-path-consumer/tests/crud.rs` | `examples/openapi-json-path-consumer/tests/crud.rs` | identical |
 | `examples/openapi-json-path-consumer/wasm-probe.ts` | `examples/openapi-json-path-consumer/wasm-probe.ts` | identical |
 | `package-lock.json` | `packages/typescript/package-lock.json` | rewritten: Retain only the identical TypeScript 5.9.3 resolution and integrity for this private development package. |
