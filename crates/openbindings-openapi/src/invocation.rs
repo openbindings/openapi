@@ -1843,26 +1843,68 @@ fn preflight(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
-    let Elected {
-        destination,
-        applied,
-        ..
-    } = destination(&p, profile, &supplied, options)?;
+    let elected = destination(&p, profile, &supplied, options)?;
     // Every call counts the base URL with its values, as the constants are counted.
-    totals.text(destination.base.len());
+    totals.text(elected.destination.base.len());
     totals.check(&options.limits)?;
-    security::select(
+    let selected = security::select(
         security::Selection {
             profile,
             supplied: &supplied,
-            destination: &destination,
-            server: applied.as_deref(),
+            destination: &elected.destination,
+            server: elected.applied.as_deref(),
             emitted: &emitted,
             totals,
         },
         options,
         control,
-    )?;
+    );
+    // Preserve server challenges and security refusals. A call checks the
+    // selected target before it asks for missing credentials.
+    if p.kind == Kind::Swagger20
+        && (selected.is_ok()
+            || matches!(&selected, Err(Stop::Ended(e)) if e.code() == "CONTEXT_REQUIRED"))
+        && let Some(map) = data.input
+        && dynamic_openapi_client::inspect::path_components(&data.path)
+            .0
+            .contains('{')
+        && let Some(mut slots) = map.get("path").and_then(|value| value.members())
+        && slots.all(|slot| slot.value.get("const").is_some())
+    {
+        // The client alone compares the expanded target at this server.
+        // Supply neither credentials nor invented input. Missing parameters
+        // can stop preparation early. Only a proven collision changes the result.
+        let (cancel, _relay) = crate::relay(control);
+        let probe = || {
+            let native = request::mapped(map, None, &options.limits).ok()?;
+            let input = unit.operation.request().cancellation(cancel.clone());
+            let (input, _) = request::parameter_fields(
+                &native,
+                profile,
+                &options.limits,
+                control,
+                input,
+                Some(&data),
+            )
+            .ok()?;
+            let input =
+                at_destination(input, &p, unit, &data.path, &native, &elected, &cancel).ok()?;
+            let diagnostic = input.prepare().err()?;
+            matches!(
+                diagnostic.reason(),
+                Some(crate::diagnostics::DiagnosticReason::ConcretePath { .. })
+            )
+            .then(|| unbuildable(&diagnostic, &native, &data.path))
+        };
+        let collision = probe();
+        if control.is_cancelled() {
+            return Err(InvocationError::cancelled().into());
+        }
+        if let Some(stop) = collision {
+            return Err(stop);
+        }
+    }
+    selected?;
     Ok(())
 }
 
@@ -1898,6 +1940,66 @@ fn acceptance(
                 ),
             )
         })
+}
+
+fn at_destination(
+    input: dynamic_openapi_client::RequestBuilder,
+    p: &analysis::Prepared,
+    unit: &analysis::Unit,
+    path: &str,
+    native: &request::Native<'_>,
+    elected: &Elected<'_, '_>,
+    cancellation: &Cancellation,
+) -> Result<dynamic_openapi_client::RequestBuilder, Stop> {
+    // The client compares concrete keys at each operation's declared servers. An
+    // explicit base URL replaces those servers, including the alternatives.
+    let template_path = dynamic_openapi_client::inspect::path_components(path)
+        .0
+        .contains('{');
+    let election = match elected.declared.as_ref().filter(|_| template_path) {
+        // Swagger 2.0 declares no `servers`: the client derives them from `schemes`,
+        // `host` and `basePath`, and the effective server is found among those. A
+        // server the client does not derive is refused, never guessed.
+        Some((server, choice))
+            if p.document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20) =>
+        {
+            let index = unit
+                    .operation
+                    .servers_with_cancellation(cancellation)
+                    .map_err(|diagnostic| unbuildable(&diagnostic, native, path))?
+                    .iter()
+                    .position(|entry| entry.url == server.url)
+                    .ok_or_else(|| {
+                        classified(
+                            "request-unbuildable",
+                            "The effective server is not one the client derives from the Swagger document.".into(),
+                            crate::RefusalClass::NotSupported,
+                            Remedy::implementation("Swagger 2.0 server election"),
+                        )
+                    })?;
+            Some((index, server, choice))
+        }
+        declared => declared.and_then(|(server, choice)| {
+            let servers = unit.operation.inspect().servers?;
+            let index = servers.elements()?.position(|entry| {
+                entry
+                    .get("url")
+                    .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
+            })?;
+            Some((index, server, choice))
+        }),
+    };
+    Ok(if let Some((index, server, choice)) = election {
+        let mut selected = input.server(index);
+        for (name, value) in choice.used(server) {
+            if let Some(text) = value.as_str() {
+                selected = selected.server_variable(name, text);
+            }
+        }
+        selected
+    } else {
+        input.base_url(&elected.destination.base)
+    })
 }
 
 fn prepare_request<T>(
@@ -2068,11 +2170,7 @@ fn prepare_request<T>(
         if let Some(accept) = accept {
             input = input.header(accept);
         }
-        let Elected {
-            destination,
-            applied,
-            declared,
-        } = match destination(&p, profile, &supplied, options) {
+        let elected = match destination(&p, profile, &supplied, options) {
             Ok(server) => server,
             Err(stop) => {
                 if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
@@ -2089,58 +2187,14 @@ fn prepare_request<T>(
         // which the security selection counts. Past that only a credential value context does
         // not hold yet adds to the totals, and a refusal for it comes after the answer that
         // supplies it.
-        totals.text(destination.base.len());
+        totals.text(elected.destination.base.len());
         totals.check(&options.limits)?;
-        // The client compares concrete keys at each operation's declared servers. An
-        // explicit base URL replaces those servers, including the alternatives.
-        let template_path = dynamic_openapi_client::inspect::path_components(&data.path)
-            .0
-            .contains('{');
-        let election = match declared.filter(|_| template_path) {
-            // Swagger 2.0 declares no `servers`: the client derives them from `schemes`,
-            // `host` and `basePath`, and the effective server is found among those. A
-            // server the client does not derive is refused, never guessed.
-            Some((server, choice))
-                if p.document.edition()
-                    == Ok(dynamic_openapi_client::inspect::Edition::Swagger20) =>
-            {
-                let index = unit
-                    .operation
-                    .servers_with_cancellation(cancellation)
-                    .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?
-                    .iter()
-                    .position(|entry| entry.url == server.url)
-                    .ok_or_else(|| {
-                        classified(
-                            "request-unbuildable",
-                            "The effective server is not one the client derives from the Swagger document.".into(),
-                            crate::RefusalClass::NotSupported,
-                            Remedy::implementation("Swagger 2.0 server election"),
-                        )
-                    })?;
-                Some((index, server, choice))
-            }
-            declared => declared.and_then(|(server, choice)| {
-                let servers = unit.operation.inspect().servers?;
-                let index = servers.elements()?.position(|entry| {
-                    entry
-                        .get("url")
-                        .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
-                })?;
-                Some((index, server, choice))
-            }),
-        };
-        input = if let Some((index, server, choice)) = election {
-            let mut selected = input.server(index);
-            for (name, value) in choice.used(server) {
-                if let Some(text) = value.as_str() {
-                    selected = selected.server_variable(name, text);
-                }
-            }
-            selected
-        } else {
-            input.base_url(&destination.base)
-        };
+        input = at_destination(input, &p, unit, &data.path, &native, &elected, cancellation)?;
+        let Elected {
+            destination,
+            applied,
+            ..
+        } = elected;
         let selected = security::select(
             security::Selection {
                 profile,
@@ -2698,8 +2752,8 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
 }
 
 /// What every call of a binding meets at step 3, whatever its input: its member map's
-/// constants checked and serialized as a call checks them, a templated path they alone
-/// expand to a concrete Paths key, a constant body's content, and the client's totals over
+/// constants checked and serialized as a call checks them, a constant body's content,
+/// and the client's totals over
 /// the constants and the `Accept` line, which every call holds. The query names the
 /// constants emit, which a credential cannot share, are returned with those totals.
 /// `declared` is the request body as the caller reads it ([`content`]).

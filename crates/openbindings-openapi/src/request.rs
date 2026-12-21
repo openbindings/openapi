@@ -318,8 +318,19 @@ impl<'a> Native<'a> {
         });
         if let Some((_, key, _, origin)) = supplied.next() {
             let first = origin.remedy(location, key);
-            if supplied.all(|(_, key, _, origin)| origin.remedy(location, key) == first) {
+            if supplied
+                .clone()
+                .all(|(_, key, _, origin)| origin.remedy(location, key) == first)
+            {
                 return first;
+            }
+            // The caller cannot amend any of a template's constant slots.
+            if location == "path"
+                && name.is_none()
+                && matches!(origin, ParameterInput::Constant)
+                && supplied.all(|(_, _, _, origin)| matches!(origin, ParameterInput::Constant))
+            {
+                return Remedy::binding_data("/input/path");
             }
         }
         if let Some(name) = name {
@@ -849,6 +860,28 @@ pub(crate) fn parameters(
     input: RequestBuilder,
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
+    let prepared = parameter_fields(native, profile, limits, control, input, data)?;
+    match (&native.body, &profile.body) {
+        (Some(_), None) => Err(body_undeclared("The request gives a body")),
+        (None, Some(_)) if profile.body_required => Err(refused_because(
+            "body-required-absent",
+            "The request body is required, and the request gives none (OA31-055).".into(),
+            native.required_input("body", ""),
+        )),
+        _ => Ok(prepared),
+    }
+}
+
+/// Parameter placement independent of body presence. A path-only preflight
+/// cannot provide a body that the operation input will supply.
+pub(crate) fn parameter_fields(
+    native: &Native<'_>,
+    profile: &Profile,
+    limits: &Limits,
+    control: &dyn WorkControl,
+    input: RequestBuilder,
+    data: Option<&crate::binding::BindingData<'_>>,
+) -> Result<(RequestBuilder, Totals), Stop> {
     let formats = data.and_then(|d| d.array_format);
     let part_media = data.and_then(|d| d.part_media);
     if let (Some(query), Some(parts)) = (&profile.whole_query, part_media)
@@ -945,16 +978,10 @@ pub(crate) fn parameters(
             remedy,
         ));
     }
-    match (&native.body, &profile.body, input) {
-        (Some(_), None, _) => Err(body_undeclared("The request gives a body")),
-        (None, Some(_), _) if profile.body_required => Err(refused_because(
-            "body-required-absent",
-            "The request body is required, and the request gives none (OA31-055).".into(),
-            native.required_input("body", ""),
-        )),
-        (_, _, Some(input)) => Ok((input, totals)),
-        (_, _, None) => unreachable!("the builder is taken back after every parameter"),
-    }
+    Ok((
+        input.expect("the builder is taken back after every parameter"),
+        totals,
+    ))
 }
 
 /// Preserve the sorted member order and exact numbers through the client's

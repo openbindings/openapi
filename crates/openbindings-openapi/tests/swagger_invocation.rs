@@ -955,3 +955,173 @@ async fn a_wildcard_write_uses_json_without_pinning_the_convention_on_pull_or_re
 async fn the_kubernetes_original_post_and_put_are_sent_through_their_pulled_bindings() {
     wildcard_writes(&original(), false).await;
 }
+
+const COLLISION: &str = "path-concrete-collision";
+
+fn fixed_route(method: &str, name: &str) -> Value {
+    let mut binding = json!({"path": PATH, "method": method, "responseMedia":"application/json",
+        "input":{"path":{"namespace":{"const":"test"},"name":{"const":name}}}});
+    if method == "patch" {
+        binding["media"] = json!(MERGE);
+        binding["input"]["body"] = json!("payload");
+    }
+    binding
+}
+
+fn competing_routes() -> Value {
+    let mut doc = synthetic();
+    let operation = json!({"responses":{"200":{"description":"OK"}}});
+    doc["paths"][RESOURCE] = json!({"get":operation, "patch":operation});
+    doc
+}
+
+#[tokio::test]
+async fn constant_route_preflight_matches_the_call_without_requesting_a_useless_key() {
+    let data = source(&competing_routes().to_string());
+    for method in ["get", "patch"] {
+        let binding = fixed_route(method, "local");
+        let request = |context: Option<&Value>| sdk::request(KIND_20, &data, &binding, context);
+        let api = OpenApi::default();
+        assert!(matches!(
+            sdk::checked_preflight(&api, &request(None)),
+            Ok(Preflight::Challenge(_))
+        ));
+        let payload = format!(r#"{{"payload":{PAYLOAD}}}"#);
+        let input = if method == "get" { "{}" } else { &payload };
+        for context in [server(), chosen()] {
+            let call = dispatch(method.into(), request(Some(&context)), input).await;
+            assert_eq!(
+                call.refusal.as_deref(),
+                Some(COLLISION),
+                "{}",
+                call.explain()
+            );
+            assert!(call.sent.is_empty());
+            let result = sdk::checked_preflight(&api, &request(Some(&context))).unwrap();
+            let Preflight::Refused(reason) = &result else {
+                panic!("{}", predicted(&result))
+            };
+            assert_eq!(reason.code(), COLLISION);
+            assert_eq!(reason.remedy().kind(), "bindingData");
+            assert_eq!(reason.remedy().target(), "/input/path");
+            assert!(!reason.to_string().contains(SECRET));
+        }
+        let other = fixed_route(method, "other");
+        let request = |context: &Value| sdk::request(KIND_20, &data, &other, Some(context));
+        assert!(matches!(
+            sdk::checked_preflight(&api, &request(&server())),
+            Ok(Preflight::Challenge(_))
+        ));
+        assert!(matches!(
+            sdk::checked_preflight(&api, &request(&chosen())),
+            Ok(Preflight::Ready)
+        ));
+        let call = dispatch(method.into(), request(&chosen()), input).await;
+        let wire = call.one();
+        assert!(wire.target.ends_with("/configmaps/other"));
+        call.authorized(wire);
+        if method == "patch" {
+            assert_eq!(wire.body.as_deref(), Some(PAYLOAD));
+        }
+    }
+}
+
+#[tokio::test]
+async fn constant_route_diagnostics_point_to_the_map_only_when_all_slots_are_constant() {
+    let data = source(&competing_routes().to_string());
+    let mut binding = fixed_route("get", "local");
+    let request = |b: &Value| sdk::request(KIND_20, &data, b, Some(&chosen()));
+    let fixed = dispatch("fixed".into(), request(&binding), "{}").await;
+    assert!(
+        fixed
+            .explain()
+            .contains(r#"remedy bindingData at "/input/path";"#),
+        "{}",
+        fixed.explain()
+    );
+    binding["input"]["path"]["name"] = json!("key");
+    assert!(matches!(
+        sdk::checked_preflight(&OpenApi::default(), &request(&binding)),
+        Ok(Preflight::Ready)
+    ));
+    let mixed = dispatch("mixed".into(), request(&binding), r#"{"key":"local"}"#).await;
+    assert_eq!(mixed.refusal.as_deref(), Some(COLLISION));
+    assert!(mixed.explain().contains(r#"remedy input at "";"#));
+    let sent = dispatch("mixed".into(), request(&binding), r#"{"key":"other"}"#).await;
+    assert!(sent.one().target.ends_with("/configmaps/other"));
+}
+
+#[tokio::test]
+async fn constant_route_preflight_uses_the_selected_scheme_and_preserves_cancellation() {
+    let op = json!({"schemes":["https"],"responses":{"200":{"description":"OK"}}});
+    let mut template = op.clone();
+    template["schemes"] = json!(["https", "http"]);
+    template["parameters"] = json!([{"in":"path","name":"id","required":true,"type":"string"}]);
+    let data = sdk::source_data(
+        &json!({"swagger":"2.0","host":"fields.example.test","basePath":"/v1",
+        "produces":["application/json"],"paths":{"/x/{id}":{"get":template},"/x/new":{"get":op}}}),
+        None,
+    );
+    let binding = json!({"path":"/x/{id}","method":"get","input":{"path":{"id":{"const":"new"}}}});
+    for scheme in ["http", "https"] {
+        let context = json!({"server":{"url":format!("{scheme}://fields.example.test/v1")}});
+        let request = || sdk::request(KIND_20, &data, &binding, Some(&context));
+        let api = OpenApi::default();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            api.preflight_details(&request(), &cancelled)
+                .unwrap_err()
+                .code(),
+            InvocationError::cancelled().code()
+        );
+        let found = sdk::checked_preflight(&api, &request()).unwrap();
+        let call = dispatch(scheme.into(), request(), "{}").await;
+        if scheme == "https" {
+            let Preflight::Refused(reason) = &found else {
+                panic!("{}", predicted(&found))
+            };
+            assert_eq!(reason.code(), COLLISION);
+            assert_eq!(reason.remedy().target(), "/input/path/id/const");
+            assert_eq!(call.refusal.as_deref(), Some(COLLISION));
+            assert!(call.sent.is_empty());
+        } else {
+            assert!(matches!(found, Preflight::Ready));
+            assert_eq!(call.sent.len(), 1);
+            assert_eq!(call.sent[0].target, "http://fields.example.test/v1/x/new");
+        }
+    }
+}
+
+#[tokio::test]
+async fn constant_route_keeps_prior_credential_refusals_and_never_invents_a_required_key() {
+    let binding = fixed_route("get", "local");
+    let mut context = chosen();
+    context["credentials"][BASE]["BearerToken"] = json!(" trailing ");
+    let mut api = competing_routes();
+    let data = source(&api.to_string());
+    let invalid = sdk::request(KIND_20, &data, &binding, Some(&context));
+    let found = sdk::checked_preflight(&OpenApi::default(), &invalid).unwrap();
+    assert!(matches!(found, Preflight::Refused(why) if why.code()=="credential-unsendable"));
+    let call = dispatch("invalid credential".into(), invalid, "{}").await;
+    assert_eq!(call.refusal.as_deref(), Some("credential-unsendable"));
+    assert!(call.sent.is_empty());
+
+    // The client needs a real credential to process this required parameter
+    // before reaching the comparison. Leave that determination to the call.
+    api["securityDefinitions"]["BearerToken"]["name"] = json!("x-api-key");
+    api["paths"][PATH]["get"]["parameters"] =
+        json!([{"name":"x-api-key", "in":"header", "required":true,"type":"string"}]);
+    let data = source(&api.to_string());
+    let request =
+        |name: &str, c: &Value| sdk::request(KIND_20, &data, &fixed_route("get", name), Some(c));
+    assert!(matches!(
+        sdk::checked_preflight(&OpenApi::default(), &request("local", &server())),
+        Ok(Preflight::Challenge(_))
+    ));
+    let call = dispatch("required key".into(), request("local", &chosen()), "{}").await;
+    assert_eq!(call.refusal.as_deref(), Some(COLLISION));
+    assert!(call.sent.is_empty());
+    let allowed = dispatch("required key".into(), request("other", &chosen()), "{}").await;
+    assert!(allowed.one().header("x-api-key") == Some(TOKEN));
+}
