@@ -189,3 +189,66 @@ async fn supplied_variables_are_expanded_within_the_request_target_budget() {
         assert!(seen.borrow().is_empty());
     }
 }
+
+/// A known target and a supplied credential let preflight disprove readiness.
+/// A missing credential still gets its own challenge. Neither case sends a
+/// request until invocation.
+#[tokio::test]
+async fn a_literal_path_can_exceed_the_target_limit_after_server_election() {
+    use openbindings_openapi::{KIND_20, KIND_32, Preflight};
+    let origin = "https://example.test";
+    let credential = json!({"credentials":{(origin):{"key":"synthetic"}}});
+    let security = json!({"key":{"in":"header","type":"apiKey","name":"X-Key"}});
+    for (kind, version) in [(KIND_20, "2.0"), KINDS[0], KINDS[1], (KIND_32, "3.2.0")] {
+        let mut api = document(version, json!([{"url":origin}]), 1);
+        if kind == KIND_20 {
+            let object = api.as_object_mut().unwrap();
+            object.remove("openapi");
+            object.remove("servers");
+            api["swagger"] = json!(version);
+            api["host"] = json!("example.test");
+            api["schemes"] = json!(["https"]);
+            api["securityDefinitions"] = security.clone();
+        } else {
+            api["components"]["securitySchemes"] = security.clone();
+        }
+        api["security"] = json!([{"key":[]}]);
+        let src = source(kind, &api, None);
+        let target = format!("{origin}/r0");
+        for n in [target.len(), target.len() - 1] {
+            let seen = Seen::default();
+            let provider = OpenApi::new(target_budget(n))
+                .unwrap()
+                .with_transport(host(seen.clone()));
+            let data = json!({"method":"get","path":"/r0"});
+            let req = sdk::request(kind, &src.data, &data, None);
+            assert!(matches!(
+                sdk::checked_preflight(&provider, &req).unwrap(),
+                Preflight::Challenge(_)
+            ));
+            let req = req.with_context(sdk::context(&credential));
+            let flight = sdk::checked_preflight(&provider, &req).unwrap();
+            assert!(seen.borrow().is_empty());
+            let (result, detail) = sdk::diagnosed(&provider, req, &[]).await;
+            if n == target.len() {
+                assert!(matches!(flight, Preflight::Ready));
+                result.unwrap();
+                let trace = seen.borrow();
+                assert_eq!(trace.len(), 1);
+                assert_eq!(trace[0].target, target);
+                assert_eq!(trace[0].header("x-key"), Some("synthetic"));
+            } else {
+                let Preflight::Refused(reason) = flight else {
+                    panic!("expected a target limit for {version}")
+                };
+                assert_eq!(reason.code(), "request-unbuildable");
+                assert_eq!(reason.remedy().kind(), "implementationLimit");
+                assert_eq!(reason.remedy().target(), "limits.target_bytes");
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                let diagnosis = sdk::openapi(detail.as_ref().unwrap());
+                assert_eq!(diagnosis.refusal().unwrap().code(), reason.code());
+                assert!(seen.borrow().is_empty());
+            }
+        }
+    }
+}
