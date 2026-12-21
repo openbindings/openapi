@@ -11,6 +11,7 @@
 mod contracts;
 mod discriminator;
 mod generated;
+mod promoted;
 mod receiver_report;
 mod renames;
 mod targets;
@@ -163,10 +164,25 @@ impl<T> OpenApi<T> {
         // A direct handle_pull_source call bypasses the checked SDK boundary.
         // This provider can propose changes only at authored entries. Check
         // their physical slots, never $refs in schemas or OpenAPI source data.
+        let mut track_selection = false;
         for name in ["operations", "bindings", "sources"] {
             if let Some(entries) = interface.value().get(name).and_then(|map| map.members()) {
                 for entry in entries {
                     check(control)?;
+                    if name == "bindings"
+                        && !track_selection
+                        && entry
+                            .value
+                            .get("source")
+                            .is_some_and(|s| s.as_str().as_deref() == Some(request.source()))
+                        && entry
+                            .value
+                            .get("data")
+                            .and_then(|v| v.get("failure"))
+                            .is_some_and(|v| v.elements().is_some_and(|e| e.len() > 0))
+                    {
+                        track_selection = true;
+                    }
                     if entry.value.get("$ref").is_some() {
                         return Err(Error::new(
                             ErrorKind::Unsupported,
@@ -194,12 +210,19 @@ impl<T> OpenApi<T> {
             &self.options.limits,
         )
         .with_key_prefix(&key_prefix);
+        if track_selection {
+            projector.selection_left = self.options.result_bytes;
+        }
         let mut projections = Vec::with_capacity(prepared.units.len());
-        for unit in &prepared.units {
+        let mut selected_facts = BTreeMap::new();
+        for (index, unit) in prepared.units.iter().enumerate() {
             check(control)?;
             projections.push(match unit.pull_profile() {
                 Ok(profile) => {
                     let projection = projector.project(unit, profile, None, None)?;
+                    if let Some(facts) = projector.response_facts.take().filter(|v| !v.is_empty()) {
+                        selected_facts.insert(index, facts);
+                    }
                     #[cfg(test)]
                     self.projections
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -208,6 +231,7 @@ impl<T> OpenApi<T> {
                 Err(_) => None,
             });
         }
+        projector.selection_left = 0;
         let matches =
             targets::match_bindings(request, &key_prefix, &prepared, &projections, control)?;
         // Bindings of a matched target can select different request and response representations.
@@ -399,6 +423,11 @@ impl<T> OpenApi<T> {
             }
             pull = pull.with_protected_names(BTreeMap::new())?;
         };
+        // Response evidence must not change what pull projects or protects.
+        // The final rows now include any shared-contract refusals.
+        if track_selection && prepared.kind != crate::Kind::Swagger20 {
+            pull.report_selected_failures(&order, &matched, &selected_facts)?;
+        }
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
@@ -952,7 +981,7 @@ impl<'a> Pull<'a> {
         Ok(())
     }
     /// Encode one report entry and charge it to the report's budget.
-    fn charge(&mut self, entry: Row) -> Result<String, Error> {
+    fn charge<K: Into<String>>(&mut self, entry: BTreeMap<K, J>) -> Result<String, Error> {
         let entry = J::from(entry).text();
         self.room(entry.len())?;
         self.round.report -= entry.len();
