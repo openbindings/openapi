@@ -11,6 +11,7 @@
 mod contracts;
 mod discriminator;
 mod generated;
+mod receiver_report;
 mod renames;
 mod targets;
 mod through;

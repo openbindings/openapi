@@ -112,7 +112,8 @@ impl WorkControl for Control<'_> {
 
 impl<T> OpenApi<T> {
     /// Inspect an OpenAPI 3.x source using only supplied resources. No transport,
-    /// invocation or context is required. Ordinary source pull is unchanged.
+    /// invocation or context is required. For a bounded summary see
+    /// [`Self::receiver_notice`].
     ///
     /// The source and graph admission limits apply. The walk separately charges
     /// descriptor work for visited entries and resolved layers, operations for
@@ -131,6 +132,21 @@ impl<T> OpenApi<T> {
         data: &JsonValue,
         cancel: &Cancellation,
     ) -> Result<Inventory, Error> {
+        let graph = self.receiver_graph(kind, data, cancel)?;
+        inventory(
+            &graph,
+            &self.options,
+            &Control(cancel),
+            self.options.result_bytes,
+        )
+    }
+
+    pub(crate) fn receiver_graph(
+        &self,
+        kind: &str,
+        data: &JsonValue,
+        cancel: &Cancellation,
+    ) -> Result<std::sync::Arc<analysis::SourceGraph>, Error> {
         let control = Control(cancel);
         check(&control)?;
         let kind = Kind::from_label(kind)
@@ -151,41 +167,61 @@ impl<T> OpenApi<T> {
                 data.bytes().len(),
             ));
         }
-        let graph = analysis::admit(kind, data, &self.options, &control, cancel)?;
-        let doc = &graph.document;
-        let limits = self.options.description_limits();
-        let mut scan = Scan {
-            kind,
-            doc,
-            control,
-            work: limits.descriptor_work,
-            operations: limits.operations,
-            reference_steps: limits.reference_steps,
-            steps: 0,
-            bytes: self.options.result_bytes,
-            resources: doc
-                .resources()
-                .enumerate()
-                .map(|(i, r)| (r.root().source_context().id, (i, r)))
-                .collect(),
-            pending: VecDeque::new(),
-            report: Inventory {
-                kind: kind.label(),
-                declarations: vec![],
-                methods: vec![],
-                deferred: vec![],
-            },
-        };
-        scan.run()?;
-        check(&scan.control)?;
-        Ok(scan.report)
+        // A batch of pulls can have evicted this source. On a miss read
+        // only the description graph, without preparing operations again
+        // or replacing the last successfully prepared source.
+        if let Ok(cache) = self.cached.lock()
+            && let Some(prepared) = cache.as_ref()
+            && prepared.kind == kind
+            && prepared.source_text.as_ref() == data.text()
+        {
+            return Ok(prepared.graph.clone());
+        }
+        analysis::admit(kind, data, &self.options, &control, cancel)
     }
+}
+
+/// Inspect the exact graph used by this pull without re-admitting its sources.
+pub(crate) fn inventory(
+    graph: &analysis::SourceGraph,
+    options: &crate::Options,
+    control: &dyn WorkControl,
+    bytes: usize,
+) -> Result<Inventory, Error> {
+    let kind = graph.kind;
+    let doc = &graph.document;
+    let limits = options.description_limits();
+    let mut scan = Scan {
+        kind,
+        doc,
+        control,
+        work: limits.descriptor_work,
+        operations: limits.operations,
+        reference_steps: limits.reference_steps,
+        steps: 0,
+        bytes,
+        resources: doc
+            .resources()
+            .enumerate()
+            .map(|(i, r)| (r.root().source_context().id, (i, r)))
+            .collect(),
+        pending: VecDeque::new(),
+        report: Inventory {
+            kind: kind.label(),
+            declarations: vec![],
+            methods: vec![],
+            deferred: vec![],
+        },
+    };
+    scan.run()?;
+    check(control)?;
+    Ok(scan.report)
 }
 
 struct Scan<'a> {
     kind: Kind,
     doc: &'a Document,
-    control: Control<'a>,
+    control: &'a dyn WorkControl,
     work: usize,
     operations: usize,
     reference_steps: usize,
@@ -214,7 +250,7 @@ impl Scan<'_> {
         self.spend(1)
     }
     fn spend(&mut self, steps: usize) -> Result<(), Error> {
-        check(&self.control)?;
+        check(self.control)?;
         if steps > self.work - self.steps {
             return Err(Error::limited(
                 "description-limit",
