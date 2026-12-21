@@ -2,7 +2,7 @@ OpenBindings OpenAPI implementation
 Copyright 2026 The OpenBindings Authors
 
 Clean import of the OpenAPI adapter and consumer qualification sources from
-openbindings/sdk at bd3938e47e7cdc5f0c209949cff8c16618c813a6.
+openbindings/sdk at 78724aedca8d0dc104aa3be6254b4a225b7e9b58.
 Imported path identities and extraction changes are recorded in PROVENANCE.md.
 
 This project depends on the OpenBindings SDK interface contracts and exact JSON/schema
