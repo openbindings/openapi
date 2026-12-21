@@ -2339,6 +2339,17 @@ impl<'a> Projector<'a> {
                 self.charge(note.0.len() + note.1.target().len())?;
                 request_media_note = Some((note.0.into(), note.1));
             }
+            // The target stays offered, and an optional body stays omissible. Only a field
+            // that no body can change is judged here.
+            if projected.is_some()
+                && let Some(declared) = &profile.content_type
+                && let Some((sent, _)) = requested.elect(written.as_deref())
+                && let Some((message, remedy)) =
+                    declared.note(sent, written.as_deref(), requested.keys())
+            {
+                self.charge(message.len() + remedy.target().len())?;
+                notes.push(("content-type-unsatisfiable", message, Some(remedy)));
+            }
             urlencoded = row == Row::Form;
             if let Some(form) = &mut projected {
                 legacy_binary = std::mem::take(&mut form.legacy_binary);

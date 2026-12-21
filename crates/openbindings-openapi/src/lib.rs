@@ -14,6 +14,7 @@ mod analysis;
 mod binding;
 mod challenge;
 mod content;
+mod content_type;
 mod context;
 mod description;
 mod diagnostic;

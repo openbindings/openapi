@@ -343,6 +343,15 @@ impl<'a> Native<'a> {
         }
     }
 
+    /// Whether the request gives the header `lower`, compared ignoring ASCII case, a value that
+    /// contributes a field. An undefined value contributes nothing ([`checked`]); a Swagger
+    /// 2.0 header has no `content` that would make it defined.
+    pub(crate) fn gives_header(&self, lower: &str) -> bool {
+        self.parameters.iter().any(|(at, name, value, _)| {
+            *at == "header" && name.eq_ignore_ascii_case(lower) && !undefined(*value, None)
+        })
+    }
+
     fn required_input(&self, location: &str, name: &str) -> Remedy {
         let slot = self
             .input_map
