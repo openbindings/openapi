@@ -1517,6 +1517,7 @@ impl<'a> Pull<'a> {
                                         | "security-alternative-unavailable"
                                         | "response-key-ignored"
                                         | "text-body-type"
+                                        | "content-type-unsatisfiable"
                                 )
                             {
                                 notices.push(self.projection_notice("code", unit, note));

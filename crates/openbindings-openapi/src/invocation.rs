@@ -1839,6 +1839,11 @@ fn preflight(
         drop(relay);
         found?;
     }
+    // A required or constant body whose generated Content-Type the optional parameter rules
+    // out refuses every call, whatever slots the member map gives.
+    if let Some(stop) = crate::content_type::foreseen(profile, &data) {
+        return Err(stop);
+    }
     let supplied = Supplied::read(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
@@ -2144,6 +2149,26 @@ fn prepare_request<T>(
                 cancellation,
             )?;
         }
+        // The field generated for the body respects an omitted optional Content-Type
+        // parameter, which no context can repair. A boundary the client frames is judged once
+        // it is chosen, before the request is sent.
+        let reframed = match &body {
+            Some((media, sent, _)) => {
+                use crate::content_type::Generated;
+                let framed = matches!(sent, Sent::Multipart(_))
+                    || matches!(sent, Sent::Fields(_))
+                        && crate::media::Media::parse(media)
+                            .is_some_and(|m| m.is("multipart", "form-data"));
+                let generated = if framed {
+                    Generated::Framed(media)
+                } else {
+                    Generated::Exact(media)
+                };
+                let media = data.media.as_deref();
+                crate::content_type::before_context(profile, &native, generated, media)?
+            }
+            None => false,
+        };
         // The context is admitted whole and checked before any member is used.
         let supplied = Supplied::read(
             request.context.as_ref().map(|c| c.value().value()),
@@ -2261,6 +2286,9 @@ fn prepare_request<T>(
         let prepared = dynamic_openapi_client::advanced::prepare(input)
             .0
             .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?;
+        if reframed {
+            crate::content_type::after_framing(profile, &prepared, data.media.as_deref())?;
+        }
         // A header parameter is one field line whose value is visible US-ASCII, space and tab,
         // not beginning or ending with space or tab.
         if let Some(header) = prepared.headers().iter().find(|h| {

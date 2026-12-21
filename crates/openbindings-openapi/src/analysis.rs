@@ -759,6 +759,10 @@ pub(crate) struct Profile {
     /// `allowEmptyValue: true`, so a value writing a pair with an empty value refuses
     /// (Swagger 2.0 §6.4.9).
     pub empty_refused: BTreeSet<String>,
+    /// A Swagger 2.0 target's effective optional `Content-Type` header parameter, whose
+    /// constraints a field generated for a body must respect when it is omitted. `None`
+    /// under 3.x, which ignores such a parameter (OA31-032).
+    pub content_type: Option<crate::content_type::Declared>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// The request body as a call reads it, where that differs from `body`: a 3.0 multipart
@@ -872,6 +876,10 @@ impl Profile {
             + kept(self.parameter_repairs.values(), 0)
             + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
             + kept(&self.empty_refused, 64)
+            + self
+                .content_type
+                .as_ref()
+                .map_or(0, crate::content_type::Declared::retained_bytes)
     }
 }
 impl Prepared {
@@ -2252,6 +2260,7 @@ fn profile(
     let mut unavailable = BTreeMap::new();
     let mut shared_keys = BTreeMap::new();
     let mut fixed_keys = BTreeSet::new();
+    let mut content_type = None;
     for param in d.parameters.iter() {
         let location = crate::projection::place(param.location());
         let compared = if location == "header" {
@@ -2278,6 +2287,24 @@ fn profile(
             shared_keys.insert((location, compared.clone()), param.api_keys.clone());
         }
         let raw = param.resolved().target;
+        // The client's effective list already applies the Operation's header over the Path
+        // Item's whatever its case. A required one is never satisfied by a generated field.
+        if kind == Kind::Swagger20
+            && location == "header"
+            && compared == "content-type"
+            && !param.required()
+        {
+            let consumes = operation
+                .value()
+                .get("consumes")
+                .or_else(|| document.root().get("consumes"))
+                .map(|declared| declared.location().pointer);
+            content_type = Some(crate::content_type::Declared::read(
+                param.name(),
+                raw.clone(),
+                consumes,
+            ));
+        }
         // Past the preview's check above, a Swagger 2.0 query array is a `multi` one, which
         // sends each item as its own pair. Swagger 2.0 defines no `style`, `explode`,
         // `allowReserved` or `content`, and the client reads none of them for it, so the
@@ -2753,6 +2780,7 @@ fn profile(
         query_styles,
         repeated_queries,
         empty_refused,
+        content_type,
         unavailable,
         shared_keys,
         fixed_keys,
