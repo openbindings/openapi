@@ -86,8 +86,8 @@ const STALE: &str = "The binding or its operation differs from what the source n
 const NOT_ASSESSED: &str = "Pull leaves the operation's input unjudged, because the binding's member map names a slot it does not project.";
 const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what pull projects, which leaves out some source constraints.";
 const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what pull projects, which leaves out some source constraints.";
-const FAILURE: &str = "Pull cannot judge whether the operation's output accepts the values of the binding's failure map. Review them and record a keep for this binding.";
-const EXPRESSION: &str = "Pull leaves this binding unjudged, because it adapts with a JSONata expression and pull cannot tell what one takes or gives. Review it and record a keep for this binding.";
+const FAILURE: &str = "Pull cannot judge whether the operation's output accepts the values of the binding's failure map. Review the failure mapping against the operation output.";
+const EXPRESSION: &str = "Pull leaves this binding unjudged, because it adapts with a JSONata expression and pull cannot tell what one takes or gives. Review the expression against the operation and service contracts.";
 const INVENTORY: &str = "The supplied resources do not establish every operation of the source";
 /// The reasons a binding that reads a sequence record by record keeps its authored output:
 /// a value it is known to give is one the output rejects, or pull cannot tell.

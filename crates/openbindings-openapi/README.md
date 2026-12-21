@@ -2229,7 +2229,7 @@ the matching success schemas. When a response offers several media, pull omits
 and reads content the same way. In that case an existing selector matching one of
 those media under OA31-105 makes the binding stale, including when the selector
 omits a declared parameter. Pull proposes removing the selector, and
-an author can record a keep to retain the narrower selection. When the outputs
+an author can decline the proposal to retain the narrower selection. When the outputs
 differ, pull keeps an authored selection matching a declared success media.
 Where a choice is needed, pull prefers application/json, then other JSON, then in 3.2
 JSON sequences and event streams, then text, then bytes, breaking ties by canonical
@@ -2583,7 +2583,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | An author's output member map giving the operation's output | `current` |
 | An author's output member map giving another output | `stale`, proposing that output with its directional change class |
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit | `unassessed`, `output-adapted`, saying which |
-| An authored `failure` map with an operation output pull cannot judge against the mapped responses | `unassessed`, `output-adapted`, with an `obiDocument` remedy to record a keep for the binding after review |
+| An authored `failure` map with an operation output pull cannot judge against the mapped responses | `unassessed`, `output-adapted`, with an `obiDocument` remedy identifying the binding to review |
 | A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the members, or the unread file and its reference when that is what prevents judgment |
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
@@ -2592,7 +2592,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A side that would be unassessed for a schema contract that pull cannot project because a file was not supplied | `unassessed`, `referenced-resource-missing`, naming the reference and its pointer and giving a `resource` remedy |
 | A side that differs, with unmatched references in unordered combinator branches and no evidence of correspondence | `unassessed`, `schema-reference-ambiguous`, naming up to five references per side and counting the rest |
 | A target this implementation cannot represent | `unassessed`, with its reason |
-| Data carrying a JSONata expression, which pull cannot judge since it does not say what it takes or gives | `unassessed`, `input-not-mapped` for an `input` expression and `output-adapted` for the others, with an `obiDocument` remedy to record a keep for the binding after review |
+| Data carrying a JSONata expression, which pull cannot judge since it does not say what it takes or gives | `unassessed`, `input-not-mapped` for an `input` expression and `output-adapted` for the others, with an `obiDocument` remedy identifying the binding to review |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define or a string that is not a JSONata expression | `unassessed`, `binding-data-invalid` |
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
 | A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
