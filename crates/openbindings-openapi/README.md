@@ -2035,6 +2035,17 @@ distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are clo
 beginning `x-`, matching what the kinds admit. The schema does not check a JSONata
 string's syntax. A call and a pull do.
 
+A host displaying a pull can ask `OpenApi::receiver_notice` for a separate,
+bounded summary of OpenAPI 3.x callbacks and webhooks. Pass the same kind,
+source data and a byte allowance from the host's remaining budget. A cached
+reading can be reused. The checked pull, its edits and its size are unchanged.
+A missing notice provides no evidence about receivers. In version 1 details,
+`complete` describes only the discovery walk. The arrays `declarations`,
+`methods` and `deferred` use indices local to this reading. A method says
+nothing about contract compatibility, registration or delivery. No URL is
+evaluated. Use `OpenApi::receivers` for local inspection of the underlying
+sites, treating expressions and all other source text as untrusted.
+
 A source check analyzes the proposed source exactly as a pull or a call would, without
 any request, and returns `{kind, data}` with the data exactly as proposed and no
 description. It never copies the request's context. Data outside the kind, such as a
