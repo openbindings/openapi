@@ -1817,6 +1817,51 @@ fn preflight(
 ) -> Result<(), Stop> {
     let binding = admit(request, control)?;
     let (data, p, unit_index) = bound(options, request, &binding, control, prepare)?;
+    // A required body whose election the binding's `media`, naming none, leaves undecided
+    // refuses every call before context: an omitted one as absent, a supplied one where
+    // `content` elects, with the class it gives a choice only the author can make
+    // (OA31-033). The preflight states that refusal, the first a supplied body meets. It is
+    // not a promise that naming a `media` alone lets the call go on: a key or a schema at
+    // fault beside the choice, such as a malformed key or forms that admit no object, can
+    // still refuse the elected body later, and a pull, which judges the declaration and not a
+    // call, can name that fault first. Only a prediction that a call goes on, Ready or a
+    // challenge, takes that reason, so a refusal predicted first keeps its own.
+    // Unusable declarations, media the client cannot read, excluded content and an already
+    // cancelled preflight keep theirs.
+    let profile = p.units[unit_index]
+        .profile
+        .as_ref()
+        .expect("bound checked the profile");
+    let unchosen = profile
+        .sent_body()
+        .filter(|_| profile.body_required && data.media.is_none())
+        .and_then(|declared| content_media(declared, None).err())
+        .filter(|stop| match stop {
+            Stop::Refused(why) => why.class() == Some(crate::RefusalClass::CannotBeSent),
+            Stop::Ended(_) => false,
+        });
+    let outcome = predict(options, request, control, data, p, unit_index);
+    let goes_on = match &outcome {
+        Ok(()) => true,
+        Err(Stop::Ended(error)) => error.code() == "CONTEXT_REQUIRED",
+        Err(Stop::Refused(_)) => false,
+    };
+    match unchosen {
+        Some(stop) if goes_on && !control.is_cancelled() => Err(stop),
+        _ => outcome,
+    }
+}
+
+/// [`preflight`] once the target is bound: the constants, the context, the limits, the
+/// security selection and the client's own target probes, in that order.
+fn predict(
+    options: &crate::Options,
+    request: &BindingRequest,
+    control: &CancellationToken,
+    data: BindingData<'_>,
+    p: Arc<analysis::Prepared>,
+    unit_index: usize,
+) -> Result<(), Stop> {
     let unit = &p.units[unit_index];
     let profile = unit.profile.as_ref().expect("bound checked the profile");
     // A member map's constants are in every call, so one a call refuses at step 3
@@ -2386,6 +2431,50 @@ fn read_only_member(
     })
 }
 
+/// The `Content-Type` a body is sent with and the applicable key's form, as [`content`]
+/// elects them before it reads the body: a selection the kind excludes refuses, and so
+/// does one that neither the declarations nor the binding's `media` make (OA31-033).
+/// [`preflight`] weighs the same election for a required body without `media`.
+fn content_media<'p>(
+    declared: &'p crate::media::RequestMedia,
+    media: Option<&'p str>,
+) -> Result<(&'p str, crate::media::Form<'p>), Stop> {
+    if let Some((cause, remedy)) = declared.excluded_choice(media) {
+        return Err(classified(
+            "body-unsendable",
+            cause,
+            crate::RefusalClass::Excluded,
+            remedy,
+        ));
+    }
+    declared.elect(media).ok_or_else(|| {
+        // An invalid declaration or a mismatched binding selector is unusable.
+        // Without a selector, a supplied body can require a choice (OA31-033).
+        let class = if declared.unusable() || media.is_some() {
+            crate::RefusalClass::Unusable
+        } else if declared.all_media_unreadable() {
+            crate::RefusalClass::NotSupported
+        } else {
+            crate::RefusalClass::CannotBeSent
+        };
+        let media_remedy = if declared.unusable() {
+            Remedy::description("/requestBody/content")
+        } else if declared.all_media_unreadable() {
+            Remedy::implementation("the declared request media")
+        } else if media.is_none() {
+            Remedy::binding_data("/media").stated()
+        } else {
+            Remedy::binding_data("/media")
+        };
+        classified(
+            "request-media-unchosen",
+            declared.unchosen(media),
+            class,
+            media_remedy,
+        )
+    })
+}
+
 /// A body's content under the media type chosen, by the content table's first row that
 /// matches, with the `Content-Type` it is sent with: the media `media` names, or the
 /// declarations' own choice, which must be one the client reads, followed by
@@ -2419,40 +2508,7 @@ fn content<'p>(
     };
     let declared = declared.ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media.as_deref();
-    if let Some((cause, remedy)) = declared.excluded_choice(media) {
-        return Err(classified(
-            "body-unsendable",
-            cause,
-            crate::RefusalClass::Excluded,
-            remedy,
-        ));
-    }
-    let (sent, mut form) = declared.elect(media).ok_or_else(|| {
-        // An invalid declaration or a mismatched binding selector is unusable.
-        // Without a selector, a supplied body can require a choice (OA31-033).
-        let class = if declared.unusable() || media.is_some() {
-            crate::RefusalClass::Unusable
-        } else if declared.all_media_unreadable() {
-            crate::RefusalClass::NotSupported
-        } else {
-            crate::RefusalClass::CannotBeSent
-        };
-        let media_remedy = if declared.unusable() {
-            Remedy::description("/requestBody/content")
-        } else if declared.all_media_unreadable() {
-            Remedy::implementation("the declared request media")
-        } else if media.is_none() {
-            Remedy::binding_data("/media").stated()
-        } else {
-            Remedy::binding_data("/media")
-        };
-        classified(
-            "request-media-unchosen",
-            declared.unchosen(media),
-            class,
-            media_remedy,
-        )
-    })?;
+    let (sent, mut form) = content_media(declared, media)?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
     // 9110 admits, is this implementation's limit.
     let parsed = request_media(sent)?;
