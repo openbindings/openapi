@@ -2111,10 +2111,7 @@ impl<'a> Pull<'a> {
         // to change, required body or optional, in every kind. Removing it, or writing pull's
         // choice in its place, would switch the request format unannounced.
         if let Some(media) = data.media.as_deref()
-            && let Some(body) = profile
-                .body
-                .as_ref()
-                .filter(|body| body.patch() || post_or_put)
+            && let Some(body) = profile.body.as_ref()
             && (!body.matches(media) || body.ties(media))
         {
             return Ok(Err(unassessed(
