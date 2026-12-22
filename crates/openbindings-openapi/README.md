@@ -953,9 +953,14 @@ When the convention applies, pull leaves `media` absent and reports
 `openbindings.openapi.wildcard-request-json` with the range and selected request
 type. The choice of response media is separate. Where a choice is needed, pull
 explains it and withholds the required body's binding or the optional body's
-slot. An omitted optional body sends no content or `Content-Type`. On refresh,
-a withdrawn POST or PUT election is reported as `media-unmatched` without a
-proposal to remove it or choose another type.
+slot. An omitted optional body sends no content or `Content-Type`.
+
+On refresh, for every method, a `media` that matches none of the request body's declared
+keys, or ties between equally specific ones, is reported as `media-unmatched` without a
+proposal. Pull neither removes it nor chooses another type, and the binding's other repairs
+wait until the author settles it. When the target no longer takes a request body, a POST,
+PUT or Swagger 2.0 PATCH binding is reported the same way. For any other method, pull can
+propose removing `media` with the body slot.
 
 A PATCH body follows a stricter rule in every kind, since its media type names the patch
 format. Without `media` it is sent only under a sole concrete key, or, when every key is
@@ -2589,7 +2594,8 @@ The author decides whether to mark an existing operation or binding deprecated
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
-| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing that change to the data and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or that lacks a `media` the declarations now need | `stale`, proposing that change to the data and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
+| A binding whose `media` matches no key the target's request body declares, or several alike | `unassessed`, `media-unmatched`, with no proposal ([request media](#request-media)) |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | An author's member map giving the operation's input | `current` |
 | An author's member map giving another input | `stale`, proposing that input |
