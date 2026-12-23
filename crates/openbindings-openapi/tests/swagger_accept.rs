@@ -7,7 +7,7 @@ mod sdk;
 mod wire;
 use openbindings_openapi::{KIND_20, OpenApi};
 use serde_json_compat::{Value, json};
-use wire::{Seen, Wire, host, source};
+use wire::{Seen, Wire, host, host_replies, source};
 
 const XML: &str = "application/xml";
 const JSON: &str = "application/json";
@@ -129,5 +129,53 @@ async fn a_supplied_accept_parameter_is_the_only_field() {
         let sent = call(&api, "get", json!({}), input).await.unwrap();
         // `header` also checks that there is one.
         assert_eq!(sent.header("accept"), Some("application/vnd.items+json"));
+    }
+}
+
+#[tokio::test]
+async fn a_supplied_accept_parameter_ends_where_a_redirect_leaves_the_origin() {
+    const VENDOR: &str = "application/vnd.items+json";
+    let input = format!(r#"{{"header":{{"Accept":"{VENDOR}"}}}}"#);
+    let moved = |to: &'static str| (307, vec![("location", to)], &b""[..]);
+    for (produces, required, generated) in [
+        (
+            Some(json!([XML, JSON])),
+            false,
+            Some("application/json, application/xml"),
+        ),
+        (Some(json!([JSON])), true, Some(JSON)),
+        (None, false, None),
+    ] {
+        let mut api = api("get", produces, None, false);
+        api["paths"]["/items"]["get"]["parameters"][0]["required"] = json!(required);
+        let source = source(KIND_20, &api, None);
+        let binding = json!({"path": "/items", "method": "get"});
+        let request = sdk::request(KIND_20, &source.data, &binding, None);
+        let seen = Seen::default();
+        // Once a request has gone to another origin, none carries the parameter again.
+        let provider = OpenApi::default().with_transport(host_replies(
+            seen.clone(),
+            vec![
+                moved("/second"),
+                moved("https://other.example.test/third"),
+                moved("https://items.example.test/fourth"),
+                (204, vec![], b""),
+            ],
+        ));
+        let (result, _) = sdk::diagnosed(&provider, request, &[&input]).await;
+        assert!(result.is_ok(), "{result:?}");
+        let seen = seen.borrow();
+        let sent: Vec<_> = (seen.iter())
+            .map(|wire| (wire.target.as_str(), wire.header("accept")))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("https://items.example.test/items", Some(VENDOR)),
+                ("https://items.example.test/second", Some(VENDOR)),
+                ("https://other.example.test/third", generated),
+                ("https://items.example.test/fourth", generated),
+            ]
+        );
     }
 }

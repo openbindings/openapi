@@ -1632,7 +1632,8 @@ no full Swagger 2.0 conformance is claimed.
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
   An entry that is no media type still refuses the operation, though it should count for
   nothing. A value supplied for an
-  `Accept` header parameter is sent in its place (OA20-032, OA20-041).
+  `Accept` header parameter is sent in its place until a redirect leaves the
+  destination's origin. Later requests carry the field (OA20-032, OA20-041).
 - **Optional bodies.** When the preview cannot choose or encode an optional body, the
   operation stays usable without it, and the call carries no body and no `Content-Type`.
   A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull

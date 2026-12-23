@@ -307,6 +307,9 @@ pub(crate) struct Native<'a> {
     /// pointer for the input's members no other slot names. `None` for a literal of the
     /// binding.
     pub body_at: Option<String>,
+    /// The field that goes in place of a supplied Swagger 2.0 `Accept` parameter's value once
+    /// a redirect left the destination's origin (OA20-032).
+    pub accept: Option<Value>,
 }
 
 /// The values that stand in for a parameter only a call's input gives ([`Native::stand_in`]).
@@ -463,6 +466,7 @@ impl<'a> Native<'a> {
             input_map: None,
             body: None,
             body_at: None,
+            accept: None,
         }
     }
 }
@@ -480,6 +484,7 @@ pub(crate) fn identity<'a>(
         parameters: Vec::new(),
         body: None,
         body_at: None,
+        accept: None,
     };
     let Some(value) = value else {
         return Ok(native);
@@ -670,6 +675,7 @@ pub(crate) fn mapped<'a>(
         parameters: Vec::new(),
         body: None,
         body_at: None,
+        accept: None,
     };
     // Every member a parameter slot names, which a rest body leaves out.
 
@@ -991,6 +997,12 @@ pub(crate) fn parameter_fields(
                     formats,
                     true,
                 );
+            }
+            if location == ParameterLocation::Header
+                && name.eq_ignore_ascii_case("accept")
+                && let Some(accept) = &native.accept
+            {
+                return input.parameter_exact(location, name, accept);
             }
             // A content coding describes the content, which a redirect to another origin
             // keeps, so it is no secret (OA31-115).

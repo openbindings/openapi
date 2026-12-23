@@ -54,7 +54,19 @@ pub fn host_reply(
     media: Option<&'static str>,
     body: &'static [u8],
 ) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
+    let headers = media.map(|media| ("content-type", media));
+    host_replies(seen, vec![(status, headers.into_iter().collect(), body)])
+}
+/// One response: its status, headers and body.
+pub type Reply = (u16, Vec<(&'static str, &'static str)>, &'static [u8]);
+/// A recording host giving each request the next of `replies`, the last one again after it.
+pub fn host_replies(
+    seen: Seen,
+    replies: Vec<Reply>,
+) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
     move |request, cancellation| {
+        let at = seen.borrow().len().min(replies.len() - 1);
+        let (status, headers, body) = replies[at].clone();
         let seen = seen.clone();
         Box::pin(async move {
             request
@@ -79,9 +91,8 @@ pub fn host_reply(
                         });
                         let mut response = ResponseInput::new(
                             status,
-                            media
-                                .map(|media| Header::new("content-type", media))
-                                .into_iter()
+                            (headers.iter())
+                                .map(|(name, value)| Header::new(*name, *value))
                                 .collect(),
                             Arc::from(body),
                             BodyState::Complete,

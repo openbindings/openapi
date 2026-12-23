@@ -78,6 +78,10 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Send the `produces` of a Swagger 2.0 operation as `Accept` after a redirect to
+  another origin, where a supplied `Accept` parameter is withheld. No `Accept`
+  was sent there.
+
 - Send a Swagger 2.0 operation's `produces` as `Accept` when no response declares
   a `schema`, and on a HEAD request. It was left out. A `produces` entry with `q` now
   refuses such an operation too. A supplied `Accept` header parameter is the only
