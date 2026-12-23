@@ -540,11 +540,8 @@ async fn moby_exports_several_images_end_to_end() {
     let seen = Seen::default();
     let answer = wire::host_reply(seen.clone(), 200, Some("application/x-tar"), b"tar\0\xff");
     let provider = OpenApi::default().with_transport(answer);
-    // The original declares http and https, so the caller names the server.
-    let context = json!({"server": {"url": "https://engine.example/v1.47"}});
     let call = async |input: &str| {
-        let request = BindingRequest::new(pulled.document.clone(), key.clone())
-            .with_context(sdk::context(&context));
+        let request = BindingRequest::new(pulled.document.clone(), key.clone());
         let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
         (result, why.map(|why| why.to_string()))
     };

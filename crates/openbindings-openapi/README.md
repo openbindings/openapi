@@ -787,7 +787,8 @@ gives the client its URL Standard serialization as the request's base URL.
   declare refuses before any request (`server-variables-unadmitted`), naming the variable
   and the values its `enum` allows, or the variables the server declares. A declared
   variable the URL does not use changes nothing.
-- With several effective servers, the caller chooses one at context `server`. Without a
+- With several effective servers, the caller chooses one at context `server`. Swagger 2.0
+  settles its own schemes instead ([preview](#swagger-20-preview)). Without a
   choice the result is a challenge whose `server` is titled `oneOf` branches: one for
   each declared server this implementation can use, in document order, titled by its URL
   as written, with the Server Object's `description` when it gives one, asking for that
@@ -1603,10 +1604,13 @@ no full Swagger 2.0 conformance is claimed.
   An `input` member map places input members in parameter and `body` slots, as in
   [the native request](#the-native-request).
 - **Destinations.** The destination comes from the effective `host`, `basePath` and
-  `schemes`. When the document leaves one to the retrieval information and that is
-  missing, no origin is invented. Server selection, which the host authorizes in its
-  transport, stays separate from credential custody: credentials stay keyed by the
-  destination's canonical origin ([embedding](#embedding)).
+  `schemes`. Of the declared schemes, `https` is used when present, else `http`, without
+  asking. Context can name another declared scheme with `server.url`, such as
+  `http://api.example/v1`, or replace the whole base with `server.baseUrl`. When the
+  document leaves one to the retrieval information and that is missing, no origin is
+  invented. Server selection, which the host authorizes in its transport, stays separate
+  from credential custody: credentials stay keyed by the destination's canonical origin
+  ([embedding](#embedding)).
 - **Media.** Request and response media come from the effective `consumes` and
   `produces`, where an operation's own list overrides the document's. The basic supported
   body path is a `body` parameter sent as JSON under a declared media type.

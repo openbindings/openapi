@@ -61,6 +61,8 @@ pub(crate) struct Server {
     live: bool,
     /// The same written URL has unequal variable declarations.
     ambiguous: bool,
+    /// Whether Swagger 2.0's `schemes` declare it, which [`unasked`] elects among.
+    swagger: bool,
 }
 struct Variable {
     default: String,
@@ -651,6 +653,8 @@ impl Lists {
                 }
             }
             server.description = declaration.description.clone();
+            server.swagger =
+                document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
                 server.defect_pointer = Some(match &server.defect_variable {
                     Some(name) => {
@@ -876,6 +880,7 @@ fn declare(
         excluded: false,
         live: false,
         ambiguous: false,
+        swagger: false,
     };
     server.excluded = absolute(&server.url)
         && server.url.split_once(':').is_some_and(|(scheme, _)| {
@@ -1389,11 +1394,23 @@ fn object<'t>(members: impl Iterator<Item = (&'t str, String)>) -> String {
     text.push('}');
     text
 }
+/// The server a call uses when the caller names none: the only one, or of the schemes
+/// Swagger 2.0 declares `https` when present, else `http` (OA20-049). Several 3.x
+/// servers are asked about instead (OA31-088).
+fn unasked(servers: &[Server]) -> Option<&Server> {
+    match servers {
+        [only] => Some(only),
+        [first, ..] if first.swagger => ["https:", "http:"]
+            .into_iter()
+            .find_map(|scheme| servers.iter().find(|s| s.url.starts_with(scheme))),
+        _ => None,
+    }
+}
 /// What the caller's `server` decides.
 pub(crate) enum Chosen<'s, 'c> {
     /// One effective server, with the caller's values for it.
     Server(&'s Server, Choice<'c>),
-    /// Several servers are effective and `server.url` names none, or it names no effective
+    /// No server is used unasked and `server.url` names none, or it names no effective
     /// server: the caller chooses among these declared servers, in document order, each of
     /// which admits the variables already supplied, which are asked for again (each name
     /// and value as JSON text) when some offered URL substitutes them, or supplies a base
@@ -1403,10 +1420,10 @@ pub(crate) enum Chosen<'s, 'c> {
     BaseUrl(Option<&'static str>),
     AmbiguousUrl,
 }
-/// The base URL to disclose when the only effective server elects a loopback host
+/// The base URL to disclose when the server a call uses unasked elects a loopback host
 /// with its default variables.
-pub(crate) fn sole_loopback(servers: &[Server], target_bytes: usize) -> Option<String> {
-    let [_] = servers else { return None };
+pub(crate) fn unasked_loopback(servers: &[Server], target_bytes: usize) -> Option<String> {
+    unasked(servers)?;
     let Chosen::Server(server, choice) = choose(servers, None, false).ok()? else {
         return None;
     };
@@ -1440,12 +1457,11 @@ pub(crate) fn choose<'s, 'c>(
     let named = url
         .as_deref()
         .map(|url| servers.iter().find(|s| s.url == url));
-    let server = match named {
-        Some(Some(server)) => server,
-        None if servers.len() == 1 => &servers[0],
+    let server = match named.unwrap_or_else(|| unasked(servers)) {
+        Some(server) => server,
         // Several servers and none named, or a `url` naming no effective server, which
         // the current document may no longer declare: the caller chooses again.
-        _ => {
+        None => {
             // Only declarations that admit the variables already supplied are offered, and
             // those variables are asked for again, so an answer keeps them.
             let offered: Vec<&Server> = servers

@@ -4012,8 +4012,10 @@ impl<'a> Pull<'a> {
         for unit in &self.prepared.units {
             check(self.control)?;
             if let Ok(profile) = unit.pull_profile()
-                && let Some(base) =
-                    crate::server::sole_loopback(&profile.servers, self.options.limits.target_bytes)
+                && let Some(base) = crate::server::unasked_loopback(
+                    &profile.servers,
+                    self.options.limits.target_bytes,
+                )
             {
                 let group = targets.entry(base);
                 if let std::collections::btree_map::Entry::Vacant(entry) = &group {

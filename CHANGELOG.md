@@ -78,6 +78,12 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Use `https` for a Swagger 2.0 operation that declares it, else `http`, when
+  context names no server. A call to an operation declaring both asked which to
+  use. Context `server.url` still names a declared one, and `server.baseUrl`
+  still replaces the base. Pull now also discloses such a default server on a
+  loopback address.
+
 - Send Swagger 2.0 path, query and header arrays under every `collectionFormat`:
   `csv`, the default, `ssv`, `tsv` and `pipes`, beside `multi` in a query. An
   operation declaring one was refused whole. An item holding the character that
