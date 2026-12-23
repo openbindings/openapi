@@ -37,6 +37,11 @@
   Use explicit assessment when required. Document checks, actual request construction
   and response adaptation still run.
 
+- An OpenAPI 3.2 JSON sequence response that is cut off now gives the records
+  that ended before the failure when the transport hands over the received body
+  in one piece, as it already did when offered the body in pieces. It used to
+  give only the failure. A record the response was cut off in gives no value.
+
 - Read complete OpenAPI 3.2 JSON sequences as one ordered array. Pull
   projects known item constraints and preserves whole-array constraints.
 - Send a JSON whole query, modeled Link values and selected first-level

@@ -38,11 +38,10 @@ final 2xx event stream event by event:
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
-  `ERR_EXECUTION_FAILED` for a failed body). A JSON sequence body that the host retains
-  whole and that is incomplete delivers nothing. An event stream whose content ends early
-  delivers the events its received octets dispatched, whether the host offered or
-  retained them, and the call then fails with `ERR_EXECUTION_FAILED`; an event the
-  content ended inside is discarded.
+  `ERR_EXECUTION_FAILED` for a failed body). A JSON sequence or an event stream that is
+  cut off delivers the records or events that ended in its received octets, whether the
+  host offered or retained them, and the call then fails with `ERR_EXECUTION_FAILED`. The
+  record or event it was cut off in is discarded, even when its octets are valid JSON.
 
 Records and events are delivered as they arrive only when the transport offers the
 content through its `TransportReport` while receiving it. Otherwise they are read from the

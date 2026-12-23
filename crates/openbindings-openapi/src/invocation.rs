@@ -389,8 +389,8 @@ struct Sequence {
     /// The final response, once received: its content follows, and ends the records.
     received: Option<Received>,
     finished: bool,
-    /// For retained event-stream content that ended early, the diagnostic, if any, of the
-    /// exchange failure that follows the events its received octets dispatched.
+    /// For retained content that was cut off, the diagnostic, if any, of the exchange
+    /// failure that follows the records or events its received octets ended.
     cut: Option<Option<OpenApiDiagnostic>>,
 }
 struct Received {
@@ -433,8 +433,8 @@ enum Advance {
     Idle,
     /// Every record is read, and each one's output sent or suppressed.
     Ended,
-    /// Every event that content which ended early dispatched is read, and each one's output
-    /// sent or suppressed: the exchange failure follows.
+    /// Every record or event that ended before content was cut off is read, and each one's
+    /// output sent or suppressed: the exchange failure follows.
     Cut,
     Failed(response::Unread),
 }
@@ -712,7 +712,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 }
                 return Advance::Idle;
             }
-            // An event the content ended inside is never dispatched.
+            // Only complete content ends a last record: one it was cut off in has no value,
+            // even when its octets are JSON, and an event it was cut off in is not dispatched.
             if sequence.cut.is_some() {
                 return Advance::Cut;
             }
@@ -859,12 +860,12 @@ impl<T: Transport> InvocationFuture<'_, T> {
         InvocationError::execution_failed()
     }
 
-    /// Under [`crate::KIND_32`], the events of a final 2xx `text/event-stream` whose exchange
+    /// Under [`crate::KIND_32`], the records or events of a final 2xx sequence whose exchange
     /// failed after its complete header section, from the content the outcome retains when
-    /// the host offered none: what its received octets dispatched, as a host offering them
-    /// while receiving them delivers, before the failure ends the call. `None` for anything
-    /// else, which fails at once.
-    fn cut_events(&self, sent: &PreparedRequest, outcome: &Outcome) -> Option<Sequence> {
+    /// the host offered none: those its received octets ended, as a host offering them while
+    /// receiving them delivers, before the failure ends the call. `None` for anything else,
+    /// which fails at once.
+    fn cut_sequence(&self, sent: &PreparedRequest, outcome: &Outcome) -> Option<Sequence> {
         let plan = self.plan.as_ref()?;
         if !plan.incremental()
             || self.sequence.is_some()
@@ -879,8 +880,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let status = response::complete(outcome).ok()?;
         let headers = outcome.headers()?;
         let selected = plan.response_media.as_ref();
-        let media = response::incremental(status, self.head, headers, selected)
-            .filter(crate::media::event_stream)?;
+        let media = response::incremental(status, self.head, headers, selected)?;
         let invalid = self.transport_report.has_invalid_content_coding();
         response::decoded(headers, outcome.provenance(), invalid).ok()?;
         let mut sequence = Sequence::new(&media, status, headers.to_vec());
@@ -1222,9 +1222,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     Err(redirect::End::Failed(cause)) => {
                         let mut why =
                             OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched);
-                        // A retained event stream that ended early delivers the events its
-                        // received octets dispatched first, as an observing host's does.
-                        let cut = this.cut_events(&sent, &outcome);
+                        // A retained sequence that was cut off first delivers the records or
+                        // events its received octets ended, as an observing host's does.
+                        let cut = this.cut_sequence(&sent, &outcome);
                         // Outputs of a sequence may already be queued under this response, or
                         // will be: its status stays with the failure that ends it.
                         if let Some(why) = &mut why

@@ -1,7 +1,7 @@
 //! The 3.2 kind: a final 2xx in a JSON sequence media type delivers each record as its own
 //! output, a one-element array, with the binding's `output` applied once to each, whether the
-//! host offers the content while receiving it or retains it whole. An ordinary
-//! `application/json` array stays one output.
+//! host offers the content while receiving it or retains it whole, and when the content is
+//! cut off. An ordinary `application/json` array stays one output.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -13,7 +13,9 @@ use dynamic_openapi_client::{
 };
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken, OutputEvent};
-use openbindings_openapi::{CODE_RESPONSE, KIND_32, OpenApi, Outcome, Transport, TransportReport};
+use openbindings_openapi::{
+    CODE_RESPONSE, KIND_30, KIND_31, KIND_32, OpenApi, Options, Outcome, Transport, TransportReport,
+};
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -24,7 +26,10 @@ use std::{
 };
 
 const FAILED: &str = "ERR_EXECUTION_FAILED";
+const CANCELLED: &str = "ERR_CANCELLED";
 const JSONL: &str = "application/jsonl";
+const NDJSON: &str = "application/x-ndjson";
+const JSON_SEQ: &str = "application/json-seq";
 const JSON: &str = "application/json";
 
 /// A host answering 200 with `chunks` in `media`. When `observe` is set it asks the report
@@ -32,10 +37,18 @@ const JSON: &str = "application/json";
 /// retains the content whole.
 #[derive(Clone)]
 struct Host {
+    status: u16,
     media: &'static str,
     chunks: Vec<&'static str>,
     observe: bool,
     end: BodyState,
+    /// The provenance of content that arrived under `Content-Encoding: gzip`.
+    gzip: Option<Provenance>,
+    /// How many chunks an observing host offers before its exchange ends, and whether its
+    /// outcome then says so. One that does not retains the content whole as well.
+    offering: (usize, bool),
+    /// Requests received.
+    requests: Rc<Cell<usize>>,
     /// Chunks offered, and whether the report asked to end the exchange.
     offers: Rc<Cell<usize>>,
     refused: Rc<Cell<bool>>,
@@ -43,10 +56,14 @@ struct Host {
 impl Host {
     fn new(media: &'static str, chunks: &[&'static str], observe: bool) -> Self {
         Self {
+            status: 200,
             media,
             chunks: chunks.to_vec(),
             observe,
             end: BodyState::Complete,
+            gzip: None,
+            offering: (usize::MAX, true),
+            requests: Rc::default(),
             offers: Rc::default(),
             refused: Rc::default(),
         }
@@ -67,39 +84,53 @@ impl Transport for Host {
         cancellation: Cancellation,
         mut report: TransportReport,
     ) -> Self::Execution<'_> {
+        self.requests.set(self.requests.get() + 1);
         Box::pin(async move {
             request
                 .invoke(
                     cancellation,
                     &HostCapabilities::programmable(),
                     move |_, _| async move {
-                        let headers = vec![Header::new("content-type", self.media)];
+                        let mut headers = vec![Header::new("content-type", self.media)];
+                        if self.gzip.is_some() {
+                            headers.push(Header::new("content-encoding", "gzip"));
+                        }
+                        let (offering, evidence) = self.offering;
                         let mut bytes = self.chunks.concat().into_bytes();
                         let mut state = self.end;
                         let retained = self
                             .observe
-                            .then(|| report.retain_prefix(200, &headers))
+                            .then(|| report.retain_prefix(self.status, &headers))
                             .flatten();
                         let mut stream = None;
                         if let Some(prefix) = retained {
                             let mut offered = 0;
-                            for chunk in &self.chunks {
+                            for chunk in self.chunks.iter().take(offering) {
                                 offered += chunk.len();
                                 self.offers.set(self.offers.get() + 1);
-                                if !report.chunk(200, &headers, chunk.as_bytes()).await {
+                                let chunk = chunk.as_bytes();
+                                if !report.chunk(self.status, &headers, chunk).await {
                                     self.refused.set(true);
                                     state = BodyState::Failed;
                                     break;
                                 }
                             }
-                            bytes.truncate(prefix.min(offered));
-                            stream = Some(StreamEvidence {
-                                offered,
-                                limit: None,
-                            });
+                            if evidence {
+                                bytes.truncate(prefix.min(offered));
+                                stream = Some(StreamEvidence {
+                                    offered,
+                                    limit: None,
+                                });
+                            }
                         }
-                        let mut response =
-                            ResponseInput::new(200, headers, bytes.into(), state, Provenance::Wire);
+                        let provenance = self.gzip.unwrap_or(Provenance::Wire);
+                        let mut response = ResponseInput::new(
+                            self.status,
+                            headers,
+                            bytes.into(),
+                            state,
+                            provenance,
+                        );
                         response.stream = stream;
                         response.header_delivery = HeaderDelivery::Complete;
                         TransportResult {
@@ -248,9 +279,196 @@ async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
     let host = Host::new(JSONL, &["{\"n\":2}\n{\"n\":"], true).ending(BodyState::Failed);
     let result = call(&host, Some(json!("$sum(n)"))).await;
     assert_eq!(result, (texts(&["2"]), Err(FAILED.into())));
-    // Retained whole, an incomplete body delivers nothing.
-    let host = Host::new(JSONL, &["{\"n\":2}\n"], false).ending(BodyState::Truncated);
-    assert_eq!(call(&host, None).await, (vec![], Err(FAILED.into())));
+}
+
+/// The outputs of `request` through `host`, the terminal's code, and the status the
+/// failure's diagnostic names.
+async fn call_with(host: &Host, request: BindingRequest) -> (Vec<String>, Ended, Option<u16>) {
+    let provider = OpenApi::default().with_transport(host.clone());
+    let call = provider.invoke(request, CancellationToken::new()).unwrap();
+    let control = call.control();
+    let (values, terminal) = sdk::run(call, &["{}"]).await;
+    let status = control
+        .diagnostic()
+        .and_then(|why| Some(sdk::openapi(&why).response()?.status()));
+    (values, terminal.map_err(|e| e.code().to_owned()), status)
+}
+type Ended = Result<(), String>;
+
+#[tokio::test]
+async fn content_cut_off_delivers_the_same_ended_records_offered_or_retained() {
+    let failing = || Some(json!("$sum($) = 2 ? $error('two') : $sum($)"));
+    type Case = (
+        &'static str,
+        &'static [&'static str],
+        Option<Value>,
+        &'static [&'static str],
+        &'static str,
+    );
+    let cases: [Case; 14] = [
+        // Vector S32-061. The last line has no line feed, so the content was cut off in it,
+        // though its octets are JSON.
+        (JSONL, &["1\n2", "\n3"], None, &["[1]", "[2]"], FAILED),
+        // A mapping applies to each ended record, once.
+        (
+            JSONL,
+            &["1\n2\n3"],
+            Some(json!("$sum($)")),
+            &["1", "2"],
+            FAILED,
+        ),
+        // Content cut off just after a record ended loses none, and is still a failure.
+        (JSONL, &["1\n2\n"], None, &["[1]", "[2]"], FAILED),
+        // An NDJSON record ends with its line feed, not with the carriage return before it.
+        (NDJSON, &["1\r\n2\n3\r"], None, &["[1]", "[2]"], FAILED),
+        // An RFC 7464 record ends at the next RS. Whitespace after it does not end it.
+        (
+            JSON_SEQ,
+            &["\x1e1\n\x1e", "2\n\x1e3\n"],
+            None,
+            &["[1]", "[2]"],
+            FAILED,
+        ),
+        (JSON_SEQ, &["\x1e{}\x1e[2]"], None, &["[{}]"], FAILED),
+        (
+            "application/geo+json-seq",
+            &["\x1e1\n\x1e2\n"],
+            None,
+            &["[1]"],
+            FAILED,
+        ),
+        // No record ended, or the host handed over no content at all.
+        (JSONL, &["1"], None, &[], FAILED),
+        (JSON_SEQ, &["\x1e1\n"], None, &[], FAILED),
+        (JSONL, &[], None, &[], FAILED),
+        // A record that cannot be read, or a mapping that fails, before the content is cut
+        // off ends the call there, for its own reason.
+        (JSONL, &["1\n", "nope\n3\n4"], None, &["[1]"], CODE_RESPONSE),
+        (
+            JSON_SEQ,
+            &["\x1e1\n\x1e2\x1e3\n"],
+            None,
+            &["[1]"],
+            CODE_RESPONSE,
+        ),
+        (JSONL, &["1\n2\n3\n4"], failing(), &["1"], CODE_RESPONSE),
+        // The kind frames no parts of a mixed body.
+        (
+            "multipart/mixed; boundary=b",
+            &["--b\r\ncontent-type: application/json\r\n\r\n1\r\n--b\r\n\r\n2"],
+            None,
+            &[],
+            FAILED,
+        ),
+    ];
+    for (media, chunks, output, values, code) in cases {
+        for end in [BodyState::Truncated, BodyState::Failed] {
+            for observe in [false, true] {
+                let host = Host::new(media, chunks, observe).ending(end);
+                let label = format!("{media} {chunks:?} {end:?} {observe}");
+                let request = request(media, output.clone());
+                let (outputs, terminal, status) = call_with(&host, request).await;
+                assert_eq!(outputs, texts(values), "{label}");
+                assert_eq!(terminal, Err(code.into()), "{label}");
+                // A failure after records names the status they came under.
+                assert!(outputs.is_empty() || status == Some(200), "{label}");
+                assert_eq!(host.requests.get(), 1, "{label}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn content_cut_off_delivers_nothing_outside_a_readable_final_2xx_sequence() {
+    let nothing = || (vec![], Err(FAILED.to_owned()));
+    let cut = |observe| Host::new(JSONL, &["1\n2\n3"], observe).ending(BodyState::Truncated);
+    for observe in [false, true] {
+        // A non-2xx sequence has one value, which needs all of its records.
+        let mut host = cut(observe);
+        host.status = 500;
+        assert_eq!(call(&host, None).await, nothing(), "{observe}");
+        assert_eq!(host.requests.get(), 1);
+        // The earlier kinds read every response whole.
+        for (kind, version) in [(KIND_31, "3.1.1"), (KIND_30, "3.0.4")] {
+            let document = json!({
+                "openapi": version,
+                "info": {"title": "Records", "version": "1"},
+                "servers": [{"url": "https://records.example.test"}],
+                "paths": {"/records": {"get": {"responses": {"200": {"description": "records"}}}}}
+            });
+            let binding = json!({"path": "/records", "method": "get"});
+            let data = sdk::source_data(&document, None);
+            let host = cut(observe);
+            let (values, terminal, _) =
+                call_with(&host, sdk::request(kind, &data, &binding, None)).await;
+            assert_eq!((values, terminal), nothing(), "{version} {observe}");
+            assert_eq!((host.requests.get(), host.offers.get()), (1, 0));
+        }
+    }
+    // Retained content still in its coding holds no records. With the coding removed it does.
+    for (provenance, values) in [
+        (Provenance::Wire, texts(&[])),
+        (Provenance::Decoded, texts(&["[1]", "[2]"])),
+    ] {
+        let mut host = cut(false);
+        host.gzip = Some(provenance);
+        assert_eq!(call(&host, None).await, (values, Err(FAILED.into())));
+    }
+}
+
+#[tokio::test]
+async fn records_offered_before_the_content_is_cut_off_are_not_delivered_again() {
+    // The host offers one of its chunks, then its exchange fails. Its outcome reports the
+    // offer, or wrongly retains the whole content as if it had offered none.
+    for evidence in [true, false] {
+        let mut host = Host::new(JSONL, &["1\n2", "\n3\n4"], true).ending(BodyState::Failed);
+        host.offering = (1, evidence);
+        let result = call(&host, None).await;
+        assert_eq!(result, (texts(&["[1]"]), Err(FAILED.into())), "{evidence}");
+        assert_eq!((host.requests.get(), host.offers.get()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_body_past_its_limit_delivers_the_records_within_it() {
+    for observe in [false, true] {
+        let host = Host::new(JSONL, &["1\n2\n", "3\n"], observe);
+        let mut options = Options::default();
+        options.limits.body_bytes = 5;
+        let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
+        let (values, terminal) = sdk::drive(&provider, request(JSONL, None), &["{}"]).await;
+        assert_eq!(values, texts(&["[1]", "[2]"]), "{observe}");
+        assert_eq!(terminal.unwrap_err().code(), FAILED, "{observe}");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_among_the_records_of_cut_off_content_ends_the_call() {
+    let host = Host::new(JSONL, &["1\n2\n3"], false).ending(BodyState::Truncated);
+    let provider = OpenApi::default().with_transport(host.clone());
+    let token = CancellationToken::new();
+    let (mut input, mut output) = provider
+        .invoke(request(JSONL, None), token.clone())
+        .unwrap()
+        .split();
+    input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+    input.close();
+    let mut values = vec![];
+    let terminal = loop {
+        match output.next().await {
+            Some(OutputEvent::Output(value)) => {
+                values.push(value.text().into_owned());
+                token.cancel();
+            }
+            Some(OutputEvent::Complete) => break Ok(()),
+            Some(OutputEvent::Error(error)) => break Err(error.code().to_owned()),
+            Some(_) => continue,
+            None => panic!("no terminal"),
+        }
+    };
+    // Cancelled, not the exchange failure that would have followed the second record.
+    assert_eq!((values, terminal), (texts(&["[1]"]), Err(CANCELLED.into())));
+    assert_eq!(host.requests.get(), 1);
 }
 
 /// Three records the [`Deadline`] host offers as one chunk.
