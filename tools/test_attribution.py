@@ -54,9 +54,11 @@ class Attribution(unittest.TestCase):
 
     def test_only_the_packages_own_terms_close_a_gap(self):
         for number, files in enumerate([
-            [], ["AUTHORS"], ["NOTICE"], ["THIRD-PARTY-NOTICES.txt"], ["LICENSE-THIRD-PARTY"], ["vendor/LICENSE"],
+            [], {"AUTHORS": b"Ann\n"}, ["vendor/AUTHORS"], ["NOTICE"], ["THIRD-PARTY-NOTICES.txt"],
+            ["LICENSE-THIRD-PARTY"], ["vendor/LICENSE"],
             ["LICENSE-vendored"], ["LICENSES/MIT.txt"], ["license.rs"], ["LICENSE-Apache-2.0"],
             {"LICENSE": b"Licensed under MIT. See the repository.\n"},
+            {"AUTHORS": b"Ann. See LICENSE-vendored.\n", "LICENSE-vendored": TEXT},
         ]):
             with self.subTest(files=files):
                 with self.assertRaisesRegex(ValueError, f"no license terms for gap{number} 1.0.0"):
@@ -66,7 +68,7 @@ class Attribution(unittest.TestCase):
             with self.subTest(pointed=file):
                 files = {"LICENSE": f"See {file}.\n".encode(), file: TEXT}
                 self.assertEqual(self.notices(f"pointed{number}", files), sorted(files))
-        for number, file in enumerate(["LICENSE", "UNLICENSE", "COPYING.md", "license-mit", "LICENSE.MIT.txt"]):
+        for number, file in enumerate(["LICENSE", "UNLICENSE", "COPYING.md", "license-mit", "LICENSE.MIT.txt", "AUTHORS"]):
             with self.subTest(file=file):
                 self.assertEqual(self.notices(f"own{number}", [file]), [file])
 

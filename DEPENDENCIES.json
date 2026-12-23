@@ -2401,11 +2401,6 @@
           "path": "AUTHORS",
           "sha256": "ff92bed461f50338dd703a9ba9aee496a425957873df1d91192776e4bdf5dda7",
           "retrieved_from": null
-        },
-        {
-          "path": "upstream/AUTHORS",
-          "sha256": "ff92bed461f50338dd703a9ba9aee496a425957873df1d91192776e4bdf5dda7",
-          "retrieved_from": "https://raw.githubusercontent.com/r-efi/r-efi/97b55bed1c2c91dcbf787674849f05337ff80b33/AUTHORS"
         }
       ]
     },
@@ -2420,11 +2415,6 @@
           "path": "AUTHORS",
           "sha256": "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111",
           "retrieved_from": null
-        },
-        {
-          "path": "upstream/AUTHORS",
-          "sha256": "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111",
-          "retrieved_from": "https://raw.githubusercontent.com/r-efi/r-efi/7e1b0322d31d625f81a5656096330934f9cd835d/AUTHORS"
         }
       ]
     },

@@ -15,16 +15,16 @@ collected.
 
 A package has its own terms when a license file at its root holds the wording of a
 license. Its name may add only words of the package's declared license, as in
-LICENSE-MIT, and .txt or .md. Another license file, such as LICENSE-vendored or one
-in LICENSES, counts only if a root license file so named points to it. An AUTHORS or
-NOTICE file, a third-party notice, a vendored directory's license and a file that
-only names a license do not count. A Git package without its own terms also takes
-its checkout's root license and notice files, under repository/. A registry package
-without them also takes its exact name and version's entries in
-attribution/retrieved/index.json: upstream texts stored by SHA-256, each with a URL
-pinned to the commit the package records in its .cargo_vcs_info.json. A package
-still without its own terms is an error. This inventory makes no claim that the
-texts satisfy any license.
+LICENSE-MIT, and .txt or .md. Another license file, such as LICENSE-vendored or one in
+LICENSES, counts only if a root license file so named points to it. A root AUTHORS
+file counts if it holds that wording itself, as in r-efi. A NOTICE file, a third-party
+notice, a vendored directory's license and a file that only names a license do not
+count. A Git package without its own terms also takes its checkout's root license and
+notice files, under repository/. A registry package without them also takes its exact
+name and version's entries in attribution/retrieved/index.json: upstream texts stored
+by SHA-256, each with a URL pinned to the commit the package records in its
+.cargo_vcs_info.json. A package still without its own terms is an error. This
+inventory makes no claim that the texts satisfy any license.
 
 TypeScript contributes LICENSE.txt and ThirdPartyNoticeText.txt. Hash original
 bytes; normalize CRLF/CR to LF and strip trailing whitespace only when rendering
@@ -66,6 +66,7 @@ PREAMBLE = (
 LICENSE = r'(?:un)?licen[cs]e|copying|copyright'
 LICENSE_DIRECTORY = re.compile(r'\.?licen[cs]es?', re.I)
 NOTICE = re.compile(rf'{LICENSE}|third[-_]?party|(.*[-_. ])?notices?([-_. ]|$)|authors(\.(txt|md))?$', re.I)
+AUTHORS = re.compile(r'authors(\.(txt|md))?', re.I)
 POINTED = re.compile(rf'(?:{LICENSE})[^/]*|{LICENSE_DIRECTORY.pattern}/[^/]+', re.I)
 # Wording from the operative text of a license, which a pointer to one lacks.
 TERMS = re.compile(
@@ -130,11 +131,12 @@ def names_own_license(path, declared):
 
 
 def has_own_terms(notices, declared):
-    """Whether a stored text, or a license file that is the package's own, holds license wording."""
+    """Whether a stored text, a root AUTHORS file or a license file that is the package's own holds license wording."""
     texts = {path: ' '.join(data.decode('utf-8', 'replace').split()) for path, data, _ in notices}
     own = {path for path in texts if names_own_license(path, declared)}
     pointed = {path for path in texts if POINTED.fullmatch(path) and any(path in texts[file] for file in own)}
-    return any(TERMS.search(texts[path]) for path in own | pointed | {path for path, _, url in notices if url})
+    direct = {path for path, _, url in notices if url or AUTHORS.fullmatch(path)}
+    return any(TERMS.search(texts[path]) for path in own | pointed | direct)
 
 
 def notices_of(package, stored):
