@@ -1,0 +1,594 @@
+//! A required request body whose election the binding's `media`, naming none, leaves
+//! undecided refuses every call before context: an omitted body as absent and a supplied
+//! one as `request-media-unchosen`, class `CannotBeSent`. The preflight predicts that
+//! refusal, with the supplied body's reason, instead of Ready or a server or credential
+//! challenge no call reaches, in Swagger 2.0 and OpenAPI 3.0, 3.1 and 3.2. That includes
+//! mixed keys and forms that admit no object, which the call refuses the same way first;
+//! the prediction is the call's first obstruction, not a promise that naming a `media`
+//! alone lets the call go on. Nothing else changes: a named `media` and an optional body
+//! keep their prediction and are sent; unusable declarations and media the client cannot
+//! read keep theirs; so do an earlier refusal and a cancelled preflight. Every transport is
+//! the in-process recording host, a refused call and a preflight send nothing, and no
+//! credential is real.
+#[path = "support/sdk.rs"]
+mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
+use openbindings_invocation::{
+    BindingInvokerExt, BindingRequest, CancellationToken, InvocationError,
+};
+use openbindings_openapi::{
+    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Preflight, Refusal, RefusalClass,
+};
+use serde_json_compat::{Map, Value, json};
+use wire::{Seen, Wire, host};
+
+const ORIGIN: &str = "https://choice.example.test";
+const HOST: &str = "choice.example.test";
+const OTHER: &str = "https://other.example.test";
+const REFUSED: &str = "ERR_REFUSED";
+const UNCHOSEN: &str = "request-media-unchosen";
+const UNSENDABLE: &str = "body-unsendable";
+const ORIGIN_INVALID: &str = "credentials-origin-invalid";
+const MERGE: &str = "application/merge-patch+json";
+/// Two JSON types, neither elected without `media` under POST or PUT (OA31-033; Swagger 2.0
+/// section 5).
+const JSON_ALTERNATIVES: &[&str] = &["application/json-patch+json", MERGE];
+const BINARY_OR_TEXT: &[&str] = &["application/octet-stream", "text/plain"];
+const IMAGE_RANGE: &[&str] = &["image/*"];
+/// The one key, elected without `media`.
+const ELECTED: &[&str] = &["application/json"];
+/// Keys repeating one media type, which make the declaration unusable (OA31-035).
+const REPEATED: &[&str] = &["application/json", "Application/JSON"];
+/// A `*` inside a token, a media type the client cannot read.
+const STAR: &[&str] = &["application/x*y"];
+/// A legitimate format beside a key the client cannot parse, read or send.
+const MIXED: &[&[&str]] = &[
+    &["image/*", "not a media type"],
+    &["application/octet-stream", "application/x*y"],
+    SEQUENTIAL_BESIDE,
+    &["application/octet-stream", "text/plain; charset=iso-8859-1"],
+];
+/// Binary beside `multipart/mixed`, which 3.2 excludes as sequential content (OA32-021)
+/// when it reads the description, before any election, leaving the binary key elected.
+const SEQUENTIAL_BESIDE: &[&str] = &["application/octet-stream", "multipart/mixed"];
+/// Two forms, given a schema that admits no object by [`non_object_forms`].
+const FORMS: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data"];
+
+/// Each supported kind, with the version its descriptions state.
+const EDITIONS: [(&str, &str); 4] = [
+    (KIND_20, "2.0"),
+    (KIND_30, "3.0.4"),
+    (KIND_31, "3.1.2"),
+    (KIND_32, "3.2.0"),
+];
+/// Each method, with whether the binding maps its input.
+const SHAPES: [(&str, bool); 4] = [
+    ("post", false),
+    ("post", true),
+    ("put", false),
+    ("put", true),
+];
+
+/// What a call asks for when nothing refuses first.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    Nothing,
+    Server,
+    Credential,
+}
+
+/// What a description of `version` can ask for: Swagger 2.0 derives its one server.
+fn asks(version: &str) -> &'static [Ask] {
+    if version == "2.0" {
+        &[Ask::Nothing, Ask::Credential]
+    } else {
+        &[Ask::Nothing, Ask::Server, Ask::Credential]
+    }
+}
+
+/// The context that answers `ask`.
+fn answer(ask: Ask) -> Option<Value> {
+    match ask {
+        Ask::Nothing => None,
+        Ask::Server => Some(json!({"server": {"url": ORIGIN}})),
+        Ask::Credential => Some(json!({"credentials": {ORIGIN: {"Key": "abc"}}})),
+    }
+}
+
+/// What a preflight predicts for a call that goes on to ask for `ask`.
+fn prediction(ask: Ask) -> Flight {
+    match ask {
+        Ask::Nothing => Flight::Ready,
+        Ask::Server | Ask::Credential => Flight::Challenge,
+    }
+}
+
+/// Declarations that leave the format to the binding's `media`. Swagger 2.0 sends JSON only.
+fn open_choices(version: &str) -> &'static [&'static [&'static str]] {
+    if version == "2.0" {
+        &[JSON_ALTERNATIVES]
+    } else {
+        &[JSON_ALTERNATIVES, BINARY_OR_TEXT, IMAGE_RANGE]
+    }
+}
+
+/// The `method` at `/items` of a description in `version`, whose body is declared under
+/// `keys`, `required` or not, and whose call asks for `ask` unless refused first.
+fn description(version: &str, method: &str, keys: &[&str], required: bool, ask: Ask) -> Value {
+    let responses = json!({"204": {"description": "done"}});
+    let scheme = json!({"Key": {"type": "apiKey", "in": "header", "name": "X-Key"}});
+    let mut api = if version == "2.0" {
+        let body = json!({"name": "body", "in": "body", "required": required, "schema": {}});
+        json!({
+            "swagger": "2.0",
+            "info": {"title": "Choice", "version": "1"},
+            "host": HOST,
+            "schemes": ["https"],
+            "securityDefinitions": scheme,
+            "paths": {"/items": {method: {
+                "consumes": keys,
+                "parameters": [body],
+                "responses": responses
+            }}}
+        })
+    } else {
+        let content: Map<String, Value> =
+            keys.iter().map(|k| ((*k).to_owned(), json!({}))).collect();
+        json!({
+            "openapi": version,
+            "info": {"title": "Choice", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": scheme},
+            "paths": {"/items": {method: {
+                "requestBody": {"required": required, "content": content},
+                "responses": responses
+            }}}
+        })
+    };
+    match ask {
+        Ask::Nothing => {}
+        Ask::Server => api["servers"] = json!([{"url": ORIGIN}, {"url": OTHER}]),
+        Ask::Credential => api["security"] = json!([{"Key": []}]),
+    }
+    api
+}
+
+/// A required POST body under [`FORMS`] in 3.x `version`, each form's schema a string,
+/// which admits no object (OA31-073).
+fn non_object_forms(version: &str, ask: Ask) -> Value {
+    let mut api = description(version, "post", FORMS, true, ask);
+    let content = &mut api["paths"]["/items"]["post"]["requestBody"]["content"];
+    for &key in FORMS {
+        content[key] = json!({"schema": {"type": "string"}});
+    }
+    api
+}
+
+/// One binding of the `/items` target of a description, in the kind of its edition.
+struct Target {
+    kind: &'static str,
+    api: Value,
+    binding: Value,
+    mapped: bool,
+}
+
+/// The binding of `method` at `/items` of `api`, taking the native request or, `mapped`, a
+/// member map placing `payload` as the body, and naming `media` when given.
+fn bind(kind: &'static str, api: Value, method: &str, mapped: bool, media: Option<&str>) -> Target {
+    let mut binding = json!({"path": "/items", "method": method});
+    if mapped {
+        binding["input"] = json!({"body": "payload"});
+    }
+    if let Some(media) = media {
+        binding["media"] = json!(media);
+    }
+    Target {
+        kind,
+        api,
+        binding,
+        mapped,
+    }
+}
+
+impl Target {
+    fn request(&self, context: Option<&Value>) -> BindingRequest {
+        let data = sdk::source_data(&self.api, None);
+        sdk::request(self.kind, &data, &self.binding, context)
+    }
+    /// An input that supplies `body` through the binding.
+    fn supplying(&self, body: &Value) -> String {
+        let member = if self.mapped { "payload" } else { "body" };
+        json!({member: body}).to_string()
+    }
+    /// The direct preflight with `context`, a refusal's reason checked as a call's is.
+    fn checked(&self, context: Option<&Value>) -> Flight {
+        let request = self.request(context);
+        flight(sdk::checked_preflight(&OpenApi::default(), &request))
+    }
+    /// The direct preflight without context, under `control`.
+    fn direct(&self, control: &CancellationToken) -> Flight {
+        let request = self.request(None);
+        flight(OpenApi::default().preflight_details(&request, control))
+    }
+    /// A prepared source's preflight of the binding, without context, under `control`.
+    fn prepared(&self, control: &CancellationToken) -> Flight {
+        let data = sdk::source_data(&self.api, None);
+        let document = sdk::document(self.kind, Some(&data), Some(&self.binding.to_string()));
+        let source = document.source(sdk::SOURCE).unwrap();
+        let live = CancellationToken::new();
+        let source = OpenApi::default().prepare_source(source, &live);
+        flight(source.preflight_details(sdk::BINDING, control))
+    }
+    /// The portable preflight with `context`, under `control`, which sends nothing.
+    async fn portable(&self, context: Option<&Value>, control: CancellationToken) -> Flight {
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let request = self.request(context);
+        let pending = provider.preflight(request, control).unwrap();
+        let outcome = pending.await;
+        assert!(seen.borrow().is_empty(), "a preflight sends nothing");
+        match outcome {
+            Ok(None) => Flight::Ready,
+            Ok(Some(_)) => Flight::Challenge,
+            Err(error) => Flight::Ended(error.code().to_owned()),
+        }
+    }
+}
+
+/// What a refusal says: its code, class, remedy kind and target, and message.
+type Said = (String, Option<RefusalClass>, String, String, Option<String>);
+
+fn said(refusal: &Refusal) -> Said {
+    (
+        refusal.code().to_owned(),
+        refusal.class(),
+        refusal.remedy().kind().to_owned(),
+        refusal.remedy().target().to_owned(),
+        refusal.message().map(str::to_owned),
+    )
+}
+
+/// A preflight's answer, with all a refusal says.
+#[derive(Debug, PartialEq)]
+enum Flight {
+    Ready,
+    Challenge,
+    Refused(Said),
+    Ended(String),
+}
+
+fn flight(result: Result<Preflight, InvocationError>) -> Flight {
+    match result {
+        Ok(Preflight::Ready) => Flight::Ready,
+        Ok(Preflight::Challenge(_)) => Flight::Challenge,
+        Ok(Preflight::Refused(why)) => Flight::Refused(said(&why)),
+        Ok(other) => panic!("an unknown prediction: {other:?}"),
+        Err(error) => Flight::Ended(error.code().to_owned()),
+    }
+}
+
+/// A token cancelled before the preflight starts.
+fn cancelled() -> CancellationToken {
+    let token = CancellationToken::new();
+    token.cancel();
+    token
+}
+
+/// A call of `request` with `input`, or with no input value, through the recording host:
+/// the requests it sent, or the reason it was refused with, which comes with `ERR_REFUSED`
+/// and sends nothing.
+async fn called(request: BindingRequest, input: Option<&str>) -> Result<Vec<Wire>, Said> {
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let inputs: Vec<&str> = input.into_iter().collect();
+    let (result, why) = sdk::diagnosed(&provider, request, &inputs).await;
+    let sent = seen.borrow().clone();
+    let error = match result {
+        Ok(_) => return Ok(sent),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), REFUSED, "{why:?}");
+    assert!(sent.is_empty(), "a refused call sends nothing: {sent:?}");
+    let why = why.expect("a refusal reports its reason");
+    let refusal = sdk::openapi(&why).refusal().expect("an adapter refusal");
+    Err(said(refusal))
+}
+
+/// The reason a call is refused with, before any request.
+async fn refused(case: &str, request: BindingRequest, input: Option<&str>) -> Said {
+    match called(request, input).await {
+        Err(why) => why,
+        Ok(sent) => panic!("{case}: sent {sent:?}"),
+    }
+}
+
+/// The requests a call that is not refused sends.
+async fn sent(case: &str, request: BindingRequest, input: &str) -> Vec<Wire> {
+    match called(request, Some(input)).await {
+        Ok(sent) => sent,
+        Err(why) => panic!("{case}: refused {why:?}"),
+    }
+}
+
+/// Check that the direct, prepared and portable preflights predict `expected` without
+/// context, and that the direct one is Ready with the `answered` context.
+async fn keeps(case: &str, target: &Target, expected: &Flight, answered: Option<&Value>) {
+    let live = CancellationToken::new();
+    assert_eq!(&target.checked(None), expected, "{case} direct");
+    assert_eq!(&target.prepared(&live), expected, "{case} prepared");
+    let portable = target.portable(None, live).await;
+    assert_eq!(&portable, expected, "{case} portable");
+    assert_eq!(target.checked(answered), Flight::Ready, "{case} answered");
+}
+
+/// The direct, prepared and portable preflights of `target`, each under a cancelled token.
+async fn cancelled_flights(target: &Target) -> [Flight; 3] {
+    let direct = target.direct(&cancelled());
+    let prepared = target.prepared(&cancelled());
+    let portable = target.portable(None, cancelled()).await;
+    [direct, prepared, portable]
+}
+
+/// Check that a call supplying `body` is refused `request-media-unchosen`, `CannotBeSent`,
+/// `bindingData /media`, and that the direct preflight, without context and with the context
+/// that answers `ask`, and the prepared one predict that refusal, down to its message; the
+/// portable one is `ERR_REFUSED`. The election refuses before the body is read.
+async fn predicts_the_call(case: &str, target: &Target, ask: Ask, body: &Value) {
+    let input = target.supplying(body);
+    let why = refused(case, target.request(None), Some(input.as_str())).await;
+    assert_eq!(why.0, UNCHOSEN, "{case}");
+    assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{case}");
+    let remedy = (why.2.as_str(), why.3.as_str());
+    assert_eq!(remedy, ("bindingData", "/media"), "{case}");
+    let predicted = Flight::Refused(why);
+    for context in [None, answer(ask)] {
+        let flight = target.checked(context.as_ref());
+        assert_eq!(flight, predicted, "{case} {context:?}");
+    }
+    let live = CancellationToken::new();
+    assert_eq!(target.prepared(&live), predicted, "{case} prepared");
+    let found = target.portable(None, live).await;
+    assert_eq!(found, Flight::Ended(REFUSED.into()), "{case} portable");
+}
+
+/// A required body under each open declaration, in each edition, method and member map,
+/// with what a call asks for when nothing refuses first.
+fn open_targets() -> Vec<(String, Target, Ask)> {
+    let mut targets = Vec::new();
+    for (kind, version) in EDITIONS {
+        for &keys in open_choices(version) {
+            for (method, mapped) in SHAPES {
+                for &ask in asks(version) {
+                    let case = format!("{version} {method} {keys:?} mapped={mapped} {ask:?}");
+                    let api = description(version, method, keys, true, ask);
+                    targets.push((case, bind(kind, api, method, mapped, None), ask));
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// Every call is refused before any request, and every preflight predicts the supplied
+/// body's refusal ([`predicts_the_call`]). One body stands for any.
+#[tokio::test]
+async fn a_required_open_format_is_refused_in_preflight_as_every_call_is() {
+    for (case, target, ask) in open_targets() {
+        for input in [None, Some("{}")] {
+            refused(&case, target.request(None), input).await;
+        }
+        predicts_the_call(&case, &target, ask, &json!({"a": 1})).await;
+    }
+}
+
+/// Review finding 2: a legitimate format beside a malformed key, or beside one the client
+/// cannot read or send, leaves the call's election undecided, and `content` classes that
+/// `CannotBeSent`. As in narrow18, the preflight predicts that refusal in 3.0, 3.1 and 3.2,
+/// equal to the call's. It is the call's first obstruction; it does not say the other key
+/// could be sent if named. [`SEQUENTIAL_BESIDE`] under 3.2 is no choice and is pinned apart.
+#[tokio::test]
+async fn mixed_keys_the_call_refuses_as_a_choice_are_refused_in_preflight() {
+    for &(kind, version) in &EDITIONS[1..] {
+        for &keys in MIXED {
+            if version == "3.2.0" && keys == SEQUENTIAL_BESIDE {
+                continue;
+            }
+            for mapped in [false, true] {
+                for &ask in asks(version) {
+                    let case = format!("{version} {keys:?} mapped={mapped} {ask:?}");
+                    let api = description(version, "post", keys, true, ask);
+                    let target = bind(kind, api, "post", mapped, None);
+                    predicts_the_call(&case, &target, ask, &json!({"a": 1})).await;
+                }
+            }
+        }
+    }
+}
+
+/// Under 3.2, [`SEQUENTIAL_BESIDE`] leaves no choice: the earlier exclusion of
+/// `multipart/mixed` (OA32-021) leaves `application/octet-stream` elected, so the guard does
+/// not apply. A supplied object is refused `body-unsendable`, `CannotBeSent`, under that
+/// media, not `request-media-unchosen`, and nothing is sent. The preflight keeps its prior
+/// prediction, Ready or a challenge, and Ready once answered. Pinned as unchanged.
+#[tokio::test]
+async fn a_sequential_key_excluded_in_32_leaves_the_other_elected() {
+    let (kind, version) = EDITIONS[3];
+    for mapped in [false, true] {
+        for &ask in asks(version) {
+            let case = format!("{version} {SEQUENTIAL_BESIDE:?} mapped={mapped} {ask:?}");
+            let api = description(version, "post", SEQUENTIAL_BESIDE, true, ask);
+            let target = bind(kind, api, "post", mapped, None);
+            let input = target.supplying(&json!({"a": 1}));
+            let why = refused(&case, target.request(None), Some(input.as_str())).await;
+            assert_eq!(why.0, UNSENDABLE, "{case}");
+            assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{case}");
+            let message = why.4.as_deref().unwrap_or_default();
+            assert!(
+                message.contains("as application/octet-stream"),
+                "{case}: {message}"
+            );
+            let (answered, expected) = (answer(ask), prediction(ask));
+            keeps(&case, &target, &expected, answered.as_ref()).await;
+        }
+    }
+}
+
+/// Review finding 1: two forms whose schema admits no object leave the call's election
+/// undecided too, so the preflight predicts the supplied body's `request-media-unchosen`, as
+/// the call gives it, for a body the schema admits. That is only the first obstruction: a
+/// `media` naming either form elects it, and the same body is then refused
+/// `body-unsendable`. A pull, which judges the declaration, reports `form-body-non-object`
+/// against the description instead; that is current behaviour, unchanged and not pinned here.
+#[tokio::test]
+async fn forms_admitting_no_object_are_refused_in_preflight_as_the_call_first_is() {
+    let body = json!("text");
+    for &(kind, version) in &EDITIONS[1..] {
+        for mapped in [false, true] {
+            for &ask in asks(version) {
+                let case = format!("{version} forms mapped={mapped} {ask:?}");
+                let api = non_object_forms(version, ask);
+                let target = bind(kind, api, "post", mapped, None);
+                predicts_the_call(&case, &target, ask, &body).await;
+                let input = target.supplying(&body);
+                for &media in FORMS {
+                    let api = non_object_forms(version, ask);
+                    let named = bind(kind, api, "post", mapped, Some(media));
+                    let request = named.request(answer(ask).as_ref());
+                    let why = refused(&case, request, Some(input.as_str())).await;
+                    assert_eq!(why.0, UNSENDABLE, "{case} {media}");
+                    assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{case} {media}");
+                }
+            }
+        }
+    }
+}
+
+/// A `media` naming one of the open formats, and an optional body under the same
+/// declaration, keep their prediction in each edition: Ready or the credential challenge,
+/// and Ready once answered. The answered call is sent, to the declared origin with the
+/// credential: under the named media with the body, or with no body when the optional one is
+/// left out. An optional body supplied without `media` is refused, as before.
+#[tokio::test]
+async fn named_media_and_optional_bodies_keep_their_prediction_and_are_sent() {
+    let body = json!({"a": 1});
+    for (kind, version) in EDITIONS {
+        for (method, mapped) in SHAPES {
+            for ask in [Ask::Nothing, Ask::Credential] {
+                let case = format!("{version} {method} mapped={mapped} {ask:?}");
+                let (answered, expected) = (answer(ask), prediction(ask));
+                let api = description(version, method, JSON_ALTERNATIVES, true, ask);
+                let named = bind(kind, api, method, mapped, Some(MERGE));
+                let api = description(version, method, JSON_ALTERNATIVES, false, ask);
+                let optional = bind(kind, api, method, mapped, None);
+                for target in [&named, &optional] {
+                    keeps(&case, target, &expected, answered.as_ref()).await;
+                }
+                let input = named.supplying(&body);
+                let request = named.request(answered.as_ref());
+                let wires = sent(&case, request, &input).await;
+                let [wire] = wires.as_slice() else {
+                    panic!("{case}: {wires:?}");
+                };
+                assert_eq!(wire.method, method.to_ascii_uppercase(), "{case}");
+                assert_eq!(wire.target, format!("{ORIGIN}/items"), "{case}");
+                assert_eq!(wire.header("content-type"), Some(MERGE), "{case}");
+                assert_eq!(wire.body.as_deref(), Some(r#"{"a":1}"#), "{case}");
+                let key = matches!(ask, Ask::Credential).then_some("abc");
+                assert_eq!(wire.header("x-key"), key, "{case}");
+                let request = optional.request(answered.as_ref());
+                let wires = sent(&case, request, "{}").await;
+                let [wire] = wires.as_slice() else {
+                    panic!("{case}: {wires:?}");
+                };
+                assert_eq!(wire.header("content-type"), None, "{case}");
+                assert_eq!(wire.body, None, "{case}");
+                let request = optional.request(answered.as_ref());
+                let why = refused(&case, request, Some(input.as_str())).await;
+                assert_eq!(why.0, UNCHOSEN, "{case}");
+            }
+        }
+    }
+}
+
+/// Declarations whose supplied-body refusal is not `CannotBeSent` keep their prediction in
+/// 3.0, 3.1 and 3.2: repeated keys, which are unusable, and a sole key the client cannot
+/// read. A supplied body is refused as before, with the class it gets, and nothing is sent.
+/// These pin the existing prediction; they do not endorse it.
+#[tokio::test]
+async fn unusable_and_unreadable_declarations_keep_their_prediction() {
+    let declared = [
+        (REPEATED, RefusalClass::Unusable),
+        (STAR, RefusalClass::NotSupported),
+    ];
+    for &(kind, version) in &EDITIONS[1..] {
+        for (keys, class) in declared {
+            for mapped in [false, true] {
+                for ask in [Ask::Nothing, Ask::Credential] {
+                    let case = format!("{version} {keys:?} mapped={mapped} {ask:?}");
+                    let api = description(version, "post", keys, true, ask);
+                    let target = bind(kind, api, "post", mapped, None);
+                    let input = target.supplying(&json!({"a": 1}));
+                    let request = target.request(None);
+                    let why = refused(&case, request, Some(input.as_str())).await;
+                    assert_eq!(why.0, UNCHOSEN, "{case}");
+                    assert_eq!(why.1, Some(class), "{case}");
+                    let (answered, expected) = (answer(ask), prediction(ask));
+                    keeps(&case, &target, &expected, answered.as_ref()).await;
+                }
+            }
+        }
+    }
+}
+
+/// A refusal predicted before the body's format keeps its reason. The context's credentials
+/// key is no canonical origin. A call refuses the body first and never reads that context;
+/// the preflight, which reads it, refuses `credentials-origin-invalid` as it does for an
+/// elected body, and the portable answer is `ERR_REFUSED`.
+#[tokio::test]
+async fn an_earlier_refusal_keeps_its_reason() {
+    let invalid = json!({"credentials": {format!("{ORIGIN}/"): {"Key": "abc"}}});
+    for (kind, version) in EDITIONS {
+        for mapped in [false, true] {
+            let case = format!("{version} mapped={mapped}");
+            let api = description(version, "post", JSON_ALTERNATIVES, true, Ask::Credential);
+            let open = bind(kind, api, "post", mapped, None);
+            let api = description(version, "post", ELECTED, true, Ask::Credential);
+            let elected = bind(kind, api, "post", mapped, None);
+            let input = open.supplying(&json!({"a": 1}));
+            let request = open.request(Some(&invalid));
+            let why = refused(&case, request, Some(input.as_str())).await;
+            assert_eq!(why.0, UNCHOSEN, "{case}");
+            let flight = open.checked(Some(&invalid));
+            assert_eq!(flight, elected.checked(Some(&invalid)), "{case} elected");
+            let Flight::Refused(why) = &flight else {
+                panic!("{case}: {flight:?}");
+            };
+            assert_eq!(why.0, ORIGIN_INVALID, "{case}");
+            let control = CancellationToken::new();
+            let found = open.portable(Some(&invalid), control).await;
+            assert_eq!(found, Flight::Ended(REFUSED.into()), "{case} portable");
+        }
+    }
+}
+
+/// A preflight whose token is cancelled before it starts answers what it answers for an
+/// elected body, on the direct, prepared and portable paths, in each edition and for each
+/// ask: where a path reaches no cancellation checkpoint, that is still Ready or the
+/// challenge. Pinned as unchanged, not endorsed.
+#[tokio::test]
+async fn a_cancelled_preflight_keeps_its_answer() {
+    for (kind, version) in EDITIONS {
+        for &ask in asks(version) {
+            for mapped in [false, true] {
+                let case = format!("{version} mapped={mapped} {ask:?}");
+                let api = description(version, "post", JSON_ALTERNATIVES, true, ask);
+                let open = bind(kind, api, "post", mapped, None);
+                let api = description(version, "post", ELECTED, true, ask);
+                let elected = bind(kind, api, "post", mapped, None);
+                let flights = cancelled_flights(&open).await;
+                assert_eq!(flights, cancelled_flights(&elected).await, "{case}");
+            }
+        }
+    }
+}
