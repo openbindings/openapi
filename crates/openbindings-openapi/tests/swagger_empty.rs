@@ -163,9 +163,6 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         (json!({"q": " "}), "need=x&q=%20"),
         (json!({"q": false}), "need=x&q=false"),
         (json!({"q": 0}), "need=x&q=0"),
-        // null and [] still supply no parameter.
-        (json!({"q": null}), "need=x"),
-        (json!({"q": []}), "need=x"),
         // allowEmptyValue: true sends name=, once per empty multi item.
         (json!({"open": ""}), "need=x&open="),
         (json!({"marks": [""]}), "marks=&need=x"),
@@ -212,14 +209,17 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         assert!(!message.contains("allowEmptyValue"), "{message}");
         assert!(message.contains("needs an array of string"), "{message}");
     }
-    // A scalar declaration takes one scalar. An array or object given to one meets the
+    // A scalar declaration takes one scalar. A null, array or object given to one meets the
     // refusal an array with no empty string meets, and the permission changes nothing.
     let control = call(None, &native(json!({"q": ["y", "z"]}))).await;
     let code = control.refusal().code().to_owned();
     for name in ["q", "open"] {
         for value in [
+            json!(null),
+            json!([]),
             json!([""]),
             json!(["y", ""]),
+            json!({}),
             json!({"a": ""}),
             json!({"a": "y"}),
         ] {

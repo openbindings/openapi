@@ -8,7 +8,7 @@
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
 use crate::content::ValueProblem;
-use crate::{Message, Remedy};
+use crate::{Kind, Message, Remedy};
 use crate::{
     analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
     binding::{NATIVE, Slot},
@@ -889,18 +889,18 @@ pub(crate) fn emitted(
             },
         );
         if let Some(groups) = profile.shared_keys.get(&slot)
-            && (profile.swagger_arrays.contains_key(&slot)
-                || !undefined(*value, profile.query_styles.get(&**name))
-                || profile.content.contains_key(&slot))
-            && !(*location == "query"
-                && value.members().is_some()
-                && profile
-                    .query_styles
-                    .get(&**name)
-                    .is_some_and(|q| q.style == QueryKind::Form && q.explode)
-                && value
-                    .get(name)
-                    .is_none_or(|member| member.kind() == JsonKind::Null))
+            && (profile.kind == Kind::Swagger20
+                || (!undefined(*value, profile.query_styles.get(&**name))
+                    || profile.content.contains_key(&slot))
+                    && !(*location == "query"
+                        && value.members().is_some()
+                        && profile
+                            .query_styles
+                            .get(&**name)
+                            .is_some_and(|q| q.style == QueryKind::Form && q.explode)
+                        && value
+                            .get(name)
+                            .is_none_or(|member| member.kind() == JsonKind::Null)))
         {
             fields.extend(groups.iter().cloned());
         }
@@ -1170,8 +1170,7 @@ type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 /// in its location with the exact value the client takes, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
 /// empty array and an empty object are undefined in the style branch and contribute nothing,
-/// except in Swagger 2.0, whose reserved `Content-Type` refuses any present value and whose
-/// arrays are never undefined ([`collected`]); a value with a
+/// except in Swagger 2.0, where every supplied value is sent or refused; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
 /// Returns which parameters contribute something or supply empty style objects, and
@@ -1265,12 +1264,25 @@ fn checked<'n>(
         let content = profile.content.get(&slot).copied();
         let unsent = profile.unsendable.get(&slot);
         let owned = unsent.is_some_and(|why| why.rule == "OA31-104");
-        if owned && value.kind() == JsonKind::Null {
+        let swagger = profile.kind == Kind::Swagger20;
+        if owned && !swagger && value.kind() == JsonKind::Null {
             continue;
         }
-        // A Swagger 2.0 array is never undefined: an empty one is one empty value, and a null
-        // cannot be sent (openapi-2.0 §4.1, §5).
+        // No Swagger 2.0 value is undefined. A null cannot be serialized (openapi-2.0 §4.1),
+        // and an array or object has no text form (openapi-2.0 §4.3): only a parameter of
+        // `type: array` has a `collectionFormat` to write an array under (Swagger 2.0 §6.4.9),
+        // and there an empty one is one empty value, not absence (openapi-2.0 §5).
         let array = profile.swagger_arrays.get(&slot).copied();
+        let scalar = |kind| {
+            matches!(
+                kind,
+                JsonKind::String | JsonKind::Number | JsonKind::Boolean
+            )
+        };
+        if swagger && unsent.is_none() && array.is_none() && !scalar(value.kind()) {
+            let remedy = origin.remedy(location, name);
+            return Err(value_problem(location, name, SWAGGER_SCALAR.into(), remedy));
+        }
         if array.is_some() && unsent.is_none() {
             let invalid = || {
                 let remedy = origin.remedy(location, name);
@@ -1280,23 +1292,17 @@ fn checked<'n>(
                 if control.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if !matches!(
-                    item.kind(),
-                    JsonKind::String | JsonKind::Number | JsonKind::Boolean
-                ) {
+                if !scalar(item.kind()) {
                     return Err(invalid());
                 }
             }
         }
-        // OA31-061 defines empty values only for the style branch. Swagger 2.0's reserved
-        // `Content-Type` takes no present value, so null, `[]` and `{}` are refused below as
-        // any other; only a member left out supplies nothing (openapi-2.0 §4.1, §5).
+        // OA31-061 defines undefined values only for the style branch.
         if *location != "querystring"
             && content.is_none()
             && !owned
-            && array.is_none()
+            && !swagger
             && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
-            && unsent != Some(&crate::analysis::UNSENT_GENERATED_CONTENT_TYPE)
             && undefined(*value, profile.query_styles.get(name))
         {
             if value.kind() == JsonKind::Object {
@@ -1900,6 +1906,8 @@ fn canonical<'v>(
     Ok(text)
 }
 
+/// Why a null, array or object cannot be sent for a Swagger 2.0 parameter declaring no array.
+const SWAGGER_SCALAR: &str = "a Swagger 2.0 parameter that declares no array needs a string, number or boolean value, and is left out by giving it no value";
 /// Why a value for a Swagger 2.0 array parameter is no array of scalars, all it can write.
 const SWAGGER_ITEMS: &str =
     "a Swagger 2.0 array parameter needs an array of string, number or boolean values";

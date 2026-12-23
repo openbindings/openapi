@@ -27,6 +27,11 @@
   a query array without that permission, so an existing `multi` binding reports
   a stale input.
 
+- Refuse a `null`, array or object supplied for a Swagger 2.0 path, query or
+  header parameter that declares no array. A `null`, `[]` or `{}` was dropped
+  and the request sent without the parameter. Supply no value to leave out an
+  optional parameter. The 3.x kinds still leave such a value out.
+
 - A preflight refuses a constant OpenAPI 3.2 form body or whole query that holds
   a member the client cannot write, as every call does. It used to answer ready
   or ask for a credential first. The adapter's README lists the constants a
