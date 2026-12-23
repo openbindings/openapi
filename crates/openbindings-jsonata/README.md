@@ -57,8 +57,11 @@ its exact JSON value. An integer that binary64 cannot hold exactly, such as
 reaches it. It is never rounded. Where an expression compares, sorts or groups by a number
 written with more digits than binary64 keeps, or calls a built-in function whose name it
 also binds, the evaluator may decline it, since it cannot always tell whether such a
-number is copied or computed. Carry an identifier that can pass 2^53 as a JSON string to
-compute with it.
+number is copied or computed. For the same reason it may decline a result that holds both
+such a number and the binary64 number it rounds to, even where both are copied: `$` over
+`[9007199254740993, 9007199254740992]` is declined, and either item alone is copied exactly.
+Carry an identifier that can pass 2^53 as a JSON string to compute with it, or to return it
+beside others.
 
 ## Other limits of the evaluator
 
