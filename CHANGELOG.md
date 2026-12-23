@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- An OpenAPI 3.2 form refusal no longer states an `arrayFormat` entry that the
+  member's declared shapes do not allow. It names the value, and its code is
+  then `body-unsendable` instead of `array-format-required`.
+
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against
   the constraints it can prove an optional `Content-Type` parameter places on

@@ -2237,7 +2237,7 @@ fn prepare_request<T>(
                     && let Err(diagnostic) = input.base_url("https://preflight.invalid").prepare()
                     && input_refusal(&diagnostic, false)
                 {
-                    return Err(unbuildable(&diagnostic, &native, &data.path));
+                    return Err(unpreparable(&diagnostic, &native, &data, profile));
                 }
                 return Err(stop);
             }
@@ -2275,7 +2275,7 @@ fn prepare_request<T>(
                     && input_refusal(&error, true)
                 {
                     // A credential cannot repair a path that selects another operation.
-                    return Err(unbuildable(&error, &native, &data.path));
+                    return Err(unpreparable(&error, &native, &data, profile));
                 }
                 return Err(stop);
             }
@@ -2285,7 +2285,7 @@ fn prepare_request<T>(
         // given.
         let prepared = dynamic_openapi_client::advanced::prepare(input)
             .0
-            .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?;
+            .map_err(|diagnostic| unpreparable(&diagnostic, &native, &data, profile))?;
         if reframed {
             crate::content_type::after_framing(profile, &prepared, data.media.as_deref())?;
         }
@@ -2876,12 +2876,65 @@ fn input_refusal(error: &crate::Diagnostic, server_chosen: bool) -> bool {
     }
 }
 
+/// [`unbuildable`] for a call's own request. A 3.2 form, in the body or the query string, is
+/// not told to set an `arrayFormat` entry with which its binding would be unusable.
+fn unpreparable(
+    diagnostic: &dynamic_openapi_client::Diagnostic,
+    native: &request::Native<'_>,
+    data: &BindingData<'_>,
+    profile: &analysis::Profile,
+) -> Stop {
+    unbuildable_where(diagnostic, native, &data.path, |location, field| {
+        profile.kind != Kind::OpenApi32
+            || location == "query"
+            || admits_brackets(data, profile, location, field)
+    })
+}
+
+/// Whether the declared shapes of this field allow a `brackets` entry, by the check a call
+/// makes of its binding's own entries. It does not say that the entry would carry a value.
+fn admits_brackets(
+    data: &BindingData<'_>,
+    profile: &analysis::Profile,
+    location: &str,
+    field: &str,
+) -> bool {
+    // The check reads only the media type and the entries.
+    let mut trial = serde_json_compat::json!({
+        "path": "/",
+        "method": "get",
+        "arrayFormat": {location: {field: "brackets"}}
+    });
+    if let Some(media) = &data.media {
+        trial["media"] = serde_json_compat::Value::from(&**media);
+    }
+    let Ok(trial) = JsonValue::parse(trial.to_string()) else {
+        return false;
+    };
+    let Ok(trial) = BindingData::read(trial.view()) else {
+        return false;
+    };
+    // A problem elsewhere is another field's missing entry.
+    let entry = format!("/arrayFormat/{location}/{}", request::pointer_token(field));
+    crate::formats::problem(&trial, profile).is_none_or(|(_, remedy)| remedy.target() != entry)
+}
+
 /// The refusal of a request the client cannot build from what it was given, saying what
 /// the client reports and the setting that would admit it, when one would. It names no value.
 fn unbuildable(
     diagnostic: &dynamic_openapi_client::Diagnostic,
     native: &request::Native<'_>,
     path: &str,
+) -> Stop {
+    unbuildable_where(diagnostic, native, path, |_, _| true)
+}
+
+/// [`unbuildable`], stating a `brackets` entry only for a location and field that `admits` it.
+fn unbuildable_where(
+    diagnostic: &dynamic_openapi_client::Diagnostic,
+    native: &request::Native<'_>,
+    path: &str,
+    admits: impl FnOnce(&str, &str) -> bool,
 ) -> Stop {
     use crate::RefusalClass::*;
     use crate::diagnostics::{Code, DiagnosticContext as At, DiagnosticReason as Why};
@@ -3085,9 +3138,29 @@ fn unbuildable(
                 _ if query.is_some() => "querystring",
                 _ => "body",
             };
-            let brackets = dynamic_openapi_client::ArrayFormat::Brackets;
-            let (message, remedy) = crate::formats::missing(location, field, brackets);
-            refused_because("array-format-required", message, remedy)
+            if admits(location, field) {
+                let brackets = dynamic_openapi_client::ArrayFormat::Brackets;
+                let (message, remedy) = crate::formats::missing(location, field, brackets);
+                refused_because("array-format-required", message, remedy)
+            } else {
+                // No entry may be set, so the value is refused as any other its style cannot write.
+                let remedy = match context {
+                    Some(At::FormField { item, .. }) => given(field, *item),
+                    _ if location == "querystring" && query.is_none() => native
+                        .parameter_remedy("querystring", None)
+                        .member(&request::pointer_token(field)),
+                    _ => given(field, None),
+                };
+                classified(
+                    "body-unsendable",
+                    message!(
+                        "The form member {:?} cannot be written in its style and array format (OA31-059).",
+                        field
+                    ),
+                    CannotBeSent,
+                    remedy,
+                )
+            }
         }
         (context, reason) => {
             let cookie = matches!(
