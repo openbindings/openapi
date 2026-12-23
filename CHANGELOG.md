@@ -56,6 +56,11 @@
   mixes JSON with other types, a binding's `media: application/json` sends it.
   Required bodies keep their behavior.
 
+- End a call on the complete response its host already holds when the host
+  cancelled the exchange itself, for example at a deadline it keeps. Such a
+  call sends nothing more: a redirect to follow or a 401 that asks for context
+  still ends with `ERR_CANCELLED`, as does the caller's own cancellation.
+
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against
   the constraints it can prove an optional `Content-Type` parameter places on

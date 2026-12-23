@@ -1263,8 +1263,8 @@ binding member is added for this case.
 
 The received response decides: the description's response declarations never change how
 a response is read. A final response counts only with complete evidence: the request was
-dispatched with no execution error and no cancellation, the body is complete, and header
-delivery is `HeaderDelivery::Complete` with no header omitted. Without it, truncation, a
+dispatched with no execution error, the body is complete, and header delivery is
+`HeaderDelivery::Complete` with no header omitted. Without it, truncation, a
 transport failure or abandonment is an exchange failure: `ERR_EXECUTION_FAILED` with no
 value. A request the host reports it never dispatched, through `Outcome::not_dispatched`
 or the client's admission, was not sent: on the first request the call refuses with
@@ -1413,8 +1413,8 @@ client derives the next request. It also applies the invocation's credential his
   `Options.limits`: 20 by default, the Fetch standard's limit. A lower setting applies; a
   higher one is held at 20.
 
-Cancellation is checked between hops, and dropping the invocation still cancels the hop in
-progress. Each hop is a new request the server asked for, not a replay.
+Cancellation is checked between hops, the invocation's and the host's own, and dropping the
+invocation still cancels the hop in progress. Each hop is a new request the server asked for, not a replay.
 
 The adapter checks URL validity and scheme downgrades before the redirect limit.
 
@@ -1789,7 +1789,11 @@ JSON. Response acceptance requires affirmative `HeaderDelivery::Complete` and ze
 core header omissions, including for empty and non-2xx responses. The client's
 received-2xx reads also accept `Unspecified`; this adapter keeps its stricter
 policy. The adapter checks cancellation before an execution diagnostic,
-so their coexistence still produces `ERR_CANCELLED`. The client's ordinary read
+so their coexistence still produces `ERR_CANCELLED`. When the host cancelled the exchange
+itself, for example at a deadline it keeps, and the outcome still holds the complete response
+with no execution error, the call ends on that response under the ordinary rules. It sends
+nothing more: a redirect it would follow, or a 401 that would ask for context, ends with
+`ERR_CANCELLED`. The caller's own cancellation always does. The client's ordinary read
 instead returns the actual diagnostic first; both refuse success. Other execution
 diagnostics map to `ERR_EXECUTION_FAILED`, a response that cannot become a value to
 `openbindings.openapi.response`, and request construction diagnostics to `ERR_REFUSED`. These mappings expose no arbitrary

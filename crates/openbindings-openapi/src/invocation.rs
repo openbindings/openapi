@@ -16,7 +16,7 @@ use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     exact::Value,
     inspect::{MediaType, Method},
-    transport::{DispatchEvidence, PreparedRequest, ReplayAssurance},
+    transport::{BodyState, DispatchEvidence, PreparedRequest, ReplayAssurance},
 };
 use futures_core::Stream;
 use openbindings::{JsonValue, Source};
@@ -1127,7 +1127,14 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     .sent
                     .take()
                     .expect("the request that produced the outcome");
-                if outcome.cancelled() {
+                // The caller's cancellation ended the call above. A host that cancelled the
+                // exchange itself may already hold the complete response: the call can end
+                // on it, but sends nothing more.
+                let cancelled = outcome.cancelled();
+                if cancelled
+                    && (outcome.error().is_some()
+                        || outcome.body_state() != Some(BodyState::Complete))
+                {
                     break Poll::Ready(Err(InvocationError::cancelled()));
                 }
                 // An observed sequence that stopped ends with its own reason, whatever
@@ -1173,7 +1180,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
-                        if this.work.is_cancelled() {
+                        if cancelled || this.work.is_cancelled() {
                             break Poll::Ready(Err(InvocationError::cancelled()));
                         }
                         this.hops += 1;
@@ -1268,6 +1275,10 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             .as_ref()
                             .map(|(_, reason, remedy, _)| (reason, remedy.clone()));
                         let (error, why) = unread.completion(status, action);
+                        // The answer to a context challenge would be another request.
+                        if cancelled && error.context_required().is_some() {
+                            break Poll::Ready(Err(InvocationError::cancelled()));
+                        }
                         if let Some(mut why) = why {
                             let mut response = facts();
                             if let Some((origin, _, _, cause)) = redirect_stop {
