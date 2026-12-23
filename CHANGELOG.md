@@ -78,6 +78,10 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Read an empty Swagger 2.0 reply as success without a value where its response
+  declares no `schema`. One labelled `application/json` failed after the request
+  was sent, and one labelled `text/plain` gave an empty string.
+
 - Return a Swagger 2.0 reply whose response declares `type: file` as Base64
   whatever its `Content-Type`. A JSON file came back as its value, a text file as
   text, and one in another charset failed after it was sent. Pull projects such a

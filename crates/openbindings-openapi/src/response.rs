@@ -548,6 +548,8 @@ pub(crate) enum Declared {
     /// A `schema` whose root type is `file`: content is its octets, whatever its
     /// `Content-Type` (OA20-042).
     File,
+    /// No `schema`, so zero octets are no content, whatever the `Content-Type` (OA20-043).
+    NoSchema,
     /// Nothing that changes how content is read.
     Other,
 }
@@ -559,7 +561,7 @@ impl Declared {
         cancellation: &dynamic_openapi_client::Cancellation,
     ) -> Result<Self, crate::Error> {
         let Some(mut schema) = response.get("schema") else {
-            return Ok(Self::Other);
+            return Ok(Self::NoSchema);
         };
         let mut seen = BTreeSet::new();
         while schema.get("$ref").is_some() {
@@ -607,7 +609,9 @@ pub(crate) fn content(
     mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
-    let Some(content) = representation(outcome, head, invalid_content_coding)? else {
+    let Some(content) = representation(outcome, head, invalid_content_coding)?
+        .filter(|content| reading.declared != Declared::NoSchema || !content.is_empty())
+    else {
         return Ok(None);
     };
     let headers = outcome.headers().ok_or_else(failed)?;

@@ -1,5 +1,6 @@
 //! How a Swagger 2.0 reply is read where the Response Object its status selects decides more
-//! than the received `Content-Type` does: a declared file is its octets (OA20-042).
+//! than the received `Content-Type` does: a declared file is its octets (OA20-042), and an
+//! empty reply where no `schema` is declared is no value (OA20-043).
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
@@ -147,6 +148,45 @@ async fn response_media_is_checked_before_a_file_is_read() {
     assert_eq!(found, Ok(vec![r#""YSxi""#.into()]));
     let found = reply(&api, chosen, 200, Some(JSON), b"{}").await;
     assert_eq!(found, Err(CODE_RESPONSE.into()));
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_no_value_where_no_schema_is_declared() {
+    let bare = || json!({"description": "items"});
+    let api = api(
+        json!([JSON]),
+        json!({"200": bare(), "201": with(json!({"type": "object"})), "404": bare()}),
+    );
+    let failure = || json!({"failure": ["404"]});
+    for media in [
+        None,
+        Some(JSON),
+        Some("text/plain"),
+        Some("application/pdf"),
+        Some("json"),
+    ] {
+        assert_eq!(
+            reply(&api, json!({}), 200, media, b"").await,
+            Ok(vec![]),
+            "{media:?}"
+        );
+        // A mapped failure completes with its value, here none.
+        assert_eq!(
+            reply(&api, failure(), 404, media, b"").await,
+            Ok(vec![]),
+            "{media:?}"
+        );
+    }
+    // Content that arrives anyway is read by its type.
+    let found = reply(&api, json!({}), 200, Some(JSON), b"[1]").await;
+    assert_eq!(found, Ok(vec!["[1]".into()]));
+    // A declared schema, and a status no response covers, keep the general rule.
+    for status in [201, 202] {
+        let found = reply(&api, json!({}), status, Some(JSON), b"").await;
+        assert_eq!(found, Err(CODE_RESPONSE.into()), "{status}");
+        let found = reply(&api, json!({}), status, Some("text/plain"), b"").await;
+        assert_eq!(found, Ok(vec![r#""""#.into()]), "{status}");
+    }
 }
 
 #[tokio::test]

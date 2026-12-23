@@ -1639,6 +1639,10 @@ no full Swagger 2.0 conformance is claimed.
   whatever its `Content-Type`, in a mapped failure too. `responseMedia` is still compared
   first. Pull writes a Base64 string output and no `responseMedia` when every success is a
   file (OA20-042).
+- **Empty replies.** Where that response declares no `schema`, an empty reply is success
+  without a value whatever its `Content-Type`, such as an empty `200` labelled
+  `application/json`. Content that arrives anyway is read as usual. Where a `schema` is
+  declared, or no response is, an empty reply is read by its `Content-Type` (OA20-043).
 - **Optional bodies.** When the preview cannot choose or encode an optional body, the
   operation stays usable without it, and the call carries no body and no `Content-Type`.
   A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull
