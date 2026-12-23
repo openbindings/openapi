@@ -1627,6 +1627,12 @@ no full Swagger 2.0 conformance is claimed.
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
   octets already are XML, and they are sent as they are. No JSON object is converted to
   XML. Not every media type is covered.
+- **`Accept`.** The field lists the effective `produces` whether or not a response declares
+  a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
+  `produces` beside an array `failure`. An entry with `q` makes the target unusable.
+  An entry that is no media type still refuses the operation, though it should count for
+  nothing. A value supplied for an
+  `Accept` header parameter is sent in its place (OA20-032, OA20-041).
 - **Optional bodies.** When the preview cannot choose or encode an optional body, the
   operation stays usable without it, and the call carries no body and no `Content-Type`.
   A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull

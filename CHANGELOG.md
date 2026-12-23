@@ -78,6 +78,11 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Send a Swagger 2.0 operation's `produces` as `Accept` when no response declares
+  a `schema`, and on a HEAD request. It was left out. A `produces` entry with `q` now
+  refuses such an operation too. A supplied `Accept` header parameter is the only
+  `Accept` field, where two were sent.
+
 - Require `media` for a Swagger 2.0 string or binary body under a sole `*/*` for
   every method but PATCH, not only POST and PUT, and also when `type` is a list
   holding `string`. Such a string was sent as JSON, in quotes. Pull withholds the

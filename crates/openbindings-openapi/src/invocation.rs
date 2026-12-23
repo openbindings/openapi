@@ -2158,6 +2158,11 @@ fn acceptance(
     data: &BindingData<'_>,
 ) -> Result<Option<Header>, Stop> {
     let selected = data.response_media.as_ref().map(|m| m.canonical());
+    if let Some(line) =
+        (profile.responses).swagger_accept(selected.as_deref(), !data.failure.is_empty())
+    {
+        return Ok(line.map(|line| Header::new("accept", line)));
+    }
     // Without a selection, under 3.2, the declared ranges the kind can read once it has left
     // out what no response of the operation can be read in (OA32-021). Otherwise the client's.
     if selected.is_none()
@@ -2317,7 +2322,9 @@ fn prepare_request<T>(
         if let Some((_, _, taken)) = &body {
             totals.add(*taken);
         }
-        let accept = acceptance(&unit.operation, profile, &data)?;
+        // A Swagger 2.0 `Accept` parameter's value goes in place of the field (OA20-032).
+        let replaced = profile.kind == Kind::Swagger20 && native.gives_header("accept");
+        let accept = acceptance(&unit.operation, profile, &data)?.filter(|_| !replaced);
         if let Some(accept) = &accept {
             totals.text("Accept".len().saturating_add(accept.value().len()));
         }

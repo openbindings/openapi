@@ -360,6 +360,12 @@ impl<'a> Native<'a> {
         self.parameters.len() > before
     }
 
+    /// Whether the request gives a header parameter `name`, whatever its value.
+    pub(crate) fn gives_header(&self, name: &str) -> bool {
+        (self.parameters.iter())
+            .any(|(at, key, _, _)| *at == "header" && key.eq_ignore_ascii_case(name))
+    }
+
     /// Whether the binding gives this parameter a constant, and one that is sent.
     pub(crate) fn gives_constant(&self, location: &str, name: &str, profile: &Profile) -> bool {
         self.parameters.iter().any(|(at, key, value, origin)| {

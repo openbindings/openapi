@@ -265,7 +265,8 @@ pub(crate) struct ResponseMedia {
     keys: std::collections::BTreeMap<String, Vec<String>>,
 }
 // The same list applies to every response with a schema. Do not copy
-// the list for every status, or reparse it for each response.
+// the list for every status, or reparse it for each response. `Accept` names it whether
+// or not a response has one (OA20-041).
 struct SwaggerProduces {
     statuses: std::collections::BTreeSet<String>,
     ranges: Vec<String>,
@@ -325,27 +326,26 @@ impl ResponseMedia {
             {
                 statuses.remove("default");
             }
-            if !statuses.is_empty() {
-                let produces = operation
-                    .value()
-                    .get("produces")
-                    .or_else(|| document.root().get("produces"));
-                for key in produces
-                    .as_ref()
-                    .and_then(Value::elements)
-                    .into_iter()
-                    .flatten()
-                {
-                    let key = key.as_str().and_then(Self::key).ok_or_else(|| {
-                        Message::from("Swagger produces contains an unusable media type.")
-                    })?;
-                    all.insert(key);
+            let produces = operation
+                .value()
+                .get("produces")
+                .or_else(|| document.root().get("produces"));
+            for key in produces
+                .as_ref()
+                .and_then(Value::elements)
+                .into_iter()
+                .flatten()
+            {
+                // An entry that is no media range contributes nothing (OA31-105).
+                let Some(key) = key.as_str() else { continue };
+                if Media::parse(key).is_some_and(|media| media.parameter("q").is_some()) {
+                    return Err("Swagger produces contains a media type with q (OA31-105).".into());
                 }
+                all.extend(Self::key(key));
             }
-            let ranges = all.iter().cloned().collect();
-            // The client writes Swagger's Accept from produces, so the field stays its own.
+            let ranges = all.into_iter().collect();
             return Ok(Self {
-                all: accept_field(all),
+                all: None,
                 swagger: Some(SwaggerProduces { statuses, ranges }),
                 narrowed: false,
                 keys,
@@ -417,6 +417,15 @@ impl ResponseMedia {
         }
         ranges.insert(selected);
         accept_field(ranges.into_iter().map(str::to_owned).collect())
+    }
+    /// The Swagger 2.0 `Accept` field (OA20-041), `None` for another kind: the binding's
+    /// `selected` type, and every effective `produces` range without one or beside an array
+    /// `failure`.
+    pub fn swagger_accept(&self, selected: Option<&str>, failure: bool) -> Option<Option<String>> {
+        let ranges = &self.swagger.as_ref()?.ranges;
+        let declared = ranges.iter().filter(|_| selected.is_none() || failure);
+        let named = selected.map(str::to_owned);
+        Some(accept_field(declared.cloned().chain(named).collect()))
     }
     pub fn key(key: &str) -> Option<String> {
         let media = Media::parse(key)?;

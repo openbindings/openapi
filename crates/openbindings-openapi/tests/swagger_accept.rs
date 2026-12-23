@@ -1,0 +1,133 @@
+//! The `Accept` field of a Swagger 2.0 request: the effective `produces`, whatever the
+//! responses declare (OA20-041), or the value supplied for an `Accept` header parameter
+//! (OA20-032).
+#[path = "support/sdk.rs"]
+mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
+use openbindings_openapi::{KIND_20, OpenApi};
+use serde_json_compat::{Value, json};
+use wire::{Seen, Wire, host, source};
+
+const XML: &str = "application/xml";
+const JSON: &str = "application/json";
+
+/// One operation at `/items` with a `200` holding `schema`, if any, and an optional `Accept`
+/// header parameter.
+fn api(method: &str, root: Option<Value>, own: Option<Value>, schema: bool) -> Value {
+    let mut response = json!({"description": "items"});
+    if schema {
+        response["schema"] = json!({"type": "object"});
+    }
+    let mut api = json!({
+        "swagger": "2.0",
+        "info": {"title": "Items", "version": "1"},
+        "host": "items.example.test",
+        "schemes": ["https"],
+        "paths": {"/items": {method: {
+            "parameters": [{"name": "Accept", "in": "header", "type": "string"}],
+            "responses": {"200": response}
+        }}}
+    });
+    if let Some(root) = root {
+        api["produces"] = root;
+    }
+    if let Some(own) = own {
+        api["paths"]["/items"][method]["produces"] = own;
+    }
+    api
+}
+
+/// The one request sent, or the refusal's code.
+async fn call(api: &Value, method: &str, more: Value, input: &str) -> Result<Wire, String> {
+    let mut binding = json!({"path": "/items", "method": method});
+    for (name, value) in more.as_object().unwrap() {
+        binding[name.as_str()] = value.clone();
+    }
+    let source = source(KIND_20, api, None);
+    let request = sdk::request(KIND_20, &source.data, &binding, None);
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+    let sent = seen.borrow();
+    match (result, sent.as_slice()) {
+        (Ok(_), [one]) => Ok(one.clone()),
+        (Err(_), []) => {
+            let why = why.expect("a reason");
+            Err(sdk::openapi(&why).refusal().unwrap().code().to_owned())
+        }
+        (result, sent) => panic!("{result:?}, {sent:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_field_lists_produces_whatever_the_responses_declare() {
+    let mut failures = Vec::new();
+    for method in ["get", "head", "post"] {
+        for (root, own, expected) in [
+            (None, None, None),
+            (
+                Some(json!([XML, JSON])),
+                None,
+                Some("application/json, application/xml"),
+            ),
+            (
+                Some(json!([XML])),
+                Some(json!(["Application/JSON"])),
+                Some(JSON),
+            ),
+            // An empty list of the operation's own replaces the document's.
+            (Some(json!([XML])), Some(json!([])), None),
+        ] {
+            let api = api(method, root.clone(), own.clone(), false);
+            let sent = call(&api, method, json!({}), "{}").await;
+            if sent.as_ref().map(|wire| wire.header("accept")) != Ok(expected) {
+                failures.push(format!("{method} {root:?} {own:?}: {sent:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn a_selection_is_listed_alone_or_with_produces_beside_an_array_failure() {
+    let api = api("get", Some(json!([XML, JSON])), None, true);
+    for (more, expected) in [
+        (json!({}), "application/json, application/xml"),
+        (json!({"responseMedia": JSON}), JSON),
+        (
+            json!({"responseMedia": JSON, "failure": ["404"]}),
+            "application/json, application/xml",
+        ),
+    ] {
+        let sent = call(&api, "get", more, "{}").await.unwrap();
+        assert_eq!(sent.header("accept"), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_produces_entry_with_a_weight_makes_the_target_unusable() {
+    for schema in [false, true] {
+        let api = api(
+            "get",
+            Some(json!([XML, "application/json;q=0.5"])),
+            None,
+            schema,
+        );
+        assert_eq!(
+            call(&api, "get", json!({}), "{}").await.unwrap_err(),
+            "response-media-key-unusable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_supplied_accept_parameter_is_the_only_field() {
+    for schema in [false, true] {
+        let api = api("get", Some(json!([JSON])), None, schema);
+        let input = r#"{"header":{"Accept":"application/vnd.items+json"}}"#;
+        let sent = call(&api, "get", json!({}), input).await.unwrap();
+        // `header` also checks that there is one.
+        assert_eq!(sent.header("accept"), Some("application/vnd.items+json"));
+    }
+}
