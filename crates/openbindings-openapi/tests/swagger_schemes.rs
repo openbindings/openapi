@@ -5,7 +5,9 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Preflight};
+use openbindings_openapi::{
+    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, Preflight, ResourceInput,
+};
 use serde_json_compat::{Value, json};
 use wire::Seen;
 
@@ -33,10 +35,21 @@ async fn call(
     location: Option<&str>,
     context: Option<&Value>,
 ) -> Result<String, Value> {
+    call_with(Options::default(), kind, api, location, context).await
+}
+async fn call_with(
+    options: Options,
+    kind: &str,
+    api: &Value,
+    location: Option<&str>,
+    context: Option<&Value>,
+) -> Result<String, Value> {
     let binding = json!({"path": "/items", "method": "get"});
     let request = || sdk::request(kind, &sdk::source_data(api, location), &binding, context);
     let seen = Seen::default();
-    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(wire::host(seen.clone()));
     let flight = sdk::checked_preflight(&provider, &request()).unwrap();
     let (result, why) = sdk::diagnosed(&provider, request(), &["{}"]).await;
     let sent = seen.borrow().clone();
@@ -178,6 +191,49 @@ async fn a_server_the_caller_names_is_used_instead() {
     let context = json!({"server": {"url": "https://elsewhere.example/v1"}});
     let asked = call(KIND_20, &api, None, Some(&context)).await.unwrap_err();
     assert_eq!(sdk::server_choices(&asked), declared);
+}
+
+/// The Path Item is in another file, whose operation declares `schemes` of its own.
+fn elsewhere(host: Option<&str>, schemes: Value) -> (Options, Value) {
+    let mut entry = api(host, Some(json!(["https"])));
+    let part = "https://docs.example/part.json";
+    entry["paths"]["/items"] = json!({"$ref": format!("{part}#/paths/~1items")});
+    let mut other = api(Some("ignored.example"), Some(json!(["https"])));
+    other["paths"]["/items"]["get"]["schemes"] = schemes;
+    let mut options = Options::default();
+    options.resources = vec![ResourceInput::at(part, other.to_string().into_bytes()).unwrap()];
+    (options, entry)
+}
+
+#[tokio::test]
+async fn schemes_in_a_referenced_file_are_used_unasked_only_at_the_locations_origin() {
+    let location = Some("https://api.example/spec/entry.json");
+    for (schemes, declared) in [
+        (json!(["http"]), &["http://api.example/v1"][..]),
+        // The elected https server is asked about. The http one does not take its place.
+        (json!(["http", "https"]), &["https://other.example/v1"]),
+    ] {
+        let host = declared[0].split('/').nth(2);
+        let (options, api) = elsewhere(host, schemes);
+        let asked = call_with(options.clone(), KIND_20, &api, location, None).await;
+        let asked = asked.unwrap_err();
+        assert_eq!(sdk::server_choices(&asked), declared);
+        assert!(sdk::base_url_offered(&asked), "{asked}");
+        let context = json!({"server": {"url": declared[0]}});
+        assert_eq!(
+            call_with(options, KIND_20, &api, location, Some(&context))
+                .await
+                .unwrap(),
+            format!("{}/items", declared[0])
+        );
+    }
+    let (options, api) = elsewhere(Some("api.example"), json!(["http", "https"]));
+    assert_eq!(
+        call_with(options, KIND_20, &api, location, None)
+            .await
+            .unwrap(),
+        "https://api.example/v1/items"
+    );
 }
 
 #[tokio::test]

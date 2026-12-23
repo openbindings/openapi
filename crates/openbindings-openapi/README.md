@@ -1606,7 +1606,9 @@ no full Swagger 2.0 conformance is claimed.
 - **Destinations.** The destination comes from the effective `host`, `basePath` and
   `schemes`. Of the declared schemes, `https` is used when present, else `http`, without
   asking. Context can name another declared scheme with `server.url`, such as
-  `http://api.example/v1`, or replace the whole base with `server.baseUrl`. When the
+  `http://api.example/v1`, or replace the whole base with `server.baseUrl`. A server that
+  an operation's own `schemes` declare in a referenced file is used unasked only at the
+  origin of the source's `location`. Elsewhere the call asks for it (OA20-035). When the
   document leaves one to the retrieval information and that is missing, no origin is
   invented. Server selection, which the host authorizes in its transport, stays separate
   from credential custody: credentials stay keyed by the destination's canonical origin

@@ -494,7 +494,8 @@ impl Lists {
                 description: None,
             });
         }
-        let result = self.analyze(document, &root, &declarations, budget, control)?;
+        // `schemes` in a resource obtained by reference are live input (OA20-035).
+        let result = self.analyze(document, &declaring, &declarations, budget, control)?;
         self.analyzed.insert(key, result.clone());
         Ok(result)
     }

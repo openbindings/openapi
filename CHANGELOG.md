@@ -78,6 +78,11 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Ask before a Swagger 2.0 call goes to a server that the `schemes` of an
+  operation in a referenced file declare, unless it is at the origin of the
+  source's `location`. The call went there unasked, so the file could move it
+  from `https` to `http`.
+
 - Use `https` for a Swagger 2.0 operation that declares it, else `http`, when
   context names no server. A call to an operation declaring both asked which to
   use. Context `server.url` still names a declared one, and `server.baseUrl`
