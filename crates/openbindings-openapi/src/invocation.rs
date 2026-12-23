@@ -1841,11 +1841,7 @@ fn preflight(
             Stop::Ended(_) => false,
         });
     let outcome = predict(options, request, control, data, p, unit_index);
-    let goes_on = match &outcome {
-        Ok(()) => true,
-        Err(Stop::Ended(error)) => error.code() == "CONTEXT_REQUIRED",
-        Err(Stop::Refused(_)) => false,
-    };
+    let goes_on = outcome.as_ref().err().is_none_or(asks_for_context);
     match unchosen {
         Some(stop) if goes_on && !control.is_cancelled() => Err(stop),
         _ => outcome,
@@ -1902,7 +1898,23 @@ fn predict(
             .and_then(|declared| content_media(declared, data.media.as_deref()).err())
             .unwrap_or(stop)
     };
-    let elected = destination(&p, profile, &supplied, options)?;
+    // What the client refuses of the constants, as far as the server and security are known.
+    let refused = |elected: Option<&Elected<'_, '_>>, selected| {
+        let refusal = refused_constant(&data, &p, unit, elected, selected, options, control);
+        if control.is_cancelled() {
+            return Err(InvocationError::cancelled().into());
+        }
+        refusal.map_or(Ok(()), |stop| Err(first(stop)))
+    };
+    let elected = match destination(&p, profile, &supplied, options) {
+        Ok(elected) => elected,
+        Err(stop) => {
+            if asks_for_context(&stop) {
+                refused(None, None)?;
+            }
+            return Err(stop);
+        }
+    };
     // Every call counts the base URL with its values, as the constants are counted.
     totals.text(elected.destination.base.len());
     totals.check(&options.limits)?;
@@ -1953,116 +1965,123 @@ fn predict(
             return Err(first(unbuildable(&error, &native, &data.path)));
         }
     }
-    // Preserve server challenges and security refusals. A call checks the
-    // selected target before it asks for missing credentials.
-    if p.kind == Kind::Swagger20
-        && (selected.is_ok()
-            || matches!(&selected, Err(Stop::Ended(e)) if e.code() == "CONTEXT_REQUIRED"))
-        && let Some(map) = data.input
-        && dynamic_openapi_client::inspect::path_components(&data.path)
-            .0
-            .contains('{')
-        && let Some(mut slots) = map.get("path").and_then(|value| value.members())
-        && slots.all(|slot| slot.value.get("const").is_some())
-    {
-        // The client alone compares the expanded target at this server.
-        // Supply neither credentials nor invented input. Missing parameters
-        // can stop preparation early. Only a proven collision changes the result.
-        let (cancel, _relay) = crate::relay(control);
-        let probe = || {
-            let native = request::mapped(map, None, &options.limits).ok()?;
-            let input = unit.operation.request().cancellation(cancel.clone());
-            let (input, _) = request::parameter_fields(
-                &native,
-                profile,
-                &options.limits,
-                control,
-                input,
-                Some(&data),
-            )
-            .ok()?;
-            let input =
-                at_destination(input, &p, unit, &data.path, &native, &elected, &cancel).ok()?;
-            let diagnostic = input.prepare().err()?;
-            matches!(
-                diagnostic.reason(),
-                Some(crate::diagnostics::DiagnosticReason::ConcretePath { .. })
-            )
-            .then(|| unbuildable(&diagnostic, &native, &data.path))
-        };
-        let collision = probe();
-        if control.is_cancelled() {
-            return Err(InvocationError::cancelled().into());
-        }
-        if let Some(stop) = collision {
-            return Err(first(stop));
-        }
-    }
-    // A constant 3.2 form is the same in every call, and the client alone decides whether it can
-    // write each member. Slots that take input are left out and no credential is supplied, so
-    // preparation can stop before it reads the form. The result then stands, though every call
-    // may still refuse the form. Only a refused form member changes it.
-    if p.kind == Kind::OpenApi32
-        && (selected.is_ok()
-            || matches!(&selected, Err(Stop::Ended(e)) if e.code() == "CONTEXT_REQUIRED"))
-        && let Some(map) = data.input
-        && constant_form(map)
-    {
-        let (cancel, _relay) = crate::relay(control);
-        let probe = || {
-            let native = request::mapped(map, None, &options.limits).ok()?;
-            let input = unit.operation.request().cancellation(cancel.clone());
-            let (mut input, _) = request::parameter_fields(
-                &native,
-                profile,
-                &options.limits,
-                control,
-                input,
-                Some(&data),
-            )
-            .ok()?;
-            if let Some(body) = &native.body {
-                let declared = profile.sent_body();
-                let (media, sent, _) =
-                    content(body, None, profile, declared, &data, &options.limits, None).ok()?;
-                if let Sent::Fields(fields) = sent {
-                    input = form_body(input, media, &fields, profile, &data);
-                }
+    match selected {
+        Ok(selected) => refused(Some(&elected), Some(selected)),
+        Err(stop) => {
+            if asks_for_context(&stop) {
+                refused(Some(&elected), None)?;
             }
-            let input =
-                at_destination(input, &p, unit, &data.path, &native, &elected, &cancel).ok()?;
-            let diagnostic = input.prepare().err()?;
-            // Before a credential challenge, a call refuses only what `input_refusal` admits.
-            let refused = selected.is_ok() || input_refusal(&diagnostic, true);
-            (refused && form_member_refused(&diagnostic))
-                .then(|| unpreparable(&diagnostic, &native, &data, profile))
-        };
-        let refusal = probe();
-        if control.is_cancelled() {
-            return Err(InvocationError::cancelled().into());
-        }
-        if let Some(stop) = refusal {
-            return Err(first(stop));
+            Err(stop)
         }
     }
-    selected?;
-    Ok(())
 }
 
-/// Whether a member map gives its body or its whole query as a constant.
-fn constant_form(map: openbindings::JsonRef<'_>) -> bool {
-    let constant = |slot: openbindings::JsonRef<'_>| slot.get("const").is_some();
-    let query = map.get("querystring").and_then(|slots| slots.members());
-    map.get("body").is_some_and(constant)
-        || query.is_some_and(|mut slots| slots.any(|slot| constant(slot.value)))
+/// The server a request is prepared for while the caller has yet to choose one. Nothing is sent.
+const UNCHOSEN_SERVER: &str = "https://preflight.invalid";
+
+/// Whether a call stops to ask for a server or a credential.
+fn asks_for_context(stop: &Stop) -> bool {
+    matches!(stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
 }
 
-/// Whether the client refused a member of a form, in the body or the whole query, whatever the
-/// reason. Another parameter's value, or a form member that a credential supplied, is not one.
-fn form_member_refused(error: &crate::Diagnostic) -> bool {
-    use crate::diagnostics::DiagnosticContext;
-    matches!(error.context(), Some(DiagnosticContext::FormField { .. }))
-        && error.query_form_credential() != Some(true)
+/// The refusal every call of a member map meets because the client cannot write one of its
+/// constants. The client alone decides that, so it prepares the request a call would, with
+/// the constants, whatever server and credentials are known, and a stand-in for each required
+/// parameter the input gives. Nothing is sent. `None` when the client refuses no constant or
+/// stops at something else first, though every call may still be refused.
+fn refused_constant(
+    data: &BindingData<'_>,
+    p: &analysis::Prepared,
+    unit: &analysis::Unit,
+    elected: Option<&Elected<'_, '_>>,
+    selected: Option<security::Selected<'_>>,
+    options: &crate::Options,
+    control: &CancellationToken,
+) -> Option<Stop> {
+    let profile = unit.profile.as_ref().ok()?;
+    let limits = &options.limits;
+    let stand_ins = request::StandIns::default();
+    let mut native = request::mapped(data.input?, None, limits).ok()?;
+    if native.is_empty() {
+        return None;
+    }
+    // A stand-in, or a credential where the input may give its value instead, can add to what
+    // a limit counts, so a limit passed beside one proves nothing of every call.
+    let exact = !native.stand_in(profile, &stand_ins) && profile.shared_keys.is_empty();
+    let (cancel, _relay) = crate::relay(control);
+    let input = unit.operation.request().cancellation(cancel.clone());
+    let (mut input, _) =
+        request::parameter_fields(&native, profile, limits, control, input, Some(data)).ok()?;
+    if let Some(body) = &native.body {
+        let declared = profile.sent_body();
+        let (media, sent, _) = content(body, None, profile, declared, data, limits, None).ok()?;
+        input = with_body(input, media, sent, profile, data);
+    }
+    input = match elected {
+        Some(elected) => {
+            at_destination(input, p, unit, &data.path, &native, elected, &cancel).ok()?
+        }
+        None => input.base_url(UNCHOSEN_SERVER),
+    };
+    // A call that is still to ask for context refuses only what `input_refusal` admits.
+    let settled = selected.is_some();
+    if let Some(selected) = selected {
+        input = selected.apply(input);
+    }
+    let diagnostic = input.prepare().err()?;
+    ((settled || input_refusal(&diagnostic, elected.is_some()))
+        && (exact || diagnostic.code() != crate::diagnostics::Code::Limit)
+        && refuses_constant(&diagnostic, &native, profile))
+    .then(|| unpreparable(&diagnostic, &native, data, profile))
+}
+
+/// Whether the client refused a constant of `native`, which holds constants and stand-ins: a
+/// parameter, a member of a form or the form itself, or the path the constants alone complete.
+/// A value that a credential supplied is not one.
+fn refuses_constant(
+    error: &crate::Diagnostic,
+    native: &request::Native<'_>,
+    profile: &analysis::Profile,
+) -> bool {
+    use crate::diagnostics::{Code, DiagnosticContext as At, DiagnosticReason};
+    match error.context() {
+        Some(At::Parameter { location, name, .. }) => {
+            native.gives_constant(place(*location), name, profile)
+        }
+        Some(At::PreparedRequest) => {
+            error.code() == Code::InvalidDestination && native.path_is_constant()
+        }
+        context => {
+            error.query_form_credential() != Some(true)
+                && (matches!(context, Some(At::FormField { .. }))
+                    || matches!(error.reason(), Some(DiagnosticReason::Form(_))))
+        }
+    }
+}
+
+/// Give the client a body as the content table wrote it.
+fn with_body(
+    input: dynamic_openapi_client::RequestBuilder,
+    media: Cow<'_, str>,
+    sent: Sent,
+    profile: &analysis::Profile,
+    data: &BindingData<'_>,
+) -> dynamic_openapi_client::RequestBuilder {
+    match sent {
+        Sent::Json(body) => input.media(media).json_exact(&body),
+        Sent::Octets(octets) => input.media(media).raw_body(octets),
+        Sent::Written(octets) => input.media(media).serialized_body(octets),
+        Sent::Fields(fields) => form_body(input, media, &fields, profile, data),
+        // Each media-branch field's parts, which the builder copies as it admits the fields,
+        // and each style-branch field's exact value, which the client serializes into parts
+        // without `Content-Type`.
+        Sent::Multipart(fields) => {
+            let parts = crate::form::client_parts(&fields);
+            input
+                .media(media)
+                .form_fields(crate::form::client_fields(&fields, &parts))
+        }
+    }
 }
 
 /// Give the client a form body's logical fields, each with the media type `partMedia` chooses.
@@ -2333,25 +2352,8 @@ fn prepare_request<T>(
                 native.parameter_remedy("querystring", None),
             ));
         }
-        match body {
-            Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
-            Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
-            Some((media, Sent::Written(octets), _)) => {
-                input = input.media(media).serialized_body(octets)
-            }
-            Some((media, Sent::Fields(fields), _)) => {
-                input = form_body(input, media, &fields, profile, &data);
-            }
-            Some((media, Sent::Multipart(fields), _)) => {
-                // Each media-branch field's parts, which the builder copies as it admits the
-                // fields, and each style-branch field's exact value, which the client serializes
-                // into parts without `Content-Type`.
-                let parts = crate::form::client_parts(&fields);
-                input = input
-                    .media(media)
-                    .form_fields(crate::form::client_fields(&fields, &parts));
-            }
-            None => {}
+        if let Some((media, sent, _)) = body {
+            input = with_body(input, media, sent, profile, &data);
         }
         if let Some(accept) = accept {
             input = input.header(accept);
@@ -2359,8 +2361,8 @@ fn prepare_request<T>(
         let elected = match destination(&p, profile, &supplied, options) {
             Ok(server) => server,
             Err(stop) => {
-                if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
-                    && let Err(diagnostic) = input.base_url("https://preflight.invalid").prepare()
+                if asks_for_context(&stop)
+                    && let Err(diagnostic) = input.base_url(UNCHOSEN_SERVER).prepare()
                     && input_refusal(&diagnostic, false)
                 {
                     return Err(unpreparable(&diagnostic, &native, &data, profile));
@@ -2396,7 +2398,7 @@ fn prepare_request<T>(
         let selected = match selected {
             Ok(selected) => selected,
             Err(stop) => {
-                if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
+                if asks_for_context(&stop)
                     && let Err(error) = input.prepare()
                     && input_refusal(&error, true)
                 {
@@ -3093,6 +3095,22 @@ fn unbuildable_where(
             None => body_place(native.body_at.as_deref(), &member),
         }
     };
+    // What the client reports, without the count of the sources it has read. That number differs
+    // between a preflight and a call. So do the three reasons that hold a source, which are left
+    // out.
+    let cause = || {
+        let mut cause = crate::Diagnostic::new(code).to_string();
+        match diagnostic.reason() {
+            None
+            | Some(
+                Why::IdentityCollision { .. }
+                | Why::FormBranchConflict { .. }
+                | Why::Schema(SchemaReason::ContextConflict { .. }),
+            ) => {}
+            Some(reason) => cause.push_str(&format!(": {reason:?}")),
+        }
+        cause
+    };
     // The caller cannot change a form member the binding gives as a constant.
     let constant = |name: &str, item: Option<usize>| {
         given(name, item).kind() == Remedy::binding_data("").kind()
@@ -3317,9 +3335,7 @@ fn unbuildable_where(
             }
         }
         (Some(At::FormField { name, item, .. }), reason) if constant(name, *item) => {
-            // Only a fault in the value is one of the constant. The client's own text counts the
-            // sources it has read, a number that differs between a preflight and a call. So do the
-            // three reasons that hold a source, which are left out.
+            // Only a fault in the value is one of the constant.
             let remedy = match crate::diagnostic::preparation_remedy(diagnostic) {
                 remedy if remedy.kind() == "input" => given(name, *item),
                 remedy => remedy,
@@ -3330,20 +3346,10 @@ fn unbuildable_where(
                     name
                 )
             } else {
-                let mut cause = crate::Diagnostic::new(code).to_string();
-                match reason {
-                    None
-                    | Some(
-                        Why::IdentityCollision { .. }
-                        | Why::FormBranchConflict { .. }
-                        | Why::Schema(SchemaReason::ContextConflict { .. }),
-                    ) => {}
-                    Some(reason) => cause.push_str(&format!(": {reason:?}")),
-                }
                 message!(
                     "Request preparation stopped at the form member {:?}: {}.",
                     name,
-                    cause
+                    cause()
                 )
             };
             let class = unbuildable_class(code, reason);
@@ -3373,7 +3379,21 @@ fn unbuildable_where(
                 }
                 _ => crate::diagnostic::preparation_remedy(diagnostic),
             };
-            unbuildable_refusal(diagnostic, class, remedy)
+            match context {
+                Some(At::Parameter { location, name, .. })
+                    if (native.parameter_remedy(place(*location), Some(name))).kind()
+                        == Remedy::binding_data("").kind() =>
+                {
+                    let message = message!(
+                        "Request preparation stopped at the {} parameter {:?}: {}.",
+                        place(*location),
+                        name,
+                        cause()
+                    );
+                    classified("request-unbuildable", message, class, remedy)
+                }
+                _ => unbuildable_refusal(diagnostic, class, remedy),
+            }
         }
     }
 }

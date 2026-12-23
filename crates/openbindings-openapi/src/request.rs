@@ -308,7 +308,81 @@ pub(crate) struct Native<'a> {
     /// binding.
     pub body_at: Option<String>,
 }
+
+/// The values that stand in for a parameter only a call's input gives ([`Native::stand_in`]).
+pub(crate) struct StandIns {
+    text: JsonValue,
+    form: JsonValue,
+}
+impl Default for StandIns {
+    fn default() -> Self {
+        let parse = |text: &str| JsonValue::parse(text).expect("a JSON text");
+        Self {
+            text: parse("\"x\""),
+            form: parse("{}"),
+        }
+    }
+}
+
 impl<'a> Native<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parameters.is_empty() && self.body.is_none()
+    }
+
+    /// Give each required parameter that has no value one of `values`, so that the client goes
+    /// on to the others, and say whether any was given. A parameter that is also an API key is
+    /// left to its credential. A style that cannot write the stand-in refuses the stand-in,
+    /// which says nothing of a call.
+    pub(crate) fn stand_in(&mut self, profile: &'a Profile, values: &'a StandIns) -> bool {
+        let given: BTreeSet<_> = (self.parameters.iter())
+            .map(|(location, name, _, _)| match *location {
+                "header" => (*location, name.to_ascii_lowercase()),
+                _ => (*location, name.to_string()),
+            })
+            .collect();
+        let before = self.parameters.len();
+        for (location, name) in profile.required() {
+            let slot = (location, name.to_owned());
+            if given.contains(&slot) || profile.shared_keys.contains_key(&slot) {
+                continue;
+            }
+            let value = match location {
+                "querystring" => &values.form,
+                _ => &values.text,
+            };
+            self.parameters.push((
+                location,
+                Cow::Borrowed(name),
+                value.view(),
+                ParameterInput::Native,
+            ));
+        }
+        self.parameters.len() > before
+    }
+
+    /// Whether the binding gives this parameter a constant, and one that is sent.
+    pub(crate) fn gives_constant(&self, location: &str, name: &str, profile: &Profile) -> bool {
+        self.parameters.iter().any(|(at, key, value, origin)| {
+            *at == location
+                && (name == *key || location == "header" && name.eq_ignore_ascii_case(key))
+                && matches!(origin, ParameterInput::Constant)
+                && !undefined(
+                    *value,
+                    profile
+                        .query_styles
+                        .get(name)
+                        .filter(|_| location == "query"),
+                )
+        })
+    }
+
+    /// Whether no value of the path is the input's.
+    pub(crate) fn path_is_constant(&self) -> bool {
+        (self.parameters.iter())
+            .filter(|(location, _, _, _)| *location == "path")
+            .all(|(_, _, _, origin)| matches!(origin, ParameterInput::Constant))
+    }
+
     pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
         let mut supplied = self.parameters.iter().filter(|(at, key, _, _)| {
             *at == location

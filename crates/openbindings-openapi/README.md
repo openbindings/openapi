@@ -186,19 +186,19 @@ credential challenge a call would meet, `None` when the call needs neither, or
 `ERR_REFUSED` when it can tell that every call of the binding with that context is refused.
 A call may still refuse its input before any challenge, and only the call meets a 401.
 
-A preflight can also be ready, or give a challenge, where every call is refused. In 3.2 it
-has the client write a form body or whole query that a member map gives as a constant, and
-refuses a form member the client cannot write. It does not foresee such a refusal when:
+A preflight also has the client prepare a member map's constants, in every kind and slot, with
+the server and credentials the context settles. It refuses a constant the client cannot write,
+as every call does, even while a server or a credential is still to be chosen. A required
+parameter that the input gives has a stand-in, which is never sent and never refused.
 
-- a required parameter takes its value from the input, so the client stops before the form;
-- the server is not chosen yet;
-- a credential supplies a declared parameter or a member of the whole query, even if the
-  context holds it, since the client is given no credential here;
-- the source is 3.0 or 3.1 and the client writes the form, as it does when the binding holds
-  an `arrayFormat` entry for the body;
-- the constant is in a `path`, `query`, `header` or `cookie` slot and only the client finds
-  that its style cannot write it;
-- an `input` expression makes the form.
+It can still be ready, or give a challenge, where every call is refused, as when:
+
+- an `input` expression makes the value, which only a call evaluates;
+- a required body's media declarations are unusable, or the client can read none of them;
+- a required parameter from the input is also an API key, or its style takes no plain text, so
+  the client stops there, before a constant it would refuse;
+- the context's credential itself cannot be written, which the input may replace;
+- a constant passes one of the client's limits beside a value from the input or a credential.
 
 A host can call `OpenApi::preflight_details(&request, &cancellation)` for the same
 input-independent decision and inspect a refusal's code and message.

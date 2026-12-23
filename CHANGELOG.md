@@ -7,10 +7,17 @@
   a call that supplies the body gets. It used to answer ready, or ask for a server
   or a credential first.
 
-- A preflight refuses a constant OpenAPI 3.2 form body or whole query that holds
-  a member the client cannot write, as every call does. It used to answer ready
-  or ask for a credential first. The adapter's README lists the constants a
-  preflight cannot judge ahead of a call.
+- A preflight refuses a member map's constant that the client cannot write, as
+  every call does: a form body in every kind, a 3.2 whole query, and a value in a
+  `path`, `query`, `header` or `cookie` slot, including one that makes a path with
+  a dot segment or a path another Paths key matches. It does so also when a server
+  or a credential is still to be chosen, or when the input gives a required
+  parameter. It used to answer ready or ask for context first. The adapter's
+  README lists the cases a preflight still leaves to the call.
+
+- A `request-unbuildable` refusal of a constant parameter names the parameter and
+  no longer counts the sources the client has read, a number that changed between
+  a preflight and a call.
 
 - A form member that a binding gives as a constant, and whose name or value
   holds a delimiter of its style, is refused as `body-unsendable` instead of
