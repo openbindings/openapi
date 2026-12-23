@@ -1617,7 +1617,8 @@ no full Swagger 2.0 conformance is claimed.
   `produces`, where an operation's own list overrides the document's. The basic supported
   body path is a `body` parameter sent as JSON under a declared media type.
   The POST and PUT [request media](#request-media) convention applies to
-  `consumes: ["*/*"]`. For those methods the preview still cannot send a body under
+  `consumes: ["*/*"]` for every method but PATCH, and `type` may be a list there too
+  (OA20-048). For those methods the preview still cannot send a body under
   absent or empty effective `consumes` or a sole `application/*`. It treats `text/json`
   as JSON even outside PATCH, where the Swagger draft uses character media.
   When a PATCH

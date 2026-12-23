@@ -12,9 +12,10 @@
 //! is used, a single `*/*` or `application/*` resolves to `application/json`, and among several keys
 //! exactly one concrete JSON type (`application/json`, `text/json` or any `+json` subtype)
 //! is used, a `text/json` key not counting beside an `application/json` key (OA31-033).
-//! Under a sole `*/*`, a POST or PUT with a declared string body needs explicit
-//! media to distinguish raw text from a JSON string. Binary declarations likewise
-//! leave JSON versus raw bytes open, including under `application/*`.
+//! Under a sole `*/*`, a POST or PUT, and in Swagger 2.0 any method but PATCH, with a
+//! declared string body needs explicit media to distinguish raw text from a JSON string.
+//! Binary declarations likewise leave JSON versus raw bytes open, including under
+//! `application/*`.
 //! A PATCH body in any kind is sent without `media` only under a sole concrete key, or,
 //! when every key is `application/json` or `text/json` with one schema and the same
 //! parameters, `charset=utf-8` aside, under one of them, `application/json` first. A range,
@@ -569,10 +570,12 @@ pub(crate) struct Form<'a> {
 
 /// Decide from the body declaration, never a particular input's runtime type.
 /// Text is an alternative under */* only. A raw binary body can also be a
-/// different representation from a JSON string under application/*.
+/// different representation from a JSON string under application/*. `lists` says whether
+/// `type` may be a list, and `json_schema` whether the content keywords apply.
 fn wildcard_ambiguous(
     roots: &[Value],
     range: &str,
+    lists: bool,
     json_schema: bool,
     control: &dyn WorkControl,
 ) -> Result<bool, Error> {
@@ -586,7 +589,7 @@ fn wildcard_ambiguous(
             // Each type restriction applies to the same body. An object or
             // other non-string type rules out the string representation.
             let mut string = ty.as_str() == Some("string");
-            if json_schema && let Some(types) = ty.elements() {
+            if lists && let Some(types) = ty.elements() {
                 for name in types {
                     crate::check(control)?;
                     string |= name.as_str() == Some("string");
@@ -653,8 +656,9 @@ pub(crate) struct RequestMedia {
     /// The Swagger preview can send nothing under these declarations, and the body is
     /// optional: a call without it goes, and one that supplies it is refused.
     unsupported: bool,
-    /// A POST or PUT under a sole wildcard admits representations with different
-    /// effects for a declared string or binary body. Only the author can choose.
+    /// A POST or PUT, or in Swagger 2.0 any method but PATCH, under a sole wildcard admits
+    /// representations with different effects for a declared string or binary body. Only the
+    /// author can choose.
     wildcard_hold: Option<WildcardHold>,
     /// Why the media type decides what the body does, so that only a sole concrete key or
     /// JSON aliases of one schema are sent without `media`. `None` for any other body.
@@ -919,7 +923,9 @@ impl RequestMedia {
             )?;
         }
         use dynamic_openapi_client::inspect::Method;
-        if matches!(operation.method(), Method::Post | Method::Put)
+        // Swagger 2.0's convention covers every method but PATCH (OA20-048).
+        if (matches!(operation.method(), Method::Post | Method::Put)
+            || swagger && operation.method() != Method::Patch)
             && let Some((range, index)) = media.wildcard_json()
             && let Some(schema) = media
                 .described(index)
@@ -941,6 +947,7 @@ impl RequestMedia {
                     if wildcard_ambiguous(
                         roots,
                         range,
+                        !reader.openapi30,
                         !swagger && !reader.openapi30,
                         control,
                     )? =>

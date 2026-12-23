@@ -78,6 +78,11 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Require `media` for a Swagger 2.0 string or binary body under a sole `*/*` for
+  every method but PATCH, not only POST and PUT, and also when `type` is a list
+  holding `string`. Such a string was sent as JSON, in quotes. Pull withholds the
+  body, and reports the JSON convention where it applies, for those methods too.
+
 - Refuse a Swagger 2.0 body holding a `readOnly` property of an array item whose
   schema is at its position in an `items` list. It was sent. An item whose schema
   there refers to another file is refused too, since that file is not read.

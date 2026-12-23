@@ -5826,7 +5826,10 @@ fn wildcard_request_notice(
     data: JsonRef<'_>,
 ) -> Option<Row> {
     use dynamic_openapi_client::inspect::Method;
-    if !matches!(unit.operation.method(), Method::Post | Method::Put)
+    let method = unit.operation.method();
+    let profile = unit.pull_profile().ok()?;
+    if !matches!(method, Method::Post | Method::Put)
+        && (profile.kind != crate::Kind::Swagger20 || method == Method::Patch)
         || data.get("media").is_some()
         || data
             .get("input")
@@ -5834,7 +5837,7 @@ fn wildcard_request_notice(
     {
         return None;
     }
-    let (range, _) = unit.pull_profile().ok()?.body.as_ref()?.wildcard_json()?;
+    let (range, _) = profile.body.as_ref()?.wildcard_json()?;
     Some(notice(
         field,
         "wildcard-request-json",
