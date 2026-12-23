@@ -34,6 +34,7 @@ jobs:
           node-version: '22.19.0'
       - run: cargo fetch --locked
       - run: npm ci --ignore-scripts
+      - run: python tools/test_attribution.py
       - run: python tools/attribution.py --check
       - run: python tools/verify-product-labels.py --self-test
       - run: cargo build --locked --offline
