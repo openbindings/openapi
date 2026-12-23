@@ -1,7 +1,7 @@
 //! A pull names a fault in the description itself, says where it is and how to repair it.
 #[path = "support/sdk.rs"]
 mod sdk;
-use openbindings_openapi::{KIND_20, KIND_31, KIND_32, OpenApi, Options, ResourceInput};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, ResourceInput};
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
@@ -240,4 +240,252 @@ async fn a_finished_base_path_pulls_cleanly() {
     assert_eq!(report["exhaustive"], true, "{report}");
     assert_eq!(report["omitted"], json!([]), "{report}");
     assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");
+}
+
+/// Three operations at two paths, and the kind that reads them.
+fn editions() -> [(&'static str, Value); 4] {
+    let operation = |id: &str, parameters: Value| json!({"operationId":id,"parameters":parameters,"responses":{"204":{"description":"ok"}}});
+    [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ]
+    .map(|(kind, version)| {
+        let mut id = json!({"name":"id","in":"path","required":true});
+        let mut api = json!({"info":{"title":"Pots","version":"1"}});
+        if kind == KIND_20 {
+            id["type"] = json!("string");
+            api["swagger"] = json!(version);
+            api["host"] = json!("pots.example.test");
+            api["schemes"] = json!(["https"]);
+        } else {
+            id["schema"] = json!({"type":"string"});
+            api["openapi"] = json!(version);
+            api["servers"] = json!([{"url":"https://pots.example.test"}]);
+        }
+        api["paths"] = json!({
+            "/health":{"get":operation("health", json!([]))},
+            "/pots/{id}":{"get":operation("readPot", json!([id])),"delete":operation("breakPot", json!([id]))}});
+        (kind, api)
+    })
+}
+/// The report of a pull of `api` into the document that first pulled `before`.
+async fn again(kind: &str, before: &Value, api: &Value) -> Value {
+    let provider = OpenApi::default();
+    let first = sdk::pull_new(&provider, kind, &sdk::source_data(before, Some(LOCATION))).await;
+    let mut document: Value =
+        serde_json_compat::from_str(&first.ok().unwrap().document.value().text()).unwrap();
+    document["sources"][sdk::SOURCE]["data"]["document"] = api.clone();
+    let pulled = sdk::pull_document(
+        &provider,
+        sdk::conformant(&document.to_string()),
+        sdk::SOURCE,
+    )
+    .await;
+    sdk::result_json(&pulled.ok().unwrap().result)["report"].clone()
+}
+fn unmatched(report: &Value) -> usize {
+    (report["existing"].as_array().unwrap().iter())
+        .filter(|entry| entry["status"] == "unmatched")
+        .count()
+}
+
+#[tokio::test]
+async fn a_place_that_could_hold_an_operation_keeps_the_pull_from_being_exhaustive() {
+    let pots = "/pots/{id}";
+    type Change = Box<dyn Fn(&mut Value)>;
+    let renamed = |from: &'static str, to: &'static str| -> Change {
+        Box::new(move |paths: &mut Value| {
+            let item = paths.as_object_mut().unwrap().remove(from).unwrap();
+            paths[to] = item;
+        })
+    };
+    let replaced =
+        |value: Value| -> Change { Box::new(move |paths: &mut Value| paths[pots] = value.clone()) };
+    // What changes under `paths`, how many bindings lose their target, and what is said.
+    let faults: Vec<(Change, usize, &str, &str)> = vec![
+        (
+            renamed(pots, "pots/{id}"),
+            2,
+            r#"The key "pots/{id}" under "paths" does not start with "/", so it is not a path."#,
+            "/paths/pots~1{id}",
+        ),
+        (
+            renamed(pots, "{{prefix}}/pots/{id}"),
+            2,
+            r#"The key "{{prefix}}/pots/{id}" under "paths" does not start with "/""#,
+            "/paths/{{prefix}}~1pots~1{id}",
+        ),
+        (
+            Box::new(|paths: &mut Value| *paths = json!({"$ref":"./paths.yml"})),
+            3,
+            r#""paths" holds a "$ref", which OpenAPI does not follow there."#,
+            "/paths/$ref",
+        ),
+        (
+            Box::new(|paths: &mut Value| *paths = json!(null)),
+            3,
+            r#""paths" is not an object."#,
+            "/paths",
+        ),
+        (
+            Box::new(move |paths: &mut Value| {
+                let get = paths[pots].as_object_mut().unwrap().remove("get").unwrap();
+                paths[pots]["GET"] = get;
+            }),
+            1,
+            r#"The path "/pots/{id}" holds "GET". OpenAPI writes that method "get"."#,
+            "/paths/~1pots~1{id}/GET",
+        ),
+        (
+            Box::new(move |paths: &mut Value| {
+                let get = paths[pots].as_object_mut().unwrap().remove("get").unwrap();
+                paths[pots]["fetch"] = get;
+            }),
+            1,
+            r#"The path "/pots/{id}" holds "fetch", which this OpenAPI version does not define there."#,
+            "/paths/~1pots~1{id}/fetch",
+        ),
+        (
+            replaced(json!({"$ref":"#/info"})),
+            2,
+            r#"The path "/pots/{id}" holds "title", which this OpenAPI version does not define there."#,
+            "/paths/~1pots~1{id}/$ref",
+        ),
+        (
+            replaced(json!({"$ref":"#/x-note"})),
+            2,
+            r#"The "$ref" of the path "/pots/{id}" leads to an object that declares no operation."#,
+            "/paths/~1pots~1{id}/$ref",
+        ),
+        // These bindings are not unmatched, but another one could be.
+        (
+            replaced(json!({"$ref":"#/x-nowhere"})),
+            0,
+            r#"The "$ref" of the path "/pots/{id}" leads to no path item."#,
+            "/paths/~1pots~1{id}/$ref",
+        ),
+        (
+            replaced(json!(null)),
+            0,
+            r#"The path "/pots/{id}" does not hold an object."#,
+            "/paths/~1pots~1{id}",
+        ),
+        (
+            Box::new(move |paths: &mut Value| paths[pots]["get"] = json!(null)),
+            0,
+            r#"In the path "/pots/{id}", "get" does not hold an object."#,
+            "/paths/~1pots~1{id}/get",
+        ),
+    ];
+    for (kind, api) in editions() {
+        for (change, lost, cause, pointer) in &faults {
+            let mut now = api.clone();
+            now["x-note"] = json!({"description":"Not a path item."});
+            change(&mut now["paths"]);
+            let report = again(kind, &api, &now).await;
+            assert_eq!(report["exhaustive"], false, "{kind} {cause}: {report}");
+            assert_eq!(unmatched(&report), *lost, "{kind} {cause}: {report}");
+            // An entry the kind ignores is no fault of the document.
+            assert_eq!(report["omitted"], json!([]), "{kind} {cause}: {report}");
+            let limitation = &report["limitation"];
+            let message = limitation["message"].as_str().unwrap();
+            assert!(message.contains(cause), "{kind}: {message}");
+            assert!(
+                message.ends_with(&format!("Correct the description at {pointer}.")),
+                "{kind}: {message}"
+            );
+            assert_eq!(
+                limitation["details"]["remedy"],
+                json!({"kind":"description","target":pointer})
+            );
+            // A first pull still offers every operation it could read.
+            if now["paths"]["/health"].is_object() {
+                let first = self::report(&OpenApi::default(), kind, &now).await;
+                let added = first["added"].as_array().unwrap();
+                assert!(
+                    added.iter().any(|a| a["operation"] == "health"),
+                    "{kind} {cause}: {first}"
+                );
+            }
+        }
+        // Many such places are counted, not all spelled out.
+        let mut now = api.clone();
+        for n in 0..5 {
+            now["paths"][format!("p{n}")] = json!({});
+        }
+        let report = again(kind, &api, &now).await;
+        let message = report["limitation"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(r#""p2""#) && !message.contains(r#""p3""#),
+            "{message}"
+        );
+        assert!(
+            message.contains("There are 2 more such places."),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_description_without_paths_does_not_show_that_bound_operations_are_gone() {
+    for (kind, api) in editions() {
+        let mut now = api.clone();
+        let paths = now.as_object_mut().unwrap().remove("paths").unwrap();
+        // With nothing bound there is nothing to lose, and 3.1 allows this.
+        let first = report(&OpenApi::default(), kind, &now).await;
+        assert_eq!(first["exhaustive"], true, "{kind}: {first}");
+        for misspelled in [false, true] {
+            if misspelled {
+                now["Paths"] = paths.clone();
+            }
+            let report = again(kind, &api, &now).await;
+            assert_eq!(report["exhaustive"], false, "{kind}: {report}");
+            assert_eq!(unmatched(&report), 3, "{kind}: {report}");
+            let message = report["limitation"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(
+                    r#"The description has no "paths", which does not show that the operations of existing bindings were removed. If they were, write "paths": {}."#
+                ),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn operations_that_were_removed_leave_an_exhaustive_pull() {
+    let pots = "/pots/{id}";
+    for (kind, api) in editions() {
+        let mut documents = Vec::new();
+        let mut changed = |lost: usize, change: &dyn Fn(&mut Value)| {
+            let mut now = api.clone();
+            change(&mut now["paths"]);
+            documents.push((lost, now));
+        };
+        changed(0, &|_: &mut Value| {});
+        changed(3, &|paths: &mut Value| *paths = json!({}));
+        changed(2, &|paths: &mut Value| {
+            paths.as_object_mut().unwrap().remove(pots);
+        });
+        changed(2, &|paths: &mut Value| paths[pots] = json!({}));
+        changed(1, &|paths: &mut Value| {
+            paths[pots].as_object_mut().unwrap().remove("get");
+        });
+        // Extensions, and text or lists beside the operations, hold no operation.
+        changed(1, &|paths: &mut Value| {
+            paths[pots].as_object_mut().unwrap().remove("get");
+            paths[pots]["x-internal"] = json!({"get":{}});
+            paths[pots]["description"] = json!("One pot.");
+            paths[pots]["tags"] = json!(["pots"]);
+            paths["x-groups"] = json!({"pots":{"get":{}}});
+        });
+        for (lost, now) in documents {
+            let report = again(kind, &api, &now).await;
+            assert_eq!(report["exhaustive"], true, "{kind}: {report}");
+            assert!(report.get("limitation").is_none(), "{kind}: {report}");
+            assert_eq!(unmatched(&report), lost, "{kind}: {report}");
+        }
+    }
 }
