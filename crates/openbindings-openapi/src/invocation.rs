@@ -1893,6 +1893,15 @@ fn predict(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
+    // A call elects its body's media type before the client builds anything, so a required
+    // body whose election fails is refused before whatever the client would refuse.
+    let first = |stop: Stop| {
+        profile
+            .sent_body()
+            .filter(|_| profile.body_required)
+            .and_then(|declared| content_media(declared, data.media.as_deref()).err())
+            .unwrap_or(stop)
+    };
     let elected = destination(&p, profile, &supplied, options)?;
     // Every call counts the base URL with its values, as the constants are counted.
     totals.text(elected.destination.base.len());
@@ -1941,7 +1950,7 @@ fn predict(
                 Some(DiagnosticReason::Limit { kind: LimitKind::TargetBytes, actual, maximum, .. }) if actual > maximum
             )
         {
-            return Err(unbuildable(&error, &native, &data.path));
+            return Err(first(unbuildable(&error, &native, &data.path)));
         }
     }
     // Preserve server challenges and security refusals. A call checks the
@@ -1986,7 +1995,7 @@ fn predict(
             return Err(InvocationError::cancelled().into());
         }
         if let Some(stop) = collision {
-            return Err(stop);
+            return Err(first(stop));
         }
     }
     // A constant 3.2 form is the same in every call, and the client alone decides whether it can
@@ -2033,7 +2042,7 @@ fn predict(
             return Err(InvocationError::cancelled().into());
         }
         if let Some(stop) = refusal {
-            return Err(stop);
+            return Err(first(stop));
         }
     }
     selected?;

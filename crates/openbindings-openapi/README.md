@@ -350,7 +350,9 @@ description claim `openbindings.binding-invoker.invokeBinding` exactly when a tr
 bound, and `CanActOnKind::can_act_on` agrees: true for the supported kinds only then.
 Preflight runs admission, source preparation, the checks of a member map's constants that
 need no input, context reading, server election and security selection without input or a
-request, and predicts the challenge or refusal they give ([its limits](#embedding)).
+request, and predicts the challenge or refusal they give ([its limits](#embedding)). A
+required body whose media type only the binding's `media` can choose is refused as a call
+that supplies the body is.
 
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name

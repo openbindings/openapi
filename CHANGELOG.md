@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- A preflight refuses a binding whose required request body declares several media
+  types and that names none at `media`, with the `request-media-unchosen` refusal
+  a call that supplies the body gets. It used to answer ready, or ask for a server
+  or a credential first.
+
 - A preflight refuses a constant OpenAPI 3.2 form body or whole query that holds
   a member the client cannot write, as every call does. It used to answer ready
   or ask for a credential first. The adapter's README lists the constants a
