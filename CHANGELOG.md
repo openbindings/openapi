@@ -61,6 +61,12 @@
   call sends nothing more: a redirect to follow or a 401 that asks for context
   still ends with `ERR_CANCELLED`, as does the caller's own cancellation.
 
+- Pull reports a path whose `$ref` is malformed, such as
+  `./paths/queries_{id}.yml`, as a fault in the document
+  (`path-item-reference-malformed`). It names the path and the character at
+  fault, and gives the corrected spelling where it can. Pull used to skip such a
+  path without saying so. The report stays non-exhaustive, as before.
+
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against
   the constraints it can prove an optional `Content-Type` parameter places on

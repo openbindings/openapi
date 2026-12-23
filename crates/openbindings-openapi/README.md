@@ -2416,7 +2416,11 @@ implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the
 never changed to avoid it. Its message names that binding and the source it binds, which
 may be the pulled source's own binding left unmatched after the source was replaced, and
 `details.binding` labels it, `bindings/<key>`. Implementation-unsupported omissions carry the target's
-operation pointer as `details.target` and, when it has one, its key as `item`. Each
+operation pointer as `details.target` and, when it has one, its key as `item`. A Path
+Item whose own `$ref` is malformed, such as one with a literal `{` in a file name, is
+reported as `invalid` with `openbindings.openapi.path-item-reference-malformed`. The
+message gives the reference, what is wrong with it and, where it can, the corrected
+spelling. The pull stays non-exhaustive, since that path was not read. Each
 webhook is reported as `excluded` under rule `OA31-025`. So is a target that needs
 something else the kinds' exclusions table lists (OA31-132), under the rule that applies
 it: a required request body declaring only `multipart/*` types other than

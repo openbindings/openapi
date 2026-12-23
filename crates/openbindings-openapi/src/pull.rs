@@ -4180,6 +4180,29 @@ impl<'a> Pull<'a> {
                 continue;
             }
             let Some(needs) = crate::needs::path_item(&self.prepared.document, &item) else {
+                if let Some(fault) =
+                    crate::needs::malformed_path_item(&self.prepared.document, &item)
+                {
+                    let message = message!(
+                        "Pull left out the path {:?} because its reference is malformed: {}",
+                        path,
+                        fault.cause
+                    );
+                    let pointer = item.location().pointer;
+                    let details = Row::from([
+                        ("path", J::str(path)),
+                        ("declaration", J::Str(format!("{pointer}/$ref"))),
+                        ("target", J::Str(pointer)),
+                        ("class", J::str("unusable")),
+                    ]);
+                    self.omitted(labelled(
+                        "invalid",
+                        "path-item-reference-malformed",
+                        &message,
+                        &fault.remedy,
+                        details,
+                    ))?;
+                }
                 continue;
             };
             let Some(uri) = needs.resources.first() else {

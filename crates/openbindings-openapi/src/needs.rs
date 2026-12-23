@@ -28,6 +28,80 @@ pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
     (!needs.resources.is_empty()).then_some(needs)
 }
 
+/// A Path Item's reference that no file could satisfy, because it is not a reference.
+pub(crate) struct MalformedReference {
+    /// The cause and, where one can be given, the spelling that repairs it.
+    pub cause: Message,
+    pub remedy: crate::Remedy,
+}
+
+/// The malformed reference on the Path Item's reference chain, if that is what keeps it
+/// from being read.
+pub(crate) fn malformed_path_item(document: &Document, item: &Value) -> Option<MalformedReference> {
+    item.get("$ref")?;
+    let diagnostic = analysis::resolved(document, item, ReferenceKind::PathItem).err()?;
+    if diagnostic.code() != Code::InvalidReference {
+        return None;
+    }
+    // A chain can break at a later reference than the Path Item's own, in another file.
+    // A diagnostic identifies a YAML file by its authored text, not its JSON form.
+    let source = diagnostic.source_context()?.id;
+    let resource = document.resources().find(|resource| {
+        let trace = resource.root().source_trace();
+        trace.authored.unwrap_or(trace.representation).context().id == source
+    })?;
+    let pointer = &diagnostic.location()?.pointer;
+    let reference = resource.root().pointer(pointer).ok()?;
+    let mut cause = match reference.as_str() {
+        Some(spelling) => malformed(spelling),
+        None => "a reference must be text.".into(),
+    };
+    let mut remedy = crate::Remedy::description(pointer.clone());
+    if resource.id() != document.entry_resource().id() {
+        let file = resource.retrieval_uri().map_or_else(
+            || "another supplied file".into(),
+            |uri| message!("{:?}", display_uri(uri)),
+        );
+        cause.push(&message!(" Correct {:?} in {}.", pointer, file));
+        remedy = remedy.stated();
+    }
+    Some(MalformedReference { cause, remedy })
+}
+
+/// Why `spelling` is no reference to a Path Item, and how to write it.
+fn malformed(spelling: &str) -> Message {
+    if fluent_uri::UriRef::parse(spelling).is_ok() {
+        return message!(
+            "the part of {:?} after \"#\" is not a JSON Pointer, which starts with \"/\".",
+            display_uri(spelling)
+        );
+    }
+    let refused = |c: char| !c.is_ascii_graphic() || "\"<>\\^`{|}".contains(c);
+    if let Some(first) = spelling.chars().find(|c| refused(*c)) {
+        let mut repaired = String::new();
+        for c in spelling.chars() {
+            match c {
+                '\\' => repaired.push('/'),
+                c if refused(c) => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        repaired.push_str(&format!("%{byte:02X}"));
+                    }
+                }
+                c => repaired.push(c),
+            }
+        }
+        if fluent_uri::UriRef::parse(repaired.as_str()).is_ok() {
+            return message!(
+                "in {:?}, {:?} is not allowed in a URI. Write the reference as {:?}.",
+                display_uri(spelling),
+                first.to_string(),
+                display_uri(&repaired)
+            );
+        }
+    }
+    message!("{:?} is not a valid URI reference.", display_uri(spelling))
+}
+
 pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
 
 pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
