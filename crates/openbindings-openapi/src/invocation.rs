@@ -1989,8 +1989,104 @@ fn predict(
             return Err(stop);
         }
     }
+    // A constant 3.2 form is the same in every call, and the client alone decides whether it can
+    // write each member. Slots that take input are left out and no credential is supplied, so
+    // preparation can stop before it reads the form. The result then stands, though every call
+    // may still refuse the form. Only a refused form member changes it.
+    if p.kind == Kind::OpenApi32
+        && (selected.is_ok()
+            || matches!(&selected, Err(Stop::Ended(e)) if e.code() == "CONTEXT_REQUIRED"))
+        && let Some(map) = data.input
+        && constant_form(map)
+    {
+        let (cancel, _relay) = crate::relay(control);
+        let probe = || {
+            let native = request::mapped(map, None, &options.limits).ok()?;
+            let input = unit.operation.request().cancellation(cancel.clone());
+            let (mut input, _) = request::parameter_fields(
+                &native,
+                profile,
+                &options.limits,
+                control,
+                input,
+                Some(&data),
+            )
+            .ok()?;
+            if let Some(body) = &native.body {
+                let declared = profile.sent_body();
+                let (media, sent, _) =
+                    content(body, None, profile, declared, &data, &options.limits, None).ok()?;
+                if let Sent::Fields(fields) = sent {
+                    input = form_body(input, media, &fields, profile, &data);
+                }
+            }
+            let input =
+                at_destination(input, &p, unit, &data.path, &native, &elected, &cancel).ok()?;
+            let diagnostic = input.prepare().err()?;
+            // Before a credential challenge, a call refuses only what `input_refusal` admits.
+            let refused = selected.is_ok() || input_refusal(&diagnostic, true);
+            (refused && form_member_refused(&diagnostic))
+                .then(|| unpreparable(&diagnostic, &native, &data, profile))
+        };
+        let refusal = probe();
+        if control.is_cancelled() {
+            return Err(InvocationError::cancelled().into());
+        }
+        if let Some(stop) = refusal {
+            return Err(stop);
+        }
+    }
     selected?;
     Ok(())
+}
+
+/// Whether a member map gives its body or its whole query as a constant.
+fn constant_form(map: openbindings::JsonRef<'_>) -> bool {
+    let constant = |slot: openbindings::JsonRef<'_>| slot.get("const").is_some();
+    let query = map.get("querystring").and_then(|slots| slots.members());
+    map.get("body").is_some_and(constant)
+        || query.is_some_and(|mut slots| slots.any(|slot| constant(slot.value)))
+}
+
+/// Whether the client refused a member of a form, in the body or the whole query, whatever the
+/// reason. Another parameter's value, or a form member that a credential supplied, is not one.
+fn form_member_refused(error: &crate::Diagnostic) -> bool {
+    use crate::diagnostics::DiagnosticContext;
+    matches!(error.context(), Some(DiagnosticContext::FormField { .. }))
+        && error.query_form_credential() != Some(true)
+}
+
+/// Give the client a form body's logical fields, each with the media type `partMedia` chooses.
+fn form_body(
+    input: dynamic_openapi_client::RequestBuilder,
+    media: Cow<'_, str>,
+    fields: &[(String, Value)],
+    profile: &analysis::Profile,
+    data: &BindingData<'_>,
+) -> dynamic_openapi_client::RequestBuilder {
+    // Each part's chosen media, read here so a choice outlives its lookup.
+    let choices: Vec<_> = data
+        .part_media
+        .and_then(|parts| parts.members())
+        .into_iter()
+        .flatten()
+        .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
+        .collect();
+    crate::form::send_fields(
+        input.media(media),
+        None,
+        fields,
+        |name| {
+            let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
+            (profile.whole_query.is_none()
+                || profile
+                    .sent_body()?
+                    .matches_part_media(data.media.as_deref(), name, choice))
+            .then_some(&**choice)
+        },
+        data.array_format,
+        profile.kind == Kind::OpenApi32,
+    )
 }
 
 fn acceptance(
@@ -2235,31 +2331,7 @@ fn prepare_request<T>(
                 input = input.media(media).serialized_body(octets)
             }
             Some((media, Sent::Fields(fields), _)) => {
-                // Each part's chosen media, read here so a choice outlives its lookup.
-                let choices: Vec<_> = data
-                    .part_media
-                    .and_then(|parts| parts.members())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
-                    .collect();
-                input = crate::form::send_fields(
-                    input.media(media),
-                    None,
-                    &fields,
-                    |name| {
-                        let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
-                        (profile.whole_query.is_none()
-                            || profile.sent_body()?.matches_part_media(
-                                data.media.as_deref(),
-                                name,
-                                choice,
-                            ))
-                        .then_some(&**choice)
-                    },
-                    data.array_format,
-                    profile.kind == Kind::OpenApi32,
-                );
+                input = form_body(input, media, &fields, profile, &data);
             }
             Some((media, Sent::Multipart(fields), _)) => {
                 // Each media-branch field's parts, which the builder copies as it admits the
@@ -2282,7 +2354,7 @@ fn prepare_request<T>(
                     && let Err(diagnostic) = input.base_url("https://preflight.invalid").prepare()
                     && input_refusal(&diagnostic, false)
                 {
-                    return Err(unbuildable(&diagnostic, &native, &data.path));
+                    return Err(unpreparable(&diagnostic, &native, &data, profile));
                 }
                 return Err(stop);
             }
@@ -2320,7 +2392,7 @@ fn prepare_request<T>(
                     && input_refusal(&error, true)
                 {
                     // A credential cannot repair a path that selects another operation.
-                    return Err(unbuildable(&error, &native, &data.path));
+                    return Err(unpreparable(&error, &native, &data, profile));
                 }
                 return Err(stop);
             }
@@ -2330,7 +2402,7 @@ fn prepare_request<T>(
         // given.
         let prepared = dynamic_openapi_client::advanced::prepare(input)
             .0
-            .map_err(|diagnostic| unbuildable(&diagnostic, &native, &data.path))?;
+            .map_err(|diagnostic| unpreparable(&diagnostic, &native, &data, profile))?;
         if reframed {
             crate::content_type::after_framing(profile, &prepared, data.media.as_deref())?;
         }
@@ -2932,12 +3004,65 @@ fn input_refusal(error: &crate::Diagnostic, server_chosen: bool) -> bool {
     }
 }
 
+/// [`unbuildable`] for a call's own request. A 3.2 form, in the body or the query string, is
+/// not told to set an `arrayFormat` entry with which its binding would be unusable.
+fn unpreparable(
+    diagnostic: &dynamic_openapi_client::Diagnostic,
+    native: &request::Native<'_>,
+    data: &BindingData<'_>,
+    profile: &analysis::Profile,
+) -> Stop {
+    unbuildable_where(diagnostic, native, &data.path, |location, field| {
+        profile.kind != Kind::OpenApi32
+            || location == "query"
+            || admits_brackets(data, profile, location, field)
+    })
+}
+
+/// Whether the declared shapes of this field allow a `brackets` entry, by the check a call
+/// makes of its binding's own entries. It does not say that the entry would carry a value.
+fn admits_brackets(
+    data: &BindingData<'_>,
+    profile: &analysis::Profile,
+    location: &str,
+    field: &str,
+) -> bool {
+    // The check reads only the media type and the entries.
+    let mut trial = serde_json_compat::json!({
+        "path": "/",
+        "method": "get",
+        "arrayFormat": {location: {field: "brackets"}}
+    });
+    if let Some(media) = &data.media {
+        trial["media"] = serde_json_compat::Value::from(&**media);
+    }
+    let Ok(trial) = JsonValue::parse(trial.to_string()) else {
+        return false;
+    };
+    let Ok(trial) = BindingData::read(trial.view()) else {
+        return false;
+    };
+    // A problem elsewhere is another field's missing entry.
+    let entry = format!("/arrayFormat/{location}/{}", request::pointer_token(field));
+    crate::formats::problem(&trial, profile).is_none_or(|(_, remedy)| remedy.target() != entry)
+}
+
 /// The refusal of a request the client cannot build from what it was given, saying what
 /// the client reports and the setting that would admit it, when one would. It names no value.
 fn unbuildable(
     diagnostic: &dynamic_openapi_client::Diagnostic,
     native: &request::Native<'_>,
     path: &str,
+) -> Stop {
+    unbuildable_where(diagnostic, native, path, |_, _| true)
+}
+
+/// [`unbuildable`], stating a `brackets` entry only for a location and field that `admits` it.
+fn unbuildable_where(
+    diagnostic: &dynamic_openapi_client::Diagnostic,
+    native: &request::Native<'_>,
+    path: &str,
+    admits: impl FnOnce(&str, &str) -> bool,
 ) -> Stop {
     use crate::RefusalClass::*;
     use crate::diagnostics::{Code, DiagnosticContext as At, DiagnosticReason as Why};
@@ -2958,6 +3083,10 @@ fn unbuildable(
                 .member(&member[1..]),
             None => body_place(native.body_at.as_deref(), &member),
         }
+    };
+    // The caller cannot change a form member the binding gives as a constant.
+    let constant = |name: &str, item: Option<usize>| {
+        given(name, item).kind() == Remedy::binding_data("").kind()
     };
     match (diagnostic.context(), diagnostic.reason()) {
         (_, Some(Why::ConcretePath { template, concrete })) => refused_because(
@@ -3074,6 +3203,19 @@ fn unbuildable(
                 given(name, *item),
             )
         }
+        (Some(At::FormField { name, item, .. }), Some(Why::AmbiguousStyleDelimiter))
+            if constant(name, *item) =>
+        {
+            classified(
+                "body-unsendable",
+                message!(
+                    "The form member {:?} has a name or value that holds a delimiter of its style (OA31-067).",
+                    name
+                ),
+                CannotBeSent,
+                given(name, *item),
+            )
+        }
         (_, Some(Why::Form(FormReason::EmptyMultipart))) => classified(
             "body-unsendable",
             "The supplied multipart form yields no parts (OA31-082).".into(),
@@ -3141,9 +3283,62 @@ fn unbuildable(
                 _ if query.is_some() => "querystring",
                 _ => "body",
             };
-            let brackets = dynamic_openapi_client::ArrayFormat::Brackets;
-            let (message, remedy) = crate::formats::missing(location, field, brackets);
-            refused_because("array-format-required", message, remedy)
+            if admits(location, field) {
+                let brackets = dynamic_openapi_client::ArrayFormat::Brackets;
+                let (message, remedy) = crate::formats::missing(location, field, brackets);
+                refused_because("array-format-required", message, remedy)
+            } else {
+                // No entry may be set, so the value is refused as any other its style cannot write.
+                let remedy = match context {
+                    Some(At::FormField { item, .. }) => given(field, *item),
+                    _ if location == "querystring" && query.is_none() => native
+                        .parameter_remedy("querystring", None)
+                        .member(&request::pointer_token(field)),
+                    _ => given(field, None),
+                };
+                classified(
+                    "body-unsendable",
+                    message!(
+                        "The form member {:?} cannot be written in its style and array format (OA31-059).",
+                        field
+                    ),
+                    CannotBeSent,
+                    remedy,
+                )
+            }
+        }
+        (Some(At::FormField { name, item, .. }), reason) if constant(name, *item) => {
+            // Only a fault in the value is one of the constant. The client's own text counts the
+            // sources it has read, a number that differs between a preflight and a call. So do the
+            // three reasons that hold a source, which are left out.
+            let remedy = match crate::diagnostic::preparation_remedy(diagnostic) {
+                remedy if remedy.kind() == "input" => given(name, *item),
+                remedy => remedy,
+            };
+            let message = if code == Code::MissingReference {
+                message!(
+                    "The description of the form member {:?} holds a reference that does not resolve.",
+                    name
+                )
+            } else {
+                let mut cause = crate::Diagnostic::new(code).to_string();
+                match reason {
+                    None
+                    | Some(
+                        Why::IdentityCollision { .. }
+                        | Why::FormBranchConflict { .. }
+                        | Why::Schema(SchemaReason::ContextConflict { .. }),
+                    ) => {}
+                    Some(reason) => cause.push_str(&format!(": {reason:?}")),
+                }
+                message!(
+                    "Request preparation stopped at the form member {:?}: {}.",
+                    name,
+                    cause
+                )
+            };
+            let class = unbuildable_class(code, reason);
+            classified("request-unbuildable", message, class, remedy)
         }
         (context, reason) => {
             let cookie = matches!(
