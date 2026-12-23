@@ -1,11 +1,11 @@
 # Conformance corpus provenance
 
-These files come from `binding-specs/openapi-3.1/conformance/` at
-OpenBindings specification commit `1862e838166748ee2fa5122f4752e6cbe990005e`.
+These files are byte-identical to `binding-specs/openapi-3.1/conformance/` at
+OpenBindings specification commit `fb14d9f6d3464ad6b910a1fa493f456f8f3298ad`.
 
 | File | SHA-256 |
 | --- | --- |
-| `README.md` | `70e23752acfab78ca5003ba6ec9f81d26b8cc265d13faeeac89d58a179e86ec8` |
-| `format.json` | `b1b978322ce62965bfd997d8f125a550ac765748f121063aed9cccb81fcfcb7d` |
-| `requests.json` | `ab697cda12992454b2d4538c9bdd64ae945918e1f320ae75eff601189c27fd49` |
-| `responses.json` | `0d1078a070e792c010d4e04641f270773c505fdca25f6510c89b0c4e3aa19501` |
+| `README.md` | `bd64cce0042e53bfc3f543d9339fe584334922f435384aedf262a96ea5f43f31` |
+| `format.json` | `11a3e47a07be461a1778e5947df42deeadc92d02e2a125c0c03c22dfd2137f42` |
+| `requests.json` | `cc57cfe052043d36da8be459b20f2861e8cc51931399e83e8009193429d099d3` |
+| `responses.json` | `89a5bc38b1cd54357f7962fdbd04d8388b3c339e03070b9a63ab7400e988cfe4` |
