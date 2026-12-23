@@ -1666,14 +1666,16 @@ no full Swagger 2.0 conformance is claimed.
   declaration overrides the Path Item's in both directions. Without that permission, or
   with `false` or a value that is not a boolean, a supplied empty string refuses before any
   request (`parameter-value-unsendable`), and the message names the parameter and where
-  the empty string is in the input. An empty array is one empty value, so `[]` needs the
-  permission and is then sent as `name=`. Under `collectionFormat: multi` each item is its
-  own pair, so `["", "x"]` needs the permission too. Joined items are one pair, so `[""]`
-  needs it and `["", "x"]` does not. The permission lets a scalar declaration take no other
+  the empty string is in the input. Joined items are one pair, so `[]` and `[""]` need the
+  permission and are then sent as `name=`, and `["", "x"]` does not. Under
+  `collectionFormat: multi` each item is its own pair, so `["", "x"]` needs the permission
+  too. There `[]` writes nothing that would tell it from an absent parameter, so it refuses
+  with or without the permission (OA20-024). The permission lets a scalar declaration take no other
   shape. A member map's empty constant refuses every call, and a preflight refuses it
   too. An omitted optional parameter stays omitted, a missing required one still refuses
   (`parameter-required-absent`), and a space, `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema.
   On an array it writes `minItems: 1`, and `minLength: 1` on the items under `multi` only.
+  A `multi` array takes `minItems: 1` with the permission too.
   It keeps a larger bound, and leaves `type`, `format`
   and `enum` as declared. A schema admitting no string, such as an `integer` one, is
   unchanged. A later pull reports a changed permission as a stale input. A call through a
@@ -1695,7 +1697,7 @@ no full Swagger 2.0 conformance is claimed.
   holding the character that joins the items refuses before any request
   (`parameter-value-unsendable`), a single item included. So does anything but an array of
   strings, numbers and booleans, a `null` included. An empty array is one empty value: an
-  empty header field, or `name=` in a query that permits it. A path segment it would leave
+  empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
   empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
   the array with its items, and does not state the refused character in the schema. A
   target declaring an array of arrays is refused (`swagger-profile-unimplemented`).

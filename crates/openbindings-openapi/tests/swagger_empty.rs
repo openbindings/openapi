@@ -166,8 +166,6 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         // allowEmptyValue: true sends name=, once per empty multi item.
         (json!({"open": ""}), "need=x&open="),
         (json!({"marks": [""]}), "marks=&need=x"),
-        // An empty array is one empty value.
-        (json!({"marks": []}), "marks=&need=x"),
         (json!({"marks": ["", "y"]}), "marks=&marks=y&need=x"),
         (json!({"tags": ["y", "z"]}), "need=x&tags=y&tags=z"),
         // The operation's declaration grants what the Path Item's did not.
@@ -196,13 +194,24 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         let refused = call(None, &native(query)).await;
         refused.empty(at, ("input", parameter.as_str()));
     }
-    // A required parameter left out is still absent. An empty array is one empty value, which
-    // needs the permission too, and a null is no array.
+    // A required parameter left out is still absent. Under multi an empty array could not be
+    // told from absence, permitted or not (OA20-024), and a null is no array.
     let absent = call(None, &json!({"query": {}})).await;
     absent.refused("parameter-required-absent");
-    let refused = call(None, &native(json!({"tags": []}))).await;
-    refused.empty("/query/tags is an empty array", ("input", "/query/tags"));
     for name in ["tags", "marks"] {
+        let refused = call(None, &native(json!({name: []}))).await;
+        let why = refused.refused("parameter-value-unsendable");
+        let message = why.message().unwrap_or_default();
+        let at = format!("/query/{name}");
+        assert!(
+            message.contains(&format!("{at} is an empty array")),
+            "{message}"
+        );
+        assert!(!message.contains("allowEmptyValue"), "{message}");
+        assert_eq!(
+            (why.remedy().kind(), why.remedy().target()),
+            ("input", at.as_str())
+        );
         let refused = call(None, &native(json!({name: null}))).await;
         let why = refused.refused("parameter-value-unsendable");
         let message = why.message().unwrap_or_default();
@@ -367,7 +376,7 @@ async fn a_pull_projects_the_rule_and_a_refresh_reports_a_changed_declaration() 
         json!({
             "need": nonempty, "q": nonempty, "strict": nonempty, "open": string,
             "tags": {"type": "array", "items": nonempty, "minItems": 1},
-            "marks": {"type": "array", "items": string},
+            "marks": {"type": "array", "items": string, "minItems": 1},
             "scope": nonempty, "via": string,
             // A larger bound stays, a smaller one is raised, and enum and type stay as
             // declared.
@@ -389,7 +398,7 @@ async fn a_pull_projects_the_rule_and_a_refresh_reports_a_changed_declaration() 
     assert!(!sdk::satisfies(&schema, empty));
     assert!(!sdk::satisfies(&schema, item));
     assert!(!sdk::satisfies(&schema, none));
-    assert!(sdk::satisfies(&schema, r#"{"need":"x","marks":[]}"#));
+    assert!(!sdk::satisfies(&schema, r#"{"need":"x","marks":[]}"#));
     assert!(sdk::satisfies(&schema, permitted));
 
     // The pulled binding sends and refuses as an authored one does.

@@ -94,9 +94,10 @@
   operation declaring one was refused whole. An item holding the character that
   joins the items is refused before any request, and an operation declaring an
   array of arrays still is. An empty array is one empty value, so a query sends
-  it as `name=` only with `allowEmptyValue: true`. Pull writes `minItems: 1` on
-  a query array without that permission, so an existing `multi` binding reports
-  a stale input.
+  it as `name=` only with `allowEmptyValue: true`. Under `multi` it is refused
+  even then, since nothing sent would tell it from an absent parameter. Pull
+  writes `minItems: 1` on a `multi` array and on a query array without that
+  permission, so an existing `multi` binding reports a stale input.
 
 - Refuse a `null`, array or object supplied for a Swagger 2.0 path, query or
   header parameter that declares no array. A `null`, `[]` or `{}` was dropped

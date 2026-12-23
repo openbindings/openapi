@@ -230,11 +230,19 @@ async fn an_item_holding_the_delimiter_is_never_sent() {
 }
 
 #[tokio::test]
-async fn an_empty_array_is_one_empty_value() {
+async fn an_empty_array_is_one_empty_value_except_under_multi() {
     let open = || json!({"allowEmptyValue": true});
     let mut failures = Vec::new();
     for format in [None, Some("ssv"), Some("tsv"), Some("pipes"), Some("multi")] {
         for value in ["[]", r#"[""]"#] {
+            if (format, value) == (Some("multi"), "[]") {
+                // No pair would tell it from an absent parameter, permitted or not (OA20-024).
+                for keys in [open(), json!({})] {
+                    let expected = Err((UNSENDABLE, "cannot tell from an absent parameter"));
+                    check(("query", format, keys), value, expected, &mut failures).await;
+                }
+                continue;
+            }
             check(
                 ("query", format, open()),
                 value,

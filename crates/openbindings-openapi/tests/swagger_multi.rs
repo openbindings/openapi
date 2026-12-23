@@ -206,10 +206,11 @@ async fn the_items_and_the_declaration_keep_their_refusals_beside_openapi_3_keys
     let keys = json!({"allowReserved": true, "explode": false, "style": "pipeDelimited"});
     let api = swagger(&keys);
     let mut failures = Vec::new();
-    // Only an array of scalars is sent, and an empty item or array needs allowEmptyValue.
+    // Only an array of scalars is sent, an empty item needs allowEmptyValue, and an empty
+    // array never is (OA20-024).
     for (value, part) in [
         (json!("a"), "needs an array of string"),
-        (json!([]), "allowEmptyValue: true"),
+        (json!([]), "cannot tell from an absent parameter"),
         (json!(null), "needs an array of string"),
         (json!(["a", null]), "needs an array of string"),
         (json!([["a"]]), "needs an array of string"),

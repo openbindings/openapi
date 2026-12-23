@@ -3372,12 +3372,19 @@ impl<'a> Projector<'a> {
                                 0,
                                 false,
                             )?;
-                            let empty_refused = profile.empty_refused.contains(param.name());
-                            if location == "query" && empty_refused {
+                            if location == "query" {
                                 let array = profile
                                     .swagger_arrays
-                                    .get(&(location, param.name().to_owned()));
-                                nonempty(&mut schema, array.copied());
+                                    .get(&(location, param.name().to_owned()))
+                                    .copied();
+                                if profile.empty_refused.contains(param.name()) {
+                                    nonempty(&mut schema, array);
+                                } else if array.is_some_and(|array| array.delimiter.is_none())
+                                    && let J::Obj(members) = &mut schema
+                                {
+                                    // An empty `multi` array is never sent (OA20-024).
+                                    at_least_one(members, "minItems");
+                                }
                             }
                             schema
                         }
@@ -4259,7 +4266,7 @@ fn binary_schema(nullable: bool) -> J {
 /// A Swagger 2.0 query member's schema that rules out the empty string, as a call does
 /// without `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A schema admitting strings gains
 /// `minLength: 1` unless a greater `minLength` is already there. An `array` gains
-/// `minItems: 1` the same way, since an empty array is one empty value, and so do its items
+/// `minItems: 1` the same way, since an empty array sends no value, and so do its items
 /// `minLength: 1` under `multi`, where each is its own pair. In a joined array an item can be
 /// empty beside others, so its items keep their own constraints; a call still refuses the
 /// sole item `""`. A schema admitting no string keeps its own constraints alone.
