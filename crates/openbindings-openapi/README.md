@@ -42,6 +42,8 @@ final 2xx event stream event by event:
   cut off delivers the records or events that ended in its received octets, whether the
   host offered or retained them, and the call then fails with `ERR_EXECUTION_FAILED`. The
   record or event it was cut off in is discarded, even when its octets are valid JSON.
+  A host that offers content can also end the exchange itself, at a deadline for example,
+  while records or events it offered still wait to be read. Those are dropped.
 
 Records and events are delivered as they arrive only when the transport offers the
 content through its `TransportReport` while receiving it. Otherwise they are read from the
