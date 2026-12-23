@@ -182,8 +182,23 @@ alternatives.
 keeps nothing between attempts. A preflight (`BindingInvokerExt::preflight`) reads no
 input and sends nothing: from the binding and the context alone it returns the server or
 credential challenge a call would meet, `None` when the call needs neither, or
-`ERR_REFUSED` when every call of the binding with that context is refused. A call may
-still refuse its input before any challenge, and only the call meets a 401.
+`ERR_REFUSED` when it can tell that every call of the binding with that context is refused.
+A call may still refuse its input before any challenge, and only the call meets a 401.
+
+A preflight can also be ready, or give a challenge, where every call is refused. In 3.2 it
+has the client write a form body or whole query that a member map gives as a constant, and
+refuses a form member the client cannot write. It does not foresee such a refusal when:
+
+- a required parameter takes its value from the input, so the client stops before the form;
+- the server is not chosen yet;
+- a credential supplies a declared parameter or a member of the whole query, even if the
+  context holds it, since the client is given no credential here;
+- the source is 3.0 or 3.1 and the client writes the form, as it does when the binding holds
+  an `arrayFormat` entry for the body;
+- the constant is in a `path`, `query`, `header` or `cookie` slot and only the client finds
+  that its style cannot write it;
+- an `input` expression makes the form.
+
 A host can call `OpenApi::preflight_details(&request, &cancellation)` for the same
 input-independent decision and inspect a refusal's code and message.
 
@@ -332,9 +347,9 @@ application-owned execution with `OpenApi::with_transport` to invoke, or bind an
 transport over the same analysis with `OpenApi::share`. Listing and
 description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
 bound, and `CanActOnKind::can_act_on` agrees: true for the supported kinds only then.
-Preflight runs admission, source preparation, the checks a call makes of a member map's
-constants, context reading, server election and security selection without input or a
-request, and predicts the challenge or refusal they give ([challenges](#embedding)).
+Preflight runs admission, source preparation, the checks of a member map's constants that
+need no input, context reading, server election and security selection without input or a
+request, and predicts the challenge or refusal they give ([its limits](#embedding)).
 
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name

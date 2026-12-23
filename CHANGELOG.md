@@ -2,6 +2,18 @@
 
 ## Working draft
 
+- A preflight refuses a constant OpenAPI 3.2 form body or whole query that holds
+  a member the client cannot write, as every call does. It used to answer ready
+  or ask for a credential first. The adapter's README lists the constants a
+  preflight cannot judge ahead of a call.
+
+- A form member that a binding gives as a constant, and whose name or value
+  holds a delimiter of its style, is refused as `body-unsendable` instead of
+  `request-unbuildable`. The refusal names the constant in the binding data. It
+  used to tell the caller to correct the input. A member taken from the input is
+  refused as before. When the description of a constant's member holds a
+  reference that does not resolve, the refusal names the description.
+
 - An OpenAPI 3.2 form refusal no longer states an `arrayFormat` entry that the
   member's declared shapes do not allow. It names the value, and its code is
   then `body-unsendable` instead of `array-format-required`.
