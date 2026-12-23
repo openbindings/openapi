@@ -186,19 +186,23 @@ credential challenge a call would meet, `None` when the call needs neither, or
 `ERR_REFUSED` when it can tell that every call of the binding with that context is refused.
 A call may still refuse its input before any challenge, and only the call meets a 401.
 
-A preflight can also be ready, or give a challenge, where every call is refused. In 3.2 it
-has the client write a form body or whole query that a member map gives as a constant, and
-refuses a form member the client cannot write. It does not foresee such a refusal when:
+A preflight also has the client prepare a member map's constants, in every slot, with the
+server and credentials the context settles. That includes a form body in the 3.x kinds; a
+Swagger 2.0 form is refused as a whole. It refuses a constant the client cannot write,
+as every call does, even while a server or a credential is still to be chosen. A required
+parameter that the input gives has a stand-in, which is never sent and never refused.
 
-- a required parameter takes its value from the input, so the client stops before the form;
-- the server is not chosen yet;
-- a credential supplies a declared parameter or a member of the whole query, even if the
-  context holds it, since the client is given no credential here;
-- the source is 3.0 or 3.1 and the client writes the form, as it does when the binding holds
-  an `arrayFormat` entry for the body;
-- the constant is in a `path`, `query`, `header` or `cookie` slot and only the client finds
-  that its style cannot write it;
-- an `input` expression makes the form.
+It can still be ready, or give a challenge, where every call is refused, as when:
+
+- an `input` expression makes the value, which only a call evaluates;
+- a required body's media declarations are unusable, or the client can read none of them;
+- a required parameter from the input is also an API key, or its style takes no plain text, so
+  the client stops there, before a constant it would refuse;
+- the context's credential has the right type but cannot be written, which the input may replace.
+  A credential of the wrong type is refused, even where the input would replace it;
+- a constant path value is `.` or `..` and the path also takes a value from the input;
+- a constant passes one of the client's limits, alone or beside a value from the input or a
+  credential.
 
 A host can call `OpenApi::preflight_details(&request, &cancellation)` for the same
 input-independent decision and inspect a refusal's code and message.
@@ -350,7 +354,9 @@ description claim `openbindings.binding-invoker.invokeBinding` exactly when a tr
 bound, and `CanActOnKind::can_act_on` agrees: true for the supported kinds only then.
 Preflight runs admission, source preparation, the checks of a member map's constants that
 need no input, context reading, server election and security selection without input or a
-request, and predicts the challenge or refusal they give ([its limits](#embedding)).
+request, and predicts the challenge or refusal they give ([its limits](#embedding)). A
+required body whose media type only the binding's `media` can choose is refused as a call
+that supplies the body is.
 
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name
@@ -1558,8 +1564,8 @@ no full Swagger 2.0 conformance is claimed.
   `produces`, where an operation's own list overrides the document's. The basic supported
   body path is a `body` parameter sent as JSON under a declared media type.
   The POST and PUT [request media](#request-media) convention applies to
-  `consumes: ["*/*"]`. For those methods the preview still refuses absent or
-  empty effective `consumes` and a sole `application/*`. It treats `text/json`
+  `consumes: ["*/*"]`. For those methods the preview still cannot send a body under
+  absent or empty effective `consumes` or a sole `application/*`. It treats `text/json`
   as JSON even outside PATCH, where the Swagger draft uses character media.
   When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
@@ -1567,6 +1573,16 @@ no full Swagger 2.0 conformance is claimed.
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
   octets already are XML, and they are sent as they are. No JSON object is converted to
   XML. Not every media type is covered.
+- **Optional bodies.** When the preview cannot choose or encode an optional body, the
+  operation stays usable without it, and the call carries no body and no `Content-Type`.
+  A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull
+  offers the operation without the body and says why, and a refresh leaves an authored
+  body slot for its author. When an optional body outside PATCH mixes a concrete JSON type
+  with any other type or range, nothing chooses for it. A supplied body is refused as
+  `request-media-unchosen` until the binding's `media` names a declared JSON type. An
+  optional body is not sent as `text/json` beside a type that is not JSON. A required body
+  in the same position still refuses every call, and so does an operation that declares
+  `formData` or whose `consumes` holds text that is not a media type.
 - **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
@@ -1576,17 +1592,16 @@ no full Swagger 2.0 conformance is claimed.
   either order, nothing elects an algorithm, and a pull writes no `media`. Left out, the
   body is not sent and the request goes without content or `Content-Type`, with no `media`
   or with the JSON one. Supplied, it is sent only when the binding's `media` names the JSON
-  type, as that `Content-Type`. Without `media` it is refused. A `media` naming the other
-  type refuses the call whether or not the body is supplied. A required body under the same
-  `consumes` still needs the JSON `media`, and an optional POST body keeps its refusal.
+  type, as that `Content-Type`. Without `media`, or with one naming the other type, it is
+  refused. A required body under the same `consumes` still needs the JSON `media`.
   This mixed `consumes` rule covers the Swagger 2.0 preview only. Within the preview's
   media limits the other PATCH rules follow [request media](#request-media), so
   `[application/json, text/json]` sends `application/json`, the two sharing the body
   parameter's schema. When the effective `consumes` is absent or empty, a PATCH body
   follows the rule for a sole `*/*`. A supplied body needs a concrete `media`, which is
   sent as written, and an optional body can be left out. A pull explains the missing
-  media, and a refresh keeps an explicit `media`. Other methods keep the
-  `swagger-profile-unimplemented` refusal.
+  media, and a refresh keeps an explicit `media`. For other methods the preview sends no
+  body there (`swagger-profile-unimplemented`).
 - **`readOnly`.** Before any request, once the input is mapped, the call checks only the
   body properties supplied against the body schema's `readOnly`. A supplied property the
   schema proves `readOnly` refuses (`body-unsendable`) and is never silently discarded. A
@@ -1598,29 +1613,46 @@ no full Swagger 2.0 conformance is claimed.
   declaration overrides the Path Item's in both directions. Without that permission, or
   with `false` or a value that is not a boolean, a supplied empty string refuses before any
   request (`parameter-value-unsendable`), and the message names the parameter and where
-  the empty string is in the input. Under `collectionFormat: multi` each item is its own
-  pair, so `["", "x"]` needs the permission too. A scalar declaration takes one scalar,
-  and an array or object given to one keeps its earlier refusal with or without the
-  permission. A member map's empty constant refuses every call, and a preflight refuses it
+  the empty string is in the input. An empty array is one empty value, so `[]` needs the
+  permission and is then sent as `name=`. Under `collectionFormat: multi` each item is its
+  own pair, so `["", "x"]` needs the permission too. Joined items are one pair, so `[""]`
+  needs it and `["", "x"]` does not. The permission lets a scalar declaration take no other
+  shape. A member map's empty constant refuses every call, and a preflight refuses it
   too. An omitted optional parameter stays omitted, a missing required one still refuses
-  (`parameter-required-absent`), `null` and `[]` keep their earlier handling, and a space,
-  `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema,
-  or on its items under `multi`, keeps a larger `minLength`, and leaves `type`, `format`
+  (`parameter-required-absent`), and a space, `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema.
+  On an array it writes `minItems: 1`, and `minLength: 1` on the items under `multi` only.
+  It keeps a larger bound, and leaves `type`, `format`
   and `enum` as declared. A schema admitting no string, such as an `integer` one, is
   unchanged. A later pull reports a changed permission as a stale input. A call through a
   binding pulled before this rule already refuses an unpermitted empty value. The next pull
   reports that binding `stale` with a `breaking` change, proposes the input with
-  `minLength: 1`, and leaves the binding data as it is. Path and header parameters ignore
+  those bounds, and leaves the binding data as it is. Path and header parameters ignore
   `allowEmptyValue`.
-- **OpenAPI 3.x keys under `multi`.** A query array under `collectionFormat: multi` sends
-  one pair per item, each item percent-encoded once as data. Any `style`, `explode`,
+- **One value for one parameter.** A path, query or header parameter that declares no array
+  takes a string, number or boolean. A supplied `null`, array or object, an empty one
+  included, refuses before any request (`parameter-value-unsendable`). The 3.x kinds read an
+  empty one as leaving the parameter out, and Swagger 2.0 does not. A constant holding one refuses
+  in a preflight. To leave out an optional parameter, supply no value for it.
+- **Arrays outside the body.** A path, query or header array of string, number, integer or
+  boolean items is written under its `collectionFormat`: joined with `,` for `csv`, the
+  default, a space for `ssv`, a tab for `tsv` or `|` for `pipes`, or in a query one pair per
+  item for `multi`. In a path or query each item is percent-encoded once, and so is a
+  space, tab or `|` between items. A header carries both as they are. A number is written
+  as the canonical numeral of its exact value. Swagger 2.0 defines no escape, so an item
+  holding the character that joins the items refuses before any request
+  (`parameter-value-unsendable`), a single item included. So does anything but an array of
+  strings, numbers and booleans, a `null` included. An empty array is one empty value: an
+  empty header field, or `name=` in a query that permits it. A path segment it would leave
+  empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
+  the array with its items, and does not state the refused character in the schema. A
+  target declaring an array of arrays is refused (`swagger-profile-unimplemented`).
+- **OpenAPI 3.x keys on an array.** Any `style`, `explode`,
   `allowReserved` or `content` the declaration also holds is left unread. Swagger 2.0
   defines none of these keys, and the client reads none of them there. The checks of
   the items and of `allowEmptyValue` still apply, a malformed Swagger declaration keeps
   its refusal, and a pull projects the array as it does without those keys.
-- **Outside this preview.** `formData` parameters, and arrays outside the body other than
-  query arrays of primitive items under `collectionFormat: multi`, are outside this initial
-  preview. Not every security definition is covered.
+- **Outside this preview.** `formData` parameters, and arrays of arrays outside the body, are
+  outside this initial preview. Not every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
 `properties`, schema-valued `additionalProperties`, `items`, `allOf` and references.

@@ -191,20 +191,10 @@ impl BindingData<'_> {
                 body.unchosen(Some(media)),
                 Remedy::binding_data("/media"),
             )),
-            Some(body)
-                if body.explicit_swagger_json
-                    && body.matches(media)
-                    && body.selection(self.media.as_deref()).is_none() =>
-            {
-                Some((
-                    "swagger-profile-unimplemented",
-                    message!(
-                        "Swagger consumes declares {:?}, but the preview can send only JSON request bodies.",
-                        media
-                    ),
-                    Remedy::implementation("the declared Swagger request media"),
-                ))
-            }
+            // An optional body stays omissible, and only a call that supplies it is refused.
+            Some(body) if profile.body_required => body
+                .unimplemented(Some(media))
+                .map(|(said, remedy)| ("swagger-profile-unimplemented", said, remedy)),
             Some(_) => None,
         }
     }

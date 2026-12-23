@@ -8,9 +8,9 @@
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
 use crate::content::ValueProblem;
-use crate::{Message, Remedy};
+use crate::{Kind, Message, Remedy};
 use crate::{
-    analysis::{Profile, QueryKind, QueryStyle, Representation, Style},
+    analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
     binding::{NATIVE, Slot},
     stop::{Stop, refused_because},
 };
@@ -308,7 +308,81 @@ pub(crate) struct Native<'a> {
     /// binding.
     pub body_at: Option<String>,
 }
+
+/// The values that stand in for a parameter only a call's input gives ([`Native::stand_in`]).
+pub(crate) struct StandIns {
+    text: JsonValue,
+    form: JsonValue,
+}
+impl Default for StandIns {
+    fn default() -> Self {
+        let parse = |text: &str| JsonValue::parse(text).expect("a JSON text");
+        Self {
+            text: parse("\"x\""),
+            form: parse("{}"),
+        }
+    }
+}
+
 impl<'a> Native<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parameters.is_empty() && self.body.is_none()
+    }
+
+    /// Give each required parameter that has no value one of `values`, so that the client goes
+    /// on to the others, and say whether any was given. A parameter that is also an API key is
+    /// left to its credential. A style that cannot write the stand-in refuses the stand-in,
+    /// which says nothing of a call.
+    pub(crate) fn stand_in(&mut self, profile: &'a Profile, values: &'a StandIns) -> bool {
+        let given: BTreeSet<_> = (self.parameters.iter())
+            .map(|(location, name, _, _)| match *location {
+                "header" => (*location, name.to_ascii_lowercase()),
+                _ => (*location, name.to_string()),
+            })
+            .collect();
+        let before = self.parameters.len();
+        for (location, name) in profile.required() {
+            let slot = (location, name.to_owned());
+            if given.contains(&slot) || profile.shared_keys.contains_key(&slot) {
+                continue;
+            }
+            let value = match location {
+                "querystring" => &values.form,
+                _ => &values.text,
+            };
+            self.parameters.push((
+                location,
+                Cow::Borrowed(name),
+                value.view(),
+                ParameterInput::Native,
+            ));
+        }
+        self.parameters.len() > before
+    }
+
+    /// Whether the binding gives this parameter a constant, and one that is sent.
+    pub(crate) fn gives_constant(&self, location: &str, name: &str, profile: &Profile) -> bool {
+        self.parameters.iter().any(|(at, key, value, origin)| {
+            *at == location
+                && (name == *key || location == "header" && name.eq_ignore_ascii_case(key))
+                && matches!(origin, ParameterInput::Constant)
+                && !undefined(
+                    *value,
+                    profile
+                        .query_styles
+                        .get(name)
+                        .filter(|_| location == "query"),
+                )
+        })
+    }
+
+    /// Whether no value of the path is the input's.
+    pub(crate) fn path_is_constant(&self) -> bool {
+        (self.parameters.iter())
+            .filter(|(location, _, _, _)| *location == "path")
+            .all(|(_, _, _, origin)| matches!(origin, ParameterInput::Constant))
+    }
+
     pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
         let mut supplied = self.parameters.iter().filter(|(at, key, _, _)| {
             *at == location
@@ -815,17 +889,18 @@ pub(crate) fn emitted(
             },
         );
         if let Some(groups) = profile.shared_keys.get(&slot)
-            && (!undefined(*value, profile.query_styles.get(&**name))
-                || profile.content.contains_key(&slot))
-            && !(*location == "query"
-                && value.members().is_some()
-                && profile
-                    .query_styles
-                    .get(&**name)
-                    .is_some_and(|q| q.style == QueryKind::Form && q.explode)
-                && value
-                    .get(name)
-                    .is_none_or(|member| member.kind() == JsonKind::Null))
+            && (profile.kind == Kind::Swagger20
+                || (!undefined(*value, profile.query_styles.get(&**name))
+                    || profile.content.contains_key(&slot))
+                    && !(*location == "query"
+                        && value.members().is_some()
+                        && profile
+                            .query_styles
+                            .get(&**name)
+                            .is_some_and(|q| q.style == QueryKind::Form && q.explode)
+                        && value
+                            .get(name)
+                            .is_none_or(|member| member.kind() == JsonKind::Null)))
         {
             fields.extend(groups.iter().cloned());
         }
@@ -1095,7 +1170,7 @@ type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 /// in its location with the exact value the client takes, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
 /// empty array and an empty object are undefined in the style branch and contribute nothing,
-/// except for Swagger 2.0's reserved `Content-Type`, which refuses any present value; a value with a
+/// except in Swagger 2.0, where every supplied value is sent or refused; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
 /// Returns which parameters contribute something or supply empty style objects, and
@@ -1189,60 +1264,45 @@ fn checked<'n>(
         let content = profile.content.get(&slot).copied();
         let unsent = profile.unsendable.get(&slot);
         let owned = unsent.is_some_and(|why| why.rule == "OA31-104");
-        if owned && value.kind() == JsonKind::Null {
+        let swagger = profile.kind == Kind::Swagger20;
+        if owned && !swagger && value.kind() == JsonKind::Null {
             continue;
         }
-        // The first empty item of a multi query without permission for one. Each item is
-        // its own pair.
-        let mut empty_item = None;
-        // A supplied multi query must produce at least one pair. Do this before
-        // RFC 6570 handling can silently discard an empty or all-null array.
-        if *location == "query" && profile.repeated_queries.contains(name) {
+        // No Swagger 2.0 value is undefined. A null cannot be serialized (openapi-2.0 §4.1),
+        // and an array or object has no text form (openapi-2.0 §4.3): only a parameter of
+        // `type: array` has a `collectionFormat` to write an array under (Swagger 2.0 §6.4.9),
+        // and there an empty one is one empty value, not absence (openapi-2.0 §5).
+        let array = profile.swagger_arrays.get(&slot).copied();
+        let scalar = |kind| {
+            matches!(
+                kind,
+                JsonKind::String | JsonKind::Number | JsonKind::Boolean
+            )
+        };
+        if swagger && unsent.is_none() && array.is_none() && !scalar(value.kind()) {
+            let remedy = origin.remedy(location, name);
+            return Err(value_problem(location, name, SWAGGER_SCALAR.into(), remedy));
+        }
+        if array.is_some() && unsent.is_none() {
             let invalid = || {
-                value_problem(location, name,
-                "a Swagger multi query needs a nonempty array of string, number or boolean values".into(),
-                origin.remedy(location,name))
+                let remedy = origin.remedy(location, name);
+                value_problem(location, name, SWAGGER_ITEMS.into(), remedy)
             };
-            let mut items = value.elements().ok_or_else(invalid)?.peekable();
-            if items.peek().is_none() {
-                return Err(invalid());
-            }
-            let refused = profile.empty_refused.contains(name);
-            for (index, item) in items.enumerate() {
+            for item in value.elements().ok_or_else(invalid)? {
                 if control.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if !matches!(
-                    item.kind(),
-                    JsonKind::String | JsonKind::Number | JsonKind::Boolean
-                ) {
+                if !scalar(item.kind()) {
                     return Err(invalid());
                 }
-                if refused && empty_item.is_none() && empty_string(item) {
-                    empty_item = Some(index);
-                }
-                // Charge at least the name and '=' for each occurrence before the
-                // client allocates repeated pairs. It checks the final encoded URL.
-                target = target
-                    .checked_sub(name.len().saturating_add(1))
-                    .ok_or_else(|| {
-                        value_problem(
-                            location,
-                            name,
-                            crate::content::past("limits.target_bytes", limits.target_bytes),
-                            origin.remedy(location, name),
-                        )
-                    })?;
             }
         }
-        // OA31-061 defines empty values only for the style branch. Swagger 2.0's reserved
-        // `Content-Type` takes no present value, so null, `[]` and `{}` are refused below as
-        // any other; only a member left out supplies nothing (openapi-2.0 §4.1, §5).
+        // OA31-061 defines undefined values only for the style branch.
         if *location != "querystring"
             && content.is_none()
             && !owned
+            && !swagger
             && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
-            && unsent != Some(&crate::analysis::UNSENT_GENERATED_CONTENT_TYPE)
             && undefined(*value, profile.query_styles.get(name))
         {
             if value.kind() == JsonKind::Object {
@@ -1282,7 +1342,7 @@ fn checked<'n>(
         }
         if *location == "query"
             && profile.empty_refused.contains(name)
-            && let Some(why) = empty_pair(*value, empty_item, origin, name)
+            && let Some(why) = empty_pair(*value, array, origin, name)
         {
             return Err(value_problem(
                 location,
@@ -1397,7 +1457,11 @@ fn checked<'n>(
                     let mut items = items.filter(|i| i.kind() != JsonKind::Null);
                     items.next().and_then(|i| i.as_str()).as_deref() == Some("")
                         && items.next().is_none()
-                }))
+                })
+                || array.is_some()
+                    && value
+                        .elements()
+                        .is_some_and(|mut items| items.next().is_none()))
         {
             return Err(refused_because(
                 "path-segment-empty",
@@ -1407,6 +1471,13 @@ fn checked<'n>(
                 ),
                 origin.remedy(location, name),
             ));
+        }
+        if let Some(array) = array {
+            let value = collected(*value, array, location, name, limits, budget, limit)
+                .and_then(|text| client_value(&text, limits))
+                .map_err(unsendable)?;
+            place_value(parameter_location, name, &value);
+            continue;
         }
         // A query value holding its style's delimiter cannot be sent, and under
         // `allowReserved` its values keep the characters OA31-066 encodes encoded.
@@ -1634,31 +1705,45 @@ fn empty_string(value: JsonRef<'_>) -> bool {
 /// Why a Swagger 2.0 query value cannot be sent when it writes a pair with an empty value and
 /// its declaration does not set `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A scalar
 /// declaration writes one pair, which is empty for the empty string. The client refuses an
-/// array or object given to one, so only the value itself is checked here. Under `multi` each
-/// item is its own pair, and `item` is the first empty one, found where the items are
-/// checked. A null writes no pair, and a string holding any character, a space included, is
-/// not empty. `None` when no pair is empty.
+/// array or object given to one, so only the value itself is checked here. An array
+/// declaration writes one empty pair for `[]`. Under `multi` each item is its own pair, so any
+/// empty item counts; other formats join the items into one pair, which is empty only when
+/// its sole item is. A null writes no pair, and a string holding any character, a space
+/// included, is not empty. `None` when no pair is empty.
 fn empty_pair(
     value: JsonRef<'_>,
-    item: Option<usize>,
+    array: Option<SwaggerArray>,
     origin: &ParameterInput<'_>,
     name: &str,
 ) -> Option<ValueProblem> {
     let constant = matches!(origin, ParameterInput::Constant);
+    let mut held = "an empty string";
+    let mut item = None;
+    if let Some(array) = array {
+        let count = value.elements()?.count();
+        if count == 0 {
+            held = "an empty array, which is one empty value";
+        } else if array.delimiter.is_none() || count == 1 {
+            item = Some(value.elements()?.position(empty_string)?);
+        } else {
+            return None;
+        }
+    }
     let (lead, token) = match item {
         Some(index) if constant => (
             "the item in the binding's constant at ",
             format!("/{index}"),
         ),
         Some(index) => ("the item at ", format!("/{index}")),
-        None if !empty_string(value) => return None,
+        None if array.is_none() && !empty_string(value) => return None,
         None if constant => ("the binding's constant at ", String::new()),
         None => ("the value at ", String::new()),
     };
     Some(ValueProblem::from(message!(
-        "{}{} is an empty string, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9)",
+        "{}{} is {}, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9)",
         Message::from(lead),
-        format!("{}{token}", origin.query_pointer(name))
+        format!("{}{token}", origin.query_pointer(name)),
+        Message::from(held)
     )))
 }
 
@@ -1816,6 +1901,86 @@ fn canonical<'v>(
         _ => append(&mut text, value, None)?,
     }
     if header && !ascii_field_value(pieces.join(",").as_bytes()) {
+        return Err(FIELD_VALUE.into());
+    }
+    Ok(text)
+}
+
+/// Why a null, array or object cannot be sent for a Swagger 2.0 parameter declaring no array.
+const SWAGGER_SCALAR: &str = "a Swagger 2.0 parameter that declares no array needs a string, number or boolean value, and is left out by giving it no value";
+/// Why a value for a Swagger 2.0 array parameter is no array of scalars, all it can write.
+const SWAGGER_ITEMS: &str =
+    "a Swagger 2.0 array parameter needs an array of string, number or boolean values";
+
+/// A Swagger 2.0 array parameter's value as the JSON array the client writes under `array`:
+/// the client percent-encodes each item once, outside a header, and puts the delimiter
+/// between items. An empty array is one empty value (openapi-2.0 §5). A number is the
+/// canonical numeral of its exact value, as in [`canonical`]. An item holding the delimiter
+/// cannot be sent, since the recipient would read two items (openapi-2.0 §9), nor can a
+/// header whose joined items are no field value. Each item, and each delimiter or repeated
+/// name, is charged against `budget` before the text grows.
+fn collected(
+    value: JsonRef<'_>,
+    array: SwaggerArray,
+    location: &str,
+    name: &str,
+    limits: &Limits,
+    budget: &mut usize,
+    limit: (&'static str, usize),
+) -> Result<String, ValueProblem> {
+    let mut charge = |bytes: usize| -> Result<(), ValueProblem> {
+        *budget = budget
+            .checked_sub(bytes)
+            .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
+        Ok(())
+    };
+    let (mut text, mut joined) = (String::from("["), String::new());
+    for (index, item) in value.elements().ok_or(SWAGGER_ITEMS)?.enumerate() {
+        let scalar =
+            scalar_text(item, limits.number_conversion_chars).ok_or_else(|| match item.kind() {
+                JsonKind::Number => numeral(limits),
+                JsonKind::String => SURROGATE.into(),
+                _ => SWAGGER_ITEMS.into(),
+            })?;
+        if index > 0 {
+            text.push(',');
+        }
+        match array.delimiter {
+            // The name and `=` of each pair.
+            None => charge(name.len().saturating_add(1))?,
+            Some(delimiter) if scalar.contains(delimiter) => {
+                return Err(message!(
+                    "its item {} holds {}, which collectionFormat {} writes between items",
+                    index,
+                    Message::from(match delimiter {
+                        ',' => "a comma",
+                        ' ' => "a space",
+                        '\t' => "a tab",
+                        _ => "a pipe",
+                    }),
+                    Message::from(array.format)
+                )
+                .into());
+            }
+            Some(delimiter) if index > 0 => {
+                charge(delimiter.len_utf8())?;
+                joined.push(delimiter);
+            }
+            Some(_) => {}
+        }
+        charge(scalar.len())?;
+        joined.push_str(&scalar);
+        if item.kind() == JsonKind::String {
+            text.push_str(&item.text());
+        } else {
+            text.push_str(&scalar);
+        }
+    }
+    if text.len() == 1 {
+        text.push_str(r#""""#);
+    }
+    text.push(']');
+    if location == "header" && !ascii_field_value(joined.as_bytes()) {
         return Err(FIELD_VALUE.into());
     }
     Ok(text)

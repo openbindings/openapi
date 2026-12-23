@@ -2107,6 +2107,23 @@ impl<'a> Pull<'a> {
         {
             return Ok(Err(unassessed(code, &said, &remedy)));
         }
+        // An optional body the preview cannot send stays the author's to place or drop, as
+        // does a `media` it cannot send one under. Neither is a repair's to remove.
+        if !profile.body_required
+            && let Some((said, remedy)) = profile
+                .body
+                .as_ref()
+                .and_then(|body| body.unimplemented(data.media.as_deref()))
+            && (data.media.is_some()
+                || data.expressions.input.is_some()
+                || data.input.is_some_and(|map| map.get("body").is_some()))
+        {
+            return Ok(Err(unassessed(
+                "swagger-profile-unimplemented",
+                &said,
+                &remedy,
+            )));
+        }
         // An election the target no longer declares, or declares twice alike, is the author's
         // to change, required body or optional, in every kind. Removing it, or writing pull's
         // choice in its place, would switch the request format unannounced.

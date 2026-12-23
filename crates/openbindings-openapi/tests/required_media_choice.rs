@@ -382,10 +382,9 @@ async fn a_required_open_format_is_refused_in_preflight_as_every_call_is() {
     }
 }
 
-/// Review finding 2: a legitimate format beside a malformed key, or beside one the client
-/// cannot read or send, leaves the call's election undecided, and `content` classes that
-/// `CannotBeSent`. As in narrow18, the preflight predicts that refusal in 3.0, 3.1 and 3.2,
-/// equal to the call's. It is the call's first obstruction; it does not say the other key
+/// A legitimate format beside a malformed key, or beside one the client cannot read or send,
+/// leaves the call's election undecided, and `content` classes that `CannotBeSent`. The
+/// preflight predicts that refusal in 3.0, 3.1 and 3.2, equal to the call's. It is the call's first obstruction; it does not say the other key
 /// could be sent if named. [`SEQUENTIAL_BESIDE`] under 3.2 is no choice and is pinned apart.
 #[tokio::test]
 async fn mixed_keys_the_call_refuses_as_a_choice_are_refused_in_preflight() {
@@ -434,7 +433,7 @@ async fn a_sequential_key_excluded_in_32_leaves_the_other_elected() {
     }
 }
 
-/// Review finding 1: two forms whose schema admits no object leave the call's election
+/// Two forms whose schema admits no object leave the call's election
 /// undecided too, so the preflight predicts the supplied body's `request-media-unchosen`, as
 /// the call gives it, for a body the schema admits. That is only the first obstruction: a
 /// `media` naming either form elects it, and the same body is then refused
@@ -568,6 +567,48 @@ async fn an_earlier_refusal_keeps_its_reason() {
             let control = CancellationToken::new();
             let found = open.portable(Some(&invalid), control).await;
             assert_eq!(found, Flight::Ended(REFUSED.into()), "{case} portable");
+        }
+    }
+}
+
+/// A constant whole query the client cannot write, beside a required body whose media type is
+/// not elected. A call elects the body's media type before the client reads the query, so both
+/// name the media type, whether the author has yet to choose one or the declaration is
+/// unusable. With a body that is elected, or an optional one, both name the query.
+#[tokio::test]
+async fn an_unwritable_constant_query_is_reported_after_the_media_of_a_required_body() {
+    let (kind, version) = EDITIONS[3];
+    for (keys, required, code) in [
+        (JSON_ALTERNATIVES, true, UNCHOSEN),
+        (REPEATED, true, UNCHOSEN),
+        (ELECTED, true, UNSENDABLE),
+        (JSON_ALTERNATIVES, false, UNSENDABLE),
+    ] {
+        for ask in [Ask::Nothing, Ask::Credential] {
+            let case = format!("{keys:?} required={required} {ask:?}");
+            let mut api = description(version, "post", keys, required, ask);
+            api["paths"]["/items"]["post"]["parameters"] = json!([{
+                "name": "filter", "in": "querystring",
+                "content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": {"v": {"type": "object"}}},
+                    "encoding": {"v": {"style": "deepObject", "explode": true}}
+                }}
+            }]);
+            let mut target = bind(kind, api, "post", true, None);
+            target.binding["input"]["querystring"] =
+                json!({"filter": {"const": {"v": {"a[b": "x"}}}});
+            let input = if required {
+                target.supplying(&json!({"a": 1}))
+            } else {
+                "{}".to_owned()
+            };
+            for context in [None, answer(ask)] {
+                let request = target.request(context.as_ref());
+                let why = refused(&case, request, Some(input.as_str())).await;
+                assert_eq!(why.0, code, "{case}");
+                let flight = target.checked(context.as_ref());
+                assert_eq!(flight, Flight::Refused(why), "{case}");
+            }
         }
     }
 }

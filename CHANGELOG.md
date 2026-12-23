@@ -2,6 +2,37 @@
 
 ## Working draft
 
+- A preflight refuses a binding whose required request body declares several media
+  types and that names none at `media`, with the `request-media-unchosen` refusal
+  a call that supplies the body gets. It used to answer ready, or ask for a server
+  or a credential first.
+
+- A preflight refuses a member map's constant that the client cannot write, as
+  every call does: a form body in every OpenAPI 3.x kind, a 3.2 whole query, and a
+  value in a `path`, `query`, `header` or `cookie` slot, including one that makes a path with
+  a dot segment or a path another Paths key matches. It does so also when a server
+  or a credential is still to be chosen, or when the input gives a required
+  parameter. It used to answer ready or ask for context first. The adapter's
+  README lists the cases a preflight still leaves to the call.
+
+- A `request-unbuildable` refusal of a constant parameter names the parameter and
+  no longer counts the sources the client has read, a number that changed between
+  a preflight and a call.
+
+- Send Swagger 2.0 path, query and header arrays under every `collectionFormat`:
+  `csv`, the default, `ssv`, `tsv` and `pipes`, beside `multi` in a query. An
+  operation declaring one was refused whole. An item holding the character that
+  joins the items is refused before any request, and an operation declaring an
+  array of arrays still is. An empty array is one empty value, so a query sends
+  it as `name=` only with `allowEmptyValue: true`. Pull writes `minItems: 1` on
+  a query array without that permission, so an existing `multi` binding reports
+  a stale input.
+
+- Refuse a `null`, array or object supplied for a Swagger 2.0 path, query or
+  header parameter that declares no array. A `null`, `[]` or `{}` was dropped
+  and the request sent without the parameter. Supply no value to leave out an
+  optional parameter. The 3.x kinds still leave such a value out.
+
 - A preflight refuses a constant OpenAPI 3.2 form body or whole query that holds
   a member the client cannot write, as every call does. It used to answer ready
   or ask for a credential first. The adapter's README lists the constants a
@@ -17,6 +48,13 @@
 - An OpenAPI 3.2 form refusal no longer states an `arrayFormat` entry that the
   member's declared shapes do not allow. It names the value, and its code is
   then `body-unsendable` instead of `array-format-required`.
+
+- Keep a Swagger 2.0 operation usable without its optional body when the adapter
+  cannot choose or encode that body, such as a tar upload or absent `consumes`.
+  Only a call that supplies the body is refused, before any request. Pull now
+  offers these operations without the body. When an optional POST or PUT body
+  mixes JSON with other types, a binding's `media: application/json` sends it.
+  Required bodies keep their behavior.
 
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against

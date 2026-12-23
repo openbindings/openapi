@@ -2226,11 +2226,10 @@ async fn a_swagger_read_only_field_from_another_all_of_schemas_additional_proper
 /// Swagger 2.0: an optional PATCH body whose `consumes` mixes a concrete JSON type with
 /// `text/plain` or another non-form concrete type, in either order, elects no algorithm. Left
 /// out, the request goes without content; supplied, it goes only under a JSON `media` the
-/// binding names, as that label, and never under another type or none. A required body and an
-/// optional POST body under the same `consumes` keep their refusals.
+/// binding names, as that label, and never under another type or none. An optional POST body
+/// follows the same rule, and a required body keeps its refusals.
 #[tokio::test]
-async fn a_swagger_optional_patch_body_under_mixed_consumes_is_omissible_and_sent_only_as_elected_json()
- {
+async fn a_swagger_optional_body_under_mixed_consumes_is_omissible_and_sent_only_as_elected_json() {
     let json_patch = "application/json-patch+json";
     let mut failures = Vec::new();
     for other in ["text/plain", "application/xml"] {
@@ -2276,8 +2275,17 @@ async fn a_swagger_optional_patch_body_under_mixed_consumes_is_omissible_and_sen
                     Some((None, "")),
                 ),
                 ("/optional", "patch", Some(other), supplied, None),
-                ("/optional", "patch", Some(other), "{}", None),
-                ("/optional", "post", None, "{}", None),
+                ("/optional", "patch", Some(other), "{}", Some((None, ""))),
+                ("/optional", "post", None, "{}", Some((None, ""))),
+                ("/optional", "post", None, supplied, None),
+                ("/optional", "post", Some(other), supplied, None),
+                (
+                    "/optional",
+                    "post",
+                    Some(json_patch),
+                    supplied,
+                    Some((Some(json_patch), body)),
+                ),
                 ("/required", "patch", None, "{}", None),
                 ("/required", "patch", None, supplied, None),
                 (

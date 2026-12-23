@@ -5866,9 +5866,22 @@ async fn swagger20_repeated_query() {
             .any(|r| r["status"] == "stale"),
         "{changed}"
     );
-    for format in ["csv", "pipes", "ssv", "tsv"] {
+    // Every other format joins the items. An array of arrays stays omitted.
+    for (format, target) in [
+        ("csv", "https://legacy.example/list?tag=abc,def"),
+        ("pipes", "https://legacy.example/list?tag=abc%7Cdef"),
+        ("ssv", "https://legacy.example/list?tag=abc%20def"),
+        ("tsv", "https://legacy.example/list?tag=abc%09def"),
+    ] {
         api["paths"]["/list"]["get"]["parameters"][0]["collectionFormat"] = json!(format);
-        let omitted = pulled(KIND_20, &api.to_string()).await;
+        let offered = pulled(KIND_20, &api.to_string()).await;
+        let input = r#"{"tag":["abc","def"]}"#;
+        let (get, _) = run(&offered.document, "list", input, None, reply(204, None, "")).await;
+        assert_eq!(get.target, target);
+        let mut nested = api.clone();
+        nested["paths"]["/list"]["get"]["parameters"][0]["items"] =
+            json!({"type":"array","items":{"type":"string"}});
+        let omitted = pulled(KIND_20, &nested.to_string()).await;
         assert_eq!(sdk::omissions(&omitted.result).len(), 1);
     }
 }
@@ -6276,12 +6289,12 @@ async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_elect
         assert_eq!(sent[0].target, target, "{choices}");
         assert_eq!(sent[0].body, None, "{choices}");
         assert_eq!(sent[0].header("content-type"), None, "{choices}");
-        // Elections nothing can be sent under send no body. A declared type the preview
-        // cannot send refuses every call; an undeclared one leaves an optional body
-        // omissible and refuses a supplied one as unchosen, not unmatched.
-        for (media, code, bodiless) in [
-            (yaml, "swagger-profile-unimplemented", false),
-            ("application/other+json", "request-media-unchosen", true),
+        // Elections nothing can be sent under refuse a supplied body and leave an optional
+        // one omissible: a declared type the preview cannot send as unimplemented, and an
+        // undeclared one as unchosen, not unmatched.
+        for (media, code) in [
+            (yaml, "swagger-profile-unimplemented"),
+            ("application/other+json", "request-media-unchosen"),
         ] {
             let mut choice = unelected.clone();
             choice["media"] = json!(media);
@@ -6290,16 +6303,11 @@ async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_elect
             assert!(!ok && sent.is_empty(), "{choices} {media}: {why} {sent:?}");
             assert_eq!(why, code, "{choices} {media}");
             let (ok, why, sent) = outcome(request(&choice), "{}").await;
-            if bodiless {
-                assert!(ok && sent.len() == 1, "{choices} {media}: {why} {sent:?}");
-                assert_eq!(sent[0].method, "PATCH", "{choices} {media}");
-                assert_eq!(sent[0].target, target, "{choices} {media}");
-                assert_eq!(sent[0].body, None, "{choices} {media}");
-                assert_eq!(sent[0].header("content-type"), None, "{choices} {media}");
-            } else {
-                assert!(!ok && sent.is_empty(), "{choices} {media}: {why} {sent:?}");
-                assert_eq!(why, code, "{choices} {media}");
-            }
+            assert!(ok && sent.len() == 1, "{choices} {media}: {why} {sent:?}");
+            assert_eq!(sent[0].method, "PATCH", "{choices} {media}");
+            assert_eq!(sent[0].target, target, "{choices} {media}");
+            assert_eq!(sent[0].body, None, "{choices} {media}");
+            assert_eq!(sent[0].header("content-type"), None, "{choices} {media}");
         }
         // A missing host still challenges for a base URL before anything is sent.
         let mut hostless = api.clone();
@@ -6347,7 +6355,8 @@ async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_elect
     }
     // Once the election is gone it is held for its author, never exchanged or dropped. Pull
     // reports it unmatched, while a call refuses only a supplied body, as unchosen, and
-    // sends an absent one bodiless. Consumes the preview cannot send refuses every call.
+    // sends an absent one bodiless. Consumes the preview cannot send are held and refused as
+    // unimplemented instead.
     for (withdrawn, unmatched) in [
         (json!([STRATEGIC, yaml]), true),
         (json!(["application/other+json", yaml]), true),
@@ -6380,16 +6389,11 @@ async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_elect
         assert!(!ok && sent.is_empty(), "{withdrawn}: {why} {sent:?}");
         assert_eq!(why, refusal, "{withdrawn}");
         let (ok, why, sent) = outcome(BindingRequest::new(held, PATCH_KEY), "{}").await;
-        if unmatched {
-            assert!(ok && sent.len() == 1, "{withdrawn}: {why} {sent:?}");
-            assert_eq!(sent[0].method, "PATCH", "{withdrawn}");
-            assert_eq!(sent[0].target, target, "{withdrawn}");
-            assert_eq!(sent[0].body, None, "{withdrawn}");
-            assert_eq!(sent[0].header("content-type"), None, "{withdrawn}");
-        } else {
-            assert!(!ok && sent.is_empty(), "{withdrawn}: {why} {sent:?}");
-            assert_eq!(why, refusal, "{withdrawn}");
-        }
+        assert!(ok && sent.len() == 1, "{withdrawn}: {why} {sent:?}");
+        assert_eq!(sent[0].method, "PATCH", "{withdrawn}");
+        assert_eq!(sent[0].target, target, "{withdrawn}");
+        assert_eq!(sent[0].body, None, "{withdrawn}");
+        assert_eq!(sent[0].header("content-type"), None, "{withdrawn}");
     }
 }
 
@@ -7420,8 +7424,8 @@ async fn swagger_patch_sole_range_elects_no_algorithm() {
         assert_eq!(observed[0], observed[1], "required={required}");
     }
     // A parameterized `application/*`, the range on another method, and a range beside an
-    // algorithm in either order, stay the preview's refusal, with or without an election and
-    // whether or not the body is required.
+    // algorithm in either order, stay the preview's refusal of a supplied body, with or
+    // without an election. Pull withholds the binding only when the body is required.
     let put = |consumes: Value| {
         let mut api = patch_api(consumes);
         let item = api["paths"]["/items"].as_object_mut().unwrap();
@@ -7453,12 +7457,12 @@ async fn swagger_patch_sole_range_elects_no_algorithm() {
         json!([MERGE, "*/*"]),
         json!(["*/*", MERGE]),
     ] {
-        for api in [
-            patch_api(consumes.clone()),
-            optional(patch_api(consumes.clone())),
+        for (api, offered) in [
+            (patch_api(consumes.clone()), 0),
+            (optional(patch_api(consumes.clone())), 1),
         ] {
             let fresh = pulled(KIND_20, &api.to_string()).await;
-            assert!(sdk::added(&fresh.result).is_empty(), "{consumes}");
+            assert_eq!(sdk::added(&fresh.result).len(), offered, "{consumes}");
             let source = sdk::source_data(&api, None);
             for binding in [&authored, &elected] {
                 let (ok, why, sent) =
