@@ -18,6 +18,19 @@
 - A `request-unbuildable` refusal of a constant parameter names the parameter and
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
+- Send Swagger 2.0 path, query and header arrays under every `collectionFormat`:
+  `csv`, the default, `ssv`, `tsv` and `pipes`, beside `multi` in a query. An
+  operation declaring one was refused whole. An item holding the character that
+  joins the items is refused before any request, and an operation declaring an
+  array of arrays still is. An empty array is one empty value, so a query sends
+  it as `name=` only with `allowEmptyValue: true`. Pull writes `minItems: 1` on
+  a query array without that permission, so an existing `multi` binding reports
+  a stale input.
+
+- A preflight refuses a constant OpenAPI 3.2 form body or whole query that holds
+  a member the client cannot write, as every call does. It used to answer ready
+  or ask for a credential first. The adapter's README lists the constants a
+  preflight cannot judge ahead of a call.
 
 - A form member that a binding gives as a constant, and whose name or value
   holds a delimiter of its style, is refused as `body-unsendable` instead of

@@ -1600,29 +1600,43 @@ no full Swagger 2.0 conformance is claimed.
   declaration overrides the Path Item's in both directions. Without that permission, or
   with `false` or a value that is not a boolean, a supplied empty string refuses before any
   request (`parameter-value-unsendable`), and the message names the parameter and where
-  the empty string is in the input. Under `collectionFormat: multi` each item is its own
-  pair, so `["", "x"]` needs the permission too. A scalar declaration takes one scalar,
+  the empty string is in the input. An empty array is one empty value, so `[]` needs the
+  permission and is then sent as `name=`. Under `collectionFormat: multi` each item is its
+  own pair, so `["", "x"]` needs the permission too. Joined items are one pair, so `[""]`
+  needs it and `["", "x"]` does not. A scalar declaration takes one scalar,
   and an array or object given to one keeps its earlier refusal with or without the
   permission. A member map's empty constant refuses every call, and a preflight refuses it
   too. An omitted optional parameter stays omitted, a missing required one still refuses
-  (`parameter-required-absent`), `null` and `[]` keep their earlier handling, and a space,
-  `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema,
-  or on its items under `multi`, keeps a larger `minLength`, and leaves `type`, `format`
+  (`parameter-required-absent`), a scalar's `null` and `[]` keep their earlier handling, and a space,
+  `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema.
+  On an array it writes `minItems: 1`, and `minLength: 1` on the items under `multi` only.
+  It keeps a larger bound, and leaves `type`, `format`
   and `enum` as declared. A schema admitting no string, such as an `integer` one, is
   unchanged. A later pull reports a changed permission as a stale input. A call through a
   binding pulled before this rule already refuses an unpermitted empty value. The next pull
   reports that binding `stale` with a `breaking` change, proposes the input with
-  `minLength: 1`, and leaves the binding data as it is. Path and header parameters ignore
+  those bounds, and leaves the binding data as it is. Path and header parameters ignore
   `allowEmptyValue`.
-- **OpenAPI 3.x keys under `multi`.** A query array under `collectionFormat: multi` sends
-  one pair per item, each item percent-encoded once as data. Any `style`, `explode`,
+- **Arrays outside the body.** A path, query or header array of string, number, integer or
+  boolean items is written under its `collectionFormat`: joined with `,` for `csv`, the
+  default, a space for `ssv`, a tab for `tsv` or `|` for `pipes`, or in a query one pair per
+  item for `multi`. In a path or query each item is percent-encoded once, and so is a
+  space, tab or `|` between items. A header carries both as they are. A number is written
+  as the canonical numeral of its exact value. Swagger 2.0 defines no escape, so an item
+  holding the character that joins the items refuses before any request
+  (`parameter-value-unsendable`), a single item included. So does anything but an array of
+  strings, numbers and booleans, a `null` included. An empty array is one empty value: an
+  empty header field, or `name=` in a query that permits it. A path segment it would leave
+  empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
+  the array with its items, and does not state the refused character in the schema. A
+  target declaring an array of arrays is refused (`swagger-profile-unimplemented`).
+- **OpenAPI 3.x keys on an array.** Any `style`, `explode`,
   `allowReserved` or `content` the declaration also holds is left unread. Swagger 2.0
   defines none of these keys, and the client reads none of them there. The checks of
   the items and of `allowEmptyValue` still apply, a malformed Swagger declaration keeps
   its refusal, and a pull projects the array as it does without those keys.
-- **Outside this preview.** `formData` parameters, and arrays outside the body other than
-  query arrays of primitive items under `collectionFormat: multi`, are outside this initial
-  preview. Not every security definition is covered.
+- **Outside this preview.** `formData` parameters, and arrays of arrays outside the body, are
+  outside this initial preview. Not every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
 `properties`, schema-valued `additionalProperties`, `items`, `allOf` and references.

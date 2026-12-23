@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 use crate::sdk;
 use dynamic_openapi_client::{
-    Cancellation, Outcome,
+    Cancellation, Header, Outcome,
     transport::{
         BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
         TransportResult, UploadState,
@@ -45,6 +45,15 @@ pub fn host_status(
     seen: Seen,
     status: u16,
 ) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
+    host_reply(seen, status, None, &[])
+}
+/// A recording host answering `status` with `body` under `media`.
+pub fn host_reply(
+    seen: Seen,
+    status: u16,
+    media: Option<&'static str>,
+    body: &'static [u8],
+) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
     move |request, cancellation| {
         let seen = seen.clone();
         Box::pin(async move {
@@ -70,8 +79,11 @@ pub fn host_status(
                         });
                         let mut response = ResponseInput::new(
                             status,
-                            vec![],
-                            Arc::from([]),
+                            media
+                                .map(|media| Header::new("content-type", media))
+                                .into_iter()
+                                .collect(),
+                            Arc::from(body),
                             BodyState::Complete,
                             Provenance::Wire,
                         );

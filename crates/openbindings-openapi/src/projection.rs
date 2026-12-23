@@ -3391,7 +3391,10 @@ impl<'a> Projector<'a> {
                             )?;
                             let empty_refused = profile.empty_refused.contains(param.name());
                             if location == "query" && empty_refused {
-                                nonempty(&mut schema);
+                                let array = profile
+                                    .swagger_arrays
+                                    .get(&(location, param.name().to_owned()));
+                                nonempty(&mut schema, array.copied());
                             }
                             schema
                         }
@@ -4302,31 +4305,41 @@ fn binary_schema(nullable: bool) -> J {
 
 /// A Swagger 2.0 query member's schema that rules out the empty string, as a call does
 /// without `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A schema admitting strings gains
-/// `minLength: 1` unless a greater `minLength` is already there, and so do the items of an
-/// array. The preview admits a query array only under `multi`, where each item is its own
-/// pair. A schema admitting no string keeps its own constraints alone.
-fn nonempty(schema: &mut J) {
+/// `minLength: 1` unless a greater `minLength` is already there. An `array` gains
+/// `minItems: 1` the same way, since an empty array is one empty value, and so do its items
+/// `minLength: 1` under `multi`, where each is its own pair. In a joined array an item can be
+/// empty beside others, so its items keep their own constraints; a call still refuses the
+/// sole item `""`. A schema admitting no string keeps its own constraints alone.
+fn nonempty(schema: &mut J, array: Option<analysis::SwaggerArray>) {
     let J::Obj(members) = schema else {
         return;
     };
-    let admits = |name: &str| match members.iter().find(|(key, _)| key == "type") {
-        None => true,
-        Some((_, J::Str(declared))) => declared == name,
-        Some((_, J::Arr(types))) => types.contains(&J::str(name)),
-        Some(_) => false,
-    };
-    let (array, string) = (admits("array"), admits("string"));
-    if array && let Some((_, items)) = members.iter_mut().find(|(key, _)| key == "items") {
-        nonempty(items);
-    }
-    if !string {
+    if let Some(array) = array {
+        at_least_one(members, "minItems");
+        if array.delimiter.is_none()
+            && let Some((_, items)) = members.iter_mut().find(|(key, _)| key == "items")
+        {
+            nonempty(items, None);
+        }
         return;
     }
-    // A `minLength` written here is a nonnegative integer its dialect admits.
-    match members.iter_mut().find(|(key, _)| key == "minLength") {
+    let string = match members.iter().find(|(key, _)| key == "type") {
+        None => true,
+        Some((_, J::Str(declared))) => declared == "string",
+        Some((_, J::Arr(types))) => types.contains(&J::str("string")),
+        Some(_) => false,
+    };
+    if string {
+        at_least_one(members, "minLength");
+    }
+}
+/// Raise the lower bound `keyword` to 1, or keep a greater one. A bound written here is a
+/// nonnegative integer its dialect admits.
+fn at_least_one(members: &mut Vec<(String, J)>, keyword: &str) {
+    match members.iter_mut().find(|(key, _)| key == keyword) {
         Some((_, J::Raw(token))) if token.parse::<f64>().is_ok_and(|n| n >= 1.0) => {}
         Some((_, bound)) => *bound = J::Raw("1".into()),
-        None => members.push(("minLength".into(), J::Raw("1".into()))),
+        None => members.push((keyword.into(), J::Raw("1".into()))),
     }
 }
 

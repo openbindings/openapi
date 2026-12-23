@@ -169,6 +169,8 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         // allowEmptyValue: true sends name=, once per empty multi item.
         (json!({"open": ""}), "need=x&open="),
         (json!({"marks": [""]}), "marks=&need=x"),
+        // An empty array is one empty value.
+        (json!({"marks": []}), "marks=&need=x"),
         (json!({"marks": ["", "y"]}), "marks=&marks=y&need=x"),
         (json!({"tags": ["y", "z"]}), "need=x&tags=y&tags=z"),
         // The operation's declaration grants what the Path Item's did not.
@@ -197,16 +199,18 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         let refused = call(None, &native(query)).await;
         refused.empty(at, ("input", parameter.as_str()));
     }
-    // A required parameter left out is still absent, and the multi refusals of null and []
-    // are unchanged.
+    // A required parameter left out is still absent. An empty array is one empty value, which
+    // needs the permission too, and a null is no array.
     let absent = call(None, &json!({"query": {}})).await;
     absent.refused("parameter-required-absent");
-    for tags in [json!([]), json!(null)] {
-        let refused = call(None, &native(json!({"tags": tags}))).await;
+    let refused = call(None, &native(json!({"tags": []}))).await;
+    refused.empty("/query/tags is an empty array", ("input", "/query/tags"));
+    for name in ["tags", "marks"] {
+        let refused = call(None, &native(json!({name: null}))).await;
         let why = refused.refused("parameter-value-unsendable");
         let message = why.message().unwrap_or_default();
         assert!(!message.contains("allowEmptyValue"), "{message}");
-        assert!(message.contains("nonempty array"), "{message}");
+        assert!(message.contains("needs an array of string"), "{message}");
     }
     // A scalar declaration takes one scalar. An array or object given to one meets the
     // refusal an array with no empty string meets, and the permission changes nothing.
@@ -362,7 +366,7 @@ async fn a_pull_projects_the_rule_and_a_refresh_reports_a_changed_declaration() 
         input["properties"],
         json!({
             "need": nonempty, "q": nonempty, "strict": nonempty, "open": string,
-            "tags": {"type": "array", "items": nonempty},
+            "tags": {"type": "array", "items": nonempty, "minItems": 1},
             "marks": {"type": "array", "items": string},
             "scope": nonempty, "via": string,
             // A larger bound stays, a smaller one is raised, and enum and type stay as
@@ -380,9 +384,12 @@ async fn a_pull_projects_the_rule_and_a_refresh_reports_a_changed_declaration() 
     let schema = sdk::value(input);
     let empty = r#"{"need":"x","q":""}"#;
     let item = r#"{"need":"x","tags":["y",""]}"#;
+    let none = r#"{"need":"x","tags":[]}"#;
     let permitted = r#"{"need":"x","open":"","marks":[""]}"#;
     assert!(!sdk::satisfies(&schema, empty));
     assert!(!sdk::satisfies(&schema, item));
+    assert!(!sdk::satisfies(&schema, none));
+    assert!(sdk::satisfies(&schema, r#"{"need":"x","marks":[]}"#));
     assert!(sdk::satisfies(&schema, permitted));
 
     // The pulled binding sends and refuses as an authored one does.

@@ -277,6 +277,29 @@ impl QueryStyle {
         self.style == QueryKind::DeepObject || self.style != QueryKind::Form && self.explode
     }
 }
+/// How a Swagger 2.0 non-body array parameter writes its items: its `collectionFormat`,
+/// `csv` when absent, and the character between items. Under `multi` there is none, since
+/// each item is its own query pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwaggerArray {
+    pub format: &'static str,
+    pub delimiter: Option<char>,
+}
+impl SwaggerArray {
+    /// `None` for a `collectionFormat` Swagger 2.0 does not define.
+    fn read(parameter: &Value) -> Option<Self> {
+        let declared = parameter.get("collectionFormat");
+        let (format, delimiter) = match declared.as_ref().map_or(Some("csv"), |v| v.as_str())? {
+            "csv" => ("csv", Some(',')),
+            "ssv" => ("ssv", Some(' ')),
+            "tsv" => ("tsv", Some('\t')),
+            "pipes" => ("pipes", Some('|')),
+            "multi" => ("multi", None),
+            _ => return None,
+        };
+        Some(Self { format, delimiter })
+    }
+}
 pub(crate) const QUOTED_JSON_COOKIE: &str =
     "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
 pub(crate) const QUERY_BODY_EXCLUDED: &str = "query-request-body-excluded";
@@ -761,8 +784,8 @@ pub(crate) struct Profile {
     /// Each query parameter with a style, by name: its style, whether it explodes, and
     /// whether it allows reserved characters.
     pub query_styles: BTreeMap<String, QueryStyle>,
-    /// Swagger 2.0 query parameters represented by repeated pairs.
-    pub repeated_queries: BTreeSet<String>,
+    /// Swagger 2.0 array parameters outside the body, by location and compared name.
+    pub swagger_arrays: BTreeMap<(&'static str, String), SwaggerArray>,
     /// Swagger 2.0 query parameters whose effective declaration does not set
     /// `allowEmptyValue: true`, so a value writing a pair with an empty value refuses
     /// (Swagger 2.0 §6.4.9).
@@ -884,6 +907,7 @@ impl Profile {
             + kept(self.parameter_repairs.values(), 0)
             + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
             + kept(&self.empty_refused, 64)
+            + kept(self.swagger_arrays.keys().map(|(_, name)| name), 64)
             + self
                 .content_type
                 .as_ref()
@@ -2212,24 +2236,22 @@ fn profile(
         {
             return Err(incomplete("The Swagger preview supports JSON body parameters. Other payloads and formData remain available for inspection.").into());
         }
+        // The client refuses a collectionFormat Swagger 2.0 does not define, and multi outside
+        // a query. The kind does not say how an array inside an array is written.
         for param in d.parameters.iter() {
             let raw = param.resolved().target;
             if raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
-                && !(crate::projection::place(param.location()) == "query"
-                    && raw
-                        .get("collectionFormat")
-                        .is_some_and(|v| v.as_str() == Some("multi"))
-                    && raw
-                        .get("items")
-                        .and_then(|items| items.get("type"))
-                        .is_some_and(|v| {
-                            matches!(
-                                v.as_str(),
-                                Some("string" | "number" | "boolean" | "integer")
-                            )
-                        }))
+                && !raw
+                    .get("items")
+                    .and_then(|items| items.get("type"))
+                    .is_some_and(|v| {
+                        matches!(
+                            v.as_str(),
+                            Some("string" | "number" | "boolean" | "integer")
+                        )
+                    })
             {
-                return Err(incomplete("The Swagger preview supports non-body arrays only as multi query parameters with primitive items.").into());
+                return Err(incomplete("The Swagger preview supports arrays outside the body only with string, number, integer or boolean items.").into());
             }
         }
     }
@@ -2259,7 +2281,7 @@ fn profile(
     let mut content = BTreeMap::new();
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
-    let mut repeated_queries = BTreeSet::new();
+    let mut swagger_arrays = BTreeMap::new();
     let mut empty_refused = BTreeSet::new();
     let mut raw_cookies = BTreeSet::new();
     let mut query_formats = crate::formats::Choices::new();
@@ -2313,18 +2335,17 @@ fn profile(
                 consumes,
             ));
         }
-        // Past the preview's check above, a Swagger 2.0 query array is a `multi` one, which
-        // sends each item as its own pair. Swagger 2.0 defines no `style`, `explode`,
-        // `allowReserved` or `content`, and the client reads none of them for it, so the
-        // profile reads them only for other parameters.
-        let multi = kind == Kind::Swagger20
-            && location == "query"
-            && raw.get("type").is_some_and(|v| v.as_str() == Some("array"));
-        let styling = |key: &str| raw.get(key).filter(|_| !multi);
+        // A Swagger 2.0 array is written under its `collectionFormat` alone. Swagger 2.0
+        // defines no `style`, `explode`, `allowReserved` or `content`, and the client reads
+        // none of them for it, so the profile reads them only for other parameters.
+        let array =
+            kind == Kind::Swagger20 && raw.get("type").is_some_and(|v| v.as_str() == Some("array"));
+        if array {
+            let format = SwaggerArray::read(&raw).ok_or(DECLARATION_UNUSABLE)?;
+            swagger_arrays.insert((location, compared.clone()), format);
+        }
+        let styling = |key: &str| raw.get(key).filter(|_| !array);
         if kind == Kind::Swagger20 && location == "query" {
-            if multi {
-                repeated_queries.insert(param.name().to_owned());
-            }
             // Only an explicit `true` permits an empty value. A value of another JSON type
             // permits nothing.
             if !raw
@@ -2658,7 +2679,7 @@ fn profile(
             query_styles.insert(name.clone(), query);
         }
         if location == "path"
-            && raw.get("content").is_none()
+            && styling("content").is_none()
             && key_path.split('/').any(|segment| {
                 segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(name.as_str())
             })
@@ -2803,7 +2824,7 @@ fn profile(
         content,
         path_styles,
         query_styles,
-        repeated_queries,
+        swagger_arrays,
         empty_refused,
         content_type,
         unavailable,
