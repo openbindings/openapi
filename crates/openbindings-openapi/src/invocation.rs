@@ -3138,6 +3138,7 @@ fn unbuildable(
                     ..
                 }) => "querystring",
                 Some(At::Parameter { .. }) => "query",
+                _ if query.is_some() => "querystring",
                 _ => "body",
             };
             let brackets = dynamic_openapi_client::ArrayFormat::Brackets;
