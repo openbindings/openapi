@@ -47,6 +47,12 @@
 - An OpenAPI 3.2 form refusal no longer states an `arrayFormat` entry that the
   member's declared shapes do not allow. It names the value, and its code is
   then `body-unsendable` instead of `array-format-required`.
+- Keep a Swagger 2.0 operation usable without its optional body when the adapter
+  cannot choose or encode that body, such as a tar upload or absent `consumes`.
+  Only a call that supplies the body is refused, before any request. Pull now
+  offers these operations without the body. When an optional POST or PUT body
+  mixes JSON with other types, a binding's `media: application/json` sends it.
+  Required bodies keep their behavior.
 
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against

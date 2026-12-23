@@ -2382,7 +2382,10 @@ impl<'a> Projector<'a> {
             let member = match (input_row, schema, projected) {
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
-                        if non_object_forms {
+                        let media = binding.and_then(|b| b.media.as_deref());
+                        if let Some((said, remedy)) = requested.unimplemented(media) {
+                            Some((said.to_string(), Some(remedy)))
+                        } else if non_object_forms {
                             let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
                             Some((said.to_owned(), None))
                         } else if requested.needs_election()

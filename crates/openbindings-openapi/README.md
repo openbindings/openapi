@@ -1560,8 +1560,8 @@ no full Swagger 2.0 conformance is claimed.
   `produces`, where an operation's own list overrides the document's. The basic supported
   body path is a `body` parameter sent as JSON under a declared media type.
   The POST and PUT [request media](#request-media) convention applies to
-  `consumes: ["*/*"]`. For those methods the preview still refuses absent or
-  empty effective `consumes` and a sole `application/*`. It treats `text/json`
+  `consumes: ["*/*"]`. For those methods the preview still cannot send a body under
+  absent or empty effective `consumes` or a sole `application/*`. It treats `text/json`
   as JSON even outside PATCH, where the Swagger draft uses character media.
   When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
@@ -1569,6 +1569,16 @@ no full Swagger 2.0 conformance is claimed.
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
   octets already are XML, and they are sent as they are. No JSON object is converted to
   XML. Not every media type is covered.
+- **Optional bodies.** When the preview cannot choose or encode an optional body, the
+  operation stays usable without it, and the call carries no body and no `Content-Type`.
+  A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull
+  offers the operation without the body and says why, and a refresh leaves an authored
+  body slot for its author. When an optional body outside PATCH mixes a concrete JSON type
+  with any other type or range, nothing chooses for it. A supplied body is refused as
+  `request-media-unchosen` until the binding's `media` names a declared JSON type. An
+  optional body is not sent as `text/json` beside a type that is not JSON. A required body
+  in the same position still refuses every call, and so does an operation that declares
+  `formData` or whose `consumes` holds text that is not a media type.
 - **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
@@ -1578,17 +1588,16 @@ no full Swagger 2.0 conformance is claimed.
   either order, nothing elects an algorithm, and a pull writes no `media`. Left out, the
   body is not sent and the request goes without content or `Content-Type`, with no `media`
   or with the JSON one. Supplied, it is sent only when the binding's `media` names the JSON
-  type, as that `Content-Type`. Without `media` it is refused. A `media` naming the other
-  type refuses the call whether or not the body is supplied. A required body under the same
-  `consumes` still needs the JSON `media`, and an optional POST body keeps its refusal.
+  type, as that `Content-Type`. Without `media`, or with one naming the other type, it is
+  refused. A required body under the same `consumes` still needs the JSON `media`.
   This mixed `consumes` rule covers the Swagger 2.0 preview only. Within the preview's
   media limits the other PATCH rules follow [request media](#request-media), so
   `[application/json, text/json]` sends `application/json`, the two sharing the body
   parameter's schema. When the effective `consumes` is absent or empty, a PATCH body
   follows the rule for a sole `*/*`. A supplied body needs a concrete `media`, which is
   sent as written, and an optional body can be left out. A pull explains the missing
-  media, and a refresh keeps an explicit `media`. Other methods keep the
-  `swagger-profile-unimplemented` refusal.
+  media, and a refresh keeps an explicit `media`. For other methods the preview sends no
+  body there (`swagger-profile-unimplemented`).
 - **`readOnly`.** Before any request, once the input is mapped, the call checks only the
   body properties supplied against the body schema's `readOnly`. A supplied property the
   schema proves `readOnly` refuses (`body-unsendable`) and is never silently discarded. A

@@ -2220,7 +2220,8 @@ fn profile(
         if d.responses.is_empty() {
             return Err(incomplete("Swagger 2.0 requires response declarations.").into());
         }
-        // A PATCH body without consumes is read as a sole `*/*` ([`crate::media`]).
+        // A PATCH body without consumes is read as a sole `*/*`, and any other optional one
+        // is only left out ([`crate::media`]).
         if let Some(body) = &d.request_body
             && (body
                 .declaration
@@ -2230,6 +2231,7 @@ fn profile(
                 .as_deref()
                 != Some("body")
                 || body.media.is_empty()
+                    && body.required
                     && !(body.media_unrestricted
                         && operation.method() == Method::Patch
                         && body.declaration.target.get("content").is_none()))
