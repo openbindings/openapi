@@ -7,11 +7,25 @@ scope and serialization: all resolved Cargo packages except workspace members,
 including development/platform packages, sorted by (name, version), followed by
 the pinned npm TypeScript development tool. No platform filter is applied.
 
-Select top-level LICENSE/COPYING/COPYRIGHT/NOTICE files case-insensitively, plus
-the SDK schema crate's embedded schemas/LICENSE files. Git packages without local texts
-use their checkout's root LICENSE under repository/LICENSE. Packages with no
-source texts retain an empty notices list, as in the original inventory; this
-does not assert that their declared license expression replaces those texts.
+A package's notices are its files, at any depth and in any case, that are in a
+directory named for licenses, such as .licenses or LICENSES, or whose names start
+with LICENSE, UNLICENSE, COPYING, COPYRIGHT, NOTICE or THIRD-PARTY, have NOTICE or
+NOTICES as a word, or are AUTHORS. Notices found only in source comments are not
+collected.
+
+A package has its own terms when a license file at its root holds the wording of a
+license. Its name may add only words of the package's declared license, as in
+LICENSE-MIT, and .txt or .md. Another license file, such as LICENSE-vendored or one
+in LICENSES, counts only if a root license file so named points to it. An AUTHORS or
+NOTICE file, a third-party notice, a vendored directory's license and a file that
+only names a license do not count. A Git package without its own terms also takes
+its checkout's root license and notice files, under repository/. A registry package
+without them also takes its exact name and version's entries in
+attribution/retrieved/index.json: upstream texts stored by SHA-256, each with a URL
+pinned to the commit the package records in its .cargo_vcs_info.json. A package
+still without its own terms is an error. This inventory makes no claim that the
+texts satisfy any license.
+
 TypeScript contributes LICENSE.txt and ThirdPartyNoticeText.txt. Hash original
 bytes; normalize CRLF/CR to LF and strip trailing whitespace only when rendering
 notice bodies. JSON uses two-space indentation, ASCII escapes and a final LF.
@@ -43,10 +57,23 @@ EMBEDDED = {
     "inventory": EVALUATOR / "BILL-OF-MATERIALS.json",
     "notices": EVALUATOR / "THIRD-PARTY-NOTICES.txt",
 }
+RETRIEVED = ROOT / "tools/attribution/retrieved"
 PREAMBLE = (
     "OpenBindings OpenAPI implementation dependency attribution\n"
     f"The notices of the evaluator module it embeds are in {EMBEDDED['notices'].as_posix()}.\n"
 )
+
+LICENSE = r'(?:un)?licen[cs]e|copying|copyright'
+LICENSE_DIRECTORY = re.compile(r'\.?licen[cs]es?', re.I)
+NOTICE = re.compile(rf'{LICENSE}|third[-_]?party|(.*[-_. ])?notices?([-_. ]|$)|authors(\.(txt|md))?$', re.I)
+POINTED = re.compile(rf'(?:{LICENSE})[^/]*|{LICENSE_DIRECTORY.pattern}/[^/]+', re.I)
+# Wording from the operative text of a license, which a pointer to one lacks.
+TERMS = re.compile(
+    r'permission is hereby granted|permission to use, copy, modify|redistribution and use in source and binary'
+    r'|terms and conditions for use, reproduction|free and unencumbered software|provided .as.is., without any express'
+    r'|mozilla public license version 2\.0 =|overtly, fully, permanently, irrevocably and unconditionally waives'
+    r'|a data recipient may use, modify, and share the data', re.I)
+PINNED = re.compile(r'https://raw\.githubusercontent\.com/[^/]+/[^/]+/([0-9a-f]{40})/[^\s]+')
 
 
 def json_bytes(value):
@@ -63,37 +90,77 @@ def metadata():
     return json.loads(result.stdout)
 
 
+def supplements(directory):
+    """The stored upstream texts by package name and version."""
+    result = {}
+    for entry in json.loads((directory / 'index.json').read_text(encoding='utf-8'))['notices']:
+        data = (directory / f"{entry['sha256']}.txt").read_bytes()
+        if hashlib.sha256(data).hexdigest() != entry['sha256']:
+            raise ValueError(f"stored text does not match its SHA-256: {entry['sha256']}.txt")
+        result.setdefault((entry['name'], entry['version']), []).append((entry['path'], data, entry['retrieved_from']))
+    return result
+
+
+def retrieved(package, source, stored):
+    notices = stored.get((package['name'], package['version']), [])
+    for path, _, url in notices:
+        pinned = PINNED.fullmatch(url)
+        commit = json.loads((source / '.cargo_vcs_info.json').read_text(encoding='utf-8'))['git']['sha1']
+        if not pinned or pinned[1] != commit:
+            raise ValueError(f"{package['name']} {package['version']}: {path} is not from its recorded commit {commit}")
+    return notices
+
+
+def repository_root(source):
+    for directory in source.parents:
+        if (directory / '.git').exists():
+            return directory
+    raise ValueError(f'no Git checkout root for {source}')
+
+
 def is_notice(path):
-    return path.is_file() and re.match(r"^(license|copying|copyright|notice)", path.name, re.I)
+    *directories, name = path.split('/')
+    return bool(NOTICE.match(name) or any(LICENSE_DIRECTORY.fullmatch(d) for d in directories))
 
 
-def source_notices(package):
-    source = Path(package["manifest_path"]).resolve().parent
-    paths = [(p.name, p) for p in source.iterdir() if is_notice(p)]
-    if package["name"] == "openbindings-internal-schema":
-        paths.extend(
-            (p.relative_to(source).as_posix(), p)
-            for p in (source / "schemas").rglob("*")
-            if p.is_file() and p.name.upper().startswith("LICENSE")
-        )
-    if not paths and package["source"].startswith("git+"):
-        checkout = source
-        while not (checkout / ".git").exists():
-            if checkout.parent == checkout:
-                raise ValueError(f"no Git checkout root for {source}")
-            checkout = checkout.parent
-        license_path = checkout / "LICENSE"
-        if not license_path.is_file():
-            raise ValueError(f"no repository LICENSE for {package['name']}")
-        paths.append(("repository/LICENSE", license_path))
-    return sorted(paths)
+def names_own_license(path, declared):
+    named = re.fullmatch(rf'(?:{LICENSE})([^/]*)', path.removeprefix('repository/'), re.I)
+    words = re.compile(r'[a-z]+|[0-9]+')
+    return bool(named) and set(words.findall(named[1].lower())) <= {*words.findall((declared or '').lower()), 'txt', 'md'}
 
 
-def package_record(package, paths):
+def has_own_terms(notices, declared):
+    """Whether a stored text, or a license file that is the package's own, holds license wording."""
+    texts = {path: ' '.join(data.decode('utf-8', 'replace').split()) for path, data, _ in notices}
+    own = {path for path in texts if names_own_license(path, declared)}
+    pointed = {path for path in texts if POINTED.fullmatch(path) and any(path in texts[file] for file in own)}
+    return any(TERMS.search(texts[path]) for path in own | pointed | {path for path, _, url in notices if url})
+
+
+def notices_of(package, stored):
+    """Each notice as its path, its bytes and the URL it was retrieved from, if any."""
+    source = Path(package['manifest_path']).resolve().parent
+    origin = package['source'] or 'path'
+    if not origin.startswith(('registry+', 'git+')):
+        raise ValueError(f"unsupported source for {package['name']}: {origin}")
+    paths = {p.relative_to(source).as_posix(): p for p in source.rglob('*') if p.is_file()}
+    notices = [(path, paths[path].read_bytes(), None) for path in sorted(paths) if is_notice(path)]
+    if not has_own_terms(notices, package['license']):
+        if origin.startswith('git+'):
+            notices += [(f'repository/{p.name}', p.read_bytes(), None) for p in sorted(repository_root(source).iterdir())
+                        if p.is_file() and re.match(rf'{LICENSE}|notice', p.name, re.I)]
+        else:
+            notices += retrieved(package, source, stored)
+    if not has_own_terms(notices, package['license']):
+        raise ValueError(f"no license terms for {package['name']} {package['version']}. Add its upstream text, pinned to "
+                         'the commit it was published from, to tools/attribution/retrieved')
+    return notices
+
+
+def package_record(package, texts):
     notices, bodies = [], {}
-    for relative, path in paths:
-        data = path.read_bytes()
-        notices.append({"path": relative, "sha256": hashlib.sha256(data).hexdigest()})
+    for relative, data, url in texts:
+        notices.append({"path": relative, "sha256": hashlib.sha256(data).hexdigest(), "retrieved_from": url})
         bodies[relative] = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").rstrip()
     return {
         "name": package["name"],
@@ -128,7 +195,7 @@ def typescript_record():
         "name": installed["name"], "version": spec["version"],
         "license": installed["license"], "repository": repository,
         "source": "npm development dependency",
-    }, [(name, source / name) for name in ("LICENSE.txt", "ThirdPartyNoticeText.txt")])
+    }, [(name, (source / name).read_bytes(), None) for name in ("LICENSE.txt", "ThirdPartyNoticeText.txt")])
 
 
 def generate():
@@ -138,7 +205,15 @@ def generate():
         (p for p in graph["packages"] if p["id"] not in members),
         key=lambda p: (p["name"], p["version"]),
     )
-    items = [package_record(p, source_notices(p)) for p in packages]
+    stored = supplements(RETRIEVED)
+    items, gaps = [], []
+    for package in packages:
+        try:
+            items.append(package_record(package, notices_of(package, stored)))
+        except ValueError as error:
+            gaps.append(str(error))
+    if gaps:
+        raise ValueError("\n".join(gaps))
     items.append(typescript_record())
     notices = PREAMBLE
     for record, bodies in items:

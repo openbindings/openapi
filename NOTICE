@@ -21,5 +21,6 @@ DEPENDENCIES.json lists this repository's actual locked Cargo graph, including
 platform and development dependencies, and its TypeScript 5.9.3 development tool.
 It records declared license expressions, source identities and notice hashes.
 THIRD-PARTY-NOTICES.txt reproduces the license/notice files found in those cached
-package sources. This attribution inventory is not a claim that every listed
-package is part of every runtime build.
+package sources, and the upstream texts of packages whose sources lack their own.
+This attribution inventory is not a claim that every listed package is part of
+every runtime build.
