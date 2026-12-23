@@ -1873,6 +1873,32 @@ pub(crate) fn declaration_class(diagnostic: &Diagnostic) -> Option<crate::Refusa
     }
 }
 
+/// The schema a `$ref` at `reference` reaches in the client's graph, `None` when it does not
+/// resolve here.
+pub(crate) fn schema_target(
+    document: &Document,
+    reference: &Value,
+    cancellation: &dynamic_openapi_client::Cancellation,
+) -> Result<Option<Value>, Error> {
+    let id = reference.source_context().id;
+    let Some(handle) = document
+        .resources()
+        .find(|r| r.root().source_context().id == id)
+        .and_then(|r| r.schema_at(&reference.location().pointer).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(edge) = handle.references().ok().and_then(|mut edges| {
+        edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref)
+    }) else {
+        return Ok(None);
+    };
+    match edge.resolve_static_with_cancellation(cancellation) {
+        Ok(resolved) => Ok(Some(resolved.target().authored())),
+        Err(diagnostic) => stopped(&diagnostic, "description-limit").map_or(Ok(None), Err),
+    }
+}
+
 /// A client diagnostic that stops the analysis rather than judging the source: an
 /// exhausted budget, as this adapter's operational failure with the fixed `code`, or the
 /// caller's cancellation. `None` for any other.

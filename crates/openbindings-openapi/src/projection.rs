@@ -3762,6 +3762,10 @@ impl<'a> Projector<'a> {
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<J, Error> {
         let schema = fields.schema.as_ref();
+        // A declared file is its octets, whatever the media (OA20-042).
+        if self.file(schema)? {
+            return Ok(J::string(true));
+        }
         let declared = Media::parse(key);
         let Some(parsed) = selected.or(declared.as_ref().filter(|m| m.concrete())) else {
             if schema.is_some()
@@ -3866,6 +3870,25 @@ impl<'a> Projector<'a> {
                 .is_some_and(|handle| handle.keywords_supported()))
         .then_some(items)
     }
+    /// Whether a Swagger 2.0 response schema's root type is `file`, its references followed.
+    fn file(&self, schema: Option<&Value>) -> Result<bool, Error> {
+        let handle = schema.and_then(|schema| self.handle(schema));
+        let Some(mut handle) = handle.filter(|_| self.kind == Kind::Swagger20) else {
+            return Ok(false);
+        };
+        let mut seen = BTreeSet::new();
+        while handle.authored().get("$ref").is_some() {
+            if !seen.insert(self.identity(&handle)) {
+                return Ok(false);
+            }
+            let Some(target) = self.target(&handle)? else {
+                return Ok(false);
+            };
+            handle = target;
+        }
+        let ty = handle.authored().get("type");
+        Ok(ty.is_some_and(|ty| ty.as_str() == Some("file")))
+    }
     /// Whether the declared type at this schema or its static reference target
     /// requires a JSON representation for a wildcard success. A nullable type
     /// can still qualify. An unknown type gives no basis for choosing JSON.
@@ -3924,6 +3947,7 @@ impl<'a> Projector<'a> {
         let mut excluded_success = false;
         let mut malformed_success = false;
         let mut has_alternatives = false;
+        let mut only_files = true;
         for response in successes(d) {
             // successes visits default last. It elects a media only when no other
             // success declares content the binding can return.
@@ -3964,6 +3988,7 @@ impl<'a> Projector<'a> {
                     notes.push(("response-media-excluded", message, None));
                     continue;
                 }
+                only_files = only_files && self.file(fields.schema.as_ref())?;
                 let key = media.canonical();
                 if typed_wildcard {
                     typed_wildcard = matches!(key.as_str(), "*/*" | "application/*")
@@ -3977,6 +4002,16 @@ impl<'a> Projector<'a> {
         }
         if (malformed_success || excluded_success) && keys.is_empty() {
             return Ok((ResponseChoice::Unselected, None));
+        }
+        // A file is the same value whatever its media, so the binding names none.
+        if only_files && !keys.is_empty() {
+            let output = self.output(d, OutputMedia::All, emit, losses)?;
+            let choice = if has_alternatives {
+                ResponseChoice::SharedOutput
+            } else {
+                ResponseChoice::Unselected
+            };
+            return Ok((choice, output));
         }
         if typed_wildcard && keys.len() == 1 {
             let range = keys.first_key_value().unwrap().0;

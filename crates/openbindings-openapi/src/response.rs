@@ -542,11 +542,64 @@ fn unreadable(reason: impl Into<Message>, remedy: Remedy) -> Unread {
     Unread::Unreadable(reason.into(), remedy)
 }
 
+/// What the Response Object a status selects says of how Swagger 2.0 reads its content.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Declared {
+    /// A `schema` whose root type is `file`: content is its octets, whatever its
+    /// `Content-Type` (OA20-042).
+    File,
+    /// Nothing that changes how content is read.
+    Other,
+}
+impl Declared {
+    /// Of a Swagger 2.0 Response Object, its schema's references followed.
+    pub fn of(
+        document: &dynamic_openapi_client::Document,
+        response: &dynamic_openapi_client::exact::Value,
+        cancellation: &dynamic_openapi_client::Cancellation,
+    ) -> Result<Self, crate::Error> {
+        let Some(mut schema) = response.get("schema") else {
+            return Ok(Self::Other);
+        };
+        let mut seen = BTreeSet::new();
+        while schema.get("$ref").is_some() {
+            let site = (
+                schema.source_context().id,
+                schema.location().pointer.to_string(),
+            );
+            if !seen.insert(site) {
+                return Ok(Self::Other);
+            }
+            match crate::analysis::schema_target(document, &schema, cancellation)? {
+                Some(target) => schema = target,
+                None => return Ok(Self::Other),
+            }
+        }
+        let file = schema
+            .get("type")
+            .is_some_and(|ty| ty.as_str() == Some("file"));
+        Ok(if file { Self::File } else { Self::Other })
+    }
+}
+
+/// The rules a response's content is read under.
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    pub kind: crate::Kind,
+    pub declared: Declared,
+}
+impl From<crate::Kind> for Reading {
+    fn from(kind: crate::Kind) -> Self {
+        let declared = Declared::Other;
+        Self { kind, declared }
+    }
+}
+
 /// The value a complete final response carries, `Ok(None)` for none. `head`
 /// says whether the request was a HEAD request.
 pub(crate) fn content(
     outcome: &Outcome,
-    kind: crate::Kind,
+    reading: Reading,
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
@@ -560,7 +613,7 @@ pub(crate) fn content(
     let headers = outcome.headers().ok_or_else(failed)?;
     let status = outcome.status().ok_or_else(failed)?;
     value(
-        kind,
+        reading,
         headers,
         content,
         selected.filter(|_| (200..300).contains(&status)),
@@ -677,8 +730,8 @@ pub(crate) fn sequence_mismatch(
     if incremental(status, head, headers, Some(selected)).is_some() {
         return None;
     }
-    let kind = crate::Kind::OpenApi32;
-    value(kind, headers, &[], Some(selected), limits, mismatch).err()
+    let reading = crate::Kind::OpenApi32.into();
+    value(reading, headers, &[], Some(selected), limits, mismatch).err()
 }
 
 /// An output member map, owned: the member holding the value content becomes, or `None`
@@ -913,15 +966,19 @@ fn needs_decoding(headers: &[Header], provenance: Option<Provenance>) -> bool {
         .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
 }
 
-/// The value of a representation, chosen by its one `Content-Type`.
+/// The value of a representation, chosen by its one `Content-Type`, which a declared file
+/// leaves only to be compared with the binding's `responseMedia`.
 fn value(
-    kind: crate::Kind,
+    Reading { kind, declared }: Reading,
     headers: &[Header],
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
     mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<JsonValue, Unread> {
+    if declared == Declared::File && selected.is_none() {
+        return base64(content);
+    }
     let mut fields = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("content-type"));
@@ -967,6 +1024,9 @@ fn value(
         let (reason, sentence, action) = mismatch(selected, received);
         why.push(&sentence);
         return Err(Unread::Content(reason, why, action));
+    }
+    if declared == Declared::File {
+        return base64(content);
     }
     if kind == crate::Kind::OpenApi32 && crate::media::sequential(&media) {
         if crate::media::sequence_array(&media) {
@@ -1669,7 +1729,7 @@ mod tests {
                 ..Limits::default()
             };
             super::value(
-                crate::Kind::OpenApi32,
+                crate::Kind::OpenApi32.into(),
                 &[Header::new("content-type", "application/json-seq")],
                 b"",
                 None,
@@ -1688,7 +1748,7 @@ mod tests {
         let selected = crate::media::Media::parse("application/json; label=\"\u{fffd}\"").unwrap();
         let accepts = |header: &[u8]| {
             super::value(
-                crate::Kind::OpenApi31,
+                crate::Kind::OpenApi31.into(),
                 &[Header::new("content-type", header)],
                 b"{}",
                 Some(&selected),
@@ -1710,7 +1770,7 @@ mod tests {
     fn a_json_type_needs_no_charset_the_binding_names() {
         let read = |selected: &str, received: &str| {
             super::value(
-                crate::Kind::OpenApi31,
+                crate::Kind::OpenApi31.into(),
                 &[Header::new("content-type", received)],
                 "\"\u{e9}\"".as_bytes(),
                 Some(&crate::media::Media::parse(selected).unwrap()),
@@ -1808,7 +1868,7 @@ mod tests {
                 .and_then(|status| {
                     content(
                         &outcome,
-                        crate::Kind::OpenApi31,
+                        crate::Kind::OpenApi31.into(),
                         head,
                         None,
                         &Limits::default(),

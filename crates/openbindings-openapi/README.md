@@ -1634,6 +1634,11 @@ no full Swagger 2.0 conformance is claimed.
   nothing. A value supplied for an
   `Accept` header parameter is sent in its place until a redirect leaves the
   destination's origin. Later requests carry the field (OA20-032, OA20-041).
+- **File replies.** Where the response a status selects declares a `schema` whose root
+  `type` is `file`, directly or through references, the content is its octets in Base64
+  whatever its `Content-Type`, in a mapped failure too. `responseMedia` is still compared
+  first. Pull writes a Base64 string output and no `responseMedia` when every success is a
+  file (OA20-042).
 - **Optional bodies.** When the preview cannot choose or encode an optional body, the
   operation stays usable without it, and the call carries no body and no `Content-Type`.
   A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull

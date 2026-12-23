@@ -78,6 +78,12 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Return a Swagger 2.0 reply whose response declares `type: file` as Base64
+  whatever its `Content-Type`. A JSON file came back as its value, a text file as
+  text, and one in another charset failed after it was sent. Pull projects such a
+  reply as a Base64 string and names no `responseMedia` for it, so an existing
+  binding of a file operation reports a changed output.
+
 - Send the `produces` of a Swagger 2.0 operation as `Accept` after a redirect to
   another origin, where a supplied `Accept` parameter is withheld. No `Accept`
   was sent there.

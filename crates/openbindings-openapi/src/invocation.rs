@@ -945,10 +945,21 @@ impl<T: Transport> InvocationFuture<'_, T> {
     ) -> Result<Option<JsonValue>, response::Unread> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
+        let reading = || {
+            let mut reading = response::Reading::from(plan.prepared.kind);
+            if reading.kind == Kind::Swagger20
+                && let Some((_, response)) = sent.response_declaration(status)
+            {
+                let document = &plan.prepared.document;
+                reading.declared = response::Declared::of(document, &response, &self.cancellation)
+                    .map_err(|_| InvocationError::execution_failed())?;
+            }
+            Ok::<_, InvocationError>(reading)
+        };
         let content = || {
             response::content(
                 outcome,
-                plan.prepared.kind,
+                reading()?,
                 self.head,
                 plan.response_media.as_ref(),
                 &options.limits,

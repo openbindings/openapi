@@ -827,27 +827,8 @@ impl<'a> ReadOnly<'a> {
     /// The schema a Reference Object reaches in the client's graph, `None` when it does not
     /// resolve here.
     fn target(&self, reference: &Value) -> Result<Option<Value>, Stop> {
-        let id = reference.source_context().id;
-        let Some(handle) = self
-            .document
-            .resources()
-            .find(|r| r.root().source_context().id == id)
-            .and_then(|r| r.schema_at(&reference.location().pointer).ok())
-        else {
-            return Ok(None);
-        };
-        let Some(edge) = handle.references().ok().and_then(|mut edges| {
-            edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref)
-        }) else {
-            return Ok(None);
-        };
-        match edge.resolve_static_with_cancellation(self.cancellation) {
-            Ok(resolved) => Ok(Some(resolved.target().authored())),
-            Err(diagnostic) => match analysis::stopped(&diagnostic, "description-limit") {
-                Some(error) => Err(denied(&error, self.control)),
-                None => Ok(None),
-            },
-        }
+        analysis::schema_target(self.document, reference, self.cancellation)
+            .map_err(|error| denied(&error, self.control))
     }
 
     fn step(&mut self, steps: usize) -> Result<(), Stop> {
