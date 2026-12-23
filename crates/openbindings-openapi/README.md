@@ -38,11 +38,12 @@ final 2xx event stream event by event:
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
-  `ERR_EXECUTION_FAILED` for a failed body). A JSON sequence body that the host retains
-  whole and that is incomplete delivers nothing. An event stream whose content ends early
-  delivers the events its received octets dispatched, whether the host offered or
-  retained them, and the call then fails with `ERR_EXECUTION_FAILED`; an event the
-  content ended inside is discarded.
+  `ERR_EXECUTION_FAILED` for a failed body). A JSON sequence or an event stream that is
+  cut off delivers the records or events that ended in its received octets, whether the
+  host offered or retained them, and the call then fails with `ERR_EXECUTION_FAILED`. The
+  record or event it was cut off in is discarded, even when its octets are valid JSON.
+  A host that offers content can also end the exchange itself, at a deadline for example,
+  while records or events it offered still wait to be read. Those are dropped.
 
 Records and events are delivered as they arrive only when the transport offers the
 content through its `TransportReport` while receiving it. Otherwise they are read from the
@@ -386,8 +387,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 579 vectors give 568 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 243 vectors give 241 passes and 2 refusals,
+the 3.1 corpus's 591 vectors give 580 passes and 9 refusals, with 2 known differences,
+the 3.2 delta corpus's 250 vectors give 248 passes and 2 refusals,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.

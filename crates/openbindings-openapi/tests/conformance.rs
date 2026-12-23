@@ -614,6 +614,10 @@ async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
     invoke_with(vector, None, &options).await
 }
 
+/// How long a row whose input breaks off is watched for a request. The same row with its close
+/// event sends within milliseconds.
+const BROKEN_OFF: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Invoke the vector, with `answer` in place of its context when one is given, under the
 /// provider's options `host` gives for it.
 async fn invoke_with(
@@ -729,6 +733,12 @@ async fn invoke_with(
         .invoke(request, CancellationToken::new())
         .map_err(|_| "the request is not admitted".to_owned())?;
     let control = call.control();
+    let closes = vector
+        .get("inputEvents")
+        .and_then(|e| e.elements())
+        .into_iter()
+        .flatten()
+        .any(|event| event.get("close").is_some());
     let (mut input, mut output) = call.split();
     let sending = async {
         for value in inputs {
@@ -736,8 +746,11 @@ async fn invoke_with(
                 break;
             }
         }
-        host.closed.set(true);
-        input.close();
+        // Dropping this input would finish it, so a row whose input breaks off leaves it open.
+        if closes {
+            host.closed.set(true);
+            input.close();
+        }
     };
     let receiving = async {
         let mut values = vec![];
@@ -751,7 +764,14 @@ async fn invoke_with(
         }
         (values, Err(InvocationError::transport_closed()))
     };
-    let (values, terminal) = tokio::join!(sending, receiving).1;
+    let running = async { tokio::join!(sending, receiving).1 };
+    let (values, terminal) = if closes {
+        running.await
+    } else {
+        tokio::time::timeout(BROKEN_OFF, running)
+            .await
+            .unwrap_or_else(|_| (vec![], Err(InvocationError::transport_closed())))
+    };
     if let Some(diagnostic) = control.diagnostic()
         && let Some(why) = diagnostic.downcast_ref::<OpenApiDiagnostic>()
     {
@@ -2089,7 +2109,7 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
             }
         }
     }
-    // The runner sends every value, then closes input once.
+    // The runner sends every value, then closes input once or leaves it open.
     if let Some((_, before)) = events.split_last()
         && before.iter().any(|event| event.get("close").is_some())
     {

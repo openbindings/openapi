@@ -23,7 +23,7 @@ read only `minimal-31.yaml`, as a YAML document this implementation refuses.
 The kinds' conformance corpora, run by `tests/conformance.rs`, are under `conformance/`
 for 3.1, `conformance-30/` for 3.0 and `conformance-32/` for 3.2; each folder's
 `PROVENANCE.md` names the specification commit it comes from. The 3.2 corpus is one
-corpus of 183 request vectors and 39 response vectors, all read under the one 3.2 kind.
+corpus of 186 request vectors and 64 response vectors, all read under the one 3.2 kind.
 Its coverage file records request vectors alone: every response vector must pass.
 
 The other small files (duplicate IDs, malformed-only operations, subordinate defects,

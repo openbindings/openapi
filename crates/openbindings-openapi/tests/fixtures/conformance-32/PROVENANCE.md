@@ -1,18 +1,15 @@
 # Conformance corpus provenance
 
-The five files below are copied verbatim from `binding-specs/openapi-3.2/conformance/`
-at OpenBindings specification commit `cd114a9eb5aaeb6ad52c45f5a6e0bba642c2d485`, merged
-through pull request #247. `requests.json` and `sequence-values.md` are byte-identical
-to their copies at the earlier commit `73a8f831585d6e7a2c6338131da3c653f38887cc`, so the
-183 request vectors are unchanged. `format.json`, `README.md`, and `responses.json`
-differ from that commit. Each vector is counted once, in the file `format.json` names
-for it. `README.md` is the specification's own account of that corpus. Its relative
-references refer to the specification's source repository, not to this folder.
+These files are byte-identical to `binding-specs/openapi-3.2/conformance/` at
+OpenBindings specification commit `fb14d9f6d3464ad6b910a1fa493f456f8f3298ad`.
+Each vector is counted once, in the file `format.json` names for it. `README.md` is the
+specification's own account of that corpus. Its relative references refer to the
+specification's source repository, not to this folder.
 
 | File | SHA-256 |
 | --- | --- |
-| `format.json` | `774e7978e002789f76466d914915df0b960e0b7f563e8237f9fb5df24f4129c7` |
-| `README.md` | `ac10b34f785d7180883b2dab80cb8201974199fc865ba99885f50694965df4c4` |
-| `requests.json` | `f0f0b978e10e3f1cd43be9b486c6284db9fdf0fab9f72bdd36c4c8d936234bde` |
-| `responses.json` | `1b8dd02fd7cd38a14ce651688fcf6bd0aa9d5436dd34feda6cb3f100063df221` |
+| `README.md` | `aeb3887fa76862abb5de9c777d79fe12ac19f95edad73f0ac2318e693e069041` |
+| `format.json` | `a8b3a7410879d98b618e649b516cef2dc250b2bb8a203fa6022c77e1e4355445` |
+| `requests.json` | `950ce8ce68e7c44028f2fd0066ab57290982ace23d27e1b78e651841dd65711a` |
+| `responses.json` | `f5ba73510d7397d0c28aef98783f0cf288c438d4f4be5a914db4263f8cc698bb` |
 | `sequence-values.md` | `2cae944a1e2109a50734acfb917a01eb813cfbb50d00839b8c8761038607386f` |

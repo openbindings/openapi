@@ -5315,8 +5315,8 @@ async fn a_sequence_maps_each_record_once_and_a_late_failure_keeps_the_delivered
         (200, "1\n2\n", true, "$count($)", &["1", "1"], Ok(())),
         // An empty sequence gives no value and maps nothing.
         (200, "", true, "$count($)", &[], Ok(())),
-        // Retained whole, an incomplete body delivers nothing.
-        (200, "1\n2\n", false, sum, &[], Err(failed)),
+        // A body cut off in its third record delivers the two that ended.
+        (200, "1\n2\n3", false, sum, &["1", "2"], Err(failed)),
         // A malformed record after a delivered one keeps that value, then fails.
         (200, "1\n{\n", true, sum, &["1"], Err(response)),
         // A record left incomplete at the end of a complete body is never delivered.
