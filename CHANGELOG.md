@@ -70,7 +70,8 @@
 - A pull is no longer exhaustive when `paths` holds something it cannot read as a
   path or a method: a key without its `/`, a `$ref` beside the paths, `GET` in
   upper case, a field OpenAPI does not define that holds an object, or a path
-  whose `$ref` leads to no operation. The same holds for a description without
+  whose `$ref` leads to something that is no Path Item. The same holds for a path
+  written beside `paths` instead of under it, and for a description without
   `paths` when the source already has bindings. The limitation names the first
   places and how to correct them. Such a pull used to report the bindings of
   those operations as gone from a complete read. The operations it can read are

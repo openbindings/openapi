@@ -4173,11 +4173,13 @@ impl<'a> Pull<'a> {
             entry.insert("schema", J::Str(key));
             self.exists(entry)?;
         }
-        let paths = self.prepared.document.root().get("paths");
+        let root = self.prepared.document.root();
+        let paths = root.get("paths");
         let bound = (self.interface.bindings().into_iter().flatten())
             .any(|binding| binding.source_key() == self.source);
         let mut unread = crate::unread::Unread::default();
         unread.paths(paths.as_ref(), bound);
+        unread.root(&root);
         for (path, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
             check(self.control)?;
             if !path.starts_with('/') {

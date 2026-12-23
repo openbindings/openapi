@@ -71,6 +71,20 @@ impl Unread {
         }
     }
 
+    /// What the root of the description holds beside `paths` that is named like a path, as
+    /// one indent too few in YAML leaves it.
+    pub fn root(&mut self, root: &Value) {
+        for (name, _) in root.members().into_iter().flatten() {
+            if name.starts_with('/') {
+                let message = message!(
+                    "The description holds {:?} beside \"paths\". A path belongs under \"paths\".",
+                    name
+                );
+                self.note(format!("/{}", pointer_token(name)), message);
+            }
+        }
+    }
+
     /// An entry of `paths` whose key is no path.
     pub fn key(&mut self, key: &str) {
         if key.starts_with("x-") {
@@ -159,7 +173,16 @@ impl Unread {
                 self.note(at, message);
             }
         }
-        if chain.len() > 1 && fields && !operations && self.count == before {
+        // OpenAPI allows a Path Item without operations. The target is one when it holds what
+        // only a Path Item does, or is where the description keeps them.
+        let path_item = chain.last().is_some_and(|target| {
+            let at = target.location().pointer;
+            at.starts_with("/components/pathItems/")
+                || ["parameters", "servers"]
+                    .iter()
+                    .any(|f| target.get(f).is_some())
+        });
+        if chain.len() > 1 && fields && !operations && !path_item && self.count == before {
             let message = message!(
                 "The \"$ref\" of the path {:?} leads to an object that declares no operation.",
                 path

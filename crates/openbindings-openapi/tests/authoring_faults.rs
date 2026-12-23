@@ -429,6 +429,27 @@ async fn a_place_that_could_hold_an_operation_keeps_the_pull_from_being_exhausti
 }
 
 #[tokio::test]
+async fn a_path_beside_paths_keeps_the_pull_from_being_exhaustive() {
+    let pots = "/pots/{id}";
+    for (kind, api) in editions() {
+        // As one indent too few in YAML leaves it.
+        let mut now = api.clone();
+        now[pots] = now["paths"].as_object_mut().unwrap().remove(pots).unwrap();
+        let report = again(kind, &api, &now).await;
+        assert_eq!(unmatched(&report), 2, "{kind}: {report}");
+        assert_eq!(report["exhaustive"], false, "{kind}: {report}");
+        assert_eq!(report["omitted"], json!([]), "{kind}: {report}");
+        let message = report["limitation"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(
+                r#"The description holds "/pots/{id}" beside "paths". A path belongs under "paths". Correct the description at /~1pots~1{id}."#
+            ),
+            "{kind}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_description_without_paths_does_not_show_that_bound_operations_are_gone() {
     for (kind, api) in editions() {
         let mut now = api.clone();
@@ -481,6 +502,17 @@ async fn operations_that_were_removed_leave_an_exhaustive_pull() {
             paths[pots]["tags"] = json!(["pots"]);
             paths["x-groups"] = json!({"pots":{"get":{}}});
         });
+        // A referenced Path Item may hold no operation, as one written in place may.
+        let mut shared = api.clone();
+        shared["x-shared"] = json!({"description":"Shared.", "parameters":[]});
+        shared["paths"][pots] = json!({"$ref":"#/x-shared"});
+        documents.push((2, shared));
+        if [KIND_31, KIND_32].contains(&kind) {
+            let mut component = api.clone();
+            component["components"] = json!({"pathItems":{"pots":{"summary":"Pots."}}});
+            component["paths"][pots] = json!({"$ref":"#/components/pathItems/pots"});
+            documents.push((2, component));
+        }
         for (lost, now) in documents {
             let report = again(kind, &api, &now).await;
             assert_eq!(report["exhaustive"], true, "{kind}: {report}");

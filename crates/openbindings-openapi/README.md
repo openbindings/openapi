@@ -2511,8 +2511,8 @@ supplied resources establish every interaction and pull read every place under `
 where an operation could be; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more. The kinds ignore what OpenAPI does not define (OA31-023), so an entry pull cannot
-read as a path or a method, such as `pets/{id}` or `GET`, is no fault and refuses
-nothing. Its operation may still be what an existing binding names, so the limitation
+read as a path or a method, such as `pets/{id}`, `GET` or a path written beside `paths`,
+is no fault and refuses nothing. Its operation may still be what an existing binding names, so the limitation
 names it, and an unmatched binding of that report is not known to be gone. Members that
 start with `x-` are the exception. A description without `paths` counts only when the
 source already has a binding. `paths: {}` says that there are no operations.
