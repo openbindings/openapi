@@ -672,16 +672,19 @@ What the request carries:
   `matrix`; query `form`, `spaceDelimited`, `pipeDelimited` and `deepObject`; header
   `simple`; cookie `form`. Object members go in ascending order of their names' UTF-16
   code units, and each number is its canonical numeral, before the client serializes the
-  value. An item or member value that is an array, an object or null, a value shape OAS's
-  style table has no row for (a `deepObject` value that is not an object, a
-  `spaceDelimited` or `pipeDelimited` scalar), and data holding its style's delimiter (a
+  value. An item or member value that is an array, an object or null, a scalar under
+  `spaceDelimited` or `pipeDelimited`, which OAS's style table has no row for, and data
+  holding its style's delimiter (a
   space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a `deepObject`
   member name, `.` in an exploded `label` item, `,` or `=` in a header's items or members)
-  cannot be sent, and is refused before any challenge. A combination OAS marks `n/a`
-  (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
-  `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
+  cannot be sent, and is refused before any challenge. The kinds
+  define two `deepObject` cases that OAS 3.0 and 3.1 leave undefined (OA31-059). A scalar
+  is sent as one `name=value` pair, and an object is sent as `name[member]=value` pairs
+  whether `explode` is true, false or absent. An array under `deepObject`, and an array or
+  object under exploded `spaceDelimited` or `pipeDelimited`, needs the binding's `arrayFormat`.
+  `deepObject` under a parameter name holding `[` or `]` serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
-  refuses. The deepObject refusal names `explode: true` as the author's fix. A pull reports a
+  refuses. A pull reports a
   target that requires a parameter with a bracketed name, which OA31-067 says cannot be
   sent, as `excluded` under `OA31-067` (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
