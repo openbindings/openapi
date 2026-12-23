@@ -170,7 +170,7 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
     }
 
     for first_value in [false, true] {
-        for finish in ["close", "cancel", "drop", "second-value"] {
+        for finish in ["close", "cancel", "drop", "break-off", "second-value"] {
             if finish == "second-value" && !first_value {
                 continue;
             }
@@ -207,6 +207,19 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
                 "close" => input.close(),
                 "cancel" => control.cancel(),
                 "second-value" => input.send(json("{}")).await.unwrap(),
+                // Input dropped before it is closed broke off, so no request is made of it.
+                "break-off" => {
+                    drop(input);
+                    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+                    let Poll::Ready(Some(OutputEvent::Error(error))) = event(&mut output, &mut cx)
+                    else {
+                        panic!("expected the call to be cancelled");
+                    };
+                    assert_eq!(error.code(), "ERR_CANCELLED");
+                    assert!(matches!(event(&mut output, &mut cx), Poll::Ready(None)));
+                    assert_eq!(count.get(), 0);
+                    continue;
+                }
                 "drop" => {
                     drop(output);
                     assert!(input.is_closed());

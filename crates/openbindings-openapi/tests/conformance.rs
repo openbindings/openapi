@@ -746,7 +746,8 @@ async fn invoke_with(
                 break;
             }
         }
-        // Dropping this input would finish it, so a row whose input breaks off leaves it open.
+        // A row whose input never closes leaves it open. The call holds it until the row ends,
+        // because dropping it would cancel the call.
         if closes {
             host.closed.set(true);
             input.close();

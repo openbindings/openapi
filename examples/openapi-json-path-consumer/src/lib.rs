@@ -217,7 +217,7 @@ pub async fn drive<F: Future<Output = Result<(), InvocationError>>>(
                 Ok(()) => {}
                 // The call ended; its terminal says how.
                 Err(WriteError::Closed) => break,
-                // Cancel before the input closes, so the call cannot run without it.
+                // Cancel, so the call cannot run without it.
                 Err(_) => {
                     control.cancel();
                     return false;

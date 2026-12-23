@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
+  caller's input. A call whose input handle is dropped before that ends with
+  `ERR_CANCELLED` and sends no request. Before, the drop finished the input and
+  the adapter sent the request. Close the input after its last value, also when
+  the call sends none.
+
 - A preflight refuses a binding whose required request body declares several media
   types and that names none at `media`, with the `request-media-unchosen` refusal
   a call that supplies the body gets. It used to answer ready, or ask for a server
