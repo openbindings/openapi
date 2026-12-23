@@ -31,3 +31,6 @@ empty and future-version sources, invalid paths and known client Path Item limit
 are authored inputs that no maintained test reads. Inline variants in the tests cover
 carrier admission, missing versions, later-edition field leakage, budgets and
 cancellation. All are authored for this repository; no network or external API is used.
+
+`originals/` holds a publisher's description and names five others; its README gives their
+sources and terms.

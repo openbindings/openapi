@@ -7,3 +7,5 @@
 # The evaluator module's own inventory and notices, whose hashes are recorded.
 /crates/openbindings-jsonata/BILL-OF-MATERIALS.json -text
 /crates/openbindings-jsonata/THIRD-PARTY-NOTICES.txt -text -whitespace
+# Publishers' originals keep the bytes their recorded digests name.
+/crates/openbindings-openapi/tests/fixtures/originals/*.json -text

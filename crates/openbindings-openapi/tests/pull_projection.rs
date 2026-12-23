@@ -1362,6 +1362,7 @@ const FIXTURE_PULLS: &[(&str, &str)] = &[
     ("minimal-31.json", "pulled"),
     ("missing-resource-31.json", "pulled"),
     ("mounted-31.json", "pulled"),
+    ("originals/petstore-3.1.json", "pulled"),
     ("parcels/destinations.json", "pulled"),
     ("parcels/mounted.json", "pulled"),
     ("parcels/nested-entry.json", "pulled"),
