@@ -1710,7 +1710,10 @@ no full Swagger 2.0 conformance is claimed.
   outside this initial preview. Not every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
-`properties`, schema-valued `additionalProperties`, `items`, `allOf` and references.
+`properties`, schema-valued `additionalProperties`, `items`, `allOf` and references. Where
+`items` is a list, each item takes the schema at its position, and one past the end none.
+A reference inside such a list is followed only within its own file, and one to another
+file counts as a reference that does not resolve.
 A `$ref` stands for its target alone, so a `readOnly` beside it does not count. A
 `discriminator` also selects a subtype (Swagger 2.0 §6.4.18.2.1). The selected subtype is
 the member of the entry document's `definitions` whose name exactly equals the string the

@@ -33,6 +33,7 @@ use crate::stop::{Stop, denied, refused_because};
 use crate::{Remedy, analysis, request};
 use dynamic_openapi_client::{
     Cancellation, Document,
+    diagnostics::Code,
     exact::{Value, ValueKind},
 };
 use openbindings::{JsonKind, JsonRef};
@@ -264,25 +265,48 @@ impl<'a> ReadOnly<'a> {
                 }
             } else {
                 // An unresolved reference may declare the items, so it applies to them too.
-                let items: Vec<usize> = (applied.iter())
-                    .filter_map(|&site| {
-                        if self.sites[site].unresolved {
-                            return Some(site);
+                // An `items` list gives each position its own schema, and an item past its
+                // end none (OA20-021).
+                let mut every = Vec::new();
+                let mut placed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                for &site in applied.iter() {
+                    if self.sites[site].unresolved {
+                        every.push(site);
+                        continue;
+                    }
+                    let Some(items) = self.sites[site].schema.get("items") else {
+                        continue;
+                    };
+                    let Some(list) = items.elements() else {
+                        every.extend(self.find(&items).filter(|&items| self.live[items]));
+                        continue;
+                    };
+                    for (index, schema) in list.enumerate() {
+                        self.step(1)?;
+                        if let Some(schema) = self.find(&schema).filter(|&s| self.live[s]) {
+                            placed.entry(index).or_default().push(schema);
                         }
-                        self.find(&self.sites[site].schema.get("items")?)
-                    })
-                    .filter(|&items| self.live[items])
-                    .collect();
-                if items.is_empty() {
+                    }
+                }
+                if every.is_empty() && placed.is_empty() {
                     continue;
                 }
-                let items = self.applied(items)?;
+                let shared = self.applied(every.clone())?;
                 for (index, item) in value.elements().into_iter().flatten().enumerate() {
                     self.step(1)?;
-                    if container(&item) {
-                        trail.push((at, Token::Index(index)));
-                        children.push((Some(trail.len() - 1), item, items.clone(), Vec::new()));
+                    if !container(&item) {
+                        continue;
                     }
+                    let below = match placed.remove(&index) {
+                        Some(mut placed) => {
+                            placed.extend(&every);
+                            self.applied(placed)?
+                        }
+                        None if every.is_empty() => continue,
+                        None => shared.clone(),
+                    };
+                    trail.push((at, Token::Index(index)));
+                    children.push((Some(trail.len() - 1), item, below, Vec::new()));
                 }
             }
             pending.extend(children.into_iter().rev());
@@ -328,7 +352,8 @@ impl<'a> ReadOnly<'a> {
             let schema = self.sites[at].schema.clone();
             if schema.get("$ref").is_some() {
                 self.sites[at].reference = true;
-                match self.target(&schema)? {
+                let target = self.target(&schema)?;
+                match target.or_else(|| self.listed_target(&schema)) {
                     Some(target) => self.edge(at, &target, Edge::Same)?,
                     None => self.sites[at].unresolved = true,
                 }
@@ -349,14 +374,39 @@ impl<'a> ReadOnly<'a> {
                 for (_, property) in properties {
                     self.edge(at, &property, Edge::Property)?;
                 }
-                let below = [schema.get("additionalProperties"), schema.get("items")];
-                for child in below.into_iter().flatten() {
+                let items = schema.get("items");
+                let list = items.as_ref().and_then(|items| items.elements());
+                for item in list.into_iter().flatten() {
+                    self.edge(at, &item, Edge::Other)?;
+                }
+                for child in [schema.get("additionalProperties"), items]
+                    .into_iter()
+                    .flatten()
+                {
                     self.edge(at, &child, Edge::Other)?;
                 }
             }
             at += 1;
         }
         Ok(())
+    }
+
+    /// The client's graph holds no schema inside an `items` list, so a reference there is
+    /// followed here, within its own file only: the client loads no other file for it.
+    fn listed_target(&self, reference: &Value) -> Option<Value> {
+        let id = reference.source_context().id;
+        let mut resources = self.document.resources();
+        let resource = resources.find(|r| r.root().source_context().id == id)?;
+        let indexed = resource.schema_at(&reference.location().pointer);
+        if !matches!(indexed, Err(e) if e.code() == Code::WrongReferenceKind) {
+            return None;
+        }
+        let spelling = reference.get("$ref")?;
+        let spelling = spelling.as_str().filter(|s| s.starts_with('#'))?;
+        let uri = fluent_uri::UriRef::parse(spelling).ok()?;
+        let pointer = uri.fragment()?.decode().to_string().ok()?;
+        let target = resource.root().pointer(&pointer).ok()?;
+        (target.kind() == ValueKind::Object).then_some(target)
     }
 
     /// The discriminators the body schema reaches through every edge, selected subtypes

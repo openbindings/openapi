@@ -1764,6 +1764,13 @@ async fn a_swagger_read_only_property_is_not_sent_in_a_request_body() {
                     "id": read_only("integer"), "label": {"type": "string"}
                 }))}
             }))),
+            // Each position has its own schema, beside one for every item.
+            "/pair": post(object(json!({
+                "pair": {
+                    "items": [{"type": "string"}, {"$ref": "#/definitions/Pet"}, object(json!({}))],
+                    "allOf": [{"items": {"$ref": "#/definitions/Base"}}]
+                }
+            }))),
             "/ref": post(json!({"$ref": "#/definitions/Pet"})),
             "/all-of": post(json!({"allOf": [
                 {"$ref": "#/definitions/Base"},
@@ -1772,7 +1779,17 @@ async fn a_swagger_read_only_property_is_not_sent_in_a_request_body() {
         }
     });
     // (target, bodies holding a read-only member, a body without one sent byte for byte)
-    let cases: [(&str, &[&str], &str); 5] = [
+    let cases: [(&str, &[&str], &str); 6] = [
+        (
+            "/pair",
+            &[
+                r#"{"pair":["a",{"id":1}]}"#,
+                r#"{"pair":["a",{"id":null},{}]}"#,
+                r#"{"pair":["a",{"created":"t"}]}"#,
+                r#"{"pair":["a",{},{},{"created":"t"}]}"#,
+            ],
+            r#"{"pair":[{"id":1},{"name":"a"},{"id":2},{"id":3}]}"#,
+        ),
         (
             "/direct",
             &[r#"{"id":1,"name":"a"}"#, r#"{"id":null,"name":"a"}"#],

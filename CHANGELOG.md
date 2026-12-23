@@ -78,6 +78,10 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Refuse a Swagger 2.0 body holding a `readOnly` property of an array item whose
+  schema is at its position in an `items` list. It was sent. An item whose schema
+  there refers to another file is refused too, since that file is not read.
+
 - Ask before a Swagger 2.0 call goes to a server that the `schemes` of an
   operation in a referenced file declare, unless it is at the origin of the
   source's `location`. The call went there unasked, so the file could move it
