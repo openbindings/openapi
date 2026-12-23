@@ -66,6 +66,10 @@
   (`path-item-reference-malformed`). It names the path and the character at
   fault, and gives the corrected spelling where it can. Pull used to skip such a
   path without saying so. The report stays non-exhaustive, as before.
+- When a Swagger 2.0 `basePath` is not a plain path, as in an unrendered
+  template, pull and invocation name it as the cause (`base-path-unusable`).
+  Its operations are omitted as `invalid`, with one shared message. They used to
+  be reported as needing another implementation.
 
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against

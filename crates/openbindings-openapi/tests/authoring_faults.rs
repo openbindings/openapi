@@ -2,6 +2,7 @@
 #[path = "support/sdk.rs"]
 mod sdk;
 use openbindings_openapi::{KIND_20, KIND_31, KIND_32, OpenApi, Options, ResourceInput};
+use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
 const LOCATION: &str = "https://descriptions.example.invalid/root.json";
@@ -160,6 +161,82 @@ async fn an_escaped_path_reference_pulls_cleanly() {
     let provider = supplied(&[("paths/queries_%7Bid%7D.json", &query())]);
     let api = split("3.1.2", json!("./paths/queries_%7Bid%7D.json"));
     let report = report(&provider, KIND_31, &api).await;
+    assert_eq!(report["exhaustive"], true, "{report}");
+    assert_eq!(report["omitted"], json!([]), "{report}");
+    assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");
+}
+
+fn swagger(base_path: Value) -> Value {
+    let get = |id: &str| json!({"get":{"operationId":id,"responses":{"204":{"description":"ok"}}}});
+    json!({"swagger":"2.0","info":{"title":"Forge","version":"1"},
+        "host":"forge.example.test","schemes":["https"],"basePath":base_path,
+        "paths":{"/version":get("version"),"/users":get("users"),
+            // Another file is missing too. The base path is still the cause.
+            "/orgs":{"get":{"operationId":"orgs","produces":["application/json"],
+                "responses":{"200":{"description":"ok","schema":{"$ref":"orgs.json#/List"}}}}}}})
+}
+
+#[tokio::test]
+async fn an_unusable_base_path_is_the_one_cause_named_for_every_operation() {
+    for (base_path, cause) in [
+        (
+            json!("{{AppSubUrl | JSEscape}}/api/v1"),
+            r#"The description's basePath "{{AppSubUrl | JSEscape}}/api/v1" holds a brace, and Swagger 2.0 allows no template there."#,
+        ),
+        (
+            json!("api/v1"),
+            r#"The description's basePath "api/v1" does not start with "/"."#,
+        ),
+        (
+            json!("/api#v1"),
+            r##"The description's basePath "/api#v1" holds "#", which a path cannot contain."##,
+        ),
+        (json!(1), "The description's basePath must be text."),
+    ] {
+        let api = swagger(base_path.clone());
+        let report = report(&OpenApi::default(), KIND_20, &api).await;
+        assert_eq!(report["added"], json!([]), "{report}");
+        let omitted = report["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 3, "{report}");
+        for entry in omitted {
+            assert_eq!(entry["status"], "invalid", "{entry}");
+            assert_eq!(
+                entry["reasonCode"],
+                "openbindings.openapi.base-path-unusable"
+            );
+            assert_eq!(
+                entry["details"]["remedy"],
+                json!({"kind":"description","target":"/basePath"})
+            );
+            // One sentence for all of them, which lets a reader show it once.
+            assert_eq!(entry["message"], omitted[0]["message"]);
+        }
+        let message = omitted[0]["message"].as_str().unwrap();
+        assert!(message.starts_with(cause), "{message}");
+        assert!(
+            message.ends_with("Correct the description at /basePath."),
+            "{message}"
+        );
+        // A saved binding gets the same cause, and no request is attempted.
+        let request = sdk::request(
+            KIND_20,
+            &sdk::source_data(&api, Some(LOCATION)),
+            &json!({"path":"/version","method":"get"}),
+            None,
+        );
+        let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await else {
+            panic!("expected a refusal for {base_path}")
+        };
+        assert_eq!(why.code(), "base-path-unusable");
+        assert!(why.to_string().contains(cause), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_base_path_pulls_cleanly() {
+    let mut api = swagger(json!("/api/v1"));
+    api["paths"].as_object_mut().unwrap().remove("/orgs");
+    let report = report(&OpenApi::default(), KIND_20, &api).await;
     assert_eq!(report["exhaustive"], true, "{report}");
     assert_eq!(report["omitted"], json!([]), "{report}");
     assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");

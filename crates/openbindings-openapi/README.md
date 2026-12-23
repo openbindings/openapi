@@ -823,6 +823,10 @@ effective server unusable, pull excludes the operation under OA31-091. The
 An authored binding can call it with an explicit `server.baseUrl` (OA31-088).
 When pull cannot establish whether variable values make a usable URL, it reports
 `openbindings.openapi.server-profile-unimplemented` and names the server declaration.
+Under the Swagger 2.0 kind, a `basePath` that is not a plain path, such as the unrendered
+`{{AppSubUrl}}/api/v1` of a template, leaves every operation out as `invalid` with
+`openbindings.openapi.base-path-unusable`. Each omission has the same message and points
+to `/basePath`, so a host can show the cause once.
 An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an

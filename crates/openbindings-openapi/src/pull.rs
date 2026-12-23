@@ -4377,8 +4377,12 @@ pub(crate) fn explained(
 ) -> Result<(Message, Remedy, crate::needs::Needs), Error> {
     let caller_base =
         reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url;
-    // An unusable response media key is the declaration's own, whatever else is missing.
-    let needs = if reason == "response-media-key-unusable" {
+    // An unusable response media key or base path is the declaration's own, whatever else
+    // is missing.
+    let needs = if matches!(
+        reason,
+        "response-media-key-unusable" | crate::server::BASE_PATH_UNUSABLE
+    ) {
         Default::default()
     } else {
         crate::needs::of_target(&prepared.document, &unit.operation, prepared.kind, control)?
