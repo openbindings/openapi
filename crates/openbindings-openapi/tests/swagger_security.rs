@@ -6,7 +6,9 @@
 //!
 //! When the held credentials satisfy two alternatives, the caller must choose. That follows
 //! "Consequential choices" in the binding specifications' design principles: neither
-//! declaration order nor the availability of a credential selects an authority.
+//! declaration order nor the availability of a credential selects an authority. Section 7 of
+//! the `openbindings.openapi-2.0` text still says to use the first alternative listed. These
+//! tests describe what the adapter does and do not settle that difference.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{

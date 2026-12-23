@@ -8,8 +8,8 @@
   or a credential first.
 
 - A preflight refuses a member map's constant that the client cannot write, as
-  every call does: a form body in every kind, a 3.2 whole query, and a value in a
-  `path`, `query`, `header` or `cookie` slot, including one that makes a path with
+  every call does: a form body in every OpenAPI 3.x kind, a 3.2 whole query, and a
+  value in a `path`, `query`, `header` or `cookie` slot, including one that makes a path with
   a dot segment or a path another Paths key matches. It does so also when a server
   or a credential is still to be chosen, or when the input gives a required
   parameter. It used to answer ready or ask for context first. The adapter's
@@ -18,6 +18,7 @@
 - A `request-unbuildable` refusal of a constant parameter names the parameter and
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
+
 - Send Swagger 2.0 path, query and header arrays under every `collectionFormat`:
   `csv`, the default, `ssv`, `tsv` and `pipes`, beside `multi` in a query. An
   operation declaring one was refused whole. An item holding the character that
@@ -47,6 +48,7 @@
 - An OpenAPI 3.2 form refusal no longer states an `arrayFormat` entry that the
   member's declared shapes do not allow. It names the value, and its code is
   then `body-unsendable` instead of `array-format-required`.
+
 - Keep a Swagger 2.0 operation usable without its optional body when the adapter
   cannot choose or encode that body, such as a tar upload or absent `consumes`.
   Only a call that supplies the body is refused, before any request. Pull now

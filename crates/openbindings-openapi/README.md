@@ -186,8 +186,9 @@ credential challenge a call would meet, `None` when the call needs neither, or
 `ERR_REFUSED` when it can tell that every call of the binding with that context is refused.
 A call may still refuse its input before any challenge, and only the call meets a 401.
 
-A preflight also has the client prepare a member map's constants, in every kind and slot, with
-the server and credentials the context settles. It refuses a constant the client cannot write,
+A preflight also has the client prepare a member map's constants, in every slot, with the
+server and credentials the context settles. That includes a form body in the 3.x kinds; a
+Swagger 2.0 form is refused as a whole. It refuses a constant the client cannot write,
 as every call does, even while a server or a credential is still to be chosen. A required
 parameter that the input gives has a stand-in, which is never sent and never refused.
 
@@ -197,8 +198,11 @@ It can still be ready, or give a challenge, where every call is refused, as when
 - a required body's media declarations are unusable, or the client can read none of them;
 - a required parameter from the input is also an API key, or its style takes no plain text, so
   the client stops there, before a constant it would refuse;
-- the context's credential itself cannot be written, which the input may replace;
-- a constant passes one of the client's limits beside a value from the input or a credential.
+- the context's credential has the right type but cannot be written, which the input may replace.
+  A credential of the wrong type is refused, even where the input would replace it;
+- a constant path value is `.` or `..` and the path also takes a value from the input;
+- a constant passes one of the client's limits, alone or beside a value from the input or a
+  credential.
 
 A host can call `OpenApi::preflight_details(&request, &cancellation)` for the same
 input-independent decision and inspect a refusal's code and message.
