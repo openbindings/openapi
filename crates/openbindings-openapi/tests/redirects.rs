@@ -1130,3 +1130,72 @@ async fn a_stopped_redirect_reports_the_cause_and_only_the_origin() {
         assert_eq!(log.executed(), 1);
     }
 }
+
+#[tokio::test]
+async fn a_dead_redirect_address_never_reads_as_nothing_sent() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        for (method, input, status, effect) in [
+            ("post", r#"{"body":{"order":1}}"#, 303, true),
+            ("post", r#"{"body":{"order":1}}"#, 307, true),
+            ("get", "{}", 302, false),
+        ] {
+            // The native companion's words for a request it never sent, and another host's.
+            for detail in [
+                "connection refused",
+                "DNS resolution failed",
+                "TLS establishment failed",
+                "connection or TLS establishment failed",
+                "a host's own words",
+            ] {
+                let log = Rc::new(Log::default());
+                let redirect = host(&log, vec![Reply::to(status, "https://dead.example.test/")]);
+                let provider = OpenApi::default().with_transport(
+                    move |request: PreparedRequest, cancellation: Cancellation| {
+                        let first = request.target().starts_with(ORIGIN);
+                        let answered =
+                            first.then(|| redirect(request.clone(), cancellation.clone()));
+                        async move {
+                            if let Some(answered) = answered {
+                                return answered.await;
+                            }
+                            request
+                                .invoke(
+                                    cancellation,
+                                    &HostCapabilities::programmable(),
+                                    |_, _| async move {
+                                        TransportResult {
+                                            upload: UploadState::NotStarted,
+                                            response: None,
+                                            error_detail: Some(detail.into()),
+                                        }
+                                    },
+                                )
+                                .await
+                        }
+                    },
+                );
+                let binding = json!({"path": "/items", "method": method});
+                let request = sdk::request(src.kind, &src.data, &binding, None);
+                let (result, reported) = sdk::diagnosed(&provider, request, &[input]).await;
+                assert_eq!(result.unwrap_err().code(), FAILED);
+                assert_eq!(log.dispatched().len(), 1);
+                let reported = reported.unwrap();
+                let why = sdk::openapi(&reported);
+                let case = format!("{version} {method} {status} {detail}: {why}");
+                assert!(
+                    why.to_string()
+                        .contains("The earlier request was already sent."),
+                    "{case}"
+                );
+                assert!(!why.to_string().contains("before it sent any"), "{case}");
+                assert_eq!(
+                    why.to_string()
+                        .contains("whether the earlier request took effect"),
+                    effect,
+                    "{case}"
+                );
+            }
+        }
+    }
+}

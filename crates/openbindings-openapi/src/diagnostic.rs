@@ -94,6 +94,7 @@ impl OpenApiDiagnostic {
     pub(crate) fn exchange(
         outcome: &crate::Outcome,
         redirect: Option<Diagnostic>,
+        first_request: bool,
         safe_to_resend: bool,
     ) -> Option<Self> {
         use crate::transport::BodyState;
@@ -163,6 +164,23 @@ impl OpenApiDiagnostic {
                     transport_remedy(&cause, true)
                 },
             ),
+        };
+        // The host speaks of the redirect request alone. The earlier one was sent, and its
+        // effect is what a caller needs to know before calling again.
+        let (sentence, remedy) = if first_request || outcome.status().is_some() {
+            (sentence, remedy)
+        } else {
+            (
+                message!(
+                    "{} This was a redirect request. The earlier request was already sent.",
+                    sentence
+                ),
+                if safe_to_resend {
+                    remedy
+                } else {
+                    Remedy::service("whether the earlier request took effect")
+                },
+            )
         };
         let mut why = Self::failure(sentence, remedy);
         why.limit = client_limit(&cause);

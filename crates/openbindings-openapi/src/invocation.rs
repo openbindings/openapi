@@ -1350,8 +1350,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         if let Some((status, unread)) = this.cut_mismatch(&outcome) {
                             break Poll::Ready(Err(this.fail(unread, status, &sent, &outcome)));
                         }
-                        let mut why =
-                            OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched);
+                        let mut why = OpenApiDiagnostic::exchange(
+                            &outcome,
+                            cause,
+                            this.hops == 0,
+                            !this.unsafe_dispatched,
+                        );
                         // A retained sequence that was cut off first delivers the records or
                         // events its received octets ended, as an observing host's does.
                         let cut = this.cut_sequence(&sent, &outcome);
