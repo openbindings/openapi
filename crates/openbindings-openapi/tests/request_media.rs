@@ -9,7 +9,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, call_bound, host, source};
 

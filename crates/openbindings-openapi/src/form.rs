@@ -1998,10 +1998,10 @@ pub(crate) fn describes_object(schema: &Value) -> bool {
         return schema.get("properties").is_some();
     };
     let names = |name: &str| {
-        ty.as_str().as_deref() == Some(name)
+        ty.as_str() == Some(name)
             || ty
                 .elements()
-                .is_some_and(|mut types| types.any(|t| t.as_str().as_deref() == Some(name)))
+                .is_some_and(|mut types| types.any(|t| t.as_str() == Some(name)))
     };
     names("object") && !names("array")
 }
@@ -3220,13 +3220,13 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValuePr
         if rules.multipart
             && let Some(headers) = entry.get("headers")
         {
-            headers.members().ok_or_else(|| {
-                ValueProblem::from(FormProblem::new(
+            if headers.members().is_none() {
+                return Err(ValueProblem::from(FormProblem::new(
                     RefusalClass::Unusable,
                     "an Encoding Object's headers field is not an object (OA31-023)",
                 ))
-                .with_remedy(crate::Remedy::description(headers.location().pointer))
-            })?;
+                .with_remedy(crate::Remedy::description(headers.location().pointer)));
+            }
         }
     }
     Ok(())

@@ -456,7 +456,8 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
         }}}),
     );
     let rows = report(KIND_31, &header).await;
-    let notes = added(&rows, "post_upload")["lossy"].as_array().unwrap();
+    let row = added(&rows, "post_upload");
+    let notes = row["lossy"].as_array().unwrap();
     let left: Vec<_> = notes
         .iter()
         .filter(|n| n["reasonCode"] == "openbindings.openapi.part-header-left-out")
