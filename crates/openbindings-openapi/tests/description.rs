@@ -8,7 +8,7 @@ use openbindings_kind_description::{
     CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescription, KindDescriptorExt,
     SourceCheckerExt,
 };
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, OpenApi};
 use sdk::satisfies;
 use serde_json_compat::json;
 
@@ -404,6 +404,24 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
                 .await;
             assert!(checked.unwrap().into_checked().is_some());
         }
+    }
+}
+
+/// Swagger 2.0 names its version `swagger`, and the rejection points there.
+#[tokio::test]
+async fn a_swagger_rejection_names_the_swagger_member() {
+    let provider = OpenApi::default();
+    let wrong = "The entry document's /swagger is not the string \"2.0\"";
+    for (document, cause) in [
+        (json!({"swagger": "2.0.0", "paths": {}}), wrong),
+        (json!({"swagger": 2.0, "paths": {}}), wrong),
+        (json!("swagger: 2\npaths: {}\n"), wrong),
+        (json!({"paths": {}}), "The entry document lacks /swagger"),
+    ] {
+        let data = json!({"document": document}).to_string();
+        let (code, message) = sdk::rejected(&provider, KIND_20, &data).await;
+        assert_eq!(code, "openbindings.openapi.unqualified-description");
+        assert!(message.starts_with(cause), "{message}");
     }
 }
 

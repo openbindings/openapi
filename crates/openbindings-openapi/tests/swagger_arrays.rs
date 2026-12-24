@@ -446,6 +446,27 @@ async fn a_constant_array_meets_the_same_rules_before_any_input() {
     }
 }
 
+/// The format of items that are no arrays is never read, so a wrong one costs nothing.
+#[tokio::test]
+async fn multi_in_items_that_are_no_arrays_is_ignored() {
+    let items = json!({"items": {"type": "string", "collectionFormat": "multi"}});
+    let mut failures = Vec::new();
+    for (location, format, value, expected) in [
+        ("query", Some("multi"), r#"["a","b"]"#, "/items?v=a&v=b"),
+        ("query", None, r#"["a","b"]"#, "/items?v=a,b"),
+        ("path", None, r#"["a","b"]"#, "/items/a,b"),
+        ("header", None, r#"["a","b"]"#, "a,b"),
+    ] {
+        let place = (location, format, items.clone());
+        check(place, value, Ok(expected), &mut failures).await;
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // An absent optional one costs nothing either.
+    let (refusal, sent) = send(&single("query", Some("multi"), &items), "/items", "{}").await;
+    assert_eq!(refusal, None);
+    assert_eq!(observed("query", &sent).as_deref(), Some("/items"));
+}
+
 #[tokio::test]
 async fn an_array_of_arrays_keeps_its_operation_refused() {
     for location in ["path", "query", "header"] {
@@ -458,7 +479,12 @@ async fn an_array_of_arrays_keeps_its_operation_refused() {
         assert!(sdk::added(&pulled.result).is_empty(), "{location}");
         let input = format!(r#"{{"{location}":{{"v":[["a"]]}}}}"#);
         let (refusal, sent) = send(&api, path(location), &input).await;
-        assert_eq!(refusal.unwrap().0, "swagger-profile-unimplemented");
+        let (code, message) = refusal.unwrap();
+        assert_eq!(code, "swagger-profile-unimplemented");
+        assert!(
+            message.contains("\"v\" is an array whose items are not strings"),
+            "{message}"
+        );
         assert!(sent.is_empty(), "{location}: {sent:?}");
     }
 }

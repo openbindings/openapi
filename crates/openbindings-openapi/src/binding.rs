@@ -143,7 +143,15 @@ impl BindingData<'_> {
     pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<Message> {
         let selected = self.response_media.as_ref()?;
         (!profile.responses.supports(selected)).then(|| {
-            message!("The binding's responseMedia {:?} matches no content key for a 2xx response (OA31-105).", selected.canonical())
+            message!(
+                "The binding's responseMedia {:?} matches {}.",
+                selected.canonical(),
+                Message::from(match profile.kind {
+                    crate::Kind::Swagger20 =>
+                        "no type that the effective produces lists (OA20-041)",
+                    _ => "no content key for a 2xx response (OA31-105)",
+                })
+            )
         })
     }
     /// [`Self::unusable`], with the refusal's class, `None` for the reason's own, and what it
@@ -183,20 +191,13 @@ impl BindingData<'_> {
         &self,
         profile: &crate::analysis::Profile,
     ) -> Option<(&'static str, Message, Remedy)> {
-        let required = profile.body.as_ref().filter(|_| profile.body_required);
-        if let Some(body) = required.filter(|body| body.repeated()) {
-            return Some((
-                "swagger-profile-unimplemented",
-                body.unchosen(None),
-                Remedy::description(body.content_pointer()),
-            ));
-        }
         // A required body whose format only `media` can choose refuses before input, and so
-        // does any other method's body under a sole malformed key. An optional body needing election stays
-        // omissible without `media`, and a call refuses a supplied one.
+        // does a body under a sole malformed key, but for an optional Swagger 2.0 one. An
+        // optional body needing election stays omissible without `media`, and a call refuses a
+        // supplied one.
         if self.media.is_none()
             && let Some(body) = profile.body.as_ref().filter(|b| {
-                b.sole_malformed && !b.by_format()
+                b.sole_malformed && (profile.body_required || !b.omissible())
                     || b.unelected_before_input() && profile.body_required
             })
         {
@@ -512,11 +513,9 @@ impl<'a> BindingData<'a> {
                 FORM_DATA,
             ));
         }
-        if matches!(kind, crate::Kind::Swagger20 | crate::Kind::OpenApi32)
-            && data.get("responseRecords").is_some()
-        {
+        if kind == crate::Kind::OpenApi32 && data.get("responseRecords").is_some() {
             return Err(Unacted::member(
-                "responseRecords is available only under the OpenAPI 3.0 and 3.1 kinds. Under OpenAPI 3.2 each record or event is a value without it",
+                "responseRecords is not available under the OpenAPI 3.2 kind, where each record or event is a value without it",
                 "",
                 "responseRecords",
             ));

@@ -44,12 +44,14 @@ pub(crate) fn step(
     outcome: &Outcome,
     left_origin: &mut bool,
 ) -> Result<PreparedRequest, End> {
-    // Only a hop the host received completely can lead to another. A reported transport
-    // failure or a truncated body makes the invocation unsuccessful before a next request
-    // is derived, whatever the headers say; a final response is refused alike when read.
+    // Only a complete exchange can lead to another. A reported transport failure or a
+    // truncated body makes the invocation unsuccessful before a next request is derived,
+    // whatever the headers say. A redirect's content is not read, so a size bound that cut it
+    // off changes nothing (OA31-117); a final response's is judged by its caller.
     if outcome.error().is_some()
         || outcome.dispatch() != DispatchEvidence::Dispatched
         || outcome.body_state() != Some(BodyState::Complete)
+            && !crate::response::past_bound(outcome)
     {
         return Err(End::Failed(None));
     }

@@ -1,14 +1,15 @@
 //! The OpenAPI kinds' conformance corpora, run against this adapter: the OpenAPI 3.1 kind's
-//! corpus and the OpenAPI 3.0 and 3.2 kinds' delta corpora.
+//! corpus and the OpenAPI 2.0, 3.0 and 3.2 kinds' delta corpora.
 //!
 //! Each corpus is copied into its folder under `tests/fixtures/`
-//! (`conformance/` for 3.1, `conformance-30/` for 3.0, `conformance-32/` for 3.2), whose
-//! `PROVENANCE.md` names the specification commit it comes from. Every request and response
-//! vector is invoked through the SDK's checked binding invoker, with a scripted transport that
+//! (`conformance/` for 3.1, `conformance-20/` for 2.0, `conformance-30/` for 3.0,
+//! `conformance-32/` for 3.2), whose `PROVENANCE.md` names the specification commit it comes
+//! from. Every request and response vector is invoked through the SDK's checked binding invoker, with a scripted transport that
 //! records each request the adapter sends and plays the vector's responses in order. Each
 //! candidate identifier a vector's OBI names as a source kind selects this adapter's private
 //! kind for the same OpenAPI line: `openbindings.openapi-3.2@1` the 3.2 kind,
-//! `openbindings.openapi-3.1@1` the 3.1 kind and `openbindings.openapi-3.0@1` the 3.0 kind.
+//! `openbindings.openapi-3.1@1` the 3.1 kind, `openbindings.openapi-3.0@1` the 3.0 kind and
+//! `openbindings.openapi-2.0@1` the 2.0 kind.
 //!
 //! Each vector ends in one of three classes:
 //!
@@ -56,8 +57,8 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    DirectLoopback, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
-    ResourceInput, ResourceLayout,
+    DirectLoopback, KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options,
+    RefusalClass, ResourceInput, ResourceLayout,
 };
 use std::{
     borrow::Cow,
@@ -168,6 +169,19 @@ const CORPUS_31: Corpus = Corpus {
     label: "the 3.1 corpus's",
     format: None,
 };
+/// The OpenAPI 2.0 kind's delta corpus.
+const CORPUS_20: Corpus = Corpus {
+    name: "OpenAPI 2.0",
+    requests: include_str!("fixtures/conformance-20/requests.json"),
+    responses: include_str!("fixtures/conformance-20/responses.json"),
+    coverage: include_str!("fixtures/conformance-20/COVERAGE.txt"),
+    coverage_path: concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/conformance-20/COVERAGE.txt"
+    ),
+    label: "the 2.0 delta corpus's",
+    format: None,
+};
 /// The OpenAPI 3.0 kind's delta corpus.
 const CORPUS_30: Corpus = Corpus {
     name: "OpenAPI 3.0",
@@ -196,10 +210,11 @@ const CORPUS_32: Corpus = Corpus {
 };
 /// Each candidate identifier, as a JSON string, with this adapter's kind for the same
 /// OpenAPI line.
-const CANDIDATES: [(&str, &str); 3] = [
+const CANDIDATES: [(&str, &str); 4] = [
     ("\"openbindings.openapi-3.2@1\"", KIND_32),
     ("\"openbindings.openapi-3.1@1\"", KIND_31),
     ("\"openbindings.openapi-3.0@1\"", KIND_30),
+    ("\"openbindings.openapi-2.0@1\"", KIND_20),
 ];
 /// The vector's OBI with each candidate identifier replaced by this adapter's kind for its
 /// OpenAPI line, or why it cannot be: a candidate identifier anywhere but a source's kind.
@@ -502,6 +517,9 @@ fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Opti
         if let Some(limit) = fixtures.get("maxDescriptionBytes") {
             options.source_bytes = limit.text().parse().unwrap();
         }
+        if let Some(limit) = fixtures.get("maxResponseBytes") {
+            options.limits.body_bytes = limit.text().parse().unwrap();
+        }
     }
     let proxied: BTreeSet<_> = vector
         .get("host")
@@ -798,7 +816,7 @@ async fn invoke_with(
         // Each refusal in the pinned corpus has a determined cause.
         let class = why
             .class()
-            .ok_or_else(|| format!("missing OA31-135 class for {refusal}"))?;
+            .ok_or_else(|| format!("missing OA31-135 class for {}", refusal.code()))?;
         refusal_class = Some(class);
         if let Some(expected) = vector
             .get("expected")
@@ -1075,15 +1093,26 @@ fn held(vector: JsonRef<'_>, origin: &str) -> BTreeSet<String> {
         .filter_map(|m| m.name.as_str().map(Cow::into_owned))
         .collect()
 }
-/// Whether the vector's input fills the parameter that is also the API key `scheme`
-/// (OA31-098).
+/// Whether the vector's input fills the parameter that shares the field of `scheme`: an API
+/// key's (OA31-098), or `Authorization` for a Swagger 2.0 `basic` or `oauth2` login (OA20-038).
+/// An undefined value fills nothing, unless Swagger 2.0 or the parameter's `content` makes it one
+/// (OA31-061).
 fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
     let place = || {
-        let schemes = vector.at("/obi/sources/api/data/document/components/securitySchemes")?;
-        let key = schemes.get(scheme)?;
-        Some((string(key, "in")?, string(key, "name")?))
+        let document = vector.at("/obi/sources/api/data/document")?;
+        if let Some(schemes) = document.get("securityDefinitions") {
+            let login = schemes.get(scheme)?;
+            if string(login, "type")? != "apiKey" {
+                return Some(("header".into(), "Authorization".into(), true));
+            }
+            return Some((string(login, "in")?, string(login, "name")?, true));
+        }
+        let key = document.at("/components/securitySchemes")?.get(scheme)?;
+        let (location, name) = (string(key, "in")?, string(key, "name")?);
+        let written = has_content(vector, document, &location, &name);
+        Some((location, name, written))
     };
-    let Some((location, name)) = place() else {
+    let Some((location, name, any_value)) = place() else {
         return false;
     };
     let events = vector.get("inputEvents").and_then(|e| e.elements());
@@ -1092,11 +1121,44 @@ fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
         .any(|input| {
             let fields = input.view().get(&location).and_then(|part| part.members());
             fields.into_iter().flatten().any(|field| {
-                field.name.as_str().is_some_and(|field| {
-                    field == name || location == "header" && field.eq_ignore_ascii_case(&name)
-                })
+                (any_value || !undefined(field.value))
+                    && (field.name.as_str())
+                        .is_some_and(|field| same_field(&location, &field, &name))
             })
         })
+}
+fn same_field(location: &str, one: &str, other: &str) -> bool {
+    one == other || location == "header" && one.eq_ignore_ascii_case(other)
+}
+/// Whether a style leaves the value out: `null`, or an array or object that holds nothing else.
+fn undefined(value: JsonRef<'_>) -> bool {
+    let null = |value: JsonRef<'_>| value.text() == "null";
+    null(value)
+        || value.elements().is_some_and(|mut items| items.all(null))
+        || (value.members()).is_some_and(|mut members| members.all(|m| null(m.value)))
+}
+/// Whether the parameter of the target at `location` and `name` declares `content`.
+fn has_content(vector: JsonRef<'_>, document: JsonRef<'_>, location: &str, name: &str) -> bool {
+    let declared = || {
+        let target = vector.at("/obi/bindings/call.api/data")?;
+        let item = document.get("paths")?.get(&string(target, "path")?)?;
+        let operation = string(target, "method").and_then(|method| item.get(&method));
+        [operation, Some(item)]
+            .into_iter()
+            .flatten()
+            .filter_map(|at| at.get("parameters")?.elements())
+            .flatten()
+            .map(|parameter| {
+                let to = string(parameter, "$ref");
+                to.and_then(|to| document.at(to.strip_prefix('#')?))
+                    .unwrap_or(parameter)
+            })
+            .find(|parameter| {
+                string(*parameter, "in").is_some_and(|at| at == location)
+                    && string(*parameter, "name").is_some_and(|n| same_field(location, &n, name))
+            })
+    };
+    declared().is_some_and(|parameter| parameter.get("content").is_some())
 }
 
 /// Why a challenge does not describe what `requires` says will proceed, or `None`.
@@ -1246,10 +1308,17 @@ fn requirement_differs(
         }
     }
     // Each choice by itself: it asks for one credential of every group of its own that the
-    // context does not hold and the input does not supply. What all choices ask for, below,
-    // would not show that one of them forgot its own.
+    // context does not hold and the input does not supply, and for none that the input does
+    // supply (OA31-130). What all choices ask for, below, would not show that one of them forgot
+    // its own.
     for alternative in &alternatives {
         let asked: BTreeSet<String> = sdk::credentials(alternative).into_iter().collect();
+        if let Some(scheme) = asked.iter().find(|scheme| supplied(vector, scheme)) {
+            return Some(format!(
+                "a choice of {:?} asks for {scheme:?}, whose field the input supplies",
+                sdk::selected(alternative)
+            ));
+        }
         for scheme in sdk::selected(alternative) {
             let group = (requires.get("credentialGroups").and_then(|g| g.elements()))
                 .into_iter()
@@ -1875,6 +1944,7 @@ async fn run(corpus: &Corpus) {
     let mut lines = Vec::new();
     let mut problems = Vec::new();
     let mut classes = BTreeSet::new();
+    let mut unproven = Vec::new();
     let (mut passed, mut profile, mut known, mut failed) = (0, 0, 0, 0);
     // Differences that no coverage line or blessing accounts for.
     let mut required = corpus
@@ -1885,6 +1955,15 @@ async fn run(corpus: &Corpus) {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
             let id = string(vector, "id").unwrap().into_owned();
+            // A member left unread would let its vector pass without being tested.
+            let mut unapplied = Vec::new();
+            for at in unread_members(vector, requests) {
+                let name = at.rsplit('/').next().unwrap_or_default();
+                match NOT_APPLIED.iter().find(|(member, ..)| *member == name) {
+                    Some(row) => unapplied.push(row),
+                    None => required.push(format!("{id}: the runner does not read {at}")),
+                }
+            }
             if !requests && corpus.format.is_some() {
                 let differences = response_differences(vector).await;
                 if differences.is_empty() {
@@ -1901,6 +1980,17 @@ async fn run(corpus: &Corpus) {
                 continue;
             }
             let class = classify(vector, requests, &mut classes, &options).await;
+            for (member, passing, why) in unapplied {
+                if matches!(class, Class::Passed) {
+                    unproven.push((id.clone(), *member, *why));
+                }
+                if matches!(class, Class::Passed) != passing.contains(&id.as_str()) {
+                    required.push(format!(
+                        "{id}: the runner cannot apply {member}, and NOT_APPLIED is wrong on \
+                         whether the vector passes all the same"
+                    ));
+                }
+            }
             let old = recorded.get(&id);
             let line = match &class {
                 Class::Passed => {
@@ -2007,6 +2097,16 @@ async fn run(corpus: &Corpus) {
         problems.len(),
         problems.join("\n")
     );
+    let notes = pass_notes(&unproven);
+    let stated: Vec<&str> = (corpus.coverage.lines())
+        .filter(|line| line.starts_with("# ") && line.contains(" passes without "))
+        .collect();
+    if stated != notes {
+        problems.push(format!(
+            "the notes on vectors that pass without a member are not\n{}",
+            notes.join("\n")
+        ));
+    }
     // The READMEs state these totals, so they never go stale.
     problems.extend(check_totals(corpus.label, passed, profile, known, failed));
     if std::env::var_os("CONFORMANCE_BLESS").is_some() {
@@ -2019,6 +2119,10 @@ async fn run(corpus: &Corpus) {
              # records the exact difference for an adapter gap.\n\
              # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.\n",
         );
+        for note in &notes {
+            text.push_str(note);
+            text.push('\n');
+        }
         for line in &lines {
             text.push_str(&line.render());
             text.push('\n');
@@ -2069,11 +2173,116 @@ fn each_login_choice_is_compared_by_itself() {
     assert_eq!(differs(&["b"], r#"{"a":"held"}"#), None);
     let why = differs(&["b"], "{}").expect("the first choice forgot its key");
     assert!(why.contains("does not ask for \"a\""), "{why}");
+
+    // A field that the input supplies is not asked for. An undefined value supplies one in
+    // Swagger 2.0 and under `content` alone (OA31-061, OA31-130).
+    let asks = |swagger: bool, asked: &[&str], declared: &str, value: &str| {
+        let key = |name: &str| format!(r#"{{"type":"apiKey","in":"header","name":"{name}"}}"#);
+        let (login, input) = if swagger {
+            (r#"{"type":"basic"}"#.to_owned(), "authorization")
+        } else {
+            (key("X-A"), "x-a")
+        };
+        let schemes = format!(r#"{{"a":{login},"b":{}}}"#, key("X-B"));
+        let name = if swagger { "Authorization" } else { "X-A" };
+        let schemes = if swagger {
+            format!(r#""securityDefinitions":{schemes}"#)
+        } else {
+            format!(r#""components":{{"securitySchemes":{schemes}}}"#)
+        };
+        let input = serde_json_compat::json!(format!(r#"{{"header":{{"{input}":{value}}}}}"#));
+        let vector = format!(
+            r##"{{"obi":{{"sources":{{"api":{{"data":{{"document":{{{schemes},
+                "shared":{{"in":"header","name":"{name}",{declared}}},
+                "paths":{{"/x":{{"get":{{"parameters":[{{"$ref":"#/shared"}}]}}}}}}}}}}}}}},
+            "bindings":{{"call.api":{{"data":{{"path":"/x","method":"get"}}}}}}}},
+            "inputEvents":[{{"valueJson":{input}}},{{"close":true}}]}}"##
+        );
+        let vector = JsonValue::parse(vector).unwrap();
+        requirement_differs(Some(requires.view()), &challenge(asked), vector.view())
+    };
+    let (schema, content) = (
+        r#""schema":{}"#,
+        r#""content":{"application/json":{"schema":{}}}"#,
+    );
+    for (swagger, declared, value, fills) in [
+        (true, r#""type":"string""#, r#""Custom x""#, true),
+        (true, r#""type":"string""#, "null", true),
+        (false, schema, r#""k""#, true),
+        (false, schema, "null", false),
+        (false, schema, "[]", false),
+        (false, content, "null", true),
+    ] {
+        let case = format!("{swagger} {declared} {value}");
+        let both = asks(swagger, &["a", "b"], declared, value);
+        let one = asks(swagger, &["b"], declared, value);
+        let (right, wrong, said) = if fills {
+            (one, both, "asks for \"a\", whose field the input supplies")
+        } else {
+            (both, one, "does not ask for \"a\"")
+        };
+        assert_eq!(right, None, "{case}");
+        let why = wrong.expect(&case);
+        assert!(why.contains(said), "{case}: {why}");
+    }
+}
+
+/// A member the runner does not know is named wherever a vector may hold it, so no vector can
+/// pass on a condition that the runner leaves out.
+#[test]
+fn a_member_the_runner_does_not_know_is_named() {
+    let request = r#"{"id":"Q","NEW0":1,"host":{"NEW1":1},"inputEvents":[{"close":true,"NEW2":1}],
+        "responses":[{"status":200,"NEW3":1}],"resources":{"https://a.example/x":{"NEW4":1}},
+        "expectedRequestsSent":1,"expected":{"NEW5":1,"operationRequests":[{"method":"GET","NEW6":1}],
+        "terminal":{"NEW7":1,"requires":{"NEW8":1,"server":{"NEW9":1}}}}}"#;
+    let response = r#"{"id":"S","NEW0":1,"fieldAssertions":{},"host":{"NEW1":1},
+        "inputEvents":[{"close":true},{"close":true}],"responses":[{"status":200},{"NEW2":1}],
+        "expected":{"outcome":"success","NEW3":1,"requires":{"NEW4":1,"server":{"NEW5":1}}}}"#;
+    let unread = |text: &str, requests| {
+        let vector = JsonValue::parse(text).unwrap();
+        let mut unread = unread_members(vector.view(), requests);
+        unread.sort();
+        unread
+    };
+    assert_eq!(
+        unread(request, true),
+        [
+            "/NEW0",
+            "/expected/NEW5",
+            "/expected/operationRequests/0/NEW6",
+            "/expected/terminal/NEW7",
+            "/expected/terminal/requires/NEW8",
+            "/expected/terminal/requires/server/NEW9",
+            "/expectedRequestsSent",
+            "/host/NEW1",
+            "/inputEvents/0/NEW2",
+            "/resources/https://a.example/x/NEW4",
+            "/responses/0/NEW3",
+        ]
+    );
+    assert_eq!(
+        unread(response, false),
+        [
+            "/NEW0",
+            "/expected/NEW3",
+            "/expected/requires/NEW4",
+            "/expected/requires/server/NEW5",
+            "/fieldAssertions",
+            "/host/NEW1",
+            "/inputEvents, which closes before its last event",
+            "/responses/1/NEW2",
+        ]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_31_conformance_corpus() {
     run(&CORPUS_31).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_openapi_20_delta_corpus() {
+    run(&CORPUS_20).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2124,12 +2333,73 @@ fn format_differs(corpus: &Corpus, format: &str) -> Vec<String> {
     problems
 }
 
-/// The members of a response vector this runner does not read, each as a pointer. `case`
-/// and `rules` only describe the vector. `resourceReads` traces retrievals, and this host
-/// never retrieves: it holds the copies the vector supplies, so there is no trace to
-/// compare. `host.exactNumberUnavailable` names numbers a host cannot hold, which this host
-/// can: [`exact_numbers_differ`] reads it.
-fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
+/// The members that this runner cannot apply to this implementation: each with why, and the
+/// vectors that pass all the same. Any other vector that passes with one fails the run, since
+/// its pass may show nothing.
+const NOT_APPLIED: &[(&str, &[&str], &str)] = &[
+    (
+        "clientCertificateOrigins",
+        &["Q30-041", "Q30-042", "Q224", "Q270"],
+        "This implementation holds no client certificate. In these vectors no usable or elected \
+         login takes one.",
+    ),
+    (
+        "expectedClientCertificateOrigins",
+        &["Q224"],
+        "This implementation presents no certificate, and the vector expects none.",
+    ),
+    (
+        "cookieJar",
+        &["Q223"],
+        "This host keeps no cookies. The adapter's own request holds none.",
+    ),
+    (
+        "unsupportedSchemaDialects",
+        &["Q264", "Q463", "Q32-157", "Q32-159"],
+        "The implementation's own dialects are fixed, and it does not know these either.",
+    ),
+    (
+        "binary64StringCast",
+        &["Q327"],
+        "The implementation's own evaluator casts through binary64.",
+    ),
+    (
+        "boundedEvaluationFails",
+        &[],
+        "The evaluator's limits are fixed.",
+    ),
+    (
+        "maxResponseDepth",
+        &["S122"],
+        "One depth limit holds for the description and the response, so the runner sets none. \
+         The pass shows little: the content is read, and the vector's constant gives the same value.",
+    ),
+    (
+        "trailers",
+        &["S038"],
+        "The client's response has no place for trailers, so none can reach a value.",
+    ),
+    (
+        "sourceRepresentation",
+        &["Q184"],
+        "The vector's document already writes the keys in another order than `Accept`.",
+    ),
+];
+
+/// The coverage file's lines on the vectors of `rows` that pass although the runner leaves a
+/// member of theirs out, in the corpus's order.
+fn pass_notes(rows: &[(String, &str, &str)]) -> Vec<String> {
+    rows.iter()
+        .map(|(id, member, why)| format!("# {id} passes without {member}. {why}"))
+        .collect()
+}
+
+/// The members of a vector of `requests.json` or `responses.json` that this runner does not
+/// read, each as a pointer. `case` and `rules` only describe the vector. `resourceReads` traces
+/// retrievals, and this host never retrieves: it holds the copies the vector supplies, so there
+/// is no trace to compare. `host.exactNumberUnavailable` names numbers a host cannot hold, which
+/// this host can: [`exact_numbers_differ`] and [`response_class`] read it.
+fn unread_members(vector: JsonRef<'_>, requests: bool) -> Vec<String> {
     const VECTOR: &[&str] = &[
         "id",
         "case",
@@ -2144,16 +2414,40 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
         "expectedRequestsSent",
         "host",
     ];
+    const REQUEST_VECTOR: &[&str] = &[
+        "id",
+        "case",
+        "rules",
+        "obi",
+        "inputEvents",
+        "context",
+        "responses",
+        "resources",
+        "resourceReads",
+        "expected",
+        "fieldAssertions",
+        "host",
+    ];
     const HOST: &[&str] = &[
         "mayResendUnreported",
         "deniedResolvedUrls",
         "contentDecoders",
         "redirectLimit",
         "maxDescriptionBytes",
+        "maxResponseBytes",
         "proxiedOrigins",
         "exactNumberUnavailable",
     ];
     const EXPECTED: &[&str] = &["outcome", "code", "valuesJson", "requires"];
+    const TERMINAL: &[&str] = &["outcome", "code", "valuesJson", "requires", "refusal"];
+    const TRACE: &[&str] = &["operationRequests", "terminal"];
+    const SENT: &[&str] = &["method", "targetUri", "headers", "bodyHex"];
+    const SERVER: &[&str] = &[
+        "requireBaseUrl",
+        "allowBaseUrl",
+        "declaredUrls",
+        "requireVariables",
+    ];
     const REQUIRES: &[&str] = &[
         "server",
         "credentialOrigin",
@@ -2174,15 +2468,37 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
     ];
     const EVENT: &[&str] = &["valueJson", "close"];
     let mut objects = vec![
-        (String::new(), Some(vector), VECTOR),
-        ("/host".to_owned(), vector.get("host"), HOST),
-        ("/expected".to_owned(), vector.get("expected"), EXPECTED),
         (
-            "/expected/requires".to_owned(),
-            vector.at("/expected/requires"),
-            REQUIRES,
+            String::new(),
+            Some(vector),
+            if requests { REQUEST_VECTOR } else { VECTOR },
+        ),
+        ("/host".to_owned(), vector.get("host"), HOST),
+        (
+            "/expected".to_owned(),
+            vector.get("expected"),
+            if requests { TRACE } else { EXPECTED },
         ),
     ];
+    let end = if requests {
+        "/expected/terminal"
+    } else {
+        "/expected"
+    };
+    if requests {
+        objects.push((end.to_owned(), vector.at(end), TERMINAL));
+        let sent = vector.at("/expected/operationRequests");
+        let sent = sent.and_then(|s| s.elements()).into_iter().flatten();
+        for (index, request) in sent.enumerate() {
+            let at = format!("/expected/operationRequests/{index}");
+            objects.push((at, Some(request), SENT));
+        }
+    }
+    for (at, read) in [("requires", REQUIRES), ("requires/server", SERVER)] {
+        let at = format!("{end}/{at}");
+        let object = vector.at(&at);
+        objects.push((at, object, read));
+    }
     let responses = vector.get("responses").and_then(|r| r.elements());
     for (index, reply) in responses.into_iter().flatten().enumerate() {
         objects.push((format!("/responses/{index}"), Some(reply), REPLY));
@@ -2280,7 +2596,7 @@ fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
 /// reads, and an expectation it can compare exactly. A vector whose host cannot hold a
 /// number exactly is compared under [`exact_numbers_differ`] instead.
 async fn response_differences(vector: JsonRef<'_>) -> Vec<String> {
-    let mut differences: Vec<String> = unread_response_members(vector)
+    let mut differences: Vec<String> = unread_members(vector, false)
         .into_iter()
         .map(|at| format!("the runner does not read {at}"))
         .collect();

@@ -11,6 +11,10 @@
   `openbindings.openapi.response`, as content that cannot be read (OA31-117, OA32-034). It was
   `ERR_EXECUTION_FAILED`, which stays the end of a response past a size.
 
+- Let a response past `limits.body_bytes` whose content the call does not read end the call as its
+  status says (OA31-117). An error keeps `openbindings.openapi.status`, a first 401 asks for
+  credentials and a redirect is followed. Each was `ERR_EXECUTION_FAILED`.
+
 - Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
   nothing about the request. The operation was refused and left out of a pull.
 
@@ -57,6 +61,51 @@
   `{"filename": {"file": "name"}, "body": "*"}`. Every binary part went as `filename="blob"`, and
   a text part without a name. A pull that adds a binding now says so for each member sent as a file,
   and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
+
+- Read a Swagger 2.0 response one record or event at a time, as it arrives, where the binding sets
+  `responseRecords`. A response declared as a `file` stays one value.
+
+- Call a Swagger 2.0 operation that lacks `responses`, or whose `produces` lists no type for a
+  response that has a schema. A pull leaves the output of the second open and says so
+  (`response-media-unlisted`). Both were refused.
+
+- Ask for a base URL when a Swagger 2.0 description gives no server, because `schemes` is empty or
+  its location is no http or https URI. The operation was refused.
+
+- Compare a Swagger 2.0 binding's `responseMedia` with what `produces` lists, whether or not a
+  response declares a schema. Without one the binding was refused.
+
+- Refuse a Swagger 2.0 array of arrays whose items declare `collectionFormat: multi` as `unusable`.
+  Only a parameter can have that format. It was refused as something this implementation lacks.
+
+- Give a required Swagger 2.0 `Content-Type` parameter the class `notSupported`. The kind admits
+  the call and only this implementation does not make it. The class was `unusable`.
+
+- Say what is wrong with the version of a Swagger 2.0 document at `/swagger`. The rejection named
+  `/openapi`.
+
+- Read a Swagger 2.0 description as far as its text allows (openapi-client). Schemes in capitals, an
+  unquoted `swagger: 2.0` in YAML, an entry of `consumes` or `produces` that is no media type or is
+  listed twice, an optional parameter without a type, `responses` with nothing but a key such as
+  `2XX`, and an API key in a place other than a query or header no longer refuse the operation.
+
+- Never send the credential of a login that was not chosen to fill a required parameter, in any
+  kind. Such a parameter shares its field with an API key or, in Swagger 2.0, is `Authorization`
+  beside a basic or OAuth 2 login. It took any credential held for the field, and it could also
+  choose the login. Now it takes its own value or a credential of the chosen alternative. Without
+  either the call asks for the choice or the credential, or is refused and names the parameter.
+
+- Take a Swagger 2.0 `Authorization` header parameter beside a login that uses the same field. A
+  supplied value takes the credential's place.
+
+- Name what a chosen login still needs when its credential is missing, and name the stored key when it
+  is empty and its Swagger 2.0 query parameter admits no empty value. The latter blamed the input.
+
+- Describe each login of a credential request by its own scheme, also where several names share one
+  credential. They all took the description of one.
+
+- Take the binding's `media` for a Swagger 2.0 body or form whose only `consumes` entry is no media
+  type. Without `media`, the refusal names the entry and where it is.
 
 - Send Swagger 2.0 forms. The native request takes `formData`, and a member map slots for it. A form
   goes URL-encoded or as `multipart/form-data`, as `consumes` and its files decide. A file is
@@ -406,8 +455,9 @@
   its exact value, and an integer binary64 cannot hold exactly fails the expression where
   it computes with, compares or writes it as text. Such a number is never rounded. The
   evaluator's README describes the limits and which expressions can be declined.
-- The conformance corpora are taken from specification commit
-  `0a4a37e387b86b12966c1470b4345da2065ca414`.
+- The conformance corpora of all four editions are those of specification commit
+  `deec00c7dc979fab0eb4c91822dd60ea37df2978`, copied whole. Swagger 2.0 had none here, and the others
+  lacked 122 vectors. Each vector that does not pass is listed with its reason.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. At that revision an output mismatch was marked

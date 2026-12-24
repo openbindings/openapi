@@ -1,4 +1,4 @@
-//! A binding's `responseRecords` under OpenAPI 3.0 and 3.1 (OA31-137): a stream that never ends
+//! A binding's `responseRecords` under every kind but 3.2 (OA31-137, OA20-014): a stream that never ends
 //! stays stoppable and bounded, a pull says how to ask for it, and a refresh leaves the
 //! author's answer alone. What each record or event becomes is held to the 3.2 kind's reading
 //! in `incremental_sequences.rs` and `incremental_event_streams.rs`.
@@ -27,7 +27,7 @@ use std::{
 
 const SSE: &str = "text/event-stream";
 const NDJSON: &str = "application/x-ndjson";
-const EDITIONS: [(&str, &str); 2] = [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")];
+const EDITIONS: [(&str, &str); 3] = [(KIND_20, "2.0"), (KIND_30, "3.0.4"), (KIND_31, "3.1.2")];
 
 /// A server that sends `chunk` over and over, `times` at most, for as long as it is read.
 #[derive(Clone)]
@@ -97,8 +97,19 @@ impl Transport for Feed {
     }
 }
 
-/// A GET of `/feed` whose 200 is `content`.
+/// A GET of `/feed` whose 200 is `content`. Swagger 2.0 lists its types in `produces`, under
+/// the first schema any of them gives.
 fn api(version: &str, content: Value) -> Value {
+    if version == "2.0" {
+        let content = content.as_object().unwrap();
+        let produces: Vec<_> = content.keys().collect();
+        let schema = content.values().find_map(|media| media.get("schema"));
+        let response = json!({"description":"ok","schema":schema.cloned().unwrap_or(json!({}))});
+        return json!({"swagger":"2.0","info":{"title":"Feed","version":"1"},
+            "host":"feed.example.test","schemes":["https"],
+            "paths":{"/feed":{"get":{"operationId":"feed","produces":produces,
+                "responses":{"200":response}}}}});
+    }
     json!({"openapi":version,"info":{"title":"Feed","version":"1"},
         "servers":[{"url":"https://feed.example.test"}],
         "paths":{"/feed":{"get":{"operationId":"feed",
@@ -345,17 +356,24 @@ async fn a_record_past_a_bound_that_is_no_size_cannot_be_read() {
 
 /// Every response that is not read one value at a time keeps `limits.body_bytes` as its total:
 /// ordinary JSON, an error's content, a stream given as one value, and one its host holds whole.
+/// Past it the exchange fails, but an error's content that `failure` does not ask for is not
+/// read, so that error keeps its status (OA31-117).
 #[tokio::test]
 async fn a_response_that_is_held_whole_ends_at_its_size() {
     let events = "data: 1\n\n".repeat(8);
     let json = format!("[1{}]", ",1".repeat(40));
-    for (status, media, body, records, asks) in [
-        (200, "application/json", &json, true, true),
-        (200, "application/json", &json, false, true),
-        (500, "application/json", &json, true, true),
-        (500, SSE, &events, true, true),
-        (200, SSE, &events, false, true),
-        (200, SSE, &events, true, false),
+    let (none, listed, text) = (json!(null), json!(["500"]), json!("$"));
+    for (status, media, body, records, asks, failure) in [
+        (200, "application/json", &json, true, true, &none),
+        (200, "application/json", &json, false, true, &none),
+        (500, "application/json", &json, true, true, &none),
+        (500, "application/json", &json, false, true, &none),
+        (500, "application/json", &json, true, true, &listed),
+        (500, "application/json", &json, true, true, &text),
+        (500, SSE, &events, true, true, &none),
+        (500, SSE, &events, true, true, &listed),
+        (200, SSE, &events, false, true, &none),
+        (200, SSE, &events, true, false, &none),
     ] {
         for (kind, version) in EDITIONS {
             let content = json!({"application/json":{},SSE:{}});
@@ -363,6 +381,9 @@ async fn a_response_that_is_held_whole_ends_at_its_size() {
             let mut binding = json!({"path":"/feed","method":"get"});
             if records {
                 binding["responseRecords"] = json!(true);
+            }
+            if !failure.is_null() {
+                binding["failure"] = failure.clone();
             }
             let request = sdk::request(kind, &data, &binding, None);
             let host = Whole {
@@ -375,14 +396,18 @@ async fn a_response_that_is_held_whole_ends_at_its_size() {
             let mut options = Options::default();
             options.limits.body_bytes = 64;
             let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
-            let label = format!("{version} {status} {media} {records} {asks}");
+            let label = format!("{version} {status} {media} {records} {asks} {failure}");
             let (values, end, limit) = read(&provider, request, usize::MAX).await;
             assert!(!host.offered.get(), "{label}");
             // A stream asked for gives the events within the limit, also from held content.
             let within = if records && !asks { 7 } else { 0 };
-            let failed = Err("ERR_EXECUTION_FAILED".into());
-            assert_eq!((values, end), (within, failed), "{label}");
-            assert_eq!(limit.as_deref(), Some("limits.body_bytes"), "{label}");
+            let (code, bound) = if status == 500 && failure.is_null() {
+                (openbindings_openapi::CODE_STATUS, None)
+            } else {
+                ("ERR_EXECUTION_FAILED", Some("limits.body_bytes"))
+            };
+            assert_eq!((values, end), (within, Err(code.into())), "{label}");
+            assert_eq!(limit.as_deref(), bound, "{label}");
         }
     }
 }
@@ -526,16 +551,47 @@ async fn a_media_mismatch_comes_before_a_cut() {
     }
 }
 
+/// A response Swagger 2.0 declares as a file stays one value, whether its host offers the
+/// content as it arrives or holds it, and a pull offers no records of it (OA20-042). Another
+/// status of the same operation still gives each record.
+#[tokio::test]
+async fn a_declared_file_stays_one_value() {
+    let mut api = api("2.0", json!({NDJSON:{}}));
+    let get = &mut api["paths"]["/feed"]["get"];
+    get["responses"]["200"]["schema"] = json!({"type":"file"});
+    let data = sdk::source_data(&api, None);
+    let pulled = first_pull(KIND_20, &data).await;
+    let result = sdk::result_json(&pulled.result);
+    assert_eq!(said(&result["report"]["added"][0]), Vec::<&str>::new());
+
+    api["paths"]["/feed"]["get"]["responses"]["202"] = json!({"description":"ok","schema":{}});
+    let data = sdk::source_data(&api, None);
+    let binding = json!({"path":"/feed","method":"get","responseRecords":true});
+    for asks in [false, true] {
+        for (status, expected) in [(200, vec!["\"MQoyCg==\""]), (202, vec!["1", "2"])] {
+            let host = Whole {
+                status,
+                media: NDJSON,
+                body: "1\n2\n".into(),
+                asks,
+                offered: Rc::default(),
+            };
+            let provider = OpenApi::default().with_transport(host.clone());
+            let request = sdk::request(KIND_20, &data, &binding, None);
+            let (values, end) = sdk::drive(&provider, request, &["{}"]).await;
+            assert_eq!(values, expected, "{status} {asks}");
+            assert!(end.is_ok(), "{status} {asks}: {end:?}");
+            assert_eq!(host.offered.get(), asks && status == 202);
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_the_kinds_that_need_the_member_take_it() {
-    let swagger = json!({"swagger":"2.0","info":{"title":"Feed","version":"1"},
-        "host":"feed.example.test","schemes":["https"],"paths":{"/feed":{"get":{
-            "produces":[NDJSON],"responses":{"200":{"description":"ok","schema":{}}}}}}});
     let asks = json!({"path":"/feed","method":"get","responseRecords":true});
     let content = json!({NDJSON:{}});
-    for (kind, api) in [(KIND_20, swagger), (KIND_32, api("3.2.0", content.clone()))] {
-        sdk::assert_refused(kind, &api, &asks, &json!({}), "binding-data-invalid").await;
-    }
+    let latest = api("3.2.0", content.clone());
+    sdk::assert_refused(KIND_32, &latest, &asks, &json!({}), "binding-data-invalid").await;
     // Leaving the member out is the only way to say no.
     let not = json!({"path":"/feed","method":"get","responseRecords":false});
     for (kind, version) in EDITIONS {
@@ -606,8 +662,12 @@ async fn a_pull_says_how_to_get_each_event_and_doing_so_works() {
         for grown in [false, true] {
             let mut api = api.clone();
             if grown {
-                api["paths"]["/feed"]["get"]["parameters"] =
-                    json!([{"in":"query","name":"q","required":true,"schema":{"type":"string"}}]);
+                let mut parameter = json!({"in":"query","name":"q","required":true});
+                match kind {
+                    KIND_20 => parameter["type"] = json!("string"),
+                    _ => parameter["schema"] = json!({"type":"string"}),
+                }
+                api["paths"]["/feed"]["get"]["parameters"] = json!([parameter]);
             }
             document["sources"][sdk::SOURCE]["data"] = json!({"document":api});
             let held = sdk::conformant(&document.to_string());

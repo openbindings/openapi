@@ -17,7 +17,7 @@ use crate::analysis::{charge, kept};
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
 use crate::{Message, Remedy};
-use dynamic_openapi_client::{Document, Operation, exact::Value, uri};
+use dynamic_openapi_client::{Document, Operation, diagnostics::Code, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
@@ -479,10 +479,10 @@ impl Lists {
         check(control)?;
         let list = match list {
             Ok(list) => list,
-            Err(issue)
-                if issue.code() == dynamic_openapi_client::diagnostics::Code::MissingBase =>
-            {
-                // No effective destination exists yet. Never synthesize one.
+            // No effective destination exists: the description and its location leave the scheme
+            // or host out, `schemes` is empty, or the location's scheme is not http or https
+            // (OA20-034). Never synthesize one.
+            Err(issue) if matches!(issue.code(), Code::MissingBase | Code::InvalidDestination) => {
                 self.analyzed.insert(key, Ok(None));
                 return Ok(Ok(None));
             }

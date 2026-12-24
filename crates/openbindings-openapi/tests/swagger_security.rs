@@ -702,3 +702,392 @@ async fn a_redirect_to_another_origin_carries_no_credential() {
         }
     }
 }
+
+/// Beside a login that is needed, a supplied `Authorization` parameter takes the place of the
+/// login's credential, held or not. A required one with no value takes a held credential, and
+/// without either the call asks (OA20-017, OA20-038).
+#[tokio::test]
+async fn an_authorization_parameter_and_a_login_share_one_field() {
+    for (login, header) in [("Basic", BASIC), ("OAuth", BEARER)] {
+        for required in [false, true] {
+            let run = async |scheme: &str, held: &[&str], input: &str| {
+                let mut api = description(Some(&json!([{login: []}])));
+                api["schemes"] = json!([scheme]);
+                api["paths"]["/things"]["get"]["parameters"] = json!([{"name": "Authorization",
+                    "in": "header", "type": "string", "required": required}]);
+                let binding = json!({"path": "/things", "method": "get"});
+                let context = holding(&format!("{scheme}://api.example.test"), held);
+                let data = sdk::source_data(&api, None);
+                let request = sdk::request(KIND_20, &data, &binding, Some(&context));
+                let seen = Rc::default();
+                let provider = OpenApi::default().with_transport(host(&seen, Reply::Status(204)));
+                let (result, _) = sdk::diagnosed(&provider, request, &[input]).await;
+                let sent = seen.borrow().clone();
+                (result.map_err(|error| error.code().to_owned()), sent)
+            };
+            let case = format!("{login}, required {required}");
+            let supplied = r#"{"header":{"Authorization":"Custom x"}}"#;
+            for held in [&[][..], &[login]] {
+                let (_, sent) = run("https", held, supplied).await;
+                assert_eq!(
+                    sent,
+                    [get(PLAIN, &[("authorization", "Custom x")])],
+                    "{case}"
+                );
+            }
+            let (_, sent) = run("https", &[login], "{}").await;
+            assert_eq!(sent, [get(PLAIN, &[header])], "{case}");
+            let (result, sent) = run("https", &[], "{}").await;
+            assert_eq!(result.unwrap_err(), "CONTEXT_REQUIRED", "{case}");
+            assert_eq!(sent, [], "{case}");
+            // A parameter does not let a bearer token go over plain HTTP (OA31-102). Its own value
+            // is no token, so nothing is left that needs HTTPS.
+            if login == "OAuth" {
+                let (result, sent) = run("http", &[login], "{}").await;
+                assert_eq!(result.unwrap_err(), "ERR_REFUSED", "{case}");
+                assert_eq!(sent, [], "{case}");
+                let (_, sent) = run("http", &[login], supplied).await;
+                let plain = PLAIN.replace("https:", "http:");
+                assert_eq!(
+                    sent,
+                    [get(&plain, &[("authorization", "Custom x")])],
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// An API key in a place Swagger 2.0 does not define disables its alternative alone, and the
+/// reason names the place (OA20-037).
+#[tokio::test]
+async fn an_api_key_in_another_place_disables_only_its_alternative() {
+    let with = |security: Value| {
+        let mut api = description(Some(&security));
+        api["securityDefinitions"]["Odd"] = json!({"type": "apiKey", "in": "cookie", "name": "s"});
+        let binding = json!({"path": "/things", "method": "get"});
+        let context = holding(ORIGIN, &["Key"]);
+        sdk::request(
+            KIND_20,
+            &sdk::source_data(&api, None),
+            &binding,
+            Some(&context),
+        )
+    };
+    sends(
+        "beside a key",
+        &with(json!([{"Odd": []}, {"Key": []}])),
+        &get(PLAIN, &[KEY]),
+    )
+    .await;
+    let (result, sent, why) = call("alone", &with(json!([{"Odd": []}])), Reply::Status(204)).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+    assert_eq!(sent, []);
+    let why = why.unwrap();
+    assert!(why.contains(r#""Odd" is in "cookie""#), "{why}");
+}
+
+/// What a call does about a required `Authorization` parameter without a value.
+enum Then {
+    /// Sends these headers, once.
+    Sends(&'static [(&'static str, &'static str)]),
+    /// Asks for one of these alternatives.
+    Asks(&'static [&'static [&'static str]]),
+    /// Refuses, naming the parameter.
+    Refuses,
+}
+
+/// A required parameter says that its field needs a value. It neither chooses a login nor takes
+/// the credential of one that was not chosen: without a value of its own it takes a credential of
+/// the chosen alternative, and otherwise nothing is sent (OA20-038, OA31-098, OA31-100).
+#[tokio::test]
+async fn a_required_authorization_parameter_takes_only_the_chosen_logins_credential() {
+    use Then::{Asks, Refuses, Sends};
+    let either = json!([{"Basic": []}, {"OAuth": ["read"]}]);
+    let or_none = json!([{"Basic": []}, {}]);
+    let or_key = json!([{"Basic": []}, {"Key": []}]);
+    let every = json!([{"Key": []}, {"Basic": []}, {"OAuth": ["read"]}]);
+    let pair = json!([{"Basic": [], "Second": []}, {"Key": []}]);
+    let rows: Vec<(&Value, Option<Value>, &[&str], Then)> = vec![
+        // Basic chosen, only the token of the other login held.
+        (
+            &either,
+            Some(json!(["Basic"])),
+            &["OAuth"],
+            Asks(&[&["Basic"]]),
+        ),
+        (
+            &either,
+            Some(json!(["OAuth"])),
+            &["Basic"],
+            Asks(&[&["OAuth"]]),
+        ),
+        (
+            &either,
+            Some(json!(["Basic"])),
+            &["Basic", "OAuth"],
+            Sends(&[BASIC]),
+        ),
+        (
+            &either,
+            Some(json!(["OAuth"])),
+            &["Basic", "OAuth"],
+            Sends(&[BEARER]),
+        ),
+        // Going on without a login chosen, its credential held.
+        (&or_none, Some(json!([])), &["Basic"], Refuses),
+        (
+            &or_none,
+            Some(json!(["Basic"])),
+            &["Basic"],
+            Sends(&[BASIC]),
+        ),
+        // A key of its own field chosen, a login held.
+        (&or_key, Some(json!(["Key"])), &["Basic", "Key"], Refuses),
+        (&every, Some(json!(["Key"])), EVERY, Refuses),
+        // Only the login that gives the value is held: it is offered and not elected, though
+        // every other alternative leaves the field empty.
+        (&or_key, None, &["Basic"], Asks(&[&["Basic"]])),
+        // No choice: holding one of several logins, or all of them, chooses none, and an
+        // alternative that leaves the field empty is not offered.
+        (&either, None, &[], Asks(&[&["Basic"], &["OAuth"]])),
+        (&either, None, &["Basic"], Asks(&[&["Basic"], &["OAuth"]])),
+        (
+            &either,
+            None,
+            &["Basic", "OAuth"],
+            Asks(&[&["Basic"], &["OAuth"]]),
+        ),
+        (&or_none, None, &[], Asks(&[&["Basic"]])),
+        (&or_key, None, &["Key"], Asks(&[&["Basic"]])),
+        (&every, None, &["Key"], Asks(&[&["Basic"], &["OAuth"]])),
+        // Schemes required together.
+        (
+            &pair,
+            Some(json!(["Basic", "Second"])),
+            &["Basic", "Second"],
+            Sends(&[BASIC, SECOND]),
+        ),
+        (
+            &pair,
+            Some(json!(["Basic", "Second"])),
+            &["Second", "OAuth"],
+            Asks(&[&["Basic", "Second"]]),
+        ),
+    ];
+    for (security, choice, held, then) in rows {
+        let case = format!("{security} chosen {choice:?} held {held:?}");
+        let mut context = holding(ORIGIN, held);
+        if let Some(choice) = &choice {
+            context["security"] = choice.clone();
+        }
+        let with = |required: bool| {
+            let mut api = description(Some(security));
+            api["paths"]["/things"]["get"]["parameters"] = json!([{"name": "Authorization",
+                "in": "header", "type": "string", "required": required}]);
+            let binding = json!({"path": "/things", "method": "get"});
+            sdk::request(
+                KIND_20,
+                &sdk::source_data(&api, None),
+                &binding,
+                Some(&context),
+            )
+        };
+        let request = with(true);
+        match then {
+            Sends(headers) => sends(&case, &request, &get(PLAIN, headers)).await,
+            Asks(alternatives) => {
+                // A preflight cannot tell whether the input gives the value.
+                let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
+                assert!(!matches!(preflight, Preflight::Refused(_)), "{case}");
+                let (result, sent, _) = call(&case, &request, Reply::Status(204)).await;
+                assert_eq!(sent, [], "{case}");
+                let challenge = sdk::challenge(&result.unwrap_err());
+                let offered: Vec<_> = (sdk::alternatives(&challenge).iter())
+                    .map(|a| set(&sdk::selected(a)))
+                    .collect();
+                let expected: Vec<_> = alternatives.iter().map(|names| set(names)).collect();
+                assert_eq!(offered, expected, "{case}");
+            }
+            Refuses => {
+                let (result, sent, why) = call(&case, &request, Reply::Status(204)).await;
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                assert_eq!(sent, [], "{case}");
+                let why = why.unwrap();
+                assert!(
+                    why.contains(r#"header parameter "Authorization" is required"#)
+                        && !why.contains("bearer token"),
+                    "{case}: {why}"
+                );
+                // An optional parameter is left out, and the choice is sent as it is.
+                let (result, sent, _) = call(&case, &with(false), Reply::Status(204)).await;
+                assert!(result.is_ok(), "{case}: {result:?}");
+                let key = if choice == Some(json!(["Key"])) {
+                    &[KEY][..]
+                } else {
+                    &[]
+                };
+                assert_eq!(sent, [get(PLAIN, key)], "{case}");
+            }
+        }
+        // Its own value goes as it is, whatever is held, under any choice that can be used.
+        if choice.is_some() {
+            let seen = Rc::default();
+            let provider = OpenApi::default().with_transport(host(&seen, Reply::Status(204)));
+            let own = r#"{"header":{"Authorization":"Custom x"}}"#;
+            let (result, _) = sdk::diagnosed(&provider, request, &[own]).await;
+            for sent in seen.borrow().iter() {
+                let fields: Vec<_> = (sent.headers.iter())
+                    .filter(|(name, _)| name == "authorization")
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                assert_eq!(fields, ["Custom x"], "{case}");
+            }
+            assert_eq!(result.is_ok(), seen.borrow().len() == 1, "{case}");
+        }
+    }
+}
+
+/// Over plain HTTP a chosen key is refused for the parameter it leaves empty, whatever else is
+/// held, never for a token nobody chose.
+#[tokio::test]
+async fn a_token_that_was_not_chosen_is_no_reason_over_plain_http() {
+    let security = json!([{"OAuth": ["read"]}, {"Key": []}]);
+    let mut api = description(Some(&security));
+    api["schemes"] = json!(["http"]);
+    api["paths"]["/things"]["get"]["parameters"] =
+        json!([{"name": "Authorization", "in": "header", "type": "string", "required": true}]);
+    let mut context = holding(ELSEWHERE[2], &["OAuth", "Key"]);
+    context["security"] = json!(["Key"]);
+    let binding = json!({"path": "/things", "method": "get"});
+    let request = sdk::request(
+        KIND_20,
+        &sdk::source_data(&api, None),
+        &binding,
+        Some(&context),
+    );
+    let (result, sent, why) = call("key", &request, Reply::Status(204)).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+    assert_eq!(sent, []);
+    let why = why.unwrap();
+    assert!(
+        why.contains(r#""Authorization" is required"#) && !why.contains("token"),
+        "{why}"
+    );
+}
+
+/// A 401 offers no login that would leave the required parameter empty, and each login keeps the
+/// description of its own scheme.
+#[tokio::test]
+async fn each_offered_login_is_described_by_its_own_scheme() {
+    let mut api = description(Some(
+        &json!([{"Key": []}, {"Basic": []}, {"OAuth": ["read"]}]),
+    ));
+    api["paths"]["/things"]["get"]["parameters"] =
+        json!([{"name": "Authorization", "in": "header", "type": "string", "required": true}]);
+    for (name, said) in [
+        ("Basic", "The office login."),
+        ("OAuth", "The partner login."),
+    ] {
+        api["securityDefinitions"][name]["description"] = json!(said);
+    }
+    let binding = json!({"path": "/things", "method": "get"});
+    let data = sdk::source_data(&api, None);
+    let mut chosen = holding(ORIGIN, &["Basic"]);
+    chosen["security"] = json!(["Basic"]);
+    for (context, reply) in [
+        (None, Reply::Status(204)),
+        (Some(&chosen), Reply::Status(401)),
+    ] {
+        let request = sdk::request(KIND_20, &data, &binding, context);
+        let (result, sent, _) = call("described", &request, reply).await;
+        assert_eq!(sent.len(), usize::from(context.is_some()));
+        let challenge = sdk::challenge(&result.unwrap_err());
+        let offered = sdk::alternatives(&challenge);
+        assert_eq!(offered.len(), 2, "{challenge}");
+        for (alternative, (own, other)) in offered.iter().zip([
+            ("The office login.", "The partner login."),
+            ("The partner login.", "The office login."),
+        ]) {
+            let text = alternative.to_string();
+            assert!(text.contains(own) && !text.contains(other), "{text}");
+        }
+    }
+}
+
+/// The question for a chosen login names the scheme whose credential is missing, and not one that is
+/// held.
+#[tokio::test]
+async fn a_chosen_login_names_the_credential_it_still_needs() {
+    let security = json!([{"Basic": [], "Second": []}, {"Key": []}]);
+    let mut context = holding(ORIGIN, &["Second", "Key"]);
+    context["security"] = json!(["Basic", "Second"]);
+    let request = request(Some(&security), Some(&context));
+    let challenge = asks("half held", &request, &[&["Basic", "Second"]]).await;
+    assert_eq!(
+        challenge["message"],
+        "Supply what the chosen security alternative still needs, the credential for \"Basic\", for https://api.example.test."
+    );
+}
+
+/// A stored key that is empty cannot supply a declared query parameter that admits no empty value
+/// (OA20-024). The refusal names the scheme and the parameter and points to the credential, since
+/// the input is not at fault. The input's own value takes the key's place.
+#[tokio::test]
+async fn an_empty_stored_key_is_refused_at_the_credential() {
+    for (required, permitted) in [(true, false), (false, false), (true, true)] {
+        let mut api = description(Some(&json!([{"Query": []}, {"Key": []}])));
+        let mut parameter =
+            json!({"name": "api_key", "in": "query", "type": "string", "required": required});
+        if permitted {
+            parameter["allowEmptyValue"] = json!(true);
+        }
+        api["paths"]["/things"]["get"]["parameters"] = json!([parameter]);
+        let context = json!({"security": ["Query"], "credentials": {ORIGIN: {"Query": ""}}});
+        let request = sdk::request(
+            KIND_20,
+            &sdk::source_data(&api, None),
+            &json!({"path": "/things", "method": "get"}),
+            Some(&context),
+        );
+        let case = format!("required {required}, permitted {permitted}");
+        let run = async |input: &str| {
+            let seen = Rc::default();
+            let provider = OpenApi::default().with_transport(host(&seen, Reply::Status(204)));
+            let (result, why) = sdk::diagnosed(&provider, request.clone(), &[input]).await;
+            let sent = seen.borrow().clone();
+            (result.map(drop), sent, why)
+        };
+        // Only a call knows whether the input gives the value.
+        let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
+        assert!(
+            matches!(preflight, Preflight::Ready),
+            "{case}: {preflight:?}"
+        );
+        let (result, sent, why) = run("{}").await;
+        if permitted {
+            assert!(result.is_ok(), "{case}: {result:?}");
+            assert_eq!(sent, [get(&format!("{PLAIN}?api_key="), &[])], "{case}");
+        } else {
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+            assert_eq!(sent, [], "{case}");
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(refusal.code(), "credential-unsendable", "{case}");
+            assert_eq!(
+                (refusal.remedy().kind(), refusal.remedy().target()),
+                ("context", "/credentials/https:~1~1api.example.test/Query"),
+                "{case}"
+            );
+            let said = refusal.message().unwrap_or_default();
+            assert!(
+                said.contains(r#"security scheme "Query""#)
+                    && said.contains(r#"query parameter "api_key""#),
+                "{case}: {said}"
+            );
+        }
+        let (result, sent, _) = run(r#"{"query":{"api_key":"own"}}"#).await;
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert_eq!(sent, [get(&format!("{PLAIN}?api_key=own"), &[])], "{case}");
+    }
+}

@@ -472,28 +472,20 @@ fn told(added: &Value) -> String {
 async fn a_required_form_whose_type_is_open_waits_for_media() {
     let need = || with(text("need"), json!({"required":true}));
     let both = json!([FORM, PARTS]);
-    for (parameters, consumes, code) in [
-        (json!([need()]), json!(["application/json"]), UNCHOSEN),
-        (json!([need()]), both.clone(), UNCHOSEN),
-        (
-            json!([need()]),
-            json!([FORM, FORM]),
-            "swagger-profile-unimplemented",
-        ),
-    ] {
-        let api = api(parameters, Some(consumes.clone()));
+    for consumes in [json!(["application/json"]), both.clone()] {
+        let api = api(json!([need()]), Some(consumes.clone()));
         let data = sdk::source_data(&api, None);
         let request = sdk::request(KIND_20, &data, &binding(json!({})), None);
         let checked = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
         let Preflight::Refused(why) = checked else {
             panic!("{consumes}: {checked:?}");
         };
-        assert_eq!(why.code(), code, "{why}");
+        assert_eq!(why.code(), UNCHOSEN, "{why}");
         let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &data).await;
         let pulled = pulled.unwrap_or_else(|_| panic!("the pull completes"));
         assert!(sdk::added(&pulled.result).is_empty(), "{consumes}");
         let omitted = &sdk::result_json(&pulled.result)["report"]["omitted"][0];
-        let code = format!("openbindings.openapi.{code}");
+        let code = format!("openbindings.openapi.{UNCHOSEN}");
         assert_eq!(omitted["reasonCode"], code.as_str(), "{omitted}");
         for entry in consumes.as_array().unwrap() {
             let entry = entry.as_str().unwrap();
@@ -526,22 +518,15 @@ async fn a_required_form_whose_type_is_open_waits_for_media() {
     assert_eq!(row["status"], "current", "{row}");
 }
 
-/// The client describes no operation beside a `consumes` or `produces` entry that is no media
-/// type. The refusal names the entry.
+/// An entry of `consumes` or `produces` that is no media type counts for nothing, and one listed
+/// twice counts once (OA20-027, OA20-041).
 #[tokio::test]
-async fn an_entry_that_is_no_media_type_is_named() {
+async fn an_entry_that_is_no_media_type_counts_for_nothing_and_a_repeated_one_once() {
     let native = binding(json!({}));
-    let body = json!([{"name":"b","in":"body","schema":{}}]);
-    for parameters in [json!([text("a")]), body] {
-        let mut api = api(parameters, Some(json!(["form", PARTS])));
-        let (class, said) = why(&api, &native, json!({})).await;
-        assert_eq!(class, "notSupported", "{said}");
-        assert!(said.contains(r#"consumes lists "form""#), "{said}");
-        api["paths"]["/items"]["post"]["consumes"] = json!([PARTS]);
-        api["produces"] = json!(["json"]);
-        let (_, said) = why(&api, &native, json!({})).await;
-        assert!(said.contains(r#"produces lists "json""#), "{said}");
-    }
+    let mut api = api(json!([text("a")]), Some(json!(["form", FORM, FORM])));
+    api["produces"] = json!(["json"]);
+    let (media, body) = sent(&api, &native, &json!({"formData":{"a":"1"}})).await;
+    assert_eq!((media.as_deref(), body.as_str()), (Some(FORM), "a=1"));
 }
 
 #[tokio::test]
@@ -577,4 +562,28 @@ async fn a_refresh_follows_a_changed_form() {
     document["sources"][sdk::SOURCE] = source(before);
     let row = refresh(&document).await;
     assert!(row["proposal"].get("data").is_none(), "{row}");
+}
+
+/// Where the only `consumes` entry is no media type, the binding's `media` names the form's type,
+/// and without it the refusal names the entry and its place (OA20-027, OA20-029, OA31-033).
+#[tokio::test]
+async fn a_form_under_one_malformed_entry_takes_the_bindings_media() {
+    let api = api(json!([text("a")]), Some(json!(["form"])));
+    let input = json!({"formData": {"a": "x"}});
+    let (class, said) = why(&api, &binding(json!({})), input.clone()).await;
+    assert_eq!(class, "unusable", "{said}");
+    for part in ["/paths/~1items/post/consumes", "\"form\"", FORM, PARTS] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let (media, body) = sent(&api, &binding(json!({"media": FORM})), &input).await;
+    assert_eq!((media.as_deref(), body.as_str()), (Some(FORM), "a=x"));
+    let (media, _) = sent(&api, &binding(json!({"media": PARTS})), &input).await;
+    assert!(media.unwrap().starts_with(PARTS));
+    refused(
+        &api,
+        &binding(json!({"media": "text/plain"})),
+        input,
+        "media-unmatched",
+    )
+    .await;
 }

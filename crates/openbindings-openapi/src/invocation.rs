@@ -165,6 +165,7 @@ struct Relay {
 /// What decides, from a header section alone, that a response is read record by record.
 struct Armed {
     selected: Option<crate::media::Media>,
+    files: Vec<u16>,
     head: bool,
     retain: usize,
 }
@@ -197,7 +198,8 @@ impl TransportReport {
     pub fn retain_prefix(&mut self, status: u16, headers: &[Header]) -> Option<usize> {
         let mut relay = lock(&self.relay);
         let armed = relay.armed.as_ref()?;
-        let media = response::incremental(status, armed.head, headers, armed.selected.as_ref());
+        let selected = armed.selected.as_ref();
+        let media = response::incremental(status, armed.head, headers, selected, &armed.files);
         let retain = armed.retain;
         if std::mem::replace(&mut relay.asked, true) {
             // One response per report: a second answer could mix two bodies.
@@ -515,6 +517,9 @@ struct Plan {
     response_media: Option<crate::media::Media>,
     /// The binding's `responseRecords`.
     response_records: bool,
+    /// The success statuses for which Swagger 2.0 declares a file, which stays one value
+    /// under `responseRecords` (OA20-042). Empty without that member.
+    files: Vec<u16>,
     /// The binding's output member map, which shapes a complete final 2xx.
     output: Option<response::Output>,
     /// The binding's `output` and `failure`, where each is an expression.
@@ -549,7 +554,7 @@ impl Plan {
     }
     /// Whether a 2xx JSON sequence or event stream is read record by record, and each
     /// record's output sent as it completes: always under OpenAPI 3.2 (OA32-034, OA32-039),
-    /// and where the binding asks for it under the earlier 3.x kinds (OA31-137).
+    /// and where the binding asks for it under the earlier kinds (OA31-137, OA20-014).
     fn incremental(&self) -> bool {
         self.prepared.kind == Kind::OpenApi32 || self.response_records
     }
@@ -628,6 +633,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         if let Some(plan) = self.plan.as_ref().filter(|plan| plan.incremental()) {
             self.transport_report.arm(Armed {
                 selected: plan.response_media.clone(),
+                files: plan.files.clone(),
                 head: self.head,
                 // More would be past what the client keeps of a response, and count as cut off.
                 retain: (self.provider.options.diagnostic_content_bytes)
@@ -854,7 +860,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
         });
         let (consumed, owed) = self.transport_report.delivery();
         let headers = outcome.headers().unwrap_or_default();
-        let media = response::incremental(status, self.head, headers, plan.response_media.as_ref());
+        let selected = plan.response_media.as_ref();
+        let media = response::incremental(status, self.head, headers, selected, &plan.files);
         let invalid = self.transport_report.has_invalid_content_coding();
         let received = |whole| Received {
             sent: sent.clone(),
@@ -941,7 +948,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let status = response::complete(outcome).ok()?;
         let headers = outcome.headers()?;
         let selected = plan.response_media.as_ref();
-        let media = response::incremental(status, self.head, headers, selected)?;
+        let media = response::incremental(status, self.head, headers, selected, &plan.files)?;
         let invalid = self.transport_report.has_invalid_content_coding();
         response::decoded(headers, outcome.provenance(), invalid).ok()?;
         let kind = plan.prepared.kind;
@@ -977,7 +984,34 @@ impl<T: Transport> InvocationFuture<'_, T> {
         Some((status, unread))
     }
 
-    /// The outcome of a complete final response of `status`.
+    /// The credentials a 401 asks for: it answers the invocation's only transmission, and the
+    /// destination can use some there. Only transmission means no redirect followed, and either
+    /// a safe method, which requested no effect whatever a host resent, or a host that declared
+    /// it resends nothing: a host that manages its own resending may have sent the request twice.
+    fn asks_again(&self, outcome: &Outcome, status: u16) -> Option<&Reauthentication> {
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        plan.reauthentication.as_ref().filter(|_| {
+            status == 401
+                && self.hops == 0
+                && (self.safe
+                    || outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared))
+        })
+    }
+
+    /// Whether the content of the final response `outcome` decides how the call ends: a 2xx's,
+    /// and that of a status the binding's `failure` applies to (OA31-117).
+    fn reads(&self, outcome: &Outcome) -> bool {
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        outcome.status().is_some_and(|status| {
+            (200..300).contains(&status)
+                || status != 407
+                    && self.asks_again(outcome, status).is_none()
+                    && (plan.maps(status) || plan.failure_expression.is_some())
+        })
+    }
+
+    /// The outcome of a final response of `status` that is complete, or whose content is not
+    /// read ([`Self::reads`]).
     fn conclude(
         &self,
         sent: &PreparedRequest,
@@ -987,15 +1021,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
         let reading = || {
-            let mut reading = response::Reading::from(plan.prepared.kind);
-            if reading.kind == Kind::Swagger20
-                && let Some((_, response)) = sent.response_declaration(status)
-            {
-                let document = &plan.prepared.document;
-                reading.declared = response::Declared::of(document, &response, &self.cancellation)
-                    .map_err(|_| InvocationError::execution_failed())?;
-            }
-            Ok::<_, InvocationError>(reading)
+            let kind = plan.prepared.kind;
+            let declared = declared(&plan.prepared, sent, status, &self.cancellation)?;
+            Ok::<_, InvocationError>(response::Reading { kind, declared })
         };
         let content = || {
             response::content(
@@ -1021,16 +1049,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 .ok_or_else(InvocationError::execution_failed)?;
             return output(plan, &self.work, status, headers, value, false);
         }
-        // A 401 that answers the invocation's only transmission asks for credentials for the
-        // destination when the target can use some there; it never reaches `failure`. Only
-        // transmission means no redirect followed, and either a safe method, which requested
-        // no effect whatever a host resent, or a host that declared it resends nothing: a
-        // host that manages its own resending may have sent the request twice.
-        if status == 401
-            && self.hops == 0
-            && (self.safe || outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared))
-            && let Some(again) = &plan.reauthentication
-        {
+        // Such a 401 never reaches `failure`.
+        if let Some(again) = self.asks_again(outcome, status) {
             let unit = &plan.prepared.units[plan.unit];
             let profile = unit
                 .profile
@@ -1107,6 +1127,21 @@ impl<T: Transport> InvocationFuture<'_, T> {
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
+
+/// What Swagger 2.0 declares of how the response of `status` to `sent` is read.
+fn declared(
+    p: &analysis::Prepared,
+    sent: &PreparedRequest,
+    status: u16,
+    cancellation: &Cancellation,
+) -> Result<response::Declared, InvocationError> {
+    let native = p.kind == Kind::Swagger20;
+    match sent.response_declaration(status).filter(|_| native) {
+        Some((_, response)) => response::Declared::of(&p.document, &response, cancellation)
+            .map_err(|_| InvocationError::execution_failed()),
+        None => Ok(response::Declared::Other),
+    }
+}
 
 /// Whether a redirect's `target` lacks an API key that a literal pair of the Paths key writes.
 /// The description publishes that key, so the client lists it as no credential of the call.
@@ -1297,7 +1332,16 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         diagnostic_content_bytes,
                     )
                 };
-                let redirect_stop = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let step = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                    // A bound cut off content that the outcome depends on (OA31-117).
+                    Err(redirect::End::Final | redirect::End::Stopped { .. })
+                        if response::past_bound(&outcome) && this.reads(&outcome) =>
+                    {
+                        Err(redirect::End::Failed(None))
+                    }
+                    step => step,
+                };
+                let redirect_stop = match step {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -2547,7 +2591,7 @@ fn prepare_request<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        let emitted = request::emitted(Some(&native), profile, &data.path)?;
+        let emitted = request::emitted(Some(&native), true, profile, &data.path)?;
         // Every other parameter that is also an API key was refused with its own name.
         if profile.trace && emitted.keys.len() > profile.fixed_keys.len() {
             return Err(refused_because(
@@ -2659,10 +2703,19 @@ fn prepare_request<T>(
     let generated_accept = withheld
         .then(|| prepare(true).ok().map(|(request, _, _)| request))
         .flatten();
+    let mut files = Vec::new();
+    if data.response_records && p.kind == Kind::Swagger20 {
+        for status in 200..300 {
+            if declared(&p, &prepared, status, cancellation)? == response::Declared::File {
+                files.push(status);
+            }
+        }
+    }
     Ok((
         prepared,
         Plan {
             prepared: p,
+            files,
             unit: unit_index,
             failure: data.failure,
             response_media: data.response_media,
@@ -2748,17 +2801,14 @@ fn content_media<'p>(
             choice.remedy,
         ));
     }
-    if declared.repeated() {
-        return Err(refused_because(
-            "swagger-profile-unimplemented",
-            declared.unchosen(media),
-            Remedy::description(declared.content_pointer()),
-        ));
-    }
     declared.elect(media).ok_or_else(|| {
-        // An invalid declaration or a mismatched binding selector is unusable.
-        // Without a selector, a supplied body can require a choice (OA31-033).
-        let class = if declared.unusable() || media.is_some() {
+        // An invalid declaration or a mismatched binding selector is unusable, as is a binding
+        // that leaves the type to a sole malformed key. Without a selector, a supplied body can
+        // require a choice, also for a PATCH under such a key (OA31-033).
+        let class = if declared.unusable()
+            || media.is_some()
+            || declared.sole_malformed && !declared.patch()
+        {
             crate::RefusalClass::Unusable
         } else if declared.all_media_unreadable() {
             crate::RefusalClass::NotSupported
@@ -2766,7 +2816,7 @@ fn content_media<'p>(
             crate::RefusalClass::CannotBeSent
         };
         let media_remedy = if declared.unusable() {
-            Remedy::description("/requestBody/content")
+            Remedy::description(declared.content_pointer())
         } else if declared.all_media_unreadable() {
             Remedy::implementation("the declared request media")
         } else if media.is_none() {
@@ -3202,12 +3252,12 @@ pub(crate) fn constant_defects<'d>(
                 totals.add(sent.2);
             }
             (
-                request::emitted(Some(&constants), profile, &data.path)?,
+                request::emitted(Some(&constants), false, profile, &data.path)?,
                 totals,
             )
         }
         None => (
-            request::emitted(None, profile, &data.path)?,
+            request::emitted(None, false, profile, &data.path)?,
             request::Totals::default(),
         ),
     };

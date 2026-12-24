@@ -3,7 +3,8 @@
 //!
 //! A final response counts only with complete evidence: dispatched with no execution error
 //! and no cancellation, a complete body, and header delivery `Complete` with nothing
-//! omitted; anything less is an exchange failure. Its content then becomes at most one
+//! omitted; anything less is an exchange failure, except that a size bound may cut off
+//! content that is not read (OA31-117). Its content then becomes at most one
 //! value. HEAD, 204, 304, an empty 205 and untyped zero octets have no body value.
 //! For a typed representation, even zero decoded octets go through the media decoder.
 //! JSON media become the JSON value, text a string, and anything else, including no
@@ -16,7 +17,7 @@ use crate::{
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     inspect::MediaType,
-    transport::{HeaderDelivery, PreparedRequest, Provenance},
+    transport::{BodyState, HeaderDelivery, PreparedRequest, Provenance},
 };
 use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
@@ -56,6 +57,22 @@ impl Reader {
             Self::Events(events) => events.finish(limits),
         }
     }
+}
+
+/// Whether a size bound alone cut the content of `outcome` off (OA31-112). Where the content is
+/// not read, that changes nothing (OA31-117).
+pub(crate) fn past_bound(outcome: &Outcome) -> bool {
+    use dynamic_openapi_client::diagnostics::{DiagnosticReason, LimitKind};
+    // The client gives an incomplete body's reason before it parses any of it.
+    outcome.error().is_none()
+        && outcome.body_state() == Some(BodyState::Truncated)
+        && matches!(
+            outcome.body_json().err().as_ref().and_then(|e| e.reason()),
+            Some(DiagnosticReason::Limit {
+                kind: LimitKind::BodyBytes | LimitKind::StreamBytes,
+                ..
+            })
+        )
 }
 
 /// The status of a complete final response, or how the exchange failed.
@@ -720,14 +737,19 @@ pub(crate) fn decoded(
 /// from its header section alone: content the status and method allow, one `Content-Type`
 /// naming a JSON sequence or `text/event-stream`, and one the binding's `responseMedia`
 /// accepts when it names one. `None` leaves the response to [`content`], which reads it
-/// whole.
+/// whole, as it does a status in `files`, for which Swagger 2.0 declares a file (OA20-042).
 pub(crate) fn incremental(
     status: u16,
     head: bool,
     headers: &[Header],
     selected: Option<&crate::media::Media>,
+    files: &[u16],
 ) -> Option<MediaType> {
-    if !(200..300).contains(&status) || status == 205 || !carries_content(status, head) {
+    if !(200..300).contains(&status)
+        || status == 205
+        || !carries_content(status, head)
+        || files.contains(&status)
+    {
         return None;
     }
     let mut fields = headers
@@ -777,7 +799,7 @@ pub(crate) fn sequence_mismatch(
             return None;
         }
     } else {
-        incremental(status, head, headers, None)?;
+        incremental(status, head, headers, None, &[])?;
     }
     let reading = crate::Kind::OpenApi32.into();
     match value(reading, headers, &[], Some(selected), limits, mismatch) {

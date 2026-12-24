@@ -10,8 +10,8 @@
 //! and Basic passwords are `writeOnly` strings. A Basic user name is a plain string.
 //! A server challenge offers each declared server as a branch titled
 //! by its URL, in document order, with the server's own `description`. Messages and other
-//! titles are fixed text whose only variable parts are canonical origins and scheme names;
-//! nothing from a response appears.
+//! titles are fixed text whose only variable parts are canonical origins, scheme names and a
+//! declared parameter's name; nothing from a response appears.
 //!
 //! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`, and none is ever returned truncated.
@@ -40,13 +40,13 @@ pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
 /// scheme name with what its credential is.
 pub(crate) struct Credentials<'a> {
     pub origin: &'a str,
-    pub schemes: &'a [(&'a str, Secret<'a>)],
+    pub schemes: &'a [Secret<'a>],
 }
 /// What one credential is: a secret string, or a user name and password for HTTP Basic.
-#[derive(Clone, Copy)]
+/// A credential under any one of its scheme names does.
 pub(crate) struct Secret<'a> {
-    pub aliases: &'a [String],
-    pub description: &'a str,
+    /// Each scheme name, with what its scheme says the credential is.
+    pub names: Vec<(&'a str, &'a str)>,
     /// Whether the credential is `{username, password}` rather than a string.
     pub basic: bool,
     /// The access token's OAuth facts and the effective API server URL.
@@ -453,14 +453,8 @@ impl Bounded {
         self.string(credentials.origin)?;
         self.raw(":{\"type\":\"object\",\"properties\":{")?;
         let mut first = true;
-        for (preferred, secret) in credentials.schemes {
-            for name in std::iter::once(*preferred).chain(
-                secret
-                    .aliases
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|n| n != preferred),
-            ) {
+        for secret in credentials.schemes {
+            for (name, description) in &secret.names {
                 if !first {
                     self.raw(",")?;
                 }
@@ -471,7 +465,7 @@ impl Bounded {
                 } else {
                     self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
                 }
-                self.string(secret.description)?;
+                self.string(description)?;
                 if let Some((facts, base)) = secret.oauth2 {
                     self.oauth2(facts, base)?;
                 }
@@ -483,24 +477,20 @@ impl Bounded {
             credentials
                 .schemes
                 .iter()
-                .filter(|(_, s)| s.aliases.len() < 2)
-                .map(|(name, _)| *name),
+                .filter(|s| s.names.len() < 2)
+                .map(|s| s.names[0].0),
         )?;
         let mut first_group = true;
-        for (_, secret) in credentials
-            .schemes
-            .iter()
-            .filter(|(_, s)| s.aliases.len() > 1)
-        {
+        for secret in credentials.schemes.iter().filter(|s| s.names.len() > 1) {
             self.raw(if first_group { ",\"allOf\":[" } else { "," })?;
             first_group = false;
             self.raw("{\"anyOf\":[")?;
-            for (i, alias) in secret.aliases.iter().enumerate() {
+            for (i, (name, _)) in secret.names.iter().enumerate() {
                 if i > 0 {
                     self.raw(",")?;
                 }
                 self.raw("{\"required\":")?;
-                self.list([alias.as_str()])?;
+                self.list([*name])?;
                 self.raw("}")?;
             }
             self.raw("]}")?;
@@ -522,10 +512,9 @@ mod tests {
         let data = error.context_required().unwrap();
         serde_json_compat::from_str(&data.value().value().get("schema").unwrap().text()).unwrap()
     }
-    fn secret(description: &str) -> Secret<'_> {
+    fn secret<'a>(name: &'a str, description: &'a str) -> Secret<'a> {
         Secret {
-            aliases: &[],
-            description,
+            names: vec![(name, description)],
             basic: false,
             oauth2: None,
         }
@@ -538,7 +527,7 @@ mod tests {
             1,
             limit,
         )?;
-        let schemes = [("Token", secret("A bearer token."))];
+        let schemes = [secret("Token", "A bearer token.")];
         c.branch(
             "Token",
             &["Token"],
@@ -763,7 +752,7 @@ mod tests {
             4096,
         )
         .unwrap();
-        let schemes = [("A", secret("A key."))];
+        let schemes = [secret("A", "A key.")];
         c.branch(
             "A",
             &["A"],

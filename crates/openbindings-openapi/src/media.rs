@@ -275,11 +275,6 @@ fn swagger_body(code: u16) -> bool {
     (200..600).contains(&code) && !matches!(code, 204 | 205 | 304)
 }
 impl ResponseMedia {
-    pub fn missing_swagger_media(&self) -> bool {
-        self.swagger
-            .as_ref()
-            .is_some_and(|s| !s.statuses.is_empty() && s.ranges.is_empty())
-    }
     // Full inspection repeats the operation list on every response. Retain
     // only media that can actually contribute to a success body. Preserve
     // exact entries for precedence and for header-only mappings.
@@ -517,8 +512,15 @@ impl ResponseMedia {
         .next()
         .is_some()
     }
+    /// Whether a declaration admits the binding's `responseMedia`: a key of a success response,
+    /// or for Swagger 2.0 an effective `produces` entry, whatever a response declares (OA20-041).
     pub fn supports(&self, selected: &Media) -> bool {
-        self.matching_keys(200..300, selected).next().is_some()
+        match &self.swagger {
+            Some(shared) => (shared.ranges.iter())
+                .filter_map(|range| Media::parse(range))
+                .any(|range| range.response_rank(selected).is_some()),
+            None => self.matching_keys(200..300, selected).next().is_some(),
+        }
     }
     pub fn broadens_key(&self, selected: &Media) -> bool {
         self.matching_keys(200..300, selected).any(|key| {
@@ -734,10 +736,29 @@ impl RequestMedia {
         }
         // A Swagger body parameter has no `content`, whatever a hybrid description writes.
         let content = (body.declaration.target.get("content")).filter(|_| !swagger);
+        let consumes = crate::analysis::consumes(reader.document, operation).filter(|_| swagger);
+        let entries: Vec<_> = (consumes
+            .iter()
+            .flat_map(|list| list.elements().into_iter().flatten()))
+        .collect();
         let written: Vec<&str> = match content.as_ref().and_then(Value::members) {
             Some(members) => members.map(|(name, _)| name).collect(),
             None if unrestricted => vec!["*/*"],
-            None => body.media.iter().map(|m| m.media_type.as_str()).collect(),
+            None => {
+                // The client describes each entry that is a media type once. The others stand
+                // beside them as malformed keys do.
+                let mut described = body.media.iter().map(|m| m.media_type.as_str()).peekable();
+                let mut written = Vec::new();
+                for entry in entries.iter().filter_map(|entry| entry.as_str()) {
+                    if described.next_if_eq(&entry).is_some()
+                        || Media::parse(entry).is_none() && !written.contains(&entry)
+                    {
+                        written.push(entry);
+                    }
+                }
+                written.extend(described);
+                written
+            }
         };
         let mut media = Self::from_keys(written.into_iter(), control)?;
         media.unrestricted = unrestricted;
@@ -765,17 +786,16 @@ impl RequestMedia {
         };
         if swagger {
             let schema = body.media.iter().find_map(|m| m.schema.as_ref());
-            media.swagger_body = schema.map(|schema| schema.value.clone());
-            if unrestricted {
-                // The client describes no key for this body. A pull projects the body
-                // parameter's own schema ([`Self::unrestricted_schema`]).
-                media.swagger_body = body.declaration.target.get("schema");
-            }
+            // Where the client describes no key for this body, a pull projects the body
+            // parameter's own schema ([`Self::own_schema`]).
+            media.swagger_body = schema
+                .map(|schema| schema.value.clone())
+                .or_else(|| body.declaration.target.get("schema"));
         }
         media.body_pointer = body.declaration.target.location().pointer;
-        media.content_pointer = match crate::analysis::consumes(reader.document, operation) {
-            Some(consumes) if swagger => consumes.location().pointer,
-            _ => format!("{}/content", media.body_pointer),
+        media.content_pointer = match consumes {
+            Some(consumes) => consumes.location().pointer,
+            None => format!("{}/content", media.body_pointer),
         };
         media.openapi30 = reader.openapi30;
         media.binary_format_default = !reader.openapi30
@@ -819,13 +839,18 @@ impl RequestMedia {
         // With no declared key, content cannot be sent. An optional body still leaves
         // the operation a request without content (OA31-023, OA31-033, OA31-055).
         if media.keys.is_empty() && media.unreadable_keys.len() == 1 {
-            let entry = content
-                .as_ref()
-                .and_then(|m| m.members()?.next())
-                .map(|(_, value)| value);
+            // Swagger 2.0 gives an entry no schema of its own (OA20-027).
+            let entry = if swagger {
+                Some(body.declaration.target.clone())
+            } else {
+                (content.as_ref())
+                    .and_then(|m| m.members()?.next())
+                    .map(|(_, value)| value)
+            };
             media.sole_malformed = true;
             // A body elected by format keeps its election open, so an optional one stays omissible.
-            media.unelected = media.by_format.is_some();
+            // Swagger 2.0 judges any body's type only when content is sent (OA20-020).
+            media.unelected = media.by_format.is_some() || swagger;
             let wildcard = Media::parse("*/*").unwrap();
             media.keys.push(Key {
                 written: media.unreadable_keys[0].1.clone(),
@@ -839,7 +864,7 @@ impl RequestMedia {
                         conflicts: Default::default(),
                         adapter_framed: false,
                     }),
-                encoding: entry.and_then(|v| v.get("encoding")),
+                encoding: entry.filter(|_| !swagger).and_then(|v| v.get("encoding")),
                 described: None,
                 formats: Default::default(),
                 excluded: None,
@@ -1584,12 +1609,6 @@ impl RequestMedia {
         self.content_pointer.clone()
     }
 
-    /// Whether a Swagger 2.0 body cannot be sent because `consumes` lists an entry twice. It
-    /// counts once (OA20-027), but the client counts it as two.
-    pub fn repeated(&self) -> bool {
-        self.swagger && self.unusable && !self.keys.iter().any(|key| key.media.defective())
-    }
-
     /// The declared keys as written, as a refusal lists them.
     pub fn keys(&self) -> Message {
         if self.sole_malformed {
@@ -1613,14 +1632,27 @@ impl RequestMedia {
         if self.keys.is_empty() && self.unreadable_keys.is_empty() {
             return "The request body declares no media type (OA31-033).".into();
         }
+        if self.swagger && (self.sole_malformed || self.unusable) {
+            let place = &self.content_pointer;
+            return if self.sole_malformed {
+                message!(
+                    "The effective consumes at {} lists only {}, which is no media type, so a binding's media must name the type (OA20-027, OA31-033). Correcting that entry also settles it.",
+                    place,
+                    keys
+                )
+            } else {
+                message!(
+                    "The effective consumes at {} lists {}, of which no body's type can be chosen: an entry is no media type or has a boundary parameter (OA20-027, OA31-035).",
+                    place,
+                    keys
+                )
+            };
+        }
         if self.sole_malformed {
             return message!(
                 "The only request content key {} is malformed, so a binding's media must name the type (OA31-033).",
                 keys
             );
-        }
-        if self.repeated() {
-            return repeated_entry(keys);
         }
         if self.unusable {
             return message!(
@@ -1839,11 +1871,15 @@ impl RequestMedia {
     pub fn unrestricted(&self) -> bool {
         self.unrestricted
     }
-    /// The Swagger body parameter's Schema Object as authored when the key at `index` is the
-    /// sole `*/*` a body without consumes is read under, which the client describes
-    /// under no key.
-    pub fn unrestricted_schema(&self, index: usize) -> Option<&Value> {
-        (self.unrestricted && index == 0)
+    /// Whether an optional body under a sole malformed key can be left out.
+    pub fn omissible(&self) -> bool {
+        self.by_format() || self.swagger
+    }
+    /// The Swagger body parameter's Schema Object as authored when the client describes no key
+    /// for the body: the key at `index` is the sole `*/*` a body without consumes is read under,
+    /// or the sole malformed entry.
+    pub fn own_schema(&self, index: usize) -> Option<&Value> {
+        ((self.unrestricted || self.sole_malformed) && index == 0)
             .then_some(self.swagger_body.as_ref())
             .flatten()
     }
@@ -2040,15 +2076,6 @@ impl RequestMedia {
     }
 }
 
-/// What a refusal says of an effective Swagger 2.0 `consumes` that lists one of its `entries`
-/// twice.
-pub(crate) fn repeated_entry(entries: Message) -> Message {
-    message!(
-        "The effective consumes {} lists a media type twice, which this implementation does not send yet, though it counts once (OA20-027). List it once.",
-        entries
-    )
-}
-
 /// The content table's rows (OA31-073, OA31-121): how a body value becomes content and how
 /// content becomes a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2143,7 +2170,7 @@ pub(crate) fn event_stream(media: &MediaType) -> bool {
     media.essence() == "text/event-stream"
 }
 /// Whether a final 2xx in this media is read one item at a time under the 3.2 kind, or where
-/// `responseRecords` asks for it under 3.0 and 3.1: a JSON sequence's records or an event
+/// `responseRecords` asks for it under the others: a JSON sequence's records or an event
 /// stream's dispatched events.
 pub(crate) fn item_sequence(media: &MediaType) -> bool {
     sequence_array(media) || event_stream(media)

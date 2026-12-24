@@ -341,19 +341,20 @@ async fn a_pull_offers_what_the_declarations_choose() {
     }
 }
 
-/// The client counts an entry listed twice as two, so a body beside one is refused, at the list.
+/// A body goes under an entry listed twice, which counts once, and beside one that is no media
+/// type, which counts for nothing (OA20-027).
 #[tokio::test]
-async fn a_type_listed_twice_is_named_where_it_is_listed() {
-    let api = api("post", Some(&[JSON, JSON]), true);
-    let request = BindingRequest::new(stored(&api, &data("post", None)), sdk::BINDING);
-    let Preflight::Refused(why) = preflight(&request) else {
-        panic!("check must refuse");
-    };
-    assert!(why.message().unwrap().contains("lists a media type twice"));
-    assert_eq!(why.remedy().target(), "/paths/~1items/post/consumes");
-    let pulled = pull(&sdk::source_data(&api, None)).await;
-    let omitted = &sdk::result_json(&pulled.result)["report"]["omitted"][0];
-    assert_eq!(omitted["status"], "implementation-unsupported", "{omitted}");
+async fn a_repeated_or_malformed_entry_leaves_the_others_as_they_are() {
+    for consumes in [[JSON, JSON], [JSON, "not a type"]] {
+        let api = api("post", Some(&consumes), true);
+        let case = format!("{consumes:?}");
+        let data = data("post", None);
+        call(&api, &data, &supplied())
+            .await
+            .sent(&case, Some(JSON), Some(BODY));
+        let pulled = pull(&sdk::source_data(&api, None)).await;
+        assert_eq!(sdk::added(&pulled.result).len(), 1, "{case}");
+    }
 }
 
 /// An optional body that only a form's type could carry, or whose type stays open, leaves the
@@ -407,16 +408,95 @@ async fn an_unsendable_optional_body_leaves_the_operation_usable_without_it() {
     .sent("patch beside a form", Some(VENDOR), Some(BODY));
 }
 
-/// An operation whose `consumes` holds text that is no media type, which the client does not
-/// describe, stays refused.
+/// Where every entry is text that is no media type, a body has no type, and the operation stays
+/// usable without one.
 #[tokio::test]
-async fn malformed_consumes_stays_refused() {
-    let malformed = api("post", Some(&[JSON, "not a type"]), false);
-    let pulled = pull(&sdk::source_data(&malformed, None)).await;
-    assert!(sdk::added(&pulled.result).is_empty());
-    for input in ["{}", &supplied()] {
-        let result = call(&malformed, &data("post", Some(JSON)), input).await;
-        assert!(!result.completed && result.sent.is_empty(), "{result:?}");
+async fn malformed_consumes_refuses_only_a_body() {
+    let malformed = api("post", Some(&["not a type"]), false);
+    let data = data("post", None);
+    call(&malformed, &data, "{}")
+        .await
+        .sent("no body", None, None);
+    call(&malformed, &data, &supplied())
+        .await
+        .refused("no media", UNCHOSEN);
+    // A type the binding names is the body's, since the one entry says none (OA31-033).
+    for method in ["post", "patch"] {
+        for required in [false, true] {
+            let malformed = api(method, Some(&["json"]), required);
+            let case = format!("{method}, required {required}");
+            for media in [JSON, VENDOR] {
+                let chosen = self::data(method, Some(media));
+                call(&malformed, &chosen, &supplied())
+                    .await
+                    .sent(&case, Some(media), Some(BODY));
+            }
+            // A form's type never carries a body (OA20-030).
+            let form = self::data(method, Some(FORM));
+            call(&malformed, &form, &supplied())
+                .await
+                .refused(&case, UNSENDABLE);
+        }
+    }
+}
+
+/// The refusal names the entries and the `consumes` that holds them, for one and for several.
+#[tokio::test]
+async fn a_refusal_names_the_malformed_entries_and_their_place() {
+    for (method, consumes, inherited) in [
+        ("post", &["json"][..], false),
+        ("post", &["json", "xml"], false),
+        ("post", &["json"], true),
+        ("patch", &["json", "xml"], true),
+    ] {
+        for required in [false, true] {
+            let mut api = api(method, Some(consumes), required);
+            if inherited {
+                let operation = api["paths"]["/items"][method].as_object_mut().unwrap();
+                operation.remove("consumes");
+                api["consumes"] = json!(consumes);
+            }
+            let place = match inherited {
+                true => "/consumes".to_owned(),
+                false => format!("/paths/~1items/{method}/consumes"),
+            };
+            let case = format!("{method} {consumes:?} required {required}");
+            let request = BindingRequest::new(stored(&api, &data(method, None)), sdk::BINDING);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let (result, why) = sdk::diagnosed(&provider, request, &[&supplied()]).await;
+            assert!(result.is_err() && seen.borrow().is_empty(), "{case}");
+            let why = why.unwrap_or_else(|| panic!("{case}: no reason"));
+            let why = sdk::openapi(&why);
+            assert_eq!(
+                why.class().map(|c| c.as_str()),
+                Some("unusable"),
+                "{case}: {why}"
+            );
+            let said = why.to_string();
+            assert!(
+                said.contains(&format!("consumes at {place} ")),
+                "{case}: {said}"
+            );
+            assert!(
+                consumes
+                    .iter()
+                    .all(|entry| said.contains(&format!("{entry:?}"))),
+                "{case}: {said}"
+            );
+            assert!(!said.contains("request content key"), "{case}: {said}");
+            let refusal = why.refusal().unwrap();
+            assert!(
+                !refusal.remedy().target().contains("requestBody"),
+                "{case}: {said}"
+            );
+            // An optional body stays omissible.
+            if !required {
+                call(&api, &data(method, None), "{}")
+                    .await
+                    .sent(&case, None, None);
+            }
+        }
     }
 }
 

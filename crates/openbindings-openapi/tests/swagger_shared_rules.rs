@@ -1,11 +1,12 @@
 //! Rules a Swagger 2.0 call shares with the 3.x kinds: a patch document type beside another
 //! type is never chosen for the author (OA20-048, OA31-033), and a query API key goes no
-//! further than its own origin, where a redirect may bring it back (OA31-113, OA31-115).
+//! further than its own origin, where a redirect may bring it back (OA31-113, OA31-115). A size
+//! limit changes nothing for a response whose content is not read (OA31-117).
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_20, OpenApi};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Reply, Seen, Wire, host_replies, source};
 
@@ -109,12 +110,11 @@ async fn a_redirect_repeats_a_query_key_only_at_its_own_origin() {
 }
 
 /// Each flaw a Swagger 2.0 parameter can have refuses its target with the reason, before any
-/// request (OA20-018). An optional parameter that only lacks a known type is no such flaw, though
-/// this implementation cannot call the operation beside it yet.
+/// request (OA20-018). An optional parameter that only lacks a known type is no such flaw: the
+/// operation is called without it, and only a value for it is refused.
 #[tokio::test]
 async fn a_flawed_parameter_is_named_with_its_flaw() {
     const UNUSABLE: (&str, Option<&str>) = ("parameter-declaration-unusable", Some("unusable"));
-    let unread = ("operation-description-unavailable", None);
     let array = |more: Value| {
         let mut array = json!({"type": "array", "items": {"type": "string"}});
         (array.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
@@ -127,6 +127,11 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
         (json!({"type": "array"}), "is an array without items"),
         (json!({"type": "file"}), "has the type file"),
         (
+            json!({"type": "array", "items": {"type": "array", "collectionFormat": "multi",
+                "items": {"type": "string"}}}),
+            "has items with collectionFormat",
+        ),
+        (
             array(json!({"collectionFormat": "multi"})),
             "collectionFormat \"multi\"",
         ),
@@ -135,8 +140,11 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
             "collectionFormat \"json\"",
         ),
     ] {
-        for location in ["query", "header", "path"] {
-            if location == "query" && flaw["collectionFormat"] == "multi" {
+        for location in ["query", "header", "path", "formData"] {
+            let form = location == "formData";
+            if form && (words == untyped || flaw["type"] == "file")
+                || (form || location == "query") && flaw["collectionFormat"] == "multi"
+            {
                 continue;
             }
             for required in [true, false] {
@@ -145,18 +153,23 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
                 }
                 let mut parameter = json!({"name": "p", "in": location, "required": required});
                 (parameter.as_object_mut().unwrap()).extend(flaw.as_object().unwrap().clone());
-                let (code, class, said) = flawed(parameter).await;
-                let expected = if words == untyped && !required {
-                    unread
-                } else {
-                    UNUSABLE
-                };
-                assert_eq!(
-                    (code.as_str(), class.as_deref()),
-                    expected,
-                    "{location} {flaw}: {said}"
-                );
-                assert!(expected == unread || said.contains(words), "{said}");
+                if words == untyped && !required {
+                    given(&parameter, "{}").await.unwrap();
+                    let value = json!({location: {"p": "a"}}).to_string();
+                    let (code, class, said) = given(&parameter, &value).await.unwrap_err();
+                    let got = (code.as_str(), class.as_deref());
+                    assert_eq!(
+                        got,
+                        ("parameter-unsendable", Some("cannotBeSent")),
+                        "{said}"
+                    );
+                    assert!(said.contains("type"), "{said}");
+                    continue;
+                }
+                let (code, class, said) = given(&parameter, "{}").await.unwrap_err();
+                let got = (code.as_str(), class.as_deref());
+                assert_eq!(got, UNUSABLE, "{location} {flaw}: {said}");
+                assert!(said.contains(words), "{said}");
             }
         }
     }
@@ -166,7 +179,7 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
     ] {
         let mut parameter = json!({"name": "p", "in": location, "required": "yes"});
         (parameter.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
-        let (code, class, said) = flawed(parameter).await;
+        let (code, class, said) = given(&parameter, "{}").await.unwrap_err();
         assert_eq!((code.as_str(), class.as_deref()), UNUSABLE, "{said}");
         assert!(
             said.contains("declares required as the string \"yes\""),
@@ -174,8 +187,9 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
         );
     }
 }
-/// The code, class and words that refuse a call of an operation with this parameter.
-async fn flawed(parameter: Value) -> (String, Option<String>, String) {
+/// A call with `input` of an operation with this parameter: that it is sent, or the code, class
+/// and words that refuse it before any request.
+async fn given(parameter: &Value, input: &str) -> Result<(), (String, Option<String>, String)> {
     let mut api = api(json!([JSON]));
     let item = json!({"post": {"parameters": [parameter],
         "responses": {"204": {"description": "empty"}}}});
@@ -189,11 +203,74 @@ async fn flawed(parameter: Value) -> (String, Option<String>, String) {
     let binding = json!({"path": path, "method": "post"});
     let request = sdk::request(KIND_20, &source.data, &binding, None);
     let seen = Seen::default();
-    let provider = OpenApi::default().with_transport(host_replies(seen.clone(), vec![]));
-    let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
-    assert!(result.is_err() && seen.borrow().is_empty(), "{parameter}");
+    let provider =
+        OpenApi::default().with_transport(host_replies(seen.clone(), vec![(204, vec![], b"")]));
+    let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+    assert_eq!(
+        seen.borrow().len(),
+        usize::from(result.is_ok()),
+        "{parameter}"
+    );
+    if result.is_ok() {
+        return Ok(());
+    }
     let why = sdk::openapi(why.as_ref().expect("a reason"));
     let code = why.refusal().map_or("", |refusal| refusal.code());
     let class = why.class().map(|class| class.as_str().to_owned());
-    (code.to_owned(), class, why.to_string())
+    Err((code.to_owned(), class, why.to_string()))
+}
+
+/// A first 401 past the size limit still asks for the credential, and a redirect past it is
+/// still followed, in every kind.
+#[tokio::test]
+async fn a_size_limit_changes_nothing_for_a_login_question_or_a_redirect() {
+    const LONG: &[u8] = b"longer than the limit";
+    let key = json!({"type": "apiKey", "in": "header", "name": "X-Key"});
+    let paths = json!({"/notes": {"get": {
+        "security": [{"Key": []}],
+        "responses": {"204": {"description": "empty"}}
+    }}});
+    let info = json!({"title": "Notes", "version": "1"});
+    let context = json!({"credentials": {"https://notes.example.test": {"Key": "held"}}});
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let document = if kind == KIND_20 {
+            json!({"swagger": version, "info": info, "host": "notes.example.test",
+                "schemes": ["https"], "securityDefinitions": {"Key": key}, "paths": paths})
+        } else {
+            json!({"openapi": version, "info": info,
+                "servers": [{"url": "https://notes.example.test"}],
+                "components": {"securitySchemes": {"Key": key}}, "paths": paths})
+        };
+        let source = source(kind, &document, None);
+        let run = async |replies: Vec<Reply>| {
+            let mut options = Options::default();
+            options.limits.body_bytes = 8;
+            let seen = Seen::default();
+            let provider = (OpenApi::new(options).unwrap())
+                .with_transport(host_replies(seen.clone(), replies));
+            let result =
+                wire::call(&provider, &source, "/notes", "get", &["{}"], Some(&context)).await;
+            let targets: Vec<_> = seen.borrow().iter().map(|w| w.target.clone()).collect();
+            (result, targets)
+        };
+
+        let (result, sent) = run(vec![(401, vec![], LONG)]).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version}");
+        let offered = sdk::alternatives(&sdk::challenge(&error));
+        assert_eq!(offered.len(), 1, "{version}");
+        assert_eq!(sdk::credentials(&offered[0]), ["Key"], "{version}");
+        assert_eq!(sent, ["https://notes.example.test/notes"], "{version}");
+
+        let moved = vec![("location", "/moved")];
+        let (result, sent) = run(vec![(302, moved, LONG), (204, vec![], b"")]).await;
+        result.unwrap();
+        let to = |path| format!("https://notes.example.test{path}");
+        assert_eq!(sent, [to("/notes"), to("/moved")], "{version}");
+    }
 }

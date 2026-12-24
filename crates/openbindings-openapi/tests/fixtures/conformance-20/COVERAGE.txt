@@ -1,0 +1,22 @@
+# The conformance corpus vectors this adapter does not pass, one per line:
+# <vector> <class> <the adapter's reason> [-- note]
+# A reason is a source check's or a pull's code for the binding, or `call` for a
+# refusal at call time, which carries no code; its note says why. `needs client
+# change:` names the change to the HTTP client a vector waits on. `known`
+# records the exact difference for an adapter gap.
+# Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+Q20-052 profile swagger-profile-unimplemented -- This implementation sends no array inside an array. The refusal names the parameter.
+Q20-074 known missing OA31-135 class for request-unbuildable -- Nothing is sent, as the vector expects. The refusal does not name its class.
+Q20-083 profile swagger-profile-unimplemented -- This implementation sends no array inside an array. It says so before it reads the value.
+Q20-135 profile parameter-unsendable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-136 profile header-parameter-unusable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-140 profile parameter-required-absent -- This implementation asks for a value where the vector takes it from produces.
+Q20-151 known missing OA31-135 class for server-profile-unimplemented -- Nothing is sent, as the vector expects. The refusal does not name its class.
+Q20-153 profile base-path-unusable -- This implementation sends no basePath that holds braces.
+Q20-181 profile header-parameter-unusable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-182 profile header-parameter-unusable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-183 profile header-parameter-unusable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-209 known missing OA31-135 class for operation-description-unavailable -- Nothing is sent, as the vector expects. The refusal does not name its class.
+Q20-228 profile header-parameter-unusable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-229 profile parameter-unsendable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.
+Q20-230 profile parameter-unsendable -- This implementation sends no header parameter named Content-Type. The type comes from consumes or media.

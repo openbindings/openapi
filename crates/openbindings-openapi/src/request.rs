@@ -608,6 +608,26 @@ impl<'a> Native<'a> {
         }
     }
 
+    /// How to give a parameter without a value one: in the input, or by a slot where the member
+    /// map has none for it.
+    fn absent_input(&self, location: &str, name: &str) -> Remedy {
+        let slot = |map: JsonRef<'_>| {
+            let slots = map.get(location)?.members()?;
+            Some(slots.into_iter().any(|slot| {
+                slot.name.as_str().is_some_and(|key| {
+                    key == name || location == "header" && key.eq_ignore_ascii_case(name)
+                })
+            }))
+        };
+        match self.input_map {
+            Some(map) if slot(map) != Some(true) => {
+                Remedy::binding_data(format!("/input{}", parameter_pointer(location, name)))
+                    .stated()
+            }
+            _ => self.required_input(location, name),
+        }
+    }
+
     /// A native request of one parameter and no body.
     pub fn one(location: &'static str, name: &'a str, member: &'a str, value: JsonRef<'a>) -> Self {
         Self {
@@ -1121,13 +1141,16 @@ fn form_member_defined(value: JsonRef<'_>, style: Option<&QueryStyle>) -> bool {
 
 /// Supplied fields and known query occupancy. Even before input, a required
 /// JSON query or a mapped constant occupies the query on every sendable call.
-/// An optional parameter without a known value is still open at preflight.
+/// An optional parameter without a known value is still open at preflight, which holds only a
+/// member map's constants: `known` is whether `native` is a call's whole request.
 pub(crate) fn emitted(
     native: Option<&Native<'_>>,
+    known: bool,
     profile: &Profile,
     path: &str,
 ) -> Result<crate::security::SuppliedFields, Stop> {
     let mut fields = profile.fixed_keys.clone();
+    let mut given = BTreeSet::new();
     let mut occupied = profile
         .required()
         .find(|(location, _)| *location == "querystring" && profile.whole_query.is_none())
@@ -1157,20 +1180,21 @@ pub(crate) fn emitted(
                 name.to_string()
             },
         );
-        if let Some(groups) = profile.shared_keys.get(&slot)
-            && (profile.kind == Kind::Swagger20
-                || (!undefined(*value, profile.query_styles.get(&**name))
-                    || profile.content.contains_key(&slot))
-                    && !(*location == "query"
-                        && value.members().is_some()
-                        && profile
-                            .query_styles
-                            .get(&**name)
-                            .is_some_and(|q| q.style == QueryKind::Form && q.explode)
-                        && value
-                            .get(name)
-                            .is_none_or(|member| member.kind() == JsonKind::Null)))
-        {
+        let Some(groups) = profile.shared_keys.get(&slot) else {
+            continue;
+        };
+        let style = profile.query_styles.get(&**name);
+        let swagger = profile.kind == Kind::Swagger20;
+        if !swagger && undefined(*value, style) && !profile.content.contains_key(&slot) {
+            continue;
+        }
+        given.insert(slot);
+        // An exploded object sends its members, and only one of the key's name is the key.
+        let exploded = !swagger
+            && *location == "query"
+            && value.members().is_some()
+            && style.is_some_and(|q| q.style == QueryKind::Form && q.explode);
+        if !exploded || (value.get(name)).is_some_and(|member| member.kind() != JsonKind::Null) {
             fields.extend(groups.iter().cloned());
         }
     }
@@ -1186,11 +1210,38 @@ pub(crate) fn emitted(
             native.map_or_else(|| Remedy::description("/parameters"), |n| n.parameter_remedy("querystring", Some(name))),
         ));
     }
+    // A whole query's keys are members of its form, which it does not require.
+    let absent = profile
+        .required()
+        .filter(|(location, _)| *location != "querystring")
+        .filter_map(|(location, name)| {
+            let slot = (location, name.to_owned());
+            let schemes = profile.shared_keys.get(&slot)?;
+            if given.contains(&slot) || schemes.iter().any(|n| fields.contains(n)) {
+                return None;
+            }
+            let name = profile.declared_name(location, name);
+            let remedy = native.map_or_else(
+                || Remedy::input(parameter_pointer(location, name)),
+                |native| native.absent_input(location, name),
+            );
+            Some(crate::security::Absent {
+                location,
+                name: name.to_owned(),
+                schemes: schemes.clone(),
+                remedy,
+            })
+        })
+        .collect();
+    let open = (profile.shared_keys.values().flatten())
+        .filter(|name| !known && !fields.contains(*name))
+        .cloned()
+        .collect();
     Ok(crate::security::SuppliedFields {
         keys: fields,
+        open,
+        absent,
         json_query: occupied.is_some(),
-        authorization: profile.kind == Kind::Swagger20
-            && native.is_some_and(|native| native.gives_header("authorization")),
     })
 }
 

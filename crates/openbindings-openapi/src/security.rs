@@ -10,7 +10,12 @@
 //! alternative whose every scheme has a credential for the destination. When nothing is
 //! held for any login and an anonymous alternative exists, the request uses it. In other cases
 //! the caller chooses, as it does while a login's document is not supplied. Under OpenAPI
-//! 3.2 no other alternative then supplies or renews credentials.
+//! 3.2 no other alternative then renews credentials.
+//!
+//! A required parameter that shares a scheme's field needs a value, and that is all it says: it
+//! elects no alternative, and without a value of its own it takes only a credential of the
+//! elected one. An alternative that would leave it without a value is neither elected without
+//! the caller's choice nor offered.
 use crate::Message;
 use crate::{
     DirectLoopback, Kind, Options,
@@ -244,11 +249,20 @@ impl Alternative {
 
 /// What the request already supplies, without retaining its values.
 pub(crate) struct SuppliedFields {
+    /// The schemes whose field the request supplies.
     pub keys: BTreeSet<String>,
+    /// The schemes whose field the input can still supply, where a preflight does not know it.
+    pub open: BTreeSet<String>,
+    /// The required parameters without a value that share a scheme's field.
+    pub absent: Vec<Absent>,
     pub json_query: bool,
-    /// Whether a Swagger 2.0 `Authorization` parameter has a value, which supplies the field
-    /// that basic and OAuth 2 credentials take (OA20-038).
-    pub authorization: bool,
+}
+/// A required parameter without a value: the schemes that share its field, and how to give it one.
+pub(crate) struct Absent {
+    pub location: &'static str,
+    pub name: String,
+    pub schemes: Vec<String>,
+    pub remedy: crate::Remedy,
 }
 
 impl SuppliedFields {
@@ -258,6 +272,12 @@ impl SuppliedFields {
                 .schemes
                 .values()
                 .any(|family| *family == Family::Key("query"))
+    }
+    /// The first required parameter that no credential of `alternative` gives a value.
+    fn lacking(&self, alternative: Option<&Alternative>) -> Option<&Absent> {
+        self.absent.iter().find(|absent| {
+            !alternative.is_some_and(|a| absent.schemes.iter().any(|n| a.schemes.contains_key(n)))
+        })
     }
 }
 /// What security is selected for: the target, the checked context, where the request goes,
@@ -323,17 +343,6 @@ fn partial(
         .any(|a| a.unavailable && reachable(a, emitted, destination, options))
 }
 
-/// Whether [`partial`] also confines the call to the elected alternative's credentials, as
-/// OpenAPI 3.2 has it (OA32-033).
-fn confined(
-    profile: &Profile,
-    emitted: &SuppliedFields,
-    destination: &Destination,
-    options: &Options,
-) -> bool {
-    profile.kind == Kind::OpenApi32 && partial(profile, emitted, destination, options)
-}
-
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
 /// one needing a bearer token only at an `https` or guaranteed direct loopback origin.
 fn usable(
@@ -349,6 +358,17 @@ fn usable(
     })
 }
 
+/// Whether a bearer token may be sent to the destination (OA31-102).
+fn bearer_allowed(destination: &Destination, options: &Options) -> bool {
+    destination.canonical.starts_with("https:")
+        || (destination.secure
+            && match &options.direct_loopback {
+                DirectLoopback::None => false,
+                DirectLoopback::Origins(origins) => origins.contains(&destination.canonical),
+                DirectLoopback::Every => true,
+            })
+}
+
 /// Whether the destination and the request leave room for the credentials `alternative` is
 /// known to need.
 fn reachable(
@@ -357,19 +377,20 @@ fn reachable(
     destination: &Destination,
     options: &Options,
 ) -> bool {
-    let bearer_allowed = destination.canonical.starts_with("https:")
-        || (destination.secure
-            && match &options.direct_loopback {
-                DirectLoopback::None => false,
-                DirectLoopback::Origins(origins) => origins.contains(&destination.canonical),
-                DirectLoopback::Every => true,
-            });
     !emitted.excludes(alternative)
-        && (bearer_allowed
-            || alternative
-                .schemes
-                .values()
-                .all(|family| *family != Family::Bearer))
+        && (bearer_allowed(destination, options)
+            || (alternative.schemes.iter())
+                .all(|(name, family)| *family != Family::Bearer || emitted.keys.contains(name)))
+}
+
+/// Whether an alternative that lacks only a route for its bearer token can be used once the
+/// input gives the field.
+fn may_serve(alternative: &Alternative, emitted: &SuppliedFields) -> bool {
+    !alternative.defective
+        && !emitted.excludes(alternative)
+        && (alternative.schemes.iter()).all(|(name, family)| {
+            *family != Family::Bearer || emitted.keys.contains(name) || emitted.open.contains(name)
+        })
 }
 
 const QUERY_OCCUPIED: &str = "The JSON value occupies the entire query. No usable security alternative remains without appending a query API key (OA32-014, OA31-100).";
@@ -381,8 +402,7 @@ const HELD: &str = "The credentials satisfy one of several security alternatives
 const UNAVAILABLE: &str =
     "The document of one security scheme is not supplied. Choose a security alternative for ";
 const INCOMPLETE: &str =
-    "The credentials held satisfy no usable security alternative. Choose one for ";
-const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
+    "The credentials held do not settle the security alternative. Choose one for ";
 const REJECTED: &str =
     "The request was not authorized. Supply the credentials of one security alternative for ";
 
@@ -423,29 +443,7 @@ pub(crate) fn select<'p>(
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
     let partial = partial(profile, emitted, destination, options);
-    let confined = partial && profile.kind == Kind::OpenApi32;
-    let credential = |name: &str| {
-        if confined
-            && !supplied
-                .security
-                .as_ref()
-                .is_some_and(|names| names.contains(name))
-        {
-            return None;
-        }
-        entry.and_then(|e| e.get(name))
-    };
-    let required: BTreeSet<&str> = profile
-        .required()
-        .flat_map(|(loc, name)| {
-            profile
-                .shared_keys
-                .get(&(loc, name.to_owned()))
-                .into_iter()
-                .flatten()
-                .map(String::as_str)
-        })
-        .collect();
+    let credential = |name: &str| entry.and_then(|e| e.get(name));
     let groups = |i: usize| profile.security[i].groups.iter();
     let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
     let alternatives = alternatives(profile);
@@ -498,13 +496,22 @@ pub(crate) fn select<'p>(
             }
         }
     }
-    let offer = |message: &str, reason: Option<Message>| {
+    let lacking = |index: Option<usize>| emitted.lacking(index.map(|i| &profile.security[i]));
+    // What a preflight says where only the input can tell whether a call goes on.
+    let undecided = |index| Selected {
+        index,
+        credentials: Vec::new(),
+    };
+    let offer = |message: &str, reason: Option<Message>| -> Result<Selected<'p>, Stop> {
         let usable: Vec<_> = alternatives
             .iter()
             .filter(|(_, index)| usable(profile, *index, emitted, destination, options))
             .collect();
         if usable.is_empty() {
-            return refused_because(
+            if profile.security.iter().any(|a| may_serve(a, emitted)) {
+                return Ok(undecided(None));
+            }
+            return Err(refused_because(
                 "security-unusable",
                 reason.unwrap_or_else(|| {
                     if profile
@@ -518,40 +525,80 @@ pub(crate) fn select<'p>(
                     }
                 }),
                 crate::Remedy::description("/security"),
-            );
+            ));
         }
-        if let Err(stop) = check_totals(
-            usable
+        let (offers, passed): (Vec<_>, Vec<_>) =
+            (usable.into_iter()).partition(|(_, index)| lacking(*index).is_none());
+        let mut stated = String::new();
+        if let Some(absent) = passed.first().and_then(|(_, index)| lacking(*index)) {
+            let Absent { location, name, .. } = absent;
+            if offers.is_empty() {
+                if !emitted.open.is_empty() {
+                    return Ok(undecided(None));
+                }
+                return Err(refused_because(
+                    "parameter-required-absent",
+                    message!(
+                        "The {} parameter {:?} is required, the request gives it no value, and no usable security alternative gives every such parameter one (OA31-055, OA31-098).",
+                        Message::from(*location),
+                        name
+                    ),
+                    absent.remedy.clone(),
+                ));
+            }
+            // The other alternatives are not offered, and only the input can make them so.
+            let empty = Message::list(
+                (emitted.absent.iter())
+                    .filter(|absent| {
+                        (passed.iter()).any(|(names, _)| {
+                            !(absent.schemes.iter()).any(|name| names.contains(&name.as_str()))
+                        })
+                    })
+                    .map(|absent| &absent.name),
+            );
+            stated = message!(
+                "The operation requires a value for {}. Give it in the input to be able to choose another security alternative. ",
+                empty
+            )
+            .to_string();
+        }
+        check_totals(
+            offers
                 .iter()
                 .map(|(_, index)| adds(*index))
                 .min()
                 .unwrap_or(0),
-        ) {
-            return stop;
-        }
-        offered(challenge(
-            message,
-            &usable,
+        )?;
+        Err(offered(challenge(
+            &format!("{stated}{message}"),
+            &offers,
             emitted,
             profile,
             (destination, server),
             options,
             work,
-        ))
+        )))
     };
-    let implicit = |i: Option<usize>| {
-        usable(profile, i, emitted, destination, options)
-            && i.is_none_or(|i| !profile.security[i].deprecated)
+    // Without the caller's choice, an alternative that leaves a required parameter without a
+    // value is never elected.
+    let serves = |i: Option<usize>| {
+        usable(profile, i, emitted, destination, options) && lacking(i).is_none()
     };
+    let current = |i: Option<usize>| i.is_none_or(|i| !profile.security[i].deprecated);
     let chosen = match &supplied.security {
         // A supplied set wins when it names a usable alternative.
         Some(set) => {
-            let chosen = alternatives
+            let Some(chosen) = alternatives
                 .iter()
                 .find(|(names, _)| names.iter().copied().eq(set.iter().map(|name| &**name)))
-                .ok_or_else(|| offer(UNMATCHED, None))?;
+            else {
+                return offer(UNMATCHED, None);
+            };
             if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
+                if may_serve(alternative, emitted) {
+                    return Ok(undecided(chosen.1));
+                }
                 let reason = alternative.defects.first().map_or_else(
                     || {
                         if emitted.excludes(alternative) {
@@ -566,24 +613,46 @@ pub(crate) fn select<'p>(
                     "The chosen security alternative is unusable because {}.",
                     reason
                 );
-                return Err(offer(
+                return offer(
                     &format!("{reason} Choose a usable alternative for "),
                     Some(reason),
+                );
+            }
+            if let Some(absent) = lacking(chosen.1) {
+                if !emitted.open.is_empty() {
+                    return Ok(undecided(chosen.1));
+                }
+                let named = if chosen.0.is_empty() {
+                    "the anonymous security alternative".into()
+                } else {
+                    message!("the security alternative {}", Message::list(&chosen.0))
+                };
+                let mut message = message!(
+                    "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098). Give it a value",
+                    Message::from(absent.location),
+                    &absent.name,
+                    named
+                );
+                message.push_str(if alternatives.iter().any(|(_, index)| serves(*index)) {
+                    ", or name an alternative that can supply it."
+                } else {
+                    "."
+                });
+                return Err(refused_because(
+                    "parameter-required-absent",
+                    message,
+                    absent.remedy.clone(),
                 ));
             }
             chosen
         }
         // The missing document may describe the login that is meant, so nothing but context
         // chooses among the rest (OA31-100, OA32-033).
-        None if partial => return Err(offer(UNAVAILABLE, None)),
+        None if partial => return offer(UNAVAILABLE, None),
         None if let Some(one) = alternatives.iter().find(|(names, i)| {
             !names.is_empty()
-                && usable(profile, *i, emitted, destination, options)
-                && i.is_some_and(|i| {
-                    groups(i).all(|g| {
-                        supplied_group(g) || g.iter().any(|n| required.contains(n.as_str()))
-                    })
-                })
+                && serves(*i)
+                && i.is_some_and(|i| groups(i).all(|g| supplied_group(g)))
         }) =>
         {
             one
@@ -591,7 +660,8 @@ pub(crate) fn select<'p>(
         None => {
             let mut satisfied = alternatives.iter().filter(|(names, index)| {
                 !names.is_empty()
-                    && implicit(*index)
+                    && current(*index)
+                    && serves(*index)
                     && index.is_some_and(|i| {
                         groups(i).all(|g| {
                             supplied_group(g) || g.iter().any(|name| credential(name).is_some())
@@ -599,109 +669,39 @@ pub(crate) fn select<'p>(
                     })
             });
             match (satisfied.next(), satisfied.next()) {
-                (Some(_), Some(_)) => return Err(offer(SELECT, None)),
+                (Some(_), Some(_)) => return offer(SELECT, None),
                 // Different logins can act as different identities, so holding the
                 // credentials of one of several does not choose it (OA31-100).
                 (Some(one), None) => {
-                    let credentialed = alternatives
-                        .iter()
-                        .filter(|(names, index)| !names.is_empty() && implicit(*index));
+                    let credentialed = alternatives.iter().filter(|(names, index)| {
+                        !names.is_empty()
+                            && current(*index)
+                            && usable(profile, *index, emitted, destination, options)
+                    });
                     if credentialed.count() > 1 {
-                        return Err(offer(HELD, None));
+                        return offer(HELD, None);
                     }
                     one
                 }
                 (None, _) => {
-                    let anonymous = alternatives
-                        .iter()
-                        .find(|(names, _)| names.is_empty())
-                        .ok_or_else(|| offer(MISSING, None))?;
-                    // An `Authorization` parameter that supplies a whole login elects it, and
-                    // adds nothing to the request, which is then the anonymous one's.
-                    let named = |g: &[String], i: usize| {
-                        emitted.authorization
-                            && g.iter().any(|name| {
-                                matches!(
-                                    profile.security[i].schemes.get(name),
-                                    Some(Family::Basic | Family::Bearer)
-                                )
-                            })
-                    };
-                    let whole = alternatives.iter().any(|(names, index)| {
-                        !names.is_empty()
-                            && usable(profile, *index, emitted, destination, options)
-                            && index.is_some_and(|i| {
-                                groups(i).all(|g| supplied_group(g) || named(g, i))
-                            })
-                    });
-                    let in_part = (0..profile.security.len())
-                        .any(|i| !whole && groups(i).any(|g| named(g, i)));
                     // A credential held for any login, a usable one or not, shows that a
                     // login may be meant. Going on without one would hide that (OA31-100).
                     let configured = profile
                         .security
                         .iter()
                         .flat_map(|alternative| alternative.schemes.keys())
-                        .any(|name| {
-                            emitted.keys.contains(name)
-                                || required.contains(name.as_str())
-                                || credential(name).is_some()
-                        });
-                    if configured || in_part {
-                        return Err(offer(INCOMPLETE, None));
+                        .any(|name| emitted.keys.contains(name) || credential(name).is_some());
+                    match alternatives.iter().find(|(names, _)| names.is_empty()) {
+                        Some(_) if configured => return offer(INCOMPLETE, None),
+                        Some(anonymous) if lacking(None).is_none() => anonymous,
+                        _ => return offer(MISSING, None),
                     }
-                    anonymous
                 }
             }
         }
     };
     let (names, index) = chosen;
-    let mut selected = Selected {
-        index: *index,
-        credentials: Vec::new(),
-    };
-    // Under OpenAPI 3.2 only the elected alternative's credentials fill a required parameter
-    // while a login's document is missing (OA32-033).
-    let mut extra = Vec::new();
-    for (location, name) in profile.required().filter(|_| !confined) {
-        let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
-            continue;
-        };
-        if keys.iter().any(|k| emitted.keys.contains(k)) {
-            continue;
-        }
-        if index.is_some_and(|i| {
-            keys.iter()
-                .any(|k| profile.security[i].schemes.contains_key(k) && credential(k).is_some())
-        }) {
-            continue;
-        }
-        let mut found = false;
-        for key in keys {
-            if let Some(v) = credential(key) {
-                found = true;
-                let val = selected_credential(Family::Key(location), key, Some(v), destination)?;
-                extra.push((key.as_str(), val));
-            }
-        }
-        if !found
-            && !index.is_some_and(|i| {
-                keys.iter()
-                    .any(|k| profile.security[i].schemes.contains_key(k))
-            })
-        {
-            return Err(offered(challenge(
-                CHOSEN,
-                &[chosen],
-                emitted,
-                profile,
-                (destination, server),
-                options,
-                work,
-            )));
-        }
-    }
-    selected.credentials.extend(extra);
+    let mut selected = undecided(*index);
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(selected);
     };
@@ -717,23 +717,21 @@ pub(crate) fn select<'p>(
         ));
     }
     let alternative = &profile.security[index].schemes;
-    if !groups(index).all(|g| {
-        supplied_group(g)
-            || g.iter().any(|name| credential(name).is_some())
-            || profile.required().any(|(loc, name)| {
-                profile
-                    .shared_keys
-                    .get(&(loc, name.into()))
-                    .is_some_and(|keys| {
-                        keys.iter().any(|k| g.contains(k))
-                            && keys.iter().any(|k| credential(k).is_some())
-                    })
-            })
-    }) {
+    let missing: Vec<_> = groups(index)
+        .filter(|g| !supplied_group(g) && !g.iter().any(|name| credential(name).is_some()))
+        .collect();
+    if !missing.is_empty() {
         check_totals(adds(Some(index)))?;
+        // A credential under any name of a group is enough.
+        let missing = (missing.into_iter())
+            .map(|g| Message::join(g.iter().map(|name| message!("{:?}", name)), " or "));
+        let said = message!(
+            "Supply what the chosen security alternative still needs, the credential for {}, for ",
+            Message::join(missing, " and for ")
+        );
         let one = [chosen];
         return Err(offered(challenge(
-            CHOSEN,
+            &said.to_string(),
             &one,
             emitted,
             profile,
@@ -749,7 +747,29 @@ pub(crate) fn select<'p>(
         if emitted.keys.contains(name) || credential(name).is_none() {
             continue;
         }
-        let value = selected_credential(*family, name, credential(name), destination)?;
+        // Before a preflight knows the input, a value there can still take the credential's place,
+        // so one that cannot be sent refuses nothing yet.
+        let open = emitted.open.contains(name);
+        let value = match selected_credential(*family, name, credential(name), destination) {
+            Err(_) if open => continue,
+            value => value?,
+        };
+        if !open
+            && credential(name).is_some_and(|key| key.as_str().is_some_and(|key| key.is_empty()))
+            && let Some((_, parameter)) = (profile.empty_refused.iter()).find(|slot| {
+                (profile.shared_keys.get(slot)).is_some_and(|schemes| schemes.contains(name))
+            })
+        {
+            return Err(refused_because(
+                "credential-unsendable",
+                message!(
+                    "The credential for the security scheme {:?} is an empty string, and the query parameter {:?} that it supplies admits one only with allowEmptyValue: true (Swagger 2.0 §6.4.9, OA20-024).",
+                    name,
+                    parameter
+                ),
+                crate::Remedy::context(credential_pointer(&destination.canonical, name)),
+            ));
+        }
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)
@@ -804,7 +824,9 @@ pub(crate) fn reauthentication_options(
     emitted: &SuppliedFields,
     supplied: &Supplied<'_>,
 ) -> Vec<usize> {
-    let confined = confined(profile, emitted, destination, options);
+    // Under OpenAPI 3.2 a missing document confines the call to the elected login (OA32-033).
+    let confined =
+        profile.kind == Kind::OpenApi32 && partial(profile, emitted, destination, options);
     profile
         .distinct
         .iter()
@@ -814,6 +836,7 @@ pub(crate) fn reauthentication_options(
             !alternative.schemes.is_empty()
                 && ((!alternative.deprecated && !confined) || alternative.elected(supplied))
                 && usable(profile, Some(i), emitted, destination, options)
+                && emitted.lacking(Some(alternative)).is_none()
                 && alternative
                     .groups
                     .iter()
@@ -873,7 +896,6 @@ fn challenge(
     work: &dyn WorkControl,
 ) -> Result<InvocationError, InvocationError> {
     let (destination, server) = target;
-    let confined = confined(profile, emitted, destination, options);
     let message = format!("{message}{}.", destination.canonical);
     let mut challenge = Challenge::new(
         &message,
@@ -886,29 +908,10 @@ fn challenge(
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());
         }
-        let mut groups: Vec<(&[String], &Alternative)> = Vec::new();
-        if let Some(index) = index {
-            let alt = &profile.security[*index];
-            groups.extend(alt.groups.iter().map(|g| (g.as_slice(), alt)));
-        }
-        for (location, name) in profile.required().filter(|_| !confined) {
-            let Some(keys) = profile.shared_keys.get(&(location, name.into())) else {
-                continue;
-            };
-            if !groups
-                .iter()
-                .any(|(group, _)| group.iter().any(|n| keys.contains(n)))
-                && let Some(alt) = profile
-                    .security
-                    .iter()
-                    .find(|a| a.schemes.contains_key(&keys[0]))
-            {
-                groups.push((keys.as_slice(), alt));
-            }
-        }
-        let schemes: Vec<_> = groups
-            .iter()
-            .filter(|(g, _)| !g.iter().any(|n| emitted.keys.contains(n)))
+        let alternative = index.map(|index| &profile.security[index]);
+        let schemes: Vec<_> = (alternative.into_iter())
+            .flat_map(|alt| alt.groups.iter().map(move |group| (group, alt)))
+            .filter(|(group, _)| !group.iter().any(|n| emitted.keys.contains(n)))
             .map(|(group, alt)| {
                 let token = group.iter().find(|n| {
                     alt.oauth2
@@ -929,25 +932,28 @@ fn challenge(
                     token
                 }
                 .unwrap_or(&group[0]);
-                let family = &alt.schemes[name];
-                (
-                    name.as_str(),
-                    Secret {
-                        aliases: group,
-                        description: if unestablished {
-                            UNESTABLISHED
-                        } else {
-                            alt.descriptions
-                                .get(name)
-                                .map_or(family.description(), String::as_str)
-                        },
-                        basic: *family == Family::Basic,
-                        oauth2: alt
-                            .oauth2
-                            .get(name)
-                            .map(|facts| (facts, destination.base.as_str())),
-                    },
-                )
+                let describe = |name: &String| {
+                    if unestablished {
+                        UNESTABLISHED
+                    } else {
+                        (alt.descriptions.get(name))
+                            .map_or(alt.schemes[name].description(), String::as_str)
+                    }
+                };
+                let mut names = vec![(name.as_str(), describe(name))];
+                names.extend(
+                    (group.iter())
+                        .filter(|other| *other != name)
+                        .map(|other| (other.as_str(), describe(other))),
+                );
+                Secret {
+                    names,
+                    basic: alt.schemes[name] == Family::Basic,
+                    oauth2: alt
+                        .oauth2
+                        .get(name)
+                        .map(|facts| (facts, destination.base.as_str())),
+                }
             })
             .collect();
         let title = if names.is_empty() {

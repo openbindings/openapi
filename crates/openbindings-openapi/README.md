@@ -18,7 +18,8 @@ unknown kind ([roles and kinds](#roles-and-kinds)).
 
 A final 2xx JSON sequence is read record by record, and a final 2xx event stream event by
 event, always under `local.openapi-3.2.r4`, and under the 3.0 and 3.1 kinds where the binding
-sets `responseRecords` (OA31-137 to OA31-143):
+sets `responseRecords` (OA31-137 to OA31-143). The Swagger 2.0 kind does the same (OA20-014),
+except for a response whose schema is a `file`, which stays one Base64 value (OA20-042):
 
 ```json
 {"path": "/chat", "method": "post", "responseMedia": "text/event-stream", "responseRecords": true,
@@ -44,7 +45,7 @@ sets `responseRecords` (OA31-137 to OA31-143):
   open, is no record (OA31-138, OA32-021). In `application/jsonl` a blank line is malformed.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
   JSON sequence or event stream is read whole for `failure` mapping and diagnostics: in 3.2 as
-  one array of its records or events, `[]` when there are none, and in 3.0 and 3.1 as the one
+  one array of its records or events, `[]` when there are none, and in the others as the one
   value it gives without `responseRecords`. A 204, a 304, an empty 205 and a response to HEAD
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
@@ -67,7 +68,7 @@ the SDK's 32 MiB for its JSON text. Values already delivered, and any number of 
 blank lines, add up to nothing, so a server can keep a call open and send for as long as it
 likes. A host that wants a total sets `limits.stream_bytes`. Content that the host does not
 offer as it arrives is held whole, and stays within `limits.body_bytes` as a whole.
-Without `responseRecords`, a 3.0 or 3.1 binding gives such content as one value once it is
+Without `responseRecords`, a Swagger 2.0, 3.0 or 3.1 binding gives such content as one value once it is
 complete, an event stream as one string.
 
 ## Embedding
@@ -259,7 +260,7 @@ The table lists the refusal codes and the facts each message explains.
 | `credential-absent` | The security scheme context holds no credential for |
 | `credential-collision` | Conflicting values for credentials that supply one field (OA31-098) |
 | `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
-| `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
+| `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101), with the Swagger 2.0 query parameter that an empty key cannot supply (OA20-024) |
 | `credentials-origin-invalid` | Which entry of context `credentials` has a key that is not a canonical origin (OA31-129), without the key |
 | `description-limit` | The Swagger 2.0 body schema whose reading needs more work than `limits.schema_fact_work`, before any request |
 | `expression-declined` | The binding member whose expression the evaluator declines, and why (OA31-052) |
@@ -298,7 +299,6 @@ The table lists the refusal codes and the facts each message explains.
 | `server-unusable` | The server context names and why it cannot be used |
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
-| `swagger-profile-unimplemented` | The declared Swagger 2.0 feature that the experimental profile of this implementation cannot realize |
 | `target-absent` | The binding's path and its method or additional method, or the Path Item reference that does not lead to one |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
@@ -326,7 +326,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
-| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body, or one record or event of a response [read as it arrives](#records-and-events) | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body, or one record or event of a response [read as it arrives](#records-and-events) | a request is refused before any challenge; a response whose content is read fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
 | `limits.stream_bytes` | None (`usize::MAX`) | All the octets of a response read one record or event at a time as it arrives, separately as received and after decoding its content codings | the call fails as `ERR_EXECUTION_FAILED` after the values before it |
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
@@ -402,8 +402,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at the revision recorded in the [3.0](tests/fixtures/conformance-30/PROVENANCE.md),
+The local 2.0, 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
+conformance corpora at the revision recorded in the [2.0](tests/fixtures/conformance-20/PROVENANCE.md),
+[3.0](tests/fixtures/conformance-30/PROVENANCE.md),
 [3.1](tests/fixtures/conformance/PROVENANCE.md) and
 [3.2](tests/fixtures/conformance-32/PROVENANCE.md) fixture inventories.
 The coverage files below record the implementation's edition-specific results.
@@ -414,16 +415,17 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
+SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 294 vectors give 283 passes and 11 refusals,
-and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 122 merged vectors, 32 for 3.1, 3 for 3.0 and 87 for 3.2, and hold 3
-in an older form. Every vector of a copy that does not pass is listed with its reason in
-`tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
-`tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
+the 3.1 corpus's 741 vectors give 726 passes and 10 refusals, with 5 known differences,
+the 3.2 delta corpus's 392 vectors give 311 passes and 62 refusals, with 19 known differences,
+the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
+and the 2.0 delta corpus's 318 vectors give 303 passes and 12 refusals, with 3 known differences.
+Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
+does not pass is listed with its reason in
+`tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
+and `conformance-32/` folders beside it for the other editions.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
 destination the answer names, carrying the credentials it supplies. The replay reads each refusal diagnostic from the call that
@@ -544,7 +546,7 @@ add the request media, member maps and response keys:
 | `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
-| `responseRecords` | `true`, in 3.0 and 3.1 only | Gives one value for each record or event of a final 2xx, as it arrives ([records and events](#records-and-events), OA31-137) |
+| `responseRecords` | `true`, in every kind but 3.2 | Gives one value for each record or event of a final 2xx, as it arrives ([records and events](#records-and-events), OA31-137) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -970,8 +972,8 @@ instance, `{"security":["companyKey"]}` chooses the alternative requiring exactl
 scheme, and `[]` a declared anonymous one. Credentials are supplied separately for the
 destination origin. The operation and its input carry no scheme names. An alternative that
 could not be used with its document either asks nothing, and a call left with no usable
-alternative is refused. Under 3.2 the adapter then never borrows credentials from other
-alternatives to fill parameters, nor offers those alternatives after a 401 (OA32-033). A
+alternative is refused. Under 3.2 the adapter then offers no other alternative after a 401
+(OA32-033). A
 pull cannot assume a host's election and reports the missing declaration.
 
 Otherwise the adapter selects an alternative in this order.
@@ -980,8 +982,8 @@ Otherwise the adapter selects an alternative in this order.
    the anonymous one. A set naming no usable alternative is asked for again, offering
    each usable alternative; it is checked before an anonymous alternative is used, so an
    explicit choice of authentication never becomes an anonymous request;
-2. otherwise, an alternative whose every credential is also a declared parameter that the
-   request supplies or must supply;
+2. otherwise, an alternative whose every credential is also a declared parameter to which the
+   request gives a value;
 3. otherwise, the only usable alternative that needs credentials, deprecated ones not
    counted, when every scheme it names has one for the destination origin. Holding the credentials of one of several
    does not choose it, since different logins can act as different identities;
@@ -993,6 +995,14 @@ Otherwise the adapter selects an alternative in this order.
 
 A caller answers in advance by giving `security` with the credentials, and the adapter
 keeps no choice between calls.
+
+A required parameter that shares a login's field, such as an `api_key` query parameter, says
+only that the field needs a value. It chooses no login, in any kind. Without a value of its own it
+takes a credential of the chosen alternative and never one held for another. So steps 2 to 4
+pass over an alternative that would leave it without a value, which elects no other, not even the
+only one left. A challenge does not offer one either, and says that the input can give the value. Where context names such an alternative, or no other is left, the call is refused as
+`parameter-required-absent`, naming the parameter. A preflight does not know the input, so it
+does not predict that refusal.
 
 All schemes of the chosen alternative apply together.
 Alternatives with the same schemes count once, whatever scope
@@ -1009,7 +1019,9 @@ rule names is not offered by a pull, which reports it `excluded` under `OA31-098
 (`security-alternative-unusable`). Schemes that use the same credential field form one group. A credential under any
 name in the group supplies it. Conflicting values refuse. A parameter of the API
 key's own name can supply it as ordinary input. Pull makes that member optional
-and explains that a held credential supplies it when absent. An exploded object
+and explains that a credential of the chosen login supplies it when absent. Where the
+description requires it and another alternative does not need the key, pull also says that a call
+under that alternative needs it in the input. An exploded object
 that emits the same query name keeps its pair alongside the key. When the Paths
 key places the parameter under a different name, the request uses that place once.
 A first-response 401 can ask again while a credential can still change.
@@ -1413,7 +1425,8 @@ most one value.
   body reaches the caller; the host may have that response's status, `Retry-After` and
   content as [diagnostics](#embedding) of its own. Content beyond a size this
   implementation bounds, such as `body_bytes`, was not taken in whole, so it is an exchange
-  failure (OA31-117). They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
+  failure where the call reads it. An unmapped status, a first 401 and a redirect that is
+  followed read no content, and end or go on as usual (OA31-117). They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
 
 How content becomes a value:
 
@@ -1640,8 +1653,8 @@ and decoding multipart responses are outside this profile.
 `local.openapi-2.0.r3` (`KIND_20`) is an experimental private preview for Swagger 2.0
 descriptions, and a partial implementation. The 3.x kinds are unchanged by it, and so are
 their [servers](#servers) and [security](#security-selection) rules. It follows no
-published binding standard, and the conformance totals above count the 3.x kinds only:
-no full Swagger 2.0 conformance is claimed.
+published binding standard. The conformance totals above state how much of the 2.0 kind's
+corpus it passes: no full Swagger 2.0 conformance is claimed.
 
 - **Documents.** The entry document carries the original `swagger` marker, the string
   `"2.0"`. A document that also carries an `openapi` marker is not read under this kind.
@@ -1675,8 +1688,9 @@ no full Swagger 2.0 conformance is claimed.
   never written as a form (OA20-030). An operation that requires a body and lists no other
   type is not offered (`request-body-form-excluded`). Where `consumes` leaves the type open, a
   pull writes no `media`. It names the types listed, and offers the operation without an
-  optional body and not at all with a required one (OA20-045). A body or form beside a type
-  listed twice is refused, though the entry should count once.
+  optional body and not at all with a required one (OA20-045). An entry listed twice
+  counts once, and one that is no media type is passed over beside others. Where it is the only
+  entry, a body or form needs the binding's `media`, which then supplies the type (OA20-027).
   When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
   needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
@@ -1698,8 +1712,7 @@ no full Swagger 2.0 conformance is claimed.
 - **`Accept`.** The field lists the effective `produces` whether or not a response declares
   a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
-  An entry that is no media type still refuses the operation by name, though it should count for
-  nothing. A value supplied for an
+  An entry that is no media type counts for nothing. A value supplied for an
   `Accept` header parameter is sent in its place until a redirect leaves the
   destination's origin. Later requests carry the field (OA20-032, OA20-041).
 - **File replies.** Where the response a status selects declares a `schema` whose root
@@ -1715,7 +1728,7 @@ no full Swagger 2.0 conformance is claimed.
   type is listed, the operation stays usable without it, and the call carries no body and
   no `Content-Type`. A supplied body is refused before any request. Pull offers the
   operation without the body and says why, and a refresh leaves an authored body slot for
-  its author. A `consumes` entry that is not a media type refuses the operation.
+  its author.
 - **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
@@ -1779,11 +1792,15 @@ no full Swagger 2.0 conformance is claimed.
   its refusal, and a pull projects the array as it does without those keys.
 - **An `Authorization` header parameter.** A value supplied for it takes the place of a
   basic or OAuth 2 credential. Where it supplies only a part of a login beside `{}`, the call
-  asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
-  context `security` elects, or where the operation needs one, and never puts a credential in
-  a required one.
+  asks which is meant (OA20-038, OA31-100). A required one without a value takes the credential of
+  the chosen login alone ([security selection](#security-selection)). Over HTTP a supplied value
+  leaves no bearer token to need, so an OAuth 2 login can then be used.
+- **Responses.** An operation without `responses`, or with one that declares nothing, is
+  called all the same, and its reply is read by its `Content-Type` (OA20-010). Where
+  `produces` lists no media type, no `Accept` is sent, and a pull leaves the output open and
+  says so (`response-media-unlisted`).
 - **A `Content-Type` header parameter.** It takes no value, a required one refuses the
-  operation, and the type a body or form is sent with must be one its `enum` lists, so an
+  operation (`notSupported`), and the type a body or form is sent with must be one its `enum` lists, so an
   `enum` of `multipart/form-data` alone refuses such a form.
 - **Outside this preview.** Arrays of arrays outside the body are outside this preview. Not
   every security definition is covered.
@@ -2444,7 +2461,7 @@ plain `items` of a whole-sequence `schema`, constrain. What that
 is left out and reported as `sequence-constraints-not-projected`. An event stream projects
 one output value per dispatched event, which the projected `itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
 so nothing of it, `items` included, is carried into an event, and any constraint it states
-is reported the same way. In 3.0 and 3.1 a new binding gives a JSON sequence or an event stream
+is reported the same way. In the other kinds a new binding gives a JSON sequence or an event stream
 as one value, and `response-given-whole` says how to get each record or event instead. Pull
 keeps an authored `responseRecords` and leaves the operation's output as the author wrote it,
 since the description does not say whether its schema describes one record or the whole

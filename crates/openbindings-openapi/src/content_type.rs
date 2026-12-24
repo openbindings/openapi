@@ -1,7 +1,7 @@
 //! A Swagger 2.0 target's optional `Content-Type` header parameter and the field this
-//! adapter generates for a request body. The binding draft's §5 makes such a parameter
-//! unusable as a supplied value; when an optional one is omitted, a generated field of that
-//! name must respect its applicable constraints, and the parameter never chooses a format.
+//! adapter generates for a request body. This implementation takes no value for such a
+//! parameter; when an optional one is omitted, a generated field of that name must respect
+//! its applicable constraints (OA20-031), and the parameter never chooses a format.
 //! So nothing here selects, rewrites or labels a media type: a generated field the
 //! declaration provably rules out refuses the request before any transport, and what this
 //! implementation cannot decide refuses nothing.

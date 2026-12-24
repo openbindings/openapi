@@ -5,3 +5,5 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+# Q30-041 passes without clientCertificateOrigins. This implementation holds no client certificate. In these vectors no usable or elected login takes one.
+# Q30-042 passes without clientCertificateOrigins. This implementation holds no client certificate. In these vectors no usable or elected login takes one.
