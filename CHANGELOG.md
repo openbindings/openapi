@@ -118,7 +118,10 @@
   part of the input the operation declares. It compares the members the map takes, keeps the
   others in any proposal, and names them in an `input-members-not-taken` notice, which asks
   for nothing. A map is stale when it takes a member that the operation or the API no longer
-  has, or lacks something the API requires.
+  has, or lacks something the API requires. An input that admits undeclared members is no
+  reason for `stale`, and a proposal leaves it so. An input whose members cannot be told
+  apart, as with `allOf` or `dependentRequired`, is `unassessed` when it differs, and pull
+  proposes no replacement.
 
 - A member map without a slot for a required parameter or body is still refused as
   `member-map-unusable`, now with class `cannotBeSent`: the binding data is valid, and

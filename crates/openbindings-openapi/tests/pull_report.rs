@@ -724,7 +724,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
             // An input the source no longer describes, on an exact projection.
             Edit::set(
                 &["operations", "health", "input"],
-                value(&json!({"type": "object"})),
+                value(&json!({"type": "array"})),
             ),
             // An output the source no longer describes.
             Edit::set(
@@ -777,14 +777,16 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     // The input is judged around `payload`, which the projection does not carry whole: the
     // rest differs, so pull proposes its own input, keeping the operation's own schema for
     // `payload` where it declares one, and names what it left unjudged.
-    assert_eq!(entries[3]["change"], "breaking");
-    assert_eq!(
-        entries[3]["proposal"],
-        json!({"input": offered("lossy", "input")})
-    );
+    // The operation's input admits undeclared members, and still does.
+    let mut open = offered("lossy", "input");
+    let closed = open.as_object_mut().unwrap().remove("additionalProperties");
+    assert_eq!(closed, Some(json!(false)));
+    // Beside `payload`, which stays unjudged, it takes nothing from callers.
+    assert_eq!(entries[3]["change"], "dangerous");
+    assert_eq!(entries[3]["proposal"], json!({"input": open}));
     assert_eq!(
         entries[3]["message"],
-        r#"The operation's input adds "/additionalProperties", adds "/properties/payload". Pull leaves the operation's input member payload unjudged, because it leaves out some source constraints."#
+        r#"The operation's input adds "/properties/payload". Pull leaves the operation's input member payload unjudged, because it leaves out some source constraints."#
     );
     // Nothing is added for a target an existing binding accounts for.
     assert!(sdk::added(&pulled.result).is_empty());
@@ -1044,8 +1046,9 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
         )
     );
     // A member map an author shaped is left as written, since the wire requires nothing new
-    // here, and judged through itself: it gives the operation an input of `id` and `near`,
-    // which the operation's input, written for pull's own map, is not.
+    // here, and judged through itself: it gives the operation an input of `id` and `near`.
+    // The operation's input, written for pull's own map, lacks `id`. Its members that the map
+    // does not take stay.
     assert_eq!(status("mapped"), ("stale", None));
     let mapped = result["report"]["existing"]
         .as_array()
@@ -1056,8 +1059,9 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
     assert_eq!(
         mapped["proposal"],
         json!({"input": {"type": "object",
-            "properties": {"id": {"type": "string"}, "near": {"type": "string"}},
-            "required": ["id"], "additionalProperties": false}})
+            "properties": {"id": {"type": "string"}, "near": {"type": "string"},
+                "parcelId": {"type": "string"}, "query_parcelId": {"type": "string"}},
+            "required": ["id", "parcelId"], "additionalProperties": false}})
     );
     assert_eq!(mapped["change"], "breaking");
     // So is an input passed as the native request.

@@ -1605,7 +1605,8 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
     // An author renamed the members. Pull keeps the map, repaired where a request now
     // needs it: no slot for `milestone`, a slot for `state`. It proposes the input that
     // map gives the target now under the author's names, beside the members of the
-    // operation that the map does not take. The output side is still pull's.
+    // operation that the map does not take, the old names among them. The output side is
+    // still pull's.
     let list_input: Value = serde_json_compat::from_str(
         &document
             .operation("issues_list-for-repo")
@@ -1624,13 +1625,13 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
             ("repo", "repository"),
             ("labels", "tags"),
         ] {
-            let schema = members.remove(old).unwrap();
+            let schema = members[old].clone();
             members.insert(new.into(), schema);
         }
         for name in dropped {
             members.remove(*name).unwrap();
         }
-        input["required"] = json!(["account", "repository"]);
+        input["required"] = json!(["account", "repository", "owner", "repo"]);
         input
     };
     let authored = edit(
@@ -1671,7 +1672,10 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
     for name in ["since", "page", "per_page", "query_owner"] {
         assert!(input["properties"].get(name).is_some(), "{name}: {input}");
     }
-    assert_eq!(input["required"], json!(["account", "repository", "state"]));
+    assert_eq!(
+        input["required"],
+        json!(["account", "repository", "state", "owner", "repo"])
+    );
     assert_eq!(input["additionalProperties"], json!(false));
 
     // With nothing the wire requires, an authored map is judged through itself alone. The

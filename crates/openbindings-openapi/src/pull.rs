@@ -76,6 +76,7 @@ pub(crate) fn form_reason(rule: &str) -> &'static str {
 }
 const CALLER_BASE_URL: &str = " Context server.baseUrl sets another.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target";
+const UNSPLIT_INPUT: &str = "The operation's input is not a plain object schema of type, properties, required and additionalProperties, so pull cannot tell which part of it concerns the members the binding's map takes. The input differs from what the map gives this target.";
 const COMPARISON: &str =
     "The operation's schemas could not be compared with what the source offers.";
 const CONFLICT: &str =
@@ -688,6 +689,17 @@ enum Why {
 }
 
 const ONLY_UNJUDGED_MEMBERS: &str = "only-unjudged-members";
+
+/// How the input an operation declares is judged for a binding.
+enum Declared {
+    /// Whole.
+    Whole,
+    /// By the part the binding's member map takes.
+    Part(Part),
+    /// Whole, though the map takes only some members and what the input says of the others
+    /// cannot be told apart. A difference may be about those, so it settles nothing.
+    Unsplit,
+}
 
 /// The input an operation declares, where a binding's member map takes a part of it.
 struct Part {
@@ -1720,18 +1732,17 @@ impl<'a> Pull<'a> {
         })
     }
 
-    /// The input `operation` declares, itself or through plain references to the document's
-    /// schemas, where a map taking only the members `taken` ignores some of it. `None` when
-    /// it ignores nothing, or when the members cannot be told apart. What it copies is
-    /// charged to `budget`.
+    /// How the input `operation` declares, itself or through plain references to the
+    /// document's schemas, is judged for a map taking only the members `taken`. What it copies
+    /// is charged to `budget`.
     fn part_taken(
         &self,
         operation: &openbindings::Operation,
         taken: &BTreeSet<String>,
         budget: &Cell<usize>,
-    ) -> Result<Option<Part>, Error> {
+    ) -> Result<Declared, Error> {
         let Some(input) = operation.input().map(|input| input.json()) else {
-            return Ok(None);
+            return Ok(Declared::Whole);
         };
         let schemas = self.original.document().get("schemas");
         let mut held = input.view();
@@ -1747,72 +1758,22 @@ impl<'a> Pull<'a> {
                 schemas?.get(key.as_ref())
             });
             let Some(target) = target else {
-                return Ok(None);
+                return Ok(Declared::Whole);
             };
             held = target;
         }
+        if through::unsplit(held) {
+            return Ok(Declared::Unsplit);
+        }
         let Some((text, ignored)) = through::only(held, taken) else {
-            return Ok(None);
+            return Ok(Declared::Whole);
         };
         through::charge(budget, text.len())?;
-        Ok(Some(Part {
+        Ok(Declared::Part(Part {
             judged: self.original.schema(through::parsed(text)?),
             held: held.to_owned(),
             ignored,
         }))
-    }
-
-    /// Take from the members `part` ignores each one that is the old name of a slot `map`
-    /// renamed: the member pull's own map gives the slot, declared as the slot's schema,
-    /// where the operation does not declare the name `map` gives it. The proposed input has
-    /// the new name in its place.
-    fn leave_renamed(
-        &self,
-        part: &mut Part,
-        map: Option<JsonRef<'_>>,
-        side: &through::Side,
-        projection: &Projection,
-    ) {
-        let own = projection.data.get("input");
-        let mut slots = Vec::new();
-        for place in map.and_then(|m| m.members()).into_iter().flatten() {
-            let Some(location) = place.name.as_str() else {
-                continue;
-            };
-            if location == "body" {
-                slots.push((own.and_then(|own| own.get("body")), place.value));
-                continue;
-            }
-            for slot in place.value.members().into_iter().flatten() {
-                if let Some(name) = slot.name.as_str() {
-                    slots.push((projected_slot(own, &location, &name), slot.value));
-                }
-            }
-        }
-        let held = part.held.get("properties");
-        let given = side.value.get("properties");
-        for (old, new) in slots {
-            let (Some(old), Some(new)) = (old.and_then(|o| o.as_str()), new.as_str()) else {
-                continue;
-            };
-            let schemas = (
-                given.and_then(|given| given.get(&new)),
-                held.and_then(|held| held.get(&old)),
-            );
-            if part.ignored.contains(&*old)
-                && held.is_none_or(|held| held.get(&new).is_none())
-                && let (Some(given), Some(held)) = schemas
-                && self
-                    .compare(
-                        Some(&self.offered_context.schema(given.to_owned())),
-                        Some(&self.original.schema(held.to_owned())),
-                    )
-                    .0
-                    == Verdict::Same
-            {
-                part.ignored.remove(&*old);
-            }
-        }
     }
 
     /// The notice of declared input members the binding's map does not take, which changes
@@ -1843,7 +1804,7 @@ impl<'a> Pull<'a> {
 
     /// Whether the operation declares an input member that pull's own map gives an optional
     /// slot and the binding's map does not take: the author left it out, so the map is not one
-    /// pull would complete.
+    /// pull would complete. An input whose members cannot be told apart may declare any.
     fn leaves_out(
         &self,
         operation: &openbindings::Operation,
@@ -1858,12 +1819,15 @@ impl<'a> Pull<'a> {
         if taken.rest {
             return Ok(false);
         }
-        let names = taken.names.into_iter().map(Cow::into_owned).collect();
+        let names: BTreeSet<_> = taken.names.into_iter().map(Cow::into_owned).collect();
         let scratch = Cell::new(self.options.result_bytes);
-        let part = self.part_taken(operation, &names, &scratch)?;
+        let declared = self.part_taken(operation, &names, &scratch)?;
         let left = |member: JsonRef<'_>| {
-            let name = member.as_str();
-            name.is_some_and(|name| (part.as_ref()).is_some_and(|p| p.ignored.contains(&*name)))
+            member.as_str().is_some_and(|name| match &declared {
+                Declared::Whole => false,
+                Declared::Part(part) => part.ignored.contains(&*name),
+                Declared::Unsplit => !names.contains(&*name),
+            })
         };
         Ok(LOCATIONS.into_iter().any(|location| {
             let slots = written.get(location).and_then(|slots| slots.members());
@@ -2207,9 +2171,9 @@ impl<'a> Pull<'a> {
                 if !named.iter().any(|members| members.rest) {
                     let names = named.into_iter().flat_map(|members| members.names);
                     let taken = names.map(Cow::into_owned).collect();
-                    held = (self.part_taken(&operation, &taken, scratch)?)
-                        .map(|part| part.judged)
-                        .or(held);
+                    if let Declared::Part(part) = self.part_taken(&operation, &taken, scratch)? {
+                        held = Some(part.judged);
+                    }
                 }
             }
             // A renamed offer spells the document's names and resolves in the original.
@@ -2658,7 +2622,16 @@ impl<'a> Pull<'a> {
             // itself: the input it gives the target now is the input pull would write.
             let map = data.input;
             let taken = map.map(|map| self.taken_members(&operation, map));
-            let taken = taken.unwrap_or_default();
+            let mut taken = taken.unwrap_or_default();
+            // An input whose members cannot be told apart may hold any name, so no optional
+            // slot is added beside it.
+            let scratch = Cell::new(self.options.result_bytes);
+            if let (Some(_), Some(own)) = (map, projection.data.get("input"))
+                && let Declared::Unsplit = self.part_taken(&operation, &taken, &scratch)?
+            {
+                let own = crate::binding::mapped_members(own);
+                taken.extend(own.names.into_iter().map(Cow::into_owned));
+            }
             let repair = |moves: &MovedSlots<'_>| {
                 let raw = raw.view();
                 wire(raw, &data, profile, projection, own_response, moves, &taken)
@@ -2810,26 +2783,28 @@ impl<'a> Pull<'a> {
         let operation = binding.operation();
         match input {
             Ok(Some(side)) => {
-                let mut part = match self.taken_by(binding, &side) {
+                let declared = match self.taken_by(binding, &side) {
                     Some(taken) => {
-                        let part = self.part_taken(&operation, &taken, &self.round.sides)?;
+                        let declared = self.part_taken(&operation, &taken, &self.round.sides)?;
                         self.round.taken.insert(binding.key().to_owned(), taken);
-                        part
+                        declared
                     }
-                    None => None,
+                    None => Declared::Whole,
                 };
-                let map = proposal.data.as_ref().and_then(|data| data.get("input"));
-                let held = binding.data();
-                let map = map.or_else(|| held.as_ref()?.get("input"));
-                if let Some(part) = &mut part {
-                    self.leave_renamed(part, map, &side, projection);
-                }
-                if let Some(part) = part.as_ref().filter(|part| !part.ignored.is_empty()) {
+                if let Declared::Part(part) = &declared
+                    && !part.ignored.is_empty()
+                {
                     let ignored = part.ignored.clone();
                     self.round.ignored.insert(binding.key().to_owned(), ignored);
                 }
-                let part = part.as_ref();
-                self.judge_side(&operation, false, &side, part, &mut proposal, projection)?
+                self.judge_side(
+                    &operation,
+                    false,
+                    &side,
+                    &declared,
+                    &mut proposal,
+                    projection,
+                )?
             }
             Ok(None) => {}
             Err(why) => proposal.unassessed(why),
@@ -2879,7 +2854,8 @@ impl<'a> Pull<'a> {
                 } else if projection.records {
                     self.judge_records(&operation, &side, &mut proposal, projection, notices)?;
                 } else {
-                    self.judge_side(&operation, true, &side, None, &mut proposal, projection)?;
+                    let whole = &Declared::Whole;
+                    self.judge_side(&operation, true, &side, whole, &mut proposal, projection)?;
                 }
             }
         }
@@ -3039,10 +3015,14 @@ impl<'a> Pull<'a> {
         operation: &openbindings::Operation,
         output: bool,
         side: &through::Side,
-        part: Option<&Part>,
+        declared: &Declared,
         proposal: &mut Proposal,
         projection: &Projection,
     ) -> Result<(), Error> {
+        let part = match declared {
+            Declared::Part(part) => Some(part),
+            Declared::Whole | Declared::Unsplit => None,
+        };
         let needs = [&projection.input_needs, &projection.output_needs][usize::from(output)];
         let partial = !side.unjudged.is_empty();
         let (held, judged) = match part {
@@ -3160,6 +3140,16 @@ impl<'a> Pull<'a> {
             proposal.reached.append(&mut relied);
             return Ok(());
         }
+        if matches!(declared, Declared::Unsplit) {
+            let place = operation_slot(operation.key(), false);
+            let remedy = Remedy::obi_document(place).stated();
+            proposal.unassessed(("input-map-not-assessed", UNSPLIT_INPUT.into(), remedy));
+            for note in notes {
+                proposal.unassessed(note);
+            }
+            proposal.reached.append(&mut relied);
+            return Ok(());
+        }
         for note in notes {
             proposal.unassessed(note);
         }
@@ -3175,8 +3165,20 @@ impl<'a> Pull<'a> {
                 let members = side.unjudged.keys().chain(ignored).cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
                 once(&self.round.classified, key, || {
-                    let offered = self.offered_context.schema(offered.clone());
-                    self.schema_change(output, held, &offered, omits)
+                    // A part is judged as a closed object. An operation whose input admits
+                    // undeclared members loses values where a proposal declares one.
+                    let whole = |schema: &JsonValue| match part {
+                        Some(part) => {
+                            let none = BTreeSet::new();
+                            let text = through::beside(schema.view(), part.held.view(), &none);
+                            through::charge(&self.round.sides, text.len())?;
+                            through::parsed(text)
+                        }
+                        None => Ok(schema.clone()),
+                    };
+                    let offered = self.offered_context.schema(whole(offered)?);
+                    let held = self.original.schema(whole(held.schema())?);
+                    self.schema_change(output, &held, &offered, omits)
                 })?
             }
             None => Change::Dangerous,
@@ -3255,7 +3257,14 @@ impl<'a> Pull<'a> {
         notices: &mut Vec<Row>,
     ) -> Result<(), Error> {
         let (change, reached) = (proposal.change, proposal.reached.clone());
-        self.judge_side(operation, true, side, None, proposal, projection)?;
+        self.judge_side(
+            operation,
+            true,
+            side,
+            &Declared::Whole,
+            proposal,
+            projection,
+        )?;
         if proposal.sides[1].is_none() || operation.output().is_none() {
             return Ok(());
         }

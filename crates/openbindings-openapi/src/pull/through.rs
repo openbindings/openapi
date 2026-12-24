@@ -430,17 +430,32 @@ pub(super) fn rewrite(
     Some(out)
 }
 
-/// `schema`, the input an operation declares, without the members that a map taking `taken`
-/// ignores (OA31-044), and their names. `None` when the map ignores none, or when the schema
-/// is not an object whose members can be told apart: one holding none of [`APPLICATORS`].
+/// Whether `schema`, the input an operation declares, can hold an object and says more of it
+/// than `"type": "object"`, `properties`, `required`, `additionalProperties` and annotations
+/// do. What it says of one member then cannot be told from what it says of the others.
+pub(super) fn unsplit(schema: JsonRef<'_>) -> bool {
+    let object = |kind: JsonRef<'_>| kind.as_str().as_deref() == Some("object");
+    match schema.get("type") {
+        Some(kind) if object(kind) => schema.members().into_iter().flatten().any(|field| {
+            let name = field.name.as_str();
+            !name.is_some_and(|name| STRUCTURE.contains(&&*name) || annotation(&name))
+        }),
+        Some(kind) => kind.elements().into_iter().flatten().any(object),
+        None => schema.text() != "false",
+    }
+}
+/// The keywords of an object schema whose members can be told apart.
+const STRUCTURE: [&str; 4] = ["type", "properties", "required", "additionalProperties"];
+
+/// `schema`, the input an operation declares, as a map taking `taken` is judged against it
+/// (OA31-044): a closed object of the members the map takes. With it, the names of those it
+/// ignores. `None` when that is `schema` itself, or when `schema` is [`unsplit`] or holds no
+/// object.
 pub(super) fn only(
     schema: JsonRef<'_>,
     taken: &BTreeSet<String>,
 ) -> Option<(String, BTreeSet<String>)> {
-    let mut fields = schema.members()?;
-    if schema.get("type").and_then(|t| t.as_str()).as_deref() != Some("object")
-        || fields.any(|m| m.name.as_str().is_some_and(|n| APPLICATORS.contains(&&*n)))
-    {
+    if unsplit(schema) || schema.get("type")?.as_str()? != "object" {
         return None;
     }
     let declared = schema.get("properties").and_then(|p| p.members());
@@ -451,21 +466,33 @@ pub(super) fn only(
         .filter(|name| !taken.contains(&**name))
         .map(|name| name.into_owned())
         .collect();
-    if ignored.is_empty() {
+    let open = schema.get("additionalProperties");
+    let closed = open.is_some_and(|open| open.text() == "false");
+    let noted = (schema.members()?).any(|m| m.name.as_str().is_some_and(|n| annotation(&n)));
+    if ignored.is_empty() && closed && !noted {
         return None;
     }
-    let own = members_where(schema, |name| !ignored.contains(name));
-    Some((with_members(schema, own), ignored))
+    let (properties, required) = members_where(schema, |name| !ignored.contains(name));
+    let mut own = vec![
+        ("type".to_owned(), J::Str("object".into())),
+        ("properties".into(), J::Obj(properties)),
+    ];
+    if !required.is_empty() {
+        own.push(("required".into(), J::Arr(required)));
+    }
+    own.push(("additionalProperties".into(), J::Bool(false)));
+    Some((J::Obj(own).text(), ignored))
 }
 
-/// `value`, an input pull proposes for what [`only`] left of `held`, with the members of
-/// `held` that the map ignores: a proposal takes none of them from the operation.
+/// `value`, an input pull proposes for what [`only`] left of `held`, with the rest of `held`:
+/// the members the map ignores, its annotations and whether it admits others. A proposal
+/// takes none of it from the operation.
 pub(super) fn beside(value: JsonRef<'_>, held: JsonRef<'_>, ignored: &BTreeSet<String>) -> String {
     let mut own = members_where(value, |_| true);
     let kept = members_where(held, |name| ignored.contains(name));
     own.0.extend(kept.0);
     own.1.extend(kept.1);
-    with_members(value, own)
+    with_members(held, own)
 }
 
 /// The declared and the required members of an object schema.

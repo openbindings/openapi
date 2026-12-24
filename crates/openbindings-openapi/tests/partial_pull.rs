@@ -250,3 +250,107 @@ async fn a_map_that_lacks_something_the_api_requires_is_stale() {
         settles(&document, &entry).await;
     }
 }
+
+#[tokio::test]
+async fn a_proposal_keeps_a_member_that_shares_a_parameters_name() {
+    for (kind, api) in editions() {
+        // The operation declares `q` for its own purpose, and the map fills the API's `q`
+        // from `search`, which the operation does not declare yet.
+        let mut document = pulled(kind, &api).await;
+        map(&mut document)["query"]["q"] = json!("search");
+        let declared = input(&mut document).clone();
+        let entry = judged(&document).await;
+        assert_eq!(entry["status"], "stale", "{kind}: {entry}");
+        let mut proposed = declared;
+        proposed["properties"]["search"] = proposed["properties"]["q"].clone();
+        assert_eq!(entry["proposal"], json!({"input": proposed}), "{kind}");
+        assert_eq!(ignored(&entry), Some(json!(["q"])), "{kind}: {entry}");
+        settles(&document, &entry).await;
+    }
+}
+
+/// An input whose members cannot be told apart, with one member the map does not take.
+async fn unsplit(declare: impl Fn(&mut Value)) {
+    for (kind, mut api) in editions() {
+        let mut document = pulled(kind, &api).await;
+        input(&mut document)["properties"]["note"] = json!({"type":"string"});
+        declare(input(&mut document));
+        let entry = judged(&document).await;
+        assert_eq!(entry["status"], "unassessed", "{kind}: {entry}");
+        assert_eq!(
+            entry["reasonCode"], "openbindings.openapi.input-map-not-assessed",
+            "{kind}: {entry}"
+        );
+        assert!(entry.get("proposal").is_none(), "{kind}: {entry}");
+
+        // A slot the author left out does not come back when the API drops another, and the
+        // input stays as it is.
+        remove(&mut map(&mut document)["query"], "limit");
+        parameters(&mut api).retain(|p| p["name"] != "q");
+        describes(&mut document, &api);
+        let entry = judged(&document).await;
+        assert_eq!(entry["status"], "stale", "{kind}: {entry}");
+        assert_eq!(
+            entry["proposal"]["data"]["input"],
+            json!({"path":{"id":"id"},"body":"payload"}),
+            "{kind}: {entry}"
+        );
+        assert!(entry["proposal"].get("input").is_none(), "{kind}: {entry}");
+
+        // An input that can be no object is still stale.
+        *input(&mut document) = json!({"type":"array"});
+        describes(&mut document, &api);
+        let entry = judged(&document).await;
+        assert_eq!(entry["status"], "stale", "{kind}: {entry}");
+        assert!(entry["proposal"]["input"] != Value::Null, "{kind}: {entry}");
+    }
+}
+
+#[tokio::test]
+async fn an_input_with_all_of_is_not_repaired() {
+    unsplit(|input| {
+        let part = std::mem::replace(input, json!({}));
+        *input = json!({"allOf":[part, {"type":"object"}]});
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_input_that_can_be_null_is_not_repaired() {
+    unsplit(|input| input["type"] = json!(["object", "null"])).await;
+}
+
+#[tokio::test]
+async fn an_input_with_dependent_members_is_not_repaired() {
+    unsplit(|input| input["dependentRequired"] = json!({"note":["q"]})).await;
+}
+
+#[tokio::test]
+async fn an_input_that_admits_undeclared_members_is_current_and_stays_open() {
+    for (kind, api) in editions() {
+        for open in [None, Some(json!(true)), Some(json!({"type":"string"}))] {
+            let mut document = pulled(kind, &api).await;
+            let declared = input(&mut document);
+            remove(declared, "additionalProperties");
+            if let Some(open) = &open {
+                declared["additionalProperties"] = open.clone();
+            }
+            declared["description"] = json!("What to shelve.");
+            let whole = declared.clone();
+            let entry = judged(&document).await;
+            assert_eq!(entry["status"], "current", "{kind}: {entry}");
+            assert_eq!(ignored(&entry), None, "{kind}: {entry}");
+
+            // A proposal made for another reason takes neither from the input.
+            remove(&mut input(&mut document)["properties"], "q");
+            let entry = judged(&document).await;
+            assert_eq!(entry["status"], "stale", "{kind}: {entry}");
+            assert_eq!(entry["proposal"], json!({"input": whole}), "{kind}");
+            // Callers could give `q` any value, and the proposal declares it.
+            if open.as_ref().is_none_or(Value::is_boolean) {
+                assert_eq!(entry["change"], "breaking", "{kind}: {entry}");
+            }
+            settles(&document, &entry).await;
+        }
+    }
+}

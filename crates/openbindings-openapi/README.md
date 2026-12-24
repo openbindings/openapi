@@ -2613,10 +2613,20 @@ gives.
 A member map may take a part of the input the operation declares (OA31-044), whoever wrote it.
 Pull compares only the members the map takes, so the rest make no binding stale. A map that
 leaves out a declared member pull's own map would take is the author's. The `input-members-not-taken` notice names the
-declared members a map leaves alone and asks for nothing. A proposal made for another reason
-keeps them, except the old name of a member the map renamed. This holds for an input that is an object schema, given in place or by a plain
-reference. Pull cannot tell the members of one that uses `allOf` or another combining keyword
-apart, and compares that whole.
+declared members a map leaves alone and asks for nothing. An input that also admits undeclared
+members, having no `additionalProperties: false`, is no reason for `stale` either.
+
+A proposal made for another reason keeps all of that: the members left alone, the input's own
+annotations and whether it admits undeclared members. So after an author renames a member in the
+map, the old one stays beside the new until the author removes it. Pull cannot tell it from a
+member with a purpose of its own.
+
+This holds for an object schema of `type`, `properties`, `required`, `additionalProperties` and
+annotations, given in place or by a plain reference. An input that can hold an object and says
+more, as with `allOf`, `dependentRequired`, `minProperties` or `type: ["object", "null"]`, is
+compared whole. If it then differs, pull cannot tell whether the difference concerns the map. The
+input is `unassessed` with `input-map-not-assessed`, and pull proposes no other. Pull adds no
+optional slot to the map beside such an input either.
 
 An output member map is judged through itself the same way. It gives a closed object: its
 body member holds the value pull projects the content as, and is required when every
@@ -2700,6 +2710,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | A member map giving the operation's input, or a part of it | `current`, with an `input-members-not-taken` notice when declared members are left |
 | An author's member map giving another input for a member it takes, or taking one the operation does not declare | `stale`, proposing that input beside the operation's other members |
+| A member map naming its members, where the operation's input differs and says more than an object schema's members | `unassessed`, `input-map-not-assessed`, with no proposal for the input |
 | An author's member map with `"*"` beside members the body's schema may not admit, or gathering a body pull has no schema for | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
