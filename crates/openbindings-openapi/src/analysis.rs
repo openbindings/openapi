@@ -523,9 +523,9 @@ fn parameter_defect(
             })
         {
             return Ok(Some(ProfileFailure::with(
-                "querystring-media-excluded",
+                "querystring-media-unimplemented",
                 message!(
-                    "The querystring parameter {:?} declares {:?}, where the kind sends JSON or application/x-www-form-urlencoded (OA32-014).",
+                    "The querystring parameter {:?} declares {:?}, where this implementation sends JSON or application/x-www-form-urlencoded (OA32-014).",
                     name,
                     key
                 ),
@@ -2143,14 +2143,7 @@ fn profile(
         }
         .into());
     }
-    let description = if kind == Kind::OpenApi32 {
-        operation.describe_for_security_selection(stop.cancellation)
-    } else {
-        operation
-            .describe_for_negotiation(stop.cancellation)
-            .map(|d| (d, None))
-    };
-    let (d, missing_scheme) = match description {
+    let (d, missing_scheme) = match operation.describe_for_security_selection(stop.cancellation) {
         Ok(d) => d,
         Err(diagnostic) => {
             if let Some(error) = stopped(&diagnostic, "description-limit") {
@@ -2797,15 +2790,7 @@ fn profile(
         )
         .into());
     }
-    let distinct = if let Some(failure) = &security_failure {
-        let indices = crate::security::unambiguous(&d);
-        if !indices.iter().any(|&i| !security[i].defective) {
-            return Err(failure.clone().into());
-        }
-        indices
-    } else {
-        crate::security::distinct(&security)
-    };
+    let distinct = crate::security::distinct(&security);
     Ok(Profile {
         kind,
         trace,
@@ -2909,6 +2894,8 @@ pub(crate) enum Defect {
     Undefined30(String),
     /// A name no security scheme of the entry document answers to.
     Undefined(String),
+    /// A scheme whose reference leads to a document that was not supplied (OA31-014).
+    Unavailable(String),
     /// An API key whose name is not a token.
     KeyName(String),
     /// A header API key with a name that is not a token: the scheme and its name.
@@ -2938,6 +2925,10 @@ impl Defect {
             ),
             Self::Undefined(name) => message!(
                 "{:?} names no security scheme the document declares (OA31-022)",
+                name
+            ),
+            Self::Unavailable(name) => message!(
+                "{:?} names a security scheme in a document that is not supplied (OA31-014)",
                 name
             ),
             Self::KeyName(scheme) => {
@@ -2993,6 +2984,18 @@ fn alternatives(
         .flat_map(|pair| url::form_urlencoded::parse(pair.as_bytes()).map(|(n, _)| n.into_owned()))
         .collect();
     let source_id = document.root().source_context().id;
+    let v32 = document
+        .version()
+        .as_deref()
+        .is_some_and(|v| v.starts_with("3.2."));
+    // The description lists the names of schemes in unsupplied documents with the names no
+    // scheme answers to. OpenAPI 3.2 reads an undeclared name as a reference, so there each
+    // listed name leads to such a document. Elsewhere only a declared name does.
+    let schemes = document
+        .root()
+        .get("components")
+        .and_then(|components| components.get("securitySchemes"));
+    let declared = |name: &str| v32 || schemes.as_ref().is_some_and(|s| s.get(name).is_some());
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
         let mut alternative = Alternative {
@@ -3020,13 +3023,14 @@ fn alternatives(
         // is never the anonymous one, nor the same set as another.
         for name in &a.undefined_schemes {
             alternative.schemes.insert(name.clone(), Family::Undefined);
-            defects.push(Defect::Undefined(name.clone()));
+            defects.push(if declared(name) {
+                Defect::Unavailable(name.clone())
+            } else {
+                Defect::Undefined(name.clone())
+            });
         }
         for r in &a.requirements {
-            alternative.deprecated |= document
-                .version()
-                .as_deref()
-                .is_some_and(|v| v.starts_with("3.2."))
+            alternative.deprecated |= v32
                 && r.declaration
                     .target
                     .get("deprecated")
@@ -3232,6 +3236,10 @@ fn alternatives(
         alternative.defective |= defects
             .iter()
             .any(|defect| !matches!(defect, Defect::Certificate(_)));
+        alternative.unavailable = !defects.is_empty()
+            && defects
+                .iter()
+                .all(|defect| matches!(defect, Defect::Unavailable(_)));
         security.push((alternative, defects));
     }
     Ok(security)
@@ -3297,7 +3305,10 @@ fn unusable_security(
                             requirement.declaration.target.location().pointer
                         ));
                     }
-                    Defect::Undefined(_) | Defect::Shared(_, _) | Defect::QueryOccupied(_, _) => {
+                    Defect::Undefined(_)
+                    | Defect::Unavailable(_)
+                    | Defect::Shared(_, _)
+                    | Defect::QueryOccupied(_, _) => {
                         return None;
                     }
                 };

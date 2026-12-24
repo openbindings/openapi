@@ -1,11 +1,26 @@
 # Conformance corpus provenance
 
-These files are byte-identical to `binding-specs/openapi-3.1/conformance/` at
-OpenBindings specification commit `fb14d9f6d3464ad6b910a1fa493f456f8f3298ad`.
+These files are those of `binding-specs/openapi-3.1/conformance/` at OpenBindings
+specification commit `fb14d9f6d3464ad6b910a1fa493f456f8f3298ad`. `README.md` and
+`responses.json` are byte-identical. `requests.json`, and its count in `format.json`,
+also hold these cases as commit `7bee7d77f8462086e1eadc085f7e297fb45df0d7` has them:
+
+- a member map may take a part of the input (OA31-044): Q040, Q384, Q481, Q509 to Q517;
+- a login is asked for where the call does not settle it (OA31-100): Q101, Q117, Q124,
+  Q207, Q211, Q272, Q310, Q482, Q483, Q504 to Q508, Q518 to Q527 and Q543.
+
+`format.json` has the text on `credentialSchemes` of commit
+`833649e5e2aaa91ce619e25287154ac7b8e8533f`.
+
+A case whose title or rule list alone changed for these rules has the later one. The counts
+in `README.md` are those of the earlier commit.
+
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 710 vectors. This copy lacks 91
+of them and holds Q078, Q283, Q350, Q387, Q410 and Q469 in an older form, so a count of passes is one of this copy.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `bd64cce0042e53bfc3f543d9339fe584334922f435384aedf262a96ea5f43f31` |
-| `format.json` | `11a3e47a07be461a1778e5947df42deeadc92d02e2a125c0c03c22dfd2137f42` |
-| `requests.json` | `cc57cfe052043d36da8be459b20f2861e8cc51931399e83e8009193429d099d3` |
+| `format.json` | `a12105a28e2beac342882763976e3889e06e3803e3835f1d5cd4128954f65a25` |
+| `requests.json` | `a6ce8ea50ad5af01c8dd36fb97768c4a25fda6e2dcfd27feb42f8fc5d5be7ddf` |
 | `responses.json` | `89a5bc38b1cd54357f7962fdbd04d8388b3c339e03070b9a63ab7400e988cfe4` |

@@ -21,16 +21,18 @@ final 2xx event stream event by event:
 
 - A final 2xx response whose content is a JSON sequence the binding accepts
   (`application/json-seq` or a `+json-seq` type, `application/jsonl` or
-  `application/x-ndjson`) delivers each record as its own output value, a one-element
-  array holding that record. The binding's `output` applies to each array once. It is not
-  applied again at the end of the sequence.
+  `application/x-ndjson`) delivers each record as its own output value, an
+  array only when the record is one. The binding's `output` applies to each record once. It
+  is not applied again at the end of the sequence. In an output map, `"*"` places the
+  members of a record that is an object, and any other record fails the call
+  (`openbindings.openapi.response`).
 - A final 2xx response with content in `text/event-stream` that the binding accepts
   delivers each event it dispatches (WHATWG HTML, "Server-sent events") as its own output
-  value, a one-element array holding the event object: `data`, a string, then `event` and
+  value, an event object: `data`, a string, then `event` and
   `id`, strings, and `retry`, an integer, each only when the event's own block supplied a
   valid one. `data` lines are joined with LF and never parsed as JSON. A block without
   `data` dispatches nothing, and nothing is implied: no `message` type, no last event ID
-  carried over, no reconnection. The binding's `output` applies to each array once.
+  carried over, no reconnection. The binding's `output` applies to each event once.
 - An empty sequence, or a stream that dispatches no event, delivers no output values.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
   JSON sequence is read whole, as one array, for `failure` mapping and diagnostics. A
@@ -245,9 +247,9 @@ The table lists the refusal codes and the facts each message explains.
 | `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
 | `array-format-required` | The missing choice and the binding entry that supplies it (OA31-059) |
 | `array-format-unusable` | The binding field whose array format cannot carry its declared shape |
-| `input-member-unplaced` | The supplied input member for which the map has no slot (OA31-044) |
 | `input-duplicate-name` | That an object of the input repeats a member name |
 | `input-limit` | The client's `limits.document_bytes` and `limits.nodes` |
+| `input-not-object` | That the binding's member map takes an object, and the input is not one (OA31-044) |
 | `input-not-native` | The input member, by JSON Pointer, that is not the native request's shape (OA31-053) |
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
@@ -267,7 +269,6 @@ The table lists the refusal codes and the facts each message explains.
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
 | `request-unbuildable` | What the client reports, and the setting that would admit the request |
-| `security-selection-required` | An unavailable scheme requires an explicit choice of a fully resolved, unambiguous alternative (OpenAPI 3.2) |
 | `security-unusable` | Why no alternative is usable at the destination (OA31-098, OA31-102) |
 | `second-input` | The call received a second input value (OA31-037) |
 | `server-needs-base-url` | That the server has no base a request can be sent from, and this host accepts no base URL (OA31-130) |
@@ -393,9 +394,13 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 591 vectors give 580 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 250 vectors give 248 passes and 2 refusals,
-and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 619 vectors give 606 passes and 9 refusals, with 4 known differences,
+the 3.2 delta corpus's 272 vectors give 264 passes and 8 refusals,
+and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 211 merged vectors, 91 for 3.1, 11 for 3.0 and 109 for 3.2, and hold 23
+in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
+S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
+[3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -556,12 +561,17 @@ each value, the name of the top-level input member that supplies it:
 ```
 
 - A slot whose member is absent from the input is omitted; a member present as `null`
-  supplies `null`. One member may supply several slots. A supplied member without a slot refuses before dispatch.
+  supplies `null`. One member may supply several slots.
+- A map may take a part of the input. A member that no slot takes is ignored, whatever its
+  value, as a JSONata expression that does not read it ignores it. It is never forwarded.
 - `{"const": <value>}` supplies a literal, sent as if it were supplied.
 - A `body` slot of `"*"` supplies the object of the input's members that no parameter slot names,
   `{}` included, whenever the input is an object.
 - A member map refuses a supplied non-object. With no input value it takes only constants.
-- Hosts can call `input_members(binding_data)` to get the set of names and the `rest` flag. Compare the operation input's top-level `properties` and `required` through local references and every `allOf`, `anyOf` and `oneOf` branch. A native input or string expression gives no report.
+- `input_members(binding_data)` gives the set of names a map takes and the `rest` flag, so a
+  tool can show an author which declared members a binding leaves out. That is advice:
+  leaving one out makes neither the binding nor a call unusable. A native input or string
+  expression gives no report.
 - A slot naming a parameter the target does not declare in that location, a `body` slot
   for a target without a request body, two `header` slots equal ignoring ASCII case, a map
   with no slot for a required parameter, or one with no `body` slot for a required request
@@ -604,6 +614,12 @@ There is nothing to set up. The evaluator comes with the adapter on every target
 | `output` | `$`, the value a final 2xx's content becomes, with `$status` and `$headers` | The output value | A success with no value |
 | `failure` | The same of a final 3xx, 4xx or 5xx except 407, and except a 401 that asks for credentials (see Outcomes). `$` is undefined when its content cannot be read | The output value, `null` and `false` included | `openbindings.openapi.status` |
 
+- An `output` that reads an event can call `$json(text)`, which gives the JSON value that
+  `text` reads as (OA31-143): `data != '[DONE]' ? $json(data)` gives each event's JSON and no
+  output for `[DONE]`. Text that is not JSON fails the expression. Without `$json` the text
+  stays text.
+- In a nested constructor, `$` is each item of a list in turn, so a list of one becomes its
+  item. `$$` is the whole input value wherever it stands: `{'body': {'value': $$}}`.
 - `$headers` holds the response view's headers under their lowercase names: repeated field
   lines joined with `, `, and `set-cookie`, `connection`, `keep-alive`, `transfer-encoding`,
   `te`, `trailer`, `upgrade`, `content-length`, `content-encoding` and every field
@@ -897,32 +913,40 @@ condition a host relies on when choosing `DirectLoopback::Every`.
 
 In OpenAPI 3.2, security keys first name entry-document components. Other
 keys are URI references resolved against the applicable description base.
-An unavailable external scheme resource leaves the choice to the host that
-supplies binding context. For instance, `{"security":["companyKey"]}` chooses
-the alternative requiring exactly that scheme. Credentials are supplied separately
-for the destination origin. The operation and its input carry no scheme names.
 
-With such a resource unavailable, every selected scheme must resolve and the
-choice must identify one scope or role set per scheme. Ordering and repeated
-scope names have no effect. Only an explicit `[]` can select a declared anonymous
-alternative. The adapter never borrows credentials from other alternatives to
-fill parameters or offers those alternatives after a 401. A pull cannot assume
-a host's election and reports the missing declaration.
+When the document of a security scheme is not supplied, the login that is meant may be the
+one it describes. So under every 3.x kind nothing but context `security` then chooses, and
+without it the call asks, offering each alternative that can be used (OA31-100). For
+instance, `{"security":["companyKey"]}` chooses the alternative requiring exactly that
+scheme, and `[]` a declared anonymous one. Credentials are supplied separately for the
+destination origin. The operation and its input carry no scheme names. An alternative that
+could not be used with its document either asks nothing, and a call left with no usable
+alternative is refused. Under 3.2 the adapter then never borrows credentials from other
+alternatives to fill parameters, nor offers those alternatives after a 401 (OA32-033). A
+pull cannot assume a host's election and reports the missing declaration.
 
-With all resources available, the adapter selects an alternative in this order.
+Otherwise the adapter selects an alternative in this order.
 
 1. the usable alternative whose exact scheme set context `security` names, `[]` naming
    the anonymous one. A set naming no usable alternative is asked for again, offering
    each usable alternative; it is checked before an anonymous alternative is used, so an
    explicit choice of authentication never becomes an anonymous request;
-2. otherwise, of the usable alternatives that need credentials, the only one whose every
-   scheme has a credential for the destination origin;
-3. otherwise, when none is satisfied, the anonymous alternative when one is declared;
-4. otherwise the caller chooses: the challenge offers each usable alternative, and when
-   several are satisfied it asks which.
+2. otherwise, an alternative whose every credential is also a declared parameter that the
+   request supplies or must supply;
+3. otherwise, the only usable alternative that needs credentials, deprecated ones not
+   counted, when every scheme it names has one for the destination origin. Holding the credentials of one of several
+   does not choose it, since different logins can act as different identities;
+4. otherwise, the anonymous alternative when one is declared and nothing is configured for
+   any other. A credential for the destination, or a parameter that supplies one, counts
+   as configured, also when it completes no login or when its login cannot be used;
+5. otherwise the caller chooses: the challenge offers each usable alternative, the
+   anonymous one included.
 
-All schemes of the chosen alternative apply together. With complete declarations,
-alternatives with the same schemes count once, whatever scope
+A caller answers in advance by giving `security` with the credentials, and the adapter
+keeps no choice between calls.
+
+All schemes of the chosen alternative apply together.
+Alternatives with the same schemes count once, whatever scope
 or role names they list, which never change the request. A defect disables only the
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
@@ -1310,8 +1334,8 @@ most one value.
   403, is an ordinary non-2xx that `failure` may map. A 407 comes from a proxy and is
   never mapped. A first-request 401 never reaches `failure`.
 - **The first-request 401** completes with a challenge for the destination's credentials,
-  offering each usable alternative that needs them. For an incomplete 3.2 security
-  declaration, only the explicitly selected alternative is eligible. An anonymous
+  offering each usable alternative that needs them. Under 3.2, while the
+  document of a scheme is not supplied, only the explicitly selected alternative is eligible. An anonymous
   election leaves the 401 as an ordinary response. A challenge omits response details,
   including content, `WWW-Authenticate` parameters and realm. It also omits any
   credential the request carried. A challenge after credentials were supplied means they were rejected, so an
@@ -1965,9 +1989,9 @@ nor a pull needs or stores secrets.
   URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A lone scheme declared in a
   resource obtained by reference, which is live input, still gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
-  ordering requirement, and it is optional: without it the alternative is chosen by the
-  credentials supplied for the destination, as [security selection](#security-selection)
-  describes. All schemes in a chosen alternative apply together. Unselected credentials
+  ordering requirement. It is needed where the target has several logins: without it, only
+  a single login or the anonymous alternative is used, as
+  [security selection](#security-selection) describes. All schemes in a chosen alternative apply together. Unselected credentials
   are never forwarded. Equivalent duplicate alternatives share a choice; there is no
   fallback to another choice after failure.
 
@@ -2309,12 +2333,11 @@ Other sets of ranges leave the selector absent.
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
 media keys give what the kinds' response reading (OA31-121) yields. In 3.2 a JSON
-sequence projects one output value per record: a one-item array whose item the projected
-`itemSchema`, and the plain `items` of a whole-sequence `schema`, constrain. What that
+sequence projects one output value per record, which the projected `itemSchema`, and the
+plain `items` of a whole-sequence `schema`, constrain. What that
 `schema` says of the whole sequence, such as `minItems`, constrains no single value, so it
 is left out and reported as `sequence-constraints-not-projected`. An event stream projects
-one output value per dispatched event: a one-item array whose item the projected
-`itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
+one output value per dispatched event, which the projected `itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
 so nothing of it, `items` included, is carried into an event, and any constraint it states
 is reported the same way. Other representations follow
 the ordinary media rules. A JSON type (`application/json`, `text/json` or any
@@ -2570,7 +2593,8 @@ the proposed input loses its member. Pull adds no optional slot whose member nam
 or the operation's input already has. The `parameters-not-mapped` notice names that parameter
 or body, with a free member name for it. A path slot named as pull qualifies one, such as
 `path_key` for `key`, counts as pull's own, so a refresh can rename it. A saved binding
-cannot say that an omission was deliberate, so a host that wants to keep one records that.
+says that an omission was deliberate only when the operation declares the member left out. A host
+that wants to keep any other records that.
 
 An author's member map is also judged through itself: the input it gives the target now is
 the input pull would write for that binding, compared with the operation's input as a
@@ -2585,6 +2609,24 @@ under `allOf` with an object of the other members; beside other members, the bod
 must provably admit them and declare none of them. So a map renaming a member, or fixing
 an optional parameter with a constant, is `current` until the description changes what it
 gives.
+
+A member map may take a part of the input the operation declares (OA31-044), whoever wrote it.
+Pull compares only the members the map takes, so the rest make no binding stale. A map that
+leaves out a declared member pull's own map would take is the author's. The `input-members-not-taken` notice names the
+declared members a map leaves alone and asks for nothing. An input that also admits undeclared
+members, having no `additionalProperties: false`, is no reason for `stale` either.
+
+A proposal made for another reason keeps all of that: the members left alone, the input's own
+annotations and whether it admits undeclared members. So after an author renames a member in the
+map, the old one stays beside the new until the author removes it. Pull cannot tell it from a
+member with a purpose of its own.
+
+This holds for an object schema of `type`, `properties`, `required`, `additionalProperties` and
+annotations, given in place or by a plain reference. An input that can hold an object and says
+more, as with `allOf`, `dependentRequired`, `minProperties` or `type: ["object", "null"]`, is
+compared whole. If it then differs, pull cannot tell whether the difference concerns the map. The
+input is `unassessed` with `input-map-not-assessed`, and pull proposes no other. Pull adds no
+optional slot to the map beside such an input either.
 
 An output member map is judged through itself the same way. It gives a closed object: its
 body member holds the value pull projects the content as, and is required when every
@@ -2666,8 +2708,9 @@ The author decides whether to mark an existing operation or binding deprecated
 | An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or that lacks a `media` the declarations now need | `stale`, proposing that change to the data and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
 | A binding whose `media` matches no key the target's request body declares, or several alike | `unassessed`, `media-unmatched`, with no proposal ([request media](#request-media)) |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
-| An author's member map giving the operation's input | `current` |
-| An author's member map giving another input | `stale`, proposing that input |
+| A member map giving the operation's input, or a part of it | `current`, with an `input-members-not-taken` notice when declared members are left |
+| An author's member map giving another input for a member it takes, or taking one the operation does not declare | `stale`, proposing that input beside the operation's other members |
+| A member map naming its members, where the operation's input differs and says more than an object schema's members | `unassessed`, `input-map-not-assessed`, with no proposal for the input |
 | An author's member map with `"*"` beside members the body's schema may not admit, or gathering a body pull has no schema for | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
@@ -2691,6 +2734,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |
+| A member map that does not take every input member the operation declares | `notices` includes one `openbindings.openapi.input-members-not-taken` notice with the names in `details.members` and no remedy |
 | An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name. An optional one whose own member name is taken has a free name in `member`, and an optional body in `details.body.member` |
 | A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 

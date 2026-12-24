@@ -224,8 +224,6 @@ fn translated(vector: JsonRef<'_>) -> Result<String, String> {
 }
 /// The binding every vector invokes.
 const BINDING: &str = "call.api";
-#[path = "support/member_coverage.rs"]
-mod member_coverage;
 
 /// The octets a host with the vector's `contentDecoders` delivers after removing the codings,
 /// with the coded octets they come from. Computed once with zlib from each vector's
@@ -632,21 +630,6 @@ async fn invoke_with(
         .map_err(|_| "the OBI does not validate".to_owned())?
         .conformant()
         .ok_or_else(|| "the OBI is not conformant".to_owned())?;
-    if document
-        .binding(BINDING)
-        .as_ref()
-        .and_then(member_coverage::unplaced)
-        .is_some()
-    {
-        return Ok(Run {
-            sent: vec![],
-            values: vec![],
-            terminal: Err(InvocationError::refused()),
-            refusal_class: Some(RefusalClass::Unusable),
-            call_refusal: None,
-            profile_refusal: None,
-        });
-    }
     let context = match answer {
         Some(answer) => answer.clone(),
         None => vector.get("context").unwrap().to_owned(),
@@ -1083,6 +1066,39 @@ fn expected_code(expected: JsonRef<'_>) -> Option<String> {
     }
 }
 
+/// The credential names the vector's context holds under `origin`.
+fn held(vector: JsonRef<'_>, origin: &str) -> BTreeSet<String> {
+    let credentials = vector.get("context").and_then(|c| c.get("credentials"));
+    (credentials.and_then(|c| c.get(origin)?.members()))
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.name.as_str().map(Cow::into_owned))
+        .collect()
+}
+/// Whether the vector's input fills the parameter that is also the API key `scheme`
+/// (OA31-098).
+fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
+    let place = || {
+        let schemes = vector.at("/obi/sources/api/data/document/components/securitySchemes")?;
+        let key = schemes.get(scheme)?;
+        Some((string(key, "in")?, string(key, "name")?))
+    };
+    let Some((location, name)) = place() else {
+        return false;
+    };
+    let events = vector.get("inputEvents").and_then(|e| e.elements());
+    (events.into_iter().flatten())
+        .filter_map(|event| JsonValue::parse(&*string(event, "valueJson")?).ok())
+        .any(|input| {
+            let fields = input.view().get(&location).and_then(|part| part.members());
+            fields.into_iter().flatten().any(|field| {
+                field.name.as_str().is_some_and(|field| {
+                    field == name || location == "header" && field.eq_ignore_ascii_case(&name)
+                })
+            })
+        })
+}
+
 /// Why a challenge does not describe what `requires` says will proceed, or `None`.
 fn requirement_differs(
     requires: Option<JsonRef<'_>>,
@@ -1229,11 +1245,64 @@ fn requirement_differs(
             ));
         }
     }
+    // Each choice by itself: it asks for one credential of every group of its own that the
+    // context does not hold and the input does not supply. What all choices ask for, below,
+    // would not show that one of them forgot its own.
+    for alternative in &alternatives {
+        let asked: BTreeSet<String> = sdk::credentials(alternative).into_iter().collect();
+        for scheme in sdk::selected(alternative) {
+            let group = (requires.get("credentialGroups").and_then(|g| g.elements()))
+                .into_iter()
+                .flatten()
+                .map(names)
+                .find(|group| group.contains(&scheme))
+                .unwrap_or_else(|| vec![scheme.clone()]);
+            let origin = string(requires, "credentialOrigin")
+                .map(Cow::into_owned)
+                .or_else(|| sdk::credential_origin(alternative));
+            if !group.iter().any(|name| {
+                asked.contains(name)
+                    || origin
+                        .as_deref()
+                        .is_some_and(|at| held(vector, at).contains(name))
+                    || supplied(vector, name)
+            }) {
+                return Some(format!(
+                    "a choice of {:?} does not ask for {scheme:?}",
+                    sdk::selected(alternative)
+                ));
+            }
+        }
+    }
     if let Some(schemes) = requires.get("credentialSchemes") {
+        // The entries every context that proceeds holds, whichever alternative it elects.
+        // Beyond them an alternative asks only for the credentials of its own schemes. A
+        // challenge describes the whole context of the next attempt, so it can also ask for
+        // what the supplied context already holds there, which the vector need not list.
+        let held = (string(requires, "credentialOrigin").as_deref())
+            .map(|origin| held(vector, origin))
+            .unwrap_or_default();
         let want: BTreeSet<String> = names(schemes).into_iter().collect();
-        let have: BTreeSet<String> = alternatives.iter().flat_map(sdk::credentials).collect();
-        if want != have {
+        let asked: Vec<BTreeSet<String>> = alternatives
+            .iter()
+            .map(|a| sdk::credentials(a).into_iter().collect())
+            .collect();
+        let have = asked
+            .iter()
+            .cloned()
+            .reduce(|all, one| &all & &one)
+            .unwrap_or_default();
+        if !want.is_subset(&have) || !(&have - &want).is_subset(&held) {
             return Some(format!("credentials {have:?} where {want:?} are expected"));
+        }
+        for (alternative, asked) in alternatives.iter().zip(&asked) {
+            let own: BTreeSet<String> = sdk::selected(alternative).into_iter().collect();
+            let extra = &(asked - &want) - &own;
+            if !extra.is_empty() {
+                return Some(format!(
+                    "an alternative asks for {extra:?}, credentials it does not name"
+                ));
+            }
         }
     }
     if let Some(retained) = requires.get("retainSecurity") {
@@ -1967,6 +2036,41 @@ async fn run(corpus: &Corpus) {
     assert_eq!(failed, 0);
 }
 
+/// A choice that forgets a credential of its own differs, although the other choice asks for
+/// none, so nothing that all choices ask for is missing.
+#[test]
+fn each_login_choice_is_compared_by_itself() {
+    let origin = "https://api.example";
+    let vector = |credentials: &str| {
+        JsonValue::parse(format!(
+            r#"{{"context":{{"credentials":{{"{origin}":{credentials}}}}},"inputEvents":[{{"close":true}}]}}"#
+        ))
+        .unwrap()
+    };
+    let requires = JsonValue::parse(format!(
+        r#"{{"credentialOrigin":"{origin}","securityChoices":[["a","b"],[]]}}"#
+    ))
+    .unwrap();
+    let challenge = |asked: &[&str]| {
+        let schema = serde_json_compat::json!({"oneOf":[
+            {"properties":{"security":{"items":{"enum":["a","b"]}},
+                "credentials":{"properties":{(origin):{"required":asked}}}},
+             "required":["security","credentials"]},
+            {"properties":{"security":{"const":[]}},"required":["security"]}
+        ]});
+        let data = serde_json_compat::json!({"message":"Which login?","schema":schema}).to_string();
+        InvocationError::new("CONTEXT_REQUIRED", JsonValue::parse(data).ok()).unwrap()
+    };
+    let differs = |asked: &[&str], credentials: &str| {
+        let vector = vector(credentials);
+        requirement_differs(Some(requires.view()), &challenge(asked), vector.view())
+    };
+    assert_eq!(differs(&["a", "b"], "{}"), None);
+    assert_eq!(differs(&["b"], r#"{"a":"held"}"#), None);
+    let why = differs(&["b"], "{}").expect("the first choice forgot its key");
+    assert!(why.contains("does not ask for \"a\""), "{why}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_31_conformance_corpus() {
     run(&CORPUS_31).await;
@@ -2304,7 +2408,7 @@ async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
     const RETRY: &str = "9007199254740993";
     // The binary64 value nearest the retry, 2^53.
     const ROUNDED: &str = "9007199254740992";
-    const CAPABLE: &str = r#"{"outcome":"success","code":null,"valuesJson":["[{\"data\":\"a\"}]","[{\"retry\":9007199254740993,\"data\":\"b\"}]"]}"#;
+    const CAPABLE: &str = r#"{"outcome":"success","code":null,"valuesJson":["{\"data\":\"a\"}","{\"retry\":9007199254740993,\"data\":\"b\"}"]}"#;
     let corpus = JsonValue::parse(CORPUS_32.responses).unwrap();
     let limited: Vec<Cow<'_, str>> = corpus
         .view()
@@ -2377,7 +2481,7 @@ async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
     let retry = run
         .values
         .get(1)
-        .and_then(|value| value.view().at("/0/retry"))
+        .and_then(|value| value.view().at("/retry"))
         .map(|retry| retry.to_owned())
         .expect("the second event holds its retry");
     assert_eq!(retry.semantic_eq(&exact), Some(true));

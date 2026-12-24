@@ -162,19 +162,18 @@ pub(super) fn read(
     .map_err(unlocated)
 }
 
-/// Incremental delivery of a JSON-based sequence (OA32-021). Each record becomes a
-/// singleton array, `[record]`, as soon as its end is received, and is checked as `read`
-/// checks it: the same framing, the same JSON validation, exact numbers and last-occurrence
-/// member names. Only the record being received is kept, within the room `read` would
-/// leave for it.
+/// Incremental delivery of a JSON-based sequence (OA32-021, OA32-034). Each record is its
+/// own value as soon as its end is received, and is checked as `read` checks it: the same
+/// framing, the same JSON validation, exact numbers and last-occurrence member names. Only
+/// the record being received is kept, within the room `read` would leave for it.
 ///
 /// - `push` returns the record its octet ends: a line feed in JSON Lines and NDJSON, the
 ///   next RS of an RFC 7464 sequence. `finish` returns a last record without one. An empty
 ///   sequence delivers nothing, and a final line feed adds no record.
 /// - `read`'s array still bounds the sequence as a whole: received octets count against
 ///   `limits.body_bytes`, values against `limits.nodes` (the array counting one, even for
-///   an empty sequence), and the array's length against `JsonLimits::max_bytes`. Pass the
-///   same limits to every call.
+///   an empty sequence), and the array's length against `JsonLimits::max_bytes`. Depth
+///   applies to each record alone. Pass the same limits to every call.
 /// - Records delivered before an error stay delivered. The error ends the sequence, and
 ///   every later call returns it again. The first fault in wire order is reported, so with
 ///   several faults the error can differ from `read`'s, which checks the framing and bounds
@@ -192,7 +191,7 @@ pub(crate) struct Records {
     array: usize,
     /// The values `read`'s array would hold so far, itself included.
     values: usize,
-    /// `[` and the current record's token as received, without leading whitespace.
+    /// The current record's token as received, without leading whitespace.
     buffer: Vec<u8>,
     part: Part,
     state: State,
@@ -232,20 +231,20 @@ impl Records {
             delivered: 0,
             array: 1,
             values: 1,
-            buffer: vec![b'['],
+            buffer: Vec::new(),
             part: Part::default(),
             state: State::Open,
         }
     }
 
-    /// Receive the next octet: the singleton array of the record it ends, if any.
+    /// Receive the next octet: the record it ends, if any.
     pub(crate) fn push(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         self.open()?;
         let result = self.receive(byte, limits);
         self.settle(result)
     }
 
-    /// End the sequence: the singleton array of a last record no delimiter ended, if any.
+    /// End the sequence: a last record no delimiter ended, if any.
     pub(crate) fn finish(&mut self, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         if matches!(self.state, State::Finished) {
             return Ok(None);
@@ -326,7 +325,7 @@ impl Records {
             }
             part.first = Some(byte);
         }
-        if part.full || self.buffer.len() > room {
+        if part.full || self.buffer.len() >= room {
             // Only trailing whitespace may lie beyond the room.
             part.full = true;
             part.over |= !blank;
@@ -338,8 +337,8 @@ impl Records {
         }
     }
 
-    /// The singleton array of the record just ended, checked in `read`'s order: its
-    /// framing, the record count, the array's length, then its JSON.
+    /// The record just ended, checked in `read`'s order: its framing, the record count, the
+    /// array's length, then its JSON.
     fn record(&mut self, limits: &Limits) -> Result<JsonValue, Unread> {
         let part = std::mem::take(&mut self.part);
         let Some(first) = part.first else {
@@ -355,25 +354,24 @@ impl Records {
             return Err(Unread::Bound("JsonLimits.max_bytes", self.max));
         }
         self.buffer.truncate(part.end);
-        let length = self.buffer.len() - 1;
-        self.buffer.push(b']');
-        let mut own = aggregate(limits);
-        // The values left in `read`'s array, and the singleton array itself.
-        own.nodes = limits.nodes.saturating_sub(self.values).saturating_add(1);
-        let token = &self.buffer[1..=length];
+        let token = self.buffer.as_slice();
+        let own = Limits {
+            // The values left in `read`'s array.
+            nodes: limits.nodes.saturating_sub(self.values),
+            ..limits.clone()
+        };
         let mut counted = 0;
-        let checked = super::checked_json(&self.buffer, &own, |value, count| {
-            let mut items = value.view().elements().ok_or_else(invalid)?;
-            let item = items.next().ok_or_else(invalid)?;
-            if item.text().as_bytes() != token || items.next().is_some() {
+        let checked = super::checked_json(token, &own, |value, count| {
+            // A byte order mark is no part of a record, as it is none of `read`'s array.
+            if value.text().as_bytes() != token {
                 return Err(invalid());
             }
-            // The record's values, without the singleton array, counted before duplicate
-            // names are removed, as `read` counts them.
-            counted = count - 1;
+            // Counted before duplicate names are removed, as `read` counts them.
+            counted = count;
             Ok(())
         });
-        self.buffer.truncate(1);
+        let length = token.len();
+        self.buffer.clear();
         let value = checked.map_err(|e| match e {
             Unread::ValueLimit(_) => Unread::ValueLimit(limits.nodes),
             e => unlocated(e),
@@ -509,13 +507,6 @@ mod tests {
         "application/x-ndjson",
     ];
 
-    fn inner(singleton: JsonValue) -> String {
-        let mut items = singleton.view().elements().unwrap();
-        let item = items.next().unwrap().text().into_owned();
-        assert!(items.next().is_none(), "{}", singleton.text());
-        item
-    }
-
     type Deliveries = (Vec<(usize, String)>, Result<(), (usize, Unread)>);
 
     /// Each delivered record with the index of the octet that ended it, the length for
@@ -525,13 +516,13 @@ mod tests {
         let mut delivered = Vec::new();
         for (at, &byte) in bytes.iter().enumerate() {
             match records.push(byte, limits) {
-                Ok(record) => delivered.extend(record.map(|r| (at, inner(r)))),
+                Ok(record) => delivered.extend(record.map(|r| (at, r.text().into_owned()))),
                 Err(e) => return (delivered, Err((at, e))),
             }
         }
         let end = match records.finish(limits) {
             Ok(record) => {
-                delivered.extend(record.map(|r| (bytes.len(), inner(r))));
+                delivered.extend(record.map(|r| (bytes.len(), r.text().into_owned())));
                 Ok(())
             }
             Err(e) => Err((bytes.len(), e)),
@@ -796,7 +787,8 @@ mod tests {
             ),
             Err(Unread::ValueLimit(4))
         ));
-        // Received octets accumulate across records; depth applies to each.
+        // Received octets accumulate across records. Depth applies to each record alone,
+        // where `read` counts its array too.
         let ndjson = "application/x-ndjson";
         assert_eq!(exact(ndjson, "1\n2\n", limits(4, 64, 64)).unwrap(), "[1,2]");
         assert!(matches!(
@@ -804,10 +796,13 @@ mod tests {
             Err(Unread::Bound("limits.body_bytes", 3))
         ));
         let seq = "application/json-seq";
-        assert!(exact(seq, "\x1e[[1]]\x1e2\n", limits(64, 64, 3)).is_ok());
+        let nested = b"\x1e[[1]]\x1e2\n";
+        assert!(read_as(seq, nested, &limits(64, 64, 3)).is_ok());
+        assert!(read_as(seq, nested, &limits(64, 64, 2)).is_err());
+        assert!(records_as(seq, nested, &limits(64, 64, 2)).is_ok());
         assert!(matches!(
-            exact(seq, "\x1e[[1]]\x1e2\n", limits(64, 64, 2)),
-            Err(Unread::Bound("limits.depth", 2))
+            records_as(seq, nested, &limits(64, 64, 1)),
+            Err(Unread::Bound("limits.depth", 1))
         ));
         // An empty sequence delivers nothing yet is charged as `read` charges it.
         for media in MEDIA {
@@ -818,8 +813,8 @@ mod tests {
             ));
             let _ = exact(media, "", limits(0, 1, 0));
         }
-        // Every combination of small limits gives the same outcome; with several limits
-        // exceeded, the one reported may differ.
+        // Every combination of small limits gives the same outcome, `read`'s array one level
+        // deeper; with several limits exceeded, the one reported may differ.
         for (media, bytes) in [
             (seq, "\x1e[1,{\"a\":[]}]\x1e2\n\x1e\"x\""),
             (jsonl, "[1,{\"a\":[]}]\n2\n\"x\""),
@@ -828,8 +823,9 @@ mod tests {
             for body_bytes in 0..=bytes.len() + 1 {
                 for nodes in 0..=8 {
                     for depth in 0..=4 {
+                        let whole = limits(body_bytes, nodes, depth + 1);
+                        let whole = read_as(media, bytes.as_bytes(), &whole);
                         let limits = limits(body_bytes, nodes, depth);
-                        let whole = read_as(media, bytes.as_bytes(), &limits);
                         let records = records_as(media, bytes.as_bytes(), &limits);
                         match (&whole, &records) {
                             (Ok(whole), Ok(records)) => assert_eq!(whole, records),

@@ -3509,11 +3509,10 @@
  },
  {
   "id": "Q040",
-  "case": "An unmapped supplied member refuses the entire request",
+  "case": "Members the map does not name are left out, and the call is sent",
   "rules": [
    "OA31-043",
-   "OA31-044",
-   "OA31-135"
+   "OA31-044"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -3592,13 +3591,35 @@
   ],
   "context": {},
   "expected": {
-   "operationRequests": [],
-   "terminal": {
-    "outcome": "refused",
-    "code": "ERR_REFUSED",
-    "refusal": "cannotBeSent",
-    "valuesJson": []
-   }
+   "operationRequests": [
+    {
+     "method": "POST",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "Content-Type",
+       "application/json"
+      ],
+      [
+       "Content-Length",
+       "4"
+      ]
+     ],
+     "bodyHex": "6e756c6c"
+    }
+   ]
   }
  },
  {
@@ -3606,8 +3627,7 @@
   "case": "A member map refuses a non-object input",
   "rules": [
    "OA31-043",
-   "OA31-044",
-   "OA31-135"
+   "OA31-044"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -9002,9 +9022,10 @@
  },
  {
   "id": "Q101",
-  "case": "Unique satisfied alternative beats anonymous",
+  "case": "A credential held for one of several alternatives does not choose it",
   "rules": [
-   "OA31-100"
+   "OA31-100",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -9090,31 +9111,24 @@
    }
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "https://api.example/items",
-     "headers": [
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
       [
-       "Host",
-       "api.example"
+       "h"
       ],
       [
-       "User-Agent",
-       "Corpus/1"
+       "b"
       ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ],
-      [
-       "X-Key",
-       "example-h"
-      ]
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "https://api.example"
     }
-   ]
+   }
   }
  },
  {
@@ -9346,7 +9360,7 @@
  },
  {
   "id": "Q104",
-  "case": "Neither alternative satisfied, anonymous applies",
+  "case": "Nothing is configured for any alternative, so anonymous applies",
   "rules": [
    "OA31-100"
   ],
@@ -10729,11 +10743,12 @@
  },
  {
   "id": "Q117",
-  "case": "HTTP bearer outside loopback excluded, anonymous remains",
+  "case": "A token held for a bearer alternative that is unusable over http does not fall back to anonymous",
   "rules": [
    "OA31-098",
    "OA31-100",
-   "OA31-102"
+   "OA31-102",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -10811,27 +10826,18 @@
    }
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "http://api.example/items",
-     "headers": [
-      [
-       "Host",
-       "api.example"
-      ],
-      [
-       "User-Agent",
-       "Corpus/1"
-      ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ]
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "http://api.example"
     }
-   ]
+   }
   }
  },
  {
@@ -11488,11 +11494,12 @@
  },
  {
   "id": "Q124",
-  "case": "Forbidden header API key cannot displace host",
+  "case": "A key held for an alternative that is unusable, since its name is Host, does not fall back to anonymous",
   "rules": [
    "OA31-098",
    "OA31-100",
-   "OA31-108"
+   "OA31-108",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -11571,27 +11578,18 @@
    }
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "https://api.example/items",
-     "headers": [
-      [
-       "Host",
-       "api.example"
-      ],
-      [
-       "User-Agent",
-       "Corpus/1"
-      ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ]
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "https://api.example"
     }
-   ]
+   }
   }
  },
  {
@@ -14865,7 +14863,7 @@
  },
  {
   "id": "Q156",
-  "case": "Explicit selection of unusable nonloopback bearer asks for a usable alternative",
+  "case": "An explicit election of an unusable nonloopback bearer requires an election of a usable alternative",
   "rules": [
    "OA31-098",
    "OA31-100",
@@ -16867,8 +16865,7 @@
   "case": "With no usable alternative at the destination, the invocation is refused",
   "rules": [
    "OA31-098",
-   "OA31-100",
-   "OA31-135"
+   "OA31-100"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -17944,7 +17941,7 @@
  },
  {
   "id": "Q185",
-  "case": "A missing required parameter refuses before a server election is asked for",
+  "case": "A missing required parameter refuses before a missing server election counts",
   "rules": [
    "OA31-055",
    "OA31-057"
@@ -20279,10 +20276,11 @@
  },
  {
   "id": "Q207",
-  "case": "An IPv4-mapped IPv6 loopback is not a loopback host, so the bearer alternative is unusable and anonymous is elected",
+  "case": "An IPv4-mapped IPv6 loopback is not a loopback host, so the bearer alternative is unusable and its token requires an election",
   "rules": [
    "OA31-100",
-   "OA31-102"
+   "OA31-102",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -20360,27 +20358,18 @@
    }
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "http://[::ffff:7f00:1]/items",
-     "headers": [
-      [
-       "Host",
-       "[::ffff:7f00:1]"
-      ],
-      [
-       "User-Agent",
-       "Corpus/1"
-      ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ]
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "http://[::ffff:7f00:1]"
     }
-   ]
+   }
   }
  },
  {
@@ -20759,11 +20748,12 @@
  },
  {
   "id": "Q211",
-  "case": "An API key naming Content-Length, a field the kind owns, makes its alternative unusable",
+  "case": "A key held for an API key naming Content-Length, a field the kind owns, requires an election",
   "rules": [
    "OA31-098",
    "OA31-100",
-   "OA31-104"
+   "OA31-104",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -20842,27 +20832,18 @@
    }
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "https://api.example/items",
-     "headers": [
-      [
-       "Host",
-       "api.example"
-      ],
-      [
-       "User-Agent",
-       "Corpus/1"
-      ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ]
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "https://api.example"
     }
-   ]
+   }
   }
  },
  {
@@ -23193,8 +23174,7 @@
   "case": "A rest slot cannot gather a non-object input",
   "rules": [
    "OA31-043",
-   "OA31-044",
-   "OA31-135"
+   "OA31-044"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -26645,7 +26625,7 @@
  },
  {
   "id": "Q270",
-  "case": "mutualTLS at an http origin is unusable, so its explicit election asks for a usable alternative",
+  "case": "mutualTLS at an http origin is unusable, so its explicit election requires an election of a usable alternative",
   "rules": [
    "OA31-098",
    "OA31-100",
@@ -26851,10 +26831,11 @@
  },
  {
   "id": "Q272",
-  "case": "A header API key named Content-Language makes its alternative unusable; anonymous is elected",
+  "case": "A key held for a header API key named Content-Language requires an election",
   "rules": [
    "OA31-098",
-   "OA31-100"
+   "OA31-100",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -26933,27 +26914,18 @@
    }
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "https://api.example/items",
-     "headers": [
-      [
-       "Host",
-       "api.example"
-      ],
-      [
-       "User-Agent",
-       "Corpus/1"
-      ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ]
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "https://api.example"
     }
-   ]
+   }
   }
  },
  {
@@ -27102,7 +27074,7 @@
  },
  {
   "id": "Q274",
-  "case": "A supplied value for an optional Expect parameter is refused before a server election is asked for",
+  "case": "A supplied value for an optional Expect parameter is refused before a missing server election counts",
   "rules": [
    "OA31-057",
    "OA31-108"
@@ -27552,7 +27524,7 @@
  },
  {
   "id": "Q279",
-  "case": "A relative server resolving against a file location asks for baseUrl",
+  "case": "A relative server resolving against a file location requires baseUrl",
   "rules": [
    "OA31-011",
    "OA31-090",
@@ -30912,11 +30884,12 @@
  },
  {
   "id": "Q310",
-  "case": "HTTP bearer to http://localhost through a proxy is unusable, anonymous remains",
+  "case": "A token held for http://localhost through a proxy is unusable and requires an election",
   "rules": [
    "OA31-098",
    "OA31-100",
-   "OA31-102"
+   "OA31-102",
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -30999,27 +30972,18 @@
    ]
   },
   "expected": {
-   "operationRequests": [
-    {
-     "method": "GET",
-     "targetUri": "http://localhost/items",
-     "headers": [
-      [
-       "Host",
-       "localhost"
-      ],
-      [
-       "User-Agent",
-       "Corpus/1"
-      ],
-      [
-       "Accept-Encoding",
-       "identity"
-      ]
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
      ],
-     "bodyHex": ""
+     "credentialOrigin": "http://localhost"
     }
-   ]
+   }
   }
  },
  {
@@ -38085,12 +38049,11 @@
  },
  {
   "id": "Q379",
-  "case": "The challenge asks once for the bearer credential",
+  "case": "The missing bearer credential is named once",
   "rules": [
    "OA31-098",
    "OA31-100",
-   "OA31-130",
-   "OA31-131"
+   "OA31-130"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -38647,11 +38610,10 @@
  },
  {
   "id": "Q384",
-  "case": "An unplaced declared input member invalidates the map even when absent",
+  "case": "A call without a member the map names leaves its slot empty",
   "rules": [
-   "OA31-044",
-   "OA31-057",
-   "OA31-135"
+   "OA31-043",
+   "OA31-044"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -38761,13 +38723,27 @@
   ],
   "context": {},
   "expected": {
-   "operationRequests": [],
-   "terminal": {
-    "outcome": "refused",
-    "code": "ERR_REFUSED",
-    "refusal": "unusable",
-    "valuesJson": []
-   }
+   "operationRequests": [
+    {
+     "method": "POST",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
   }
  },
  {
@@ -42257,7 +42233,7 @@
  },
  {
   "id": "Q417",
-  "case": "Required parameters with neither a value nor a credential ask for both credentials at once",
+  "case": "Required parameters with neither a value nor a credential require both credentials at once",
   "rules": [
    "OA31-055",
    "OA31-098",
@@ -42384,7 +42360,7 @@
  },
  {
   "id": "Q418",
-  "case": "With one supplied as input, only the other credential is asked for",
+  "case": "With one supplied as input, only the other credential is required",
   "rules": [
    "OA31-055",
    "OA31-098",
@@ -42638,7 +42614,7 @@
  },
  {
   "id": "Q420",
-  "case": "An optional parameter that is also the only key asks for the credential when neither supplies it",
+  "case": "An optional parameter that is also the only key requires the credential when neither supplies it",
   "rules": [
    "OA31-098",
    "OA31-100",
@@ -48974,6 +48950,3110 @@
   "context": {},
   "expected": {
    "operationRequests": []
+  }
+ },
+ {
+  "id": "Q509",
+  "case": "A map ignores extra members, whatever their values",
+  "rules": [
+   "OA31-043",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": {
+       "query": {
+        "q": "label"
+       }
+      }
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"a\":false,\"b\":null,\"c\":0,\"d\":\"\",\"e\":[],\"f\":{}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q510",
+  "case": "The JSONata expression that says the same sends the same request as Q509",
+  "rules": [
+   "OA31-041",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": "{'query': {'q': label}}"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"a\":false,\"b\":null,\"c\":0,\"d\":\"\",\"e\":[],\"f\":{}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q511",
+  "case": "A map never forwards an extra member that has the name of a declared parameter",
+  "rules": [
+   "OA31-043",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           },
+           {
+            "name": "limit",
+            "in": "query",
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": {
+       "query": {
+        "q": "label"
+       }
+      }
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"limit\":5}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q512",
+  "case": "The JSONata expression that says the same sends the same request as Q511",
+  "rules": [
+   "OA31-041",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           },
+           {
+            "name": "limit",
+            "in": "query",
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": "{'query': {'q': label}}"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"limit\":5}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q513",
+  "case": "A map that does not name a required parameter cannot be sent, though the input has a member of its name",
+  "rules": [
+   "OA31-043",
+   "OA31-044",
+   "OA31-055"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           },
+           {
+            "name": "limit",
+            "in": "query",
+            "required": true,
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": {
+       "query": {
+        "q": "label"
+       }
+      }
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"limit\":5}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "refused",
+    "code": "ERR_REFUSED",
+    "refusal": "cannotBeSent",
+    "valuesJson": []
+   }
+  }
+ },
+ {
+  "id": "Q514",
+  "case": "The JSONata expression that says the same cannot be sent either",
+  "rules": [
+   "OA31-041",
+   "OA31-044",
+   "OA31-055"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           },
+           {
+            "name": "limit",
+            "in": "query",
+            "required": true,
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": "{'query': {'q': label}}"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"limit\":5}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "refused",
+    "code": "ERR_REFUSED",
+    "refusal": "cannotBeSent",
+    "valuesJson": []
+   }
+  }
+ },
+ {
+  "id": "Q515",
+  "case": "The JSONata expression that says the same as Q040 sends the same request",
+  "rules": [
+   "OA31-041",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "post": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           }
+          ],
+          "requestBody": {
+           "content": {
+            "application/json": {}
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "post",
+      "input": "{'body': payload, 'query': {'q': label}}"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"payload\":null,\"label\":\"tag\",\"private\":\"only in input\"}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "POST",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "Content-Type",
+       "application/json"
+      ],
+      [
+       "Content-Length",
+       "4"
+      ]
+     ],
+     "bodyHex": "6e756c6c"
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q516",
+  "case": "A map without slots ignores every member",
+  "rules": [
+   "OA31-043",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": {}
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"a\":false,\"b\":null,\"c\":0,\"d\":\"\",\"e\":[],\"f\":{}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q517",
+  "case": "The JSONata expression that says the same sends the same request as Q516",
+  "rules": [
+   "OA31-041",
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "input": "{}"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"a\":false,\"b\":null,\"c\":0,\"d\":\"\",\"e\":[],\"f\":{}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q518",
+  "case": "One of the two credentials of an optional login requires context",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "a": "k-a"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      [
+       "a",
+       "b"
+      ],
+      []
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  }
+ },
+ {
+  "id": "Q519",
+  "case": "Both credentials of the only login elect it",
+  "rules": [
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "a": "k-a",
+     "b": "k-b"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items?b=k-b",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "X-A",
+       "k-a"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q520",
+  "case": "Context given in advance elects anonymous access beside a login configured in part",
+  "rules": [
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "a": "k-a"
+    }
+   },
+   "security": []
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q521",
+  "case": "Context that elects a login configured in part requires only the credential that is missing",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "a": "k-a"
+    }
+   },
+   "security": [
+    "a",
+    "b"
+   ]
+  },
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "credentialOrigin": "https://api.example",
+     "credentialSchemes": [
+      "b"
+     ],
+     "retainSecurity": [
+      "a",
+      "b"
+     ]
+    }
+   }
+  }
+ },
+ {
+  "id": "Q522",
+  "case": "A parameter that supplies one of the two keys of an optional login configures it in part",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ],
+          "parameters": [
+           {
+            "name": "b",
+            "in": "query",
+            "schema": {
+             "type": "string"
+            }
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"query\":{\"b\":\"mine\"}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      [
+       "a",
+       "b"
+      ],
+      []
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  }
+ },
+ {
+  "id": "Q523",
+  "case": "A parameter and a held credential together satisfy the login",
+  "rules": [
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ],
+          "parameters": [
+           {
+            "name": "b",
+            "in": "query",
+            "schema": {
+             "type": "string"
+            }
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"query\":{\"b\":\"mine\"}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "a": "k-a"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items?b=mine",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "X-A",
+       "k-a"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q524",
+  "case": "A credential under a name that no alternative lists leaves anonymous access elected",
+  "rules": [
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "other": "k-o"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q525",
+  "case": "A credential under another origin leaves anonymous access elected",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-128"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://other.example": {
+     "a": "k-a"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q526",
+  "case": "A client certificate held for the origin of an optional mutualTLS login requires context",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "cert": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         },
+         "cert": {
+          "type": "mutualTLS"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      [
+       "cert"
+      ],
+      []
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  },
+  "host": {
+   "clientCertificateOrigins": [
+    "https://api.example"
+   ]
+  }
+ },
+ {
+  "id": "Q527",
+  "case": "A required parameter without a value that is one of the two keys of an optional login requires context",
+  "rules": [
+   "OA31-055",
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": [],
+            "b": []
+           },
+           {}
+          ],
+          "parameters": [
+           {
+            "name": "b",
+            "in": "query",
+            "schema": {
+             "type": "string"
+            },
+            "required": true
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-A"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "b"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      [
+       "a",
+       "b"
+      ],
+      []
+     ],
+     "credentialSchemes": [
+      "b"
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  }
+ },
+ {
+  "id": "Q543",
+  "case": "A value held for a scheme whose form the kind does not define is not checked, but it stops anonymous access",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-127",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "digest": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "digest": {
+          "type": "http",
+          "scheme": "digest"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "digest": {
+      "username": "u",
+      "password": "p"
+     }
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  }
+ },
+ {
+  "id": "Q481",
+  "case": "A supplied member without a slot does not stop the call",
+  "rules": [
+   "OA31-044"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": {
+      "$ref": "#/schemas/Command"
+     },
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "post": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "parameters": [
+           {
+            "name": "q",
+            "in": "query",
+            "schema": {}
+           }
+          ],
+          "requestBody": {
+           "content": {
+            "application/json": {}
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "post",
+      "input": {
+       "body": "payload",
+       "query": {
+        "q": "label"
+       }
+      }
+     }
+    }
+   },
+   "schemas": {
+    "Command": {
+     "allOf": [
+      {
+       "anyOf": [
+        {
+         "properties": {
+          "label": true
+         }
+        },
+        {
+         "oneOf": [
+          {
+           "required": [
+            "asAdmin"
+           ]
+          },
+          {
+           "properties": {
+            "payload": true
+           }
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"label\":\"tag\",\"asAdmin\":true}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "POST",
+     "targetUri": "https://api.example/items?q=tag",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q482",
+  "case": "Context that names the alternative of the held credential sends it",
+  "rules": [
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "h": []
+           },
+           {
+            "b": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         },
+         "b": {
+          "type": "http",
+          "scheme": "bearer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "h": "example-h"
+    }
+   },
+   "security": [
+    "h"
+   ]
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "X-Key",
+       "example-h"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  }
+ },
+ {
+  "id": "Q483",
+  "case": "A usable mutualTLS alternative beside a held key also leaves the choice to context",
+  "rules": [
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "cert": []
+           },
+           {
+            "h": []
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "cert": {
+          "type": "mutualTLS"
+         },
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "h": "example-h"
+    }
+   }
+  },
+  "host": {
+   "clientCertificateOrigins": [
+    "https://api.example"
+   ]
+  },
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      [
+       "cert"
+      ],
+      [
+       "h"
+      ]
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  }
+ },
+ {
+  "id": "Q504",
+  "case": "When the document of one login scheme cannot be obtained, a credential held for the other does not choose it",
+  "rules": [
+   "OA31-014",
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "remote": []
+           },
+           {
+            "h": []
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "remote": {
+          "$ref": "https://docs.example/auth.json#/components/securitySchemes/key"
+         },
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "h": "example-h"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      [
+       "h"
+      ]
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  },
+  "resources": {
+   "https://docs.example/auth.json": {
+    "status": 404,
+    "headers": [],
+    "bodyHex": ""
+   }
+  },
+  "resourceReads": [
+   "https://docs.example/auth.json"
+  ]
+ },
+ {
+  "id": "Q505",
+  "case": "Context security elects the login that is left when the document of another cannot be obtained",
+  "rules": [
+   "OA31-014",
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "remote": []
+           },
+           {
+            "h": []
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "remote": {
+          "$ref": "https://docs.example/auth.json#/components/securitySchemes/key"
+         },
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "h": "example-h"
+    }
+   },
+   "security": [
+    "h"
+   ]
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "X-Key",
+       "example-h"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  },
+  "resources": {
+   "https://docs.example/auth.json": {
+    "status": 404,
+    "headers": [],
+    "bodyHex": ""
+   }
+  }
+ },
+ {
+  "id": "Q506",
+  "case": "Anonymous access is not elected by itself while the document of a login scheme cannot be obtained",
+  "rules": [
+   "OA31-014",
+   "OA31-098",
+   "OA31-100",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "remote": []
+           },
+           {}
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "remote": {
+          "$ref": "https://docs.example/auth.json#/components/securitySchemes/key"
+         },
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "contextRequired",
+    "code": "CONTEXT_REQUIRED",
+    "valuesJson": [],
+    "requires": {
+     "securityChoices": [
+      []
+     ],
+     "credentialOrigin": "https://api.example"
+    }
+   }
+  },
+  "resources": {
+   "https://docs.example/auth.json": {
+    "status": 404,
+    "headers": [],
+    "bodyHex": ""
+   }
+  },
+  "resourceReads": [
+   "https://docs.example/auth.json"
+  ]
+ },
+ {
+  "id": "Q507",
+  "case": "With no usable login left, a missing login document refuses the call",
+  "rules": [
+   "OA31-014",
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "remote": []
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "remote": {
+          "$ref": "https://docs.example/auth.json#/components/securitySchemes/key"
+         },
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "h": "example-h"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "refused",
+    "code": "ERR_REFUSED",
+    "refusal": "unusable",
+    "valuesJson": []
+   }
+  },
+  "resources": {
+   "https://docs.example/auth.json": {
+    "status": 404,
+    "headers": [],
+    "bodyHex": ""
+   }
+  },
+  "resourceReads": [
+   "https://docs.example/auth.json"
+  ]
+ },
+ {
+  "id": "Q508",
+  "case": "A missing login document requires no election when its alternative is unusable anyway",
+  "rules": [
+   "OA31-014",
+   "OA31-098",
+   "OA31-100"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "remote": [],
+            "d": []
+           },
+           {
+            "h": []
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "remote": {
+          "$ref": "https://docs.example/auth.json#/components/securitySchemes/key"
+         },
+         "h": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-Key"
+         },
+         "d": {
+          "type": "http",
+          "scheme": "digest"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {
+   "credentials": {
+    "https://api.example": {
+     "h": "example-h"
+    }
+   }
+  },
+  "expected": {
+   "operationRequests": [
+    {
+     "method": "GET",
+     "targetUri": "https://api.example/items",
+     "headers": [
+      [
+       "Host",
+       "api.example"
+      ],
+      [
+       "User-Agent",
+       "Corpus/1"
+      ],
+      [
+       "Accept-Encoding",
+       "identity"
+      ],
+      [
+       "X-Key",
+       "example-h"
+      ]
+     ],
+     "bodyHex": ""
+    }
+   ]
+  },
+  "resources": {
+   "https://docs.example/auth.json": {
+    "status": 404,
+    "headers": [],
+    "bodyHex": ""
+   }
   }
  }
 ]

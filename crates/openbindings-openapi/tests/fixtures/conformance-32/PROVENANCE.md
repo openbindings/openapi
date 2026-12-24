@@ -1,15 +1,41 @@
 # Conformance corpus provenance
 
-These files are byte-identical to `binding-specs/openapi-3.2/conformance/` at
-OpenBindings specification commit `fb14d9f6d3464ad6b910a1fa493f456f8f3298ad`.
+These files are those of `binding-specs/openapi-3.2/conformance/` at OpenBindings
+specification commit `fb14d9f6d3464ad6b910a1fa493f456f8f3298ad`, with what commit
+`7bee7d77f8462086e1eadc085f7e297fb45df0d7` changes for four rules:
+
+- each record or event is the value itself (OA32-034, OA32-039): the vectors of
+  `responses.json` this folder held, S32-067, S32-069, S32-070 and S32-073 to S32-078, and
+  the wording of the other files;
+- a login is asked for where the call does not settle it (OA31-100, OA32-023, OA32-033):
+  Q32-038, Q32-165 to Q32-169, Q32-180, Q32-181, Q32-194, Q32-195, Q32-219, Q32-275,
+  Q32-281, Q32-287 and Q32-288;
+- a member map may take a part of the input (OA31-044): Q32-289 to Q32-294;
+- text as a whole query is allowed (OA32-014), which this adapter does not send yet:
+  Q32-023, whose former expectation is withdrawn.
+
+The counts in `README.md` are those of the earlier commit.
 Each vector is counted once, in the file `format.json` names for it. `README.md` is the
 specification's own account of that corpus. Its relative references refer to the
 specification's source repository, not to this folder.
 
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 109
+of them and holds Q32-031 to Q32-033, Q32-048,
+Q32-069, Q32-070, Q32-086, Q32-099, Q32-121, S32-057 and S32-058 in an older form, so a count of passes is one of this copy.
+
+Seven vectors of the merged corpus are known to fail with this adapter:
+
+- S32-065, S32-066 and S32-068, which are not in this copy: an empty line in an NDJSON response
+  gives no value and ends nothing (OA32-034). The adapter calls it malformed.
+- S32-057, S32-058, S32-071 and S32-072: a `failure` rule reads a non-2xx event stream as one
+  array of its events (OA32-039). The adapter does not read it that way. S32-071 and S32-072
+  are not in this copy. S32-057 and S32-058 pass here only in their older form, which the
+  merged text contradicts.
+
 | File | SHA-256 |
 | --- | --- |
-| `README.md` | `aeb3887fa76862abb5de9c777d79fe12ac19f95edad73f0ac2318e693e069041` |
-| `format.json` | `a8b3a7410879d98b618e649b516cef2dc250b2bb8a203fa6022c77e1e4355445` |
-| `requests.json` | `950ce8ce68e7c44028f2fd0066ab57290982ace23d27e1b78e651841dd65711a` |
-| `responses.json` | `f5ba73510d7397d0c28aef98783f0cf288c438d4f4be5a914db4263f8cc698bb` |
-| `sequence-values.md` | `2cae944a1e2109a50734acfb917a01eb813cfbb50d00839b8c8761038607386f` |
+| `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |
+| `format.json` | `d3844c627fc2b81cc66137d6f5c3bc4d26c4c216e4736489dcdbed38c2547b9d` |
+| `requests.json` | `7712017ad870ca394da6a8bcd47bda1dc394678f489d43243634d7f5f36503b4` |
+| `responses.json` | `4212b3d2110458d3b4758b7556d660c57c000297809e708a9551519e90bfce6f` |
+| `sequence-values.md` | `eb378872a74c5d1419082ab3113cecad98a34f54e92f07e47af2045afd68042e` |

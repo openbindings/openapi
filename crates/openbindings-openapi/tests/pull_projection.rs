@@ -562,8 +562,10 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     );
 
     let document = &pulled.document;
+    // The document offers two logins, so each context elects the one it holds.
     let regional = |region: &str, credentials: Value| {
         json!({
+            "security": credentials.as_object().unwrap().keys().collect::<Vec<_>>(),
             "server": {"url": "https://{region}.exports.example.test/{basePath}", "variables": {"region": region}},
             "credentials": {format!("https://{region}.exports.example.test"): credentials}
         })
@@ -595,6 +597,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     assert_eq!(values, [export]);
     let global = json!({
         "server": {"url": "https://exports.example.test/v3"},
+        "security": ["bearer"],
         "credentials": {"https://exports.example.test": {"bearer": "fixture-token"}}
     });
     let (wire, values) = run(
@@ -1601,8 +1604,36 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
 
     // An author renamed the members. Pull keeps the map, repaired where a request now
     // needs it: no slot for `milestone`, a slot for `state`. It proposes the input that
-    // map gives the target now, whose members are the author's names. The output side is
+    // map gives the target now under the author's names, beside the members of the
+    // operation that the map does not take, the old names among them. The output side is
     // still pull's.
+    let list_input: Value = serde_json_compat::from_str(
+        &document
+            .operation("issues_list-for-repo")
+            .unwrap()
+            .input()
+            .unwrap()
+            .json()
+            .text(),
+    )
+    .unwrap();
+    let renamed = |dropped: &[&str]| {
+        let mut input = list_input.clone();
+        let members = input["properties"].as_object_mut().unwrap();
+        for (old, new) in [
+            ("owner", "account"),
+            ("repo", "repository"),
+            ("labels", "tags"),
+        ] {
+            let schema = members[old].clone();
+            members.insert(new.into(), schema);
+        }
+        for name in dropped {
+            members.remove(*name).unwrap();
+        }
+        input["required"] = json!(["account", "repository", "owner", "repo"]);
+        input
+    };
     let authored = edit(
         &generated,
         &[
@@ -1633,14 +1664,18 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
             "x-note": "authored", "responseMedia":"application/json"
         }, "output": {"type": "array", "items": {"type": "string"}}})
     );
-    let members: Vec<_> = input["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    assert_eq!(members, ["account", "repository", "state", "tags"]);
-    assert_eq!(input["required"], json!(["account", "repository", "state"]));
+    assert_eq!(
+        input["properties"],
+        renamed(&["milestone"])["properties"],
+        "{input}"
+    );
+    for name in ["since", "page", "per_page", "query_owner"] {
+        assert!(input["properties"].get(name).is_some(), "{name}: {input}");
+    }
+    assert_eq!(
+        input["required"],
+        json!(["account", "repository", "state", "owner", "repo"])
+    );
     assert_eq!(input["additionalProperties"], json!(false));
 
     // With nothing the wire requires, an authored map is judged through itself alone. The
@@ -1659,14 +1694,21 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
     let list = entry(&result, binding);
     assert_eq!(list["status"], "stale", "{result}");
     assert_eq!(list["change"], "breaking");
-    assert_eq!(
-        list["proposal"],
-        json!({"input": {"type": "object", "properties": {
-            "account": {"type": "string", "description": "The account owner."},
-            "repository": {"type": "string"},
-            "tags": {"type": "array", "items": {"type": "string"}}
-        }, "required": ["account", "repository"], "additionalProperties": false}})
-    );
+    assert_eq!(list["proposal"], json!({"input": renamed(&[])}));
+    let members = &list["proposal"]["input"]["properties"];
+    for (name, schema) in [
+        (
+            "account",
+            json!({"type": "string", "description": "The account owner."}),
+        ),
+        ("repository", json!({"type": "string"})),
+        (
+            "tags",
+            json!({"type": "array", "items": {"type": "string"}}),
+        ),
+    ] {
+        assert_eq!(members[name], schema);
+    }
     // Once the author takes that input, the binding is current, and the pull complete.
     let taken = edit(
         &settled,
@@ -5183,7 +5225,7 @@ const SEQUENCE_LOSS: &str = "openbindings.openapi.sequence-constraints-not-proje
 
 #[tokio::test]
 async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_schema() {
-    // Each value is one record as a one-item array: `itemSchema` holds for its item, and the
+    // Each value is one record, for which `itemSchema` holds, and the
     // whole sequence's `minItems` constrains no value, so it is left out and disclosed.
     for media in [
         "application/jsonl",
@@ -5202,7 +5244,7 @@ async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_s
         assert_eq!(offer.data("items")["responseMedia"], media, "{media}");
         assert_eq!(
             offer.operation("items")["output"],
-            json!({"type":"array","minItems":1,"maxItems":1,"items":{"$ref":"#/schemas/Number"}}),
+            json!({"$ref":"#/schemas/Number"}),
             "{media} {}",
             offer.result
         );
@@ -5212,13 +5254,12 @@ async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_s
             offer.result
         );
         for (text, expect) in [
-            ("[1]", true),
-            ("[2]", true),
-            ("[1,2]", false),
+            ("1", true),
+            ("2", true),
+            ("[1]", false),
             ("[]", false),
-            ("[false]", false),
-            ("[1.5]", false),
-            ("1", false),
+            ("false", false),
+            ("1.5", false),
         ] {
             assert_eq!(
                 satisfies(&doc.document, "items", true, text),
@@ -5241,7 +5282,7 @@ async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_s
         )
         .await;
         assert_eq!(wire.header("accept"), Some(media));
-        assert_eq!(out, ["[1]", "[2]"], "{media}");
+        assert_eq!(out, ["1", "2"], "{media}");
         for value in &out {
             assert!(satisfies(&doc.document, "items", true, value), "{media}");
         }
@@ -5310,7 +5351,7 @@ async fn a_sequence_maps_each_record_once_and_a_late_failure_keeps_the_delivered
         Result<(), &'a str>,
     );
     let cases: [Case<'_>; 9] = [
-        // Each record's one-item array is mapped alone: 1 then 2, never their sum.
+        // Each record is mapped alone: 1 then 2, never their sum.
         (200, "1\n2\n", true, sum, &["1", "2"], Ok(())),
         (200, "1\n2\n", true, "$count($)", &["1", "1"], Ok(())),
         // An empty sequence gives no value and maps nothing.
@@ -5405,14 +5446,14 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
         "schema":{"type":"array","minItems":2},"itemSchema":{"type":"integer"}
     }}}});
     // The sequence key keeps the item and whole-sequence schemas its reference chain
-    // resolves to: each record is a one-item array of an integer, and the whole sequence's
+    // resolves to: each record is an integer, and the whole sequence's
     // count is disclosed, never written as a constraint of one record.
     let doc = pulled(KIND_32, &api.to_string()).await;
     let offer = Offer::new(&doc);
     assert_eq!(offer.data("items")["responseMedia"], "application/x-ndjson");
     assert_eq!(
         offer.operation("items")["output"],
-        json!({"type":"array","minItems":1,"maxItems":1,"items":{"type":"integer"}}),
+        json!({"type":"integer"}),
         "{}",
         offer.result
     );
@@ -5421,13 +5462,7 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
         "{}",
         offer.result
     );
-    for (text, expect) in [
-        ("[1]", true),
-        ("[1,2]", false),
-        ("[]", false),
-        ("[false]", false),
-        ("[1,false]", false),
-    ] {
+    for (text, expect) in [("1", true), ("[1]", false), ("[]", false), ("false", false)] {
         assert_eq!(
             satisfies(&doc.document, "items", true, text),
             expect,
@@ -5443,7 +5478,7 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
     )
     .await;
     assert_eq!(wire.header("accept"), Some("application/x-ndjson"));
-    assert_eq!(out, ["[1]", "[2]"]);
+    assert_eq!(out, ["1", "2"]);
 
     // The same chain under an ordinary JSON key gives one whole array, its count kept.
     let mut json_api = api.clone();

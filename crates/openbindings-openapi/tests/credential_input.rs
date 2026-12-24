@@ -60,13 +60,10 @@ async fn a_supplied_cookie_header_is_masked_whole_at_any_length() {
     let mapped = json!({"method":"post","path":"/x","input":{"header":{"Cookie":"provided"}}});
     let native = json!({"method":"post","path":"/x"});
     for secret in ["7", "a=1; b=2", SECRET] {
-        let mut input = json!({"provided":secret});
-        input[secret] = json!(0);
-        let message = refusal(&doc, &mapped, &input.to_string(), "input-member-unplaced").await;
-        assert_eq!(
-            message,
-            "The binding's member map has no slot for the input member [redacted] (OA31-044). Correct the invocation input at [redacted]."
-        );
+        let name = json!(secret);
+        let input = format!(r#"{{"provided":{name},"other":{{{name}:1,{name}:2}}}}"#);
+        let message = refusal(&doc, &mapped, &input, "input-duplicate-name").await;
+        assert!(message.contains("[redacted]"), "{message}");
         let mut input = json!({"header":{"cookie":secret}});
         input["query"][secret] = json!(0);
         let message = refusal(&doc, &native, &input.to_string(), "parameter-undeclared").await;
@@ -99,11 +96,23 @@ async fn supplied_keys_keep_their_values_off_every_diagnostic_surface() {
                 .to_string()
                 .contains("openbindings.openapi.parameter-credential")
         );
-        // The same secret as an unplaced name used to enter both the message and the pointer.
+        // A member no slot takes can have the same secret as its name. It goes nowhere.
+        let sent = |input: Value| {
+            let request = sdk::request(KIND_31, &sdk::source_data(&doc, None), &binding, None);
+            async move {
+                let seen = wire::Seen::default();
+                let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+                let (result, why) = sdk::diagnosed(&provider, request, &[&input.to_string()]).await;
+                assert!(result.is_ok() && why.is_none(), "{why:?}");
+                seen.take()
+            }
+        };
+        let expected = sent(clean.clone()).await;
+        assert_eq!(expected.len(), 1);
         for spelling in [SECRET, ESCAPED, "Vault%2fmarker%21"] {
             let mut input = clean.clone();
             input[spelling] = json!(0);
-            refusal(&doc, &binding, &input.to_string(), "input-member-unplaced").await;
+            assert_eq!(sent(input).await, expected);
         }
         let duplicate = r#"{"provided":{"Vault/marker!":1,"Vault/marker!":2}}"#;
         refusal(&doc, &binding, duplicate, "input-duplicate-name").await;
@@ -210,7 +219,8 @@ async fn validation_and_serialization_errors_keep_only_the_credential_location()
     refusal(&doc, &binding, &nested.to_string(), "array-format-required").await;
     // The sensitive parameter itself can be an object. Its keys have the same
     // protection as its values if another member's diagnostic contains them.
-    let map = json!({"method":"post","path":path, "input":{"header":{"Key":"object"}}});
-    let obj = json!({"object":{SECRET:"private"},ESCAPED:false});
-    refusal(&doc, &map, &obj.to_string(), "input-member-unplaced").await;
+    let map = json!({"method":"post","path":path,
+        "input":{"header":{"Key":"object"},"query":{"list":"list"}}});
+    let obj = json!({"object":{SECRET:"private"},"list":[{ESCAPED:SECRET}]});
+    refusal(&doc, &map, &obj.to_string(), "array-format-required").await;
 }

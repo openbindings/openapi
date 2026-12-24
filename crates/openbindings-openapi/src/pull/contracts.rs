@@ -85,6 +85,13 @@ impl Pull<'_> {
                         && peers.iter().any(|peer| {
                             self.round.expected.get(peer.key()).is_none_or(|parts| {
                                 let expected = parts[index].as_ref();
+                                // Members the peer's map does not take are none of its own.
+                                let taken = self.round.taken.get(peer.key());
+                                let part = value.zip(taken.filter(|_| index == 0));
+                                let part = part
+                                    .and_then(|(value, taken)| through::only(value, taken))
+                                    .and_then(|(text, _)| through::parsed(text).ok());
+                                let value = part.as_ref().map(JsonValue::view).or(value);
                                 if value.map(|schema| schema.text())
                                     == expected.map(JsonValue::text)
                                 {
@@ -343,6 +350,7 @@ impl Pull<'_> {
                 Some((
                     format!("/schemas/{}", crate::request::pointer_token(to)),
                     offer,
+                    None,
                 ))
             });
         let offered_context = &self.offered_context;
@@ -352,22 +360,24 @@ impl Pull<'_> {
             let slots = affected_operations
                 .contains(&*operation)
                 .then(|| [false, true].map(|output| operation_slot(&operation, output)));
+            // A map is judged against the part of the input it takes.
+            let taken = [self.round.taken.get(key), None];
             sides
                 .iter()
-                .zip(slots.into_iter().flatten())
-                .filter_map(move |(schema, slot)| {
-                    Some((slot, offered_context.schema(schema.clone()?)))
+                .zip(slots.into_iter().flatten().zip(taken))
+                .filter_map(move |(schema, (slot, taken))| {
+                    Some((slot, offered_context.schema(schema.clone()?), taken))
                 })
         });
         let mut candidates = Vec::new();
-        for (pointer, offered) in schema_sites.chain(operation_sites) {
+        for (pointer, offered, taken) in schema_sites.chain(operation_sites) {
             check(self.control)?;
             if !self.changed_sites.contains(&pointer)
                 && let Some(held) = self.original.document().at(&pointer)
                 && held.text().contains('#')
                 && offered.schema().semantic_eq(&held.to_owned()) != Some(true)
             {
-                candidates.push((pointer, offered, held.to_owned()));
+                candidates.push((pointer, offered, held.to_owned(), taken));
             }
         }
         if candidates.is_empty() {
@@ -417,7 +427,11 @@ impl Pull<'_> {
             .map_err(limit)?,
         );
         let before = self.changed_sites.len();
-        for (pointer, expected, held) in candidates {
+        let part = |schema: JsonRef<'_>, taken: Option<&BTreeSet<String>>| {
+            let (text, _) = through::only(schema, taken?)?;
+            through::parsed(text).ok()
+        };
+        for (pointer, expected, held, taken) in candidates {
             // Select the retained site in each document. Passing the old
             // node to the new context detaches it, so a self-reference
             // reaches a second copy instead of closing the same cycle.
@@ -425,7 +439,9 @@ impl Pull<'_> {
                 .document()
                 .at(&pointer)
                 .expect("retained schema site");
-            let actual = updated.schema(site.to_owned());
+            let actual = part(site, taken).unwrap_or_else(|| site.to_owned());
+            let actual = updated.schema(actual);
+            let held = part(held.view(), taken).unwrap_or(held);
             if self.compare(Some(&expected), Some(&actual)).0 == Verdict::Different
                 && self
                     .compare(Some(&expected), Some(&self.original.schema(held)))

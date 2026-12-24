@@ -44,10 +44,12 @@ pub(crate) fn input(
 }
 
 /// The value the expression at `at` makes of a final response, `None` for an undefined one.
-/// `body` is what its content reads as.
+/// `body` is what its content reads as. For an `event` the expression can call `$json`
+/// (OA31-143).
 pub(crate) fn response(
     (at, text): (&'static str, &str),
     body: Option<&JsonValue>,
+    event: bool,
     status: u16,
     headers: &[Header],
     control: &CancellationToken,
@@ -61,7 +63,11 @@ pub(crate) fn response(
     let headers = json(serde_json_compat::to_string(&response::view(headers)))?;
     run(control, || {
         let variables = [("status", &status), ("headers", &headers)];
-        openbindings_jsonata::evaluate(text, body, &variables)
+        if event {
+            openbindings_jsonata::evaluate_with_json(text, body, &variables)
+        } else {
+            openbindings_jsonata::evaluate(text, body, &variables)
+        }
     })?
     .map_err(|error| {
         let reason = match error {

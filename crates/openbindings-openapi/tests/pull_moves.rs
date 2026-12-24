@@ -282,7 +282,21 @@ async fn a_new_optional_input_never_takes_a_member_name_the_input_holds() {
                     row["proposal"]["input"]["properties"][free]["type"],
                     "integer"
                 );
-                assert!(row.get("notices").is_none(), "{row}");
+                // The member the input already had stays, and no slot takes it.
+                let kept = &row["proposal"]["input"]["properties"][held]["type"];
+                if member == held {
+                    assert_eq!(kept, "string", "{row}");
+                    assert!(row.get("notices").is_none(), "{row}");
+                } else {
+                    assert_eq!(kept, "boolean", "{row}");
+                    assert_eq!(row["notices"].as_array().unwrap().len(), 1, "{row}");
+                    let notice = &row["notices"][0];
+                    assert_eq!(
+                        notice["code"],
+                        "openbindings.openapi.input-members-not-taken"
+                    );
+                    assert_eq!(notice["details"], json!({"members":[held]}));
+                }
             }
         }
     }

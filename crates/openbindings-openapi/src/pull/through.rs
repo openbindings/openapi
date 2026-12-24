@@ -430,6 +430,106 @@ pub(super) fn rewrite(
     Some(out)
 }
 
+/// Whether `schema`, the input an operation declares, can hold an object and says more of it
+/// than `"type": "object"`, `properties`, `required`, `additionalProperties` and annotations
+/// do. What it says of one member then cannot be told from what it says of the others.
+pub(super) fn unsplit(schema: JsonRef<'_>) -> bool {
+    let object = |kind: JsonRef<'_>| kind.as_str().as_deref() == Some("object");
+    match schema.get("type") {
+        Some(kind) if object(kind) => schema.members().into_iter().flatten().any(|field| {
+            let name = field.name.as_str();
+            !name.is_some_and(|name| STRUCTURE.contains(&&*name) || annotation(&name))
+        }),
+        Some(kind) => kind.elements().into_iter().flatten().any(object),
+        None => schema.text() != "false",
+    }
+}
+/// The keywords of an object schema whose members can be told apart.
+const STRUCTURE: [&str; 4] = ["type", "properties", "required", "additionalProperties"];
+
+/// `schema`, the input an operation declares, as a map taking `taken` is judged against it
+/// (OA31-044): a closed object of the members the map takes. With it, the names of those it
+/// ignores. `None` when that is `schema` itself, or when `schema` is [`unsplit`] or holds no
+/// object.
+pub(super) fn only(
+    schema: JsonRef<'_>,
+    taken: &BTreeSet<String>,
+) -> Option<(String, BTreeSet<String>)> {
+    if unsplit(schema) || schema.get("type")?.as_str()? != "object" {
+        return None;
+    }
+    let declared = schema.get("properties").and_then(|p| p.members());
+    let required = schema.get("required").and_then(|r| r.elements());
+    let ignored: BTreeSet<String> = (declared.into_iter().flatten())
+        .filter_map(|property| property.name.as_str())
+        .chain((required.into_iter().flatten()).filter_map(|name| name.as_str()))
+        .filter(|name| !taken.contains(&**name))
+        .map(|name| name.into_owned())
+        .collect();
+    let open = schema.get("additionalProperties");
+    let closed = open.is_some_and(|open| open.text() == "false");
+    let noted = (schema.members()?).any(|m| m.name.as_str().is_some_and(|n| annotation(&n)));
+    if ignored.is_empty() && closed && !noted {
+        return None;
+    }
+    let (properties, required) = members_where(schema, |name| !ignored.contains(name));
+    let mut own = vec![
+        ("type".to_owned(), J::Str("object".into())),
+        ("properties".into(), J::Obj(properties)),
+    ];
+    if !required.is_empty() {
+        own.push(("required".into(), J::Arr(required)));
+    }
+    own.push(("additionalProperties".into(), J::Bool(false)));
+    Some((J::Obj(own).text(), ignored))
+}
+
+/// `value`, an input pull proposes for what [`only`] left of `held`, with the rest of `held`:
+/// the members the map ignores, its annotations and whether it admits others. A proposal
+/// takes none of it from the operation.
+pub(super) fn beside(value: JsonRef<'_>, held: JsonRef<'_>, ignored: &BTreeSet<String>) -> String {
+    let mut own = members_where(value, |_| true);
+    let kept = members_where(held, |name| ignored.contains(name));
+    own.0.extend(kept.0);
+    own.1.extend(kept.1);
+    with_members(held, own)
+}
+
+/// The declared and the required members of an object schema.
+type Declared = (Vec<(String, J)>, Vec<J>);
+
+/// Those of `schema` whose names `keep` keeps.
+fn members_where(schema: JsonRef<'_>, keep: impl Fn(&str) -> bool) -> Declared {
+    let properties = schema.get("properties").and_then(|p| p.members());
+    let required = schema.get("required").and_then(|r| r.elements());
+    (
+        (properties.into_iter().flatten())
+            .filter_map(|property| Some((property.name.as_str()?, property.value)))
+            .filter(|(name, _)| keep(name))
+            .map(|(name, value)| (name.into_owned(), J::Raw(value.text().into_owned())))
+            .collect(),
+        (required.into_iter().flatten())
+            .filter_map(|name| name.as_str())
+            .filter(|name| keep(name))
+            .map(|name| J::Str(name.into_owned()))
+            .collect(),
+    )
+}
+
+/// The object schema `schema` with these members in place of its own.
+fn with_members(schema: JsonRef<'_>, (properties, required): Declared) -> String {
+    let mut out: Vec<(String, J)> = (schema.members().into_iter().flatten())
+        .filter_map(|field| Some((field.name.as_str()?, field.value)))
+        .filter(|(name, _)| !matches!(&**name, "properties" | "required"))
+        .map(|(name, value)| (name.into_owned(), J::Raw(value.text().into_owned())))
+        .collect();
+    out.push(("properties".into(), J::Obj(properties)));
+    if !required.is_empty() {
+        out.push(("required".into(), J::Arr(required)));
+    }
+    J::Obj(out).text()
+}
+
 /// Keywords that describe a schema without constraining a value.
 const ANNOTATIONS: [&str; 9] = [
     "title",

@@ -57,9 +57,14 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 591 vectors give 580 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 250 vectors give 248 passes and 2 refusals,
-and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals.
+the 3.1 corpus's 619 vectors give 606 passes and 9 refusals, with 4 known differences,
+the 3.2 delta corpus's 272 vectors give 264 passes and 8 refusals,
+and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals.
+Each count is of the copy in this repository, not of the whole merged corpus: the copies lack
+211 merged vectors, 91 for 3.1, 11 for 3.0 and 109 for 3.2, and hold 23 in an older form. Seven
+vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066, S32-068, S32-071 and
+S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
+[3.2 inventory](crates/openbindings-openapi/tests/fixtures/conformance-32/PROVENANCE.md) says why.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,
@@ -73,7 +78,7 @@ documents. Pull does not judge a binding that carries a JSONata expression. The 
 path text. OpenAPI 3.2 also offers the HTTP tokens declared under `additionalOperations`.
 A binding selects the exact case with `additionalMethod`. These calls carry no safe or idempotent retry assumption. Under OpenAPI 3.2, a final 2xx
 JSON sequence delivers each record, and a final 2xx `text/event-stream` with content each
-dispatched event, as its own output value, a one-element array; other streaming delivery
+dispatched event, as its own output value; other streaming delivery
 remains outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports; its

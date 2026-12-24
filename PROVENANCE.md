@@ -17,6 +17,17 @@ product repository. The current immutable Git pins are SDK
 `31ed9fed1fcfdfab761f01da6520a06fc789cef8` and client
 `6dbfbefa816c5db663c002e3f34b4215fc3e3f58`, both from GitHub.
 
+**Change, 2026-12-23.** The ordinary guest is the `inline.wasm` output of
+`scripts/reproduce` in openbindings/jsonata at revision
+`abd9d5de56a747c9b1f0a09c630352124a9586f3`. It was built from
+`c15deae9efe9aba1766399a857bb9df6017386e5`, from which the merged revision differs only in
+`README.md`, `dev/recovered.tsv` and `dev/test`.
+Its SHA-256 is `4208aa785b0ef9c9144ca055f5d120dffead3178e42bc2d6250f6e29a442a502`.
+Two clean offline Linux arm64 builds agreed on every stage and profile hash, the bill of
+materials and the unchanged notices. This guest differs from the one before in two ways: building
+an object from an empty array leaves that array empty, and a request can give the
+expression `$json`.
+
 **Change, 2026-12-14.** The ordinary guest is the `inline.wasm` output of
 `scripts/reproduce` in openbindings/jsonata at revision
 `71ac5a5c53a4b910b83d27aa7ccf483f202b7e3a`.

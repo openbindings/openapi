@@ -8,6 +8,14 @@
   the adapter sent the request. Close the input after its last value, also when
   the call sends none.
 
+- `$$` in an expression is the whole input value for an empty array too. Building an object
+  from an empty array changed that array, so `{'body': {'value': $$}}` over `[]` sent
+  `[null]`. It now sends `[]`.
+
+- An `output` expression that reads an event can call `$json(text)` for the JSON value the
+  text holds, as in `data != '[DONE]' ? $json(data)`. Text that is not JSON fails with
+  `openbindings.openapi.response`.
+
 - A preflight refuses a binding whose required request body declares several media
   types and that names none at `media`, with the `request-media-unchosen` refusal
   a call that supplies the body gets. It used to answer ready, or ask for a server
@@ -82,6 +90,50 @@
   places and how to correct them. Such a pull used to report the bindings of
   those operations as gone from a complete read. The operations it can read are
   offered as before.
+
+- **Changed:** each OpenAPI 3.2 sequence record or event is the output value itself,
+  no longer inside an array of one. A record that is an array stays that array. In an
+  output map, `"*"` places the members of an object record or event, and any other
+  record fails the call. A non-2xx sequence that `failure` reads is still one array.
+  Pull offers what `itemSchema` says as the operation's output. It keeps an output
+  written for the whole sequence and reports `sequence-record-output-indeterminate`.
+  The code `sequence-record-output-conflict` is gone.
+
+- **Changed:** holding a credential no longer chooses between logins. When a target
+  offers several usable alternatives that need credentials, a call that satisfies one
+  now asks which to use, as it did when it satisfied several. An anonymous
+  alternative is used only when nothing is configured for any other: a login held in
+  part, or one that cannot be used, asks before any request. Give context `security`
+  with the call to choose in advance. Under OpenAPI 3.0, 3.1 and 3.2 alike, a call also
+  asks when the document of a login's scheme is not supplied, and a choice then works. It
+  was refused, under 3.2 as `security-selection-required`, a code that is gone.
+
+- **Changed:** a member map may take a part of the operation's input, as a JSONata
+  expression may. A member that no slot takes is ignored, whatever its value, and
+  refuses neither the binding nor the call. It is never forwarded. The code
+  `input-member-unplaced` is gone. An input that is no object still refuses a
+  member map, now as `input-not-object`.
+
+- **Changed:** pull no longer calls a binding `stale` because its member map takes only a
+  part of the input the operation declares. It compares the members the map takes, keeps the
+  others in any proposal, and names them in an `input-members-not-taken` notice, which asks
+  for nothing. A map is stale when it takes a member that the operation or the API no longer
+  has, or lacks something the API requires. An input that admits undeclared members is no
+  reason for `stale`, and a proposal leaves it so. An input whose members cannot be told
+  apart, as with `allOf` or `dependentRequired`, is `unassessed` when it differs, and pull
+  proposes no replacement.
+
+- A member map without a slot for a required parameter or body is still refused as
+  `member-map-unusable`, now with class `cannotBeSent`: the binding data is valid, and
+  the request it makes cannot be sent.
+
+- Under OpenAPI 3.2, a final 2xx sequence of other media than the binding's
+  `responseMedia` ends with `openbindings.openapi.response` also when its content is
+  then cut off. It ended as a failed exchange.
+
+- Under OpenAPI 3.2, whole-query text is refused as `querystring-media-unimplemented`,
+  class `notSupported`. The kind now allows it, and this adapter does not send it yet.
+  It was `querystring-media-excluded`, class `excluded`.
 
 - When a Swagger 2.0 `basePath` is not a plain path, as in an unrendered
   template, pull and invocation name it as the cause (`base-path-unusable`).

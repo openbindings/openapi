@@ -5,7 +5,7 @@
 //! member map (an object) or a JSONata expression (a string); `failure` is an array of
 //! response keys or a JSONata expression. Reading takes an expression as text, and
 //! [`crate::expression`] checks and evaluates it.
-use crate::{Message, Remedy, request::pointer_token};
+use crate::{Message, RefusalClass, Remedy, request::pointer_token};
 use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -121,7 +121,7 @@ impl BindingData<'_> {
     /// (`member-map-unusable`), and a `media` with no body declaration or no match for required content.
     /// A call refuses with this reason, and a pull proposes a repair only where it is `None`.
     pub fn unusable(&self, profile: &crate::analysis::Profile) -> Option<&'static str> {
-        self.unusable_because(profile).map(|(reason, _, _)| reason)
+        self.unusable_because(profile).map(|(reason, ..)| reason)
     }
     pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<Message> {
         let selected = self.response_media.as_ref()?;
@@ -129,32 +129,34 @@ impl BindingData<'_> {
             message!("The binding's responseMedia {:?} matches no content key for a 2xx response (OA31-105).", selected.canonical())
         })
     }
-    /// [`Self::unusable`], with what a refusal says: the slot or `media` at fault, the rule,
-    /// and what to change.
+    /// [`Self::unusable`], with the refusal's class, `None` for the reason's own, and what it
+    /// says: the slot or `media` at fault, the rule, and what to change.
     pub fn unusable_because(
         &self,
         profile: &crate::analysis::Profile,
-    ) -> Option<(&'static str, Message, Remedy)> {
+    ) -> Option<(&'static str, Option<RefusalClass>, Message, Remedy)> {
         if let Some((said, remedy)) = crate::formats::problem(self, profile) {
-            return Some(("array-format-unusable", said, remedy));
+            return Some(("array-format-unusable", None, said, remedy));
         }
-        if let Some((said, remedy)) = self
+        if let Some((class, said, remedy)) = self
             .input
             .and_then(|map| crate::request::unusable(map, profile))
         {
-            return Some(("member-map-unusable", said, remedy));
+            return Some(("member-map-unusable", Some(class), said, remedy));
         }
         if let Some((said, remedy)) = self.rest_body_mismatch(profile) {
-            return Some(("member-map-unusable", said, remedy));
+            return Some(("member-map-unusable", None, said, remedy));
         }
         if let Some(said) = self.unmatched_response(profile) {
             return Some((
                 "response-media-unmatched",
+                None,
                 said,
                 Remedy::binding_data("/responseMedia"),
             ));
         }
         self.request_media_problem(profile)
+            .map(|(reason, said, remedy)| (reason, None, said, remedy))
     }
 
     pub(crate) fn request_media_problem(
@@ -231,7 +233,9 @@ impl BindingData<'_> {
     }
 }
 
-/// The top-level operation input members placed by this binding (OA31-044).
+/// The top-level operation input members this binding takes (OA31-044). A map may take a
+/// part of the input, so a member missing here is no fault. A tool can use it to show an
+/// author what a binding leaves out.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InputMembers<'a> {
     /// Exact names taken by slots. A constant consumes no input member.

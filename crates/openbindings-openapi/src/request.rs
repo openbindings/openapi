@@ -8,7 +8,7 @@
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
 use crate::content::ValueProblem;
-use crate::{Kind, Message, Remedy};
+use crate::{Kind, Message, RefusalClass, Remedy};
 use crate::{
     analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
     binding::{NATIVE, Slot},
@@ -634,9 +634,10 @@ pub(crate) fn pointer_token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
 
-/// What a member map takes from an object input. Each supplied member needs a named
-/// slot or a rest slot. Literals are supplied independently of those members. A
-/// repeated member name anywhere in the value refuses, which the kinds allow.
+/// What a member map takes from an object input. A member no slot names is ignored,
+/// whatever its value, as an expression that does not read it ignores it (OA31-044).
+/// Literals are supplied independently of the input. A repeated member name anywhere in
+/// the value refuses, which the kinds allow.
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,
     value: Option<&'a JsonValue>,
@@ -651,30 +652,12 @@ pub(crate) fn mapped<'a>(
     let input = value.map(JsonValue::view);
     if input.is_some_and(|v| v.kind() != JsonKind::Object) {
         return Err(refused_because(
-            "input-member-unplaced",
+            "input-not-object",
             "The binding's member map takes an object, and the input is not one (OA31-044).".into(),
             Remedy::input(""),
         ));
     }
     let taken = crate::binding::mapped_members(map);
-    if !taken.rest {
-        for member in input.and_then(|v| v.members()).into_iter().flatten() {
-            let name = member
-                .name
-                .as_str()
-                .ok_or_else(|| not_native("An input member's name holds an unpaired surrogate"))?;
-            if !taken.names.contains(&*name) {
-                return Err(refused_because(
-                    "input-member-unplaced",
-                    message!(
-                        "The binding's member map has no slot for the input member {:?} (OA31-044).",
-                        &*name
-                    ),
-                    Remedy::input(format!("/{}", pointer_token(&name))),
-                ));
-            }
-        }
-    }
     let member = |name: &str| input.and_then(|i| i.get(name));
     let mut native = Native {
         input_map: Some(map),
@@ -752,10 +735,16 @@ pub(crate) fn mapped<'a>(
 /// that location, a `body` slot has a declared request body, and the map can fill every
 /// value the target requires, with a slot for each required parameter and, for a required
 /// request body, a `body` slot. Without one, no input could make a call of the binding
-/// sendable.
-pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, Remedy)> {
+/// sendable. The kind says of that call alone that it cannot be sent (OA31-055), so the
+/// class says which it is.
+pub(crate) fn unusable(
+    map: JsonRef<'_>,
+    profile: &Profile,
+) -> Option<(RefusalClass, Message, Remedy)> {
+    use RefusalClass::{CannotBeSent, Unusable};
     let shape = || {
         Some((
+            Unusable,
             "The binding's member map is not the native request's shape (OA31-024).".into(),
             Remedy::binding_data("/input"),
         ))
@@ -770,6 +759,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
             Some("body") if profile.body.is_some() => body = true,
             Some("body") => {
                 return Some((
+                    Unusable,
                     "The operation declares no request body for the member map's body slot (OA31-054). Remove the slot.".into(),
                     Remedy::binding_data("/input/body").stated(),
                 ));
@@ -785,6 +775,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     };
                     if let Some(why) = profile.unavailable(name, &parameter) {
                         return Some((
+                            Unusable,
                             message!(
                                 "Remove the slot for the {} parameter {:?} because {}.",
                                 name,
@@ -800,6 +791,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     }
                     if !profile.declares(name, &parameter) {
                         return Some((
+                            Unusable,
                             message!(
                                 "The operation declares no {} parameter {:?} for the member map's slot (OA31-054). Remove the slot.",
                                 name,
@@ -824,6 +816,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
     }
     if !body && profile.body_required {
         return Some((
+            CannotBeSent,
             "The request body is required, and the member map has no body slot (OA31-055). Add one.".into(),
             Remedy::binding_data("/input/body").stated(),
         ));
@@ -835,6 +828,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
         .map(|(location, name)| {
             let declared = profile.declared_name(location, name);
             (
+                CannotBeSent,
                 message!("The {} parameter {:?} is required, and the member map has no slot for it (OA31-055). Add one.", location, declared),
                 Remedy::binding_data(format!("/input{}", parameter_pointer(location, declared))).stated(),
             )
@@ -2334,14 +2328,14 @@ mod tests {
                 None
             )
         );
-        // No input, or an input that is not an object, has no members.
-        for text in [r#"{"other":true}"#, "[1]", "7"] {
+        // An input that is not an object has no members to take.
+        for text in ["[1]", "7"] {
             let input = JsonValue::parse(text).unwrap();
             let binding = JsonValue::parse(map).unwrap();
             assert!(mapped(binding.view(), Some(&input), &Limits::default()).is_err());
         }
-        {
-            let input = None;
+        // Without input, or with members no slot names, the constants alone stay.
+        for input in [None, Some(r#"{"other":true}"#)] {
             assert_eq!(
                 native(map, input),
                 (vec![p("query", "v", r#""2024-01-01""#)], None),

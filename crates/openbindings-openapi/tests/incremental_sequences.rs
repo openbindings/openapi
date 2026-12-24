@@ -1,5 +1,5 @@
 //! The 3.2 kind: a final 2xx in a JSON sequence media type delivers each record as its own
-//! output, a one-element array, with the binding's `output` applied once to each, whether the
+//! output, with the binding's `output` applied once to each, whether the
 //! host offers the content while receiving it or retains it whole, and when the content is
 //! cut off. An ordinary `application/json` array stays one output.
 #[path = "support/sdk.rs"]
@@ -192,25 +192,27 @@ async fn each_record_becomes_one_output_mapped_once() {
             &["\x1e{\"n\":2}\n\x1e", "{\"n\":5}", "\n"],
         ),
     ];
-    let singletons = (texts(&[r#"[{"n":2}]"#, r#"[{"n":5}]"#]), Ok(()));
+    let records = (texts(&[r#"{"n":2}"#, r#"{"n":5}"#]), Ok(()));
     for (media, chunks) in media {
         for observe in [false, true] {
             let host = Host::new(media, chunks, observe);
             let sums = call(&host, Some(json!("$sum(n)"))).await;
             assert_eq!(sums, (texts(&["2", "5"]), Ok(())), "{media} {observe}");
-            assert_eq!(call(&host, None).await, singletons);
-            assert_eq!(call(&host, Some(json!("$"))).await, singletons);
+            assert_eq!(call(&host, None).await, records);
+            assert_eq!(call(&host, Some(json!("$"))).await, records);
             assert_eq!(host.offers.get() > 0, observe, "{media}");
-            // A member map shapes each record as it shapes a JSON array of that record alone.
-            let map = json!({"body": "items"});
+            // The members of each record, as an object spreads them.
+            assert_eq!(call(&host, Some(json!({"body": "*"}))).await, records);
+            // A member map shapes each record as it shapes a JSON body holding that record alone.
+            let map = json!({"body": "item"});
             let mut expected = vec![];
-            for record in [r#"[{"n":2}]"#, r#"[{"n":5}]"#] {
+            for record in [r#"{"n":2}"#, r#"{"n":5}"#] {
                 let alone = Host::new(JSON, &[record], false);
                 let (values, terminal) = call(&alone, Some(map.clone())).await;
                 assert_eq!(terminal, Ok(()));
                 expected.extend(values);
             }
-            assert_eq!(expected[0], r#"{"items":[{"n":2}]}"#);
+            assert_eq!(expected[0], r#"{"item":{"n":2}}"#);
             assert_eq!(call(&host, Some(map)).await, (expected, Ok(())));
         }
     }
@@ -222,6 +224,30 @@ async fn each_record_becomes_one_output_mapped_once() {
     let whole = call(&host, None).await;
     assert_eq!(whole, (texts(&[r#"[{"n":2},{"n":5}]"#]), Ok(())));
     assert_eq!(host.offers.get(), 0);
+}
+
+#[tokio::test]
+async fn a_record_of_any_type_is_the_value_itself() {
+    // A record that is an array stays that array, empty or nested, and is never wrapped.
+    const ANY: [&str; 6] = ["[]", "[[2]]", "null", "false", r#""a""#, r#"{"a":[1]}"#];
+    for observe in [false, true] {
+        let host = Host::new(
+            JSONL,
+            &["[]\n[[2]]\nnull\n", "false\n\"a\"\n{\"a\":[1]}\n"],
+            observe,
+        );
+        let values = (texts(&ANY), Ok(()));
+        assert_eq!(call(&host, None).await, values, "{observe}");
+        assert_eq!(call(&host, Some(json!("$"))).await, values, "{observe}");
+        // `"*"` spreads members, which only an object has, so the first record that is no
+        // object fails and the records before it stay delivered.
+        let host = Host::new(JSONL, &["{\"n\":2}\n[{\"n\":5}]\n{\"n\":7}\n"], observe);
+        assert_eq!(
+            call(&host, Some(json!({"body": "*"}))).await,
+            (texts(&[r#"{"n":2}"#]), Err(CODE_RESPONSE.into())),
+            "{observe}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -241,7 +267,7 @@ async fn an_empty_sequence_delivers_no_output() {
 
 #[tokio::test]
 async fn a_late_failure_keeps_delivered_outputs_and_ends_honestly() {
-    let first = texts(&[r#"[{"n":2}]"#]);
+    let first = texts(&[r#"{"n":2}"#]);
     for observe in [false, true] {
         // A malformed record after a delivered one.
         let host = Host::new(JSONL, &["{\"n\":2}\n", "nope\n", "{\"n\":3}\n"], observe);
@@ -308,7 +334,7 @@ async fn content_cut_off_delivers_the_same_ended_records_offered_or_retained() {
     let cases: [Case; 14] = [
         // Vector S32-061. The last line has no line feed, so the content was cut off in it,
         // though its octets are JSON.
-        (JSONL, &["1\n2", "\n3"], None, &["[1]", "[2]"], FAILED),
+        (JSONL, &["1\n2", "\n3"], None, &["1", "2"], FAILED),
         // A mapping applies to each ended record, once.
         (
             JSONL,
@@ -318,23 +344,23 @@ async fn content_cut_off_delivers_the_same_ended_records_offered_or_retained() {
             FAILED,
         ),
         // Content cut off just after a record ended loses none, and is still a failure.
-        (JSONL, &["1\n2\n"], None, &["[1]", "[2]"], FAILED),
+        (JSONL, &["1\n2\n"], None, &["1", "2"], FAILED),
         // An NDJSON record ends with its line feed, not with the carriage return before it.
-        (NDJSON, &["1\r\n2\n3\r"], None, &["[1]", "[2]"], FAILED),
+        (NDJSON, &["1\r\n2\n3\r"], None, &["1", "2"], FAILED),
         // An RFC 7464 record ends at the next RS. Whitespace after it does not end it.
         (
             JSON_SEQ,
             &["\x1e1\n\x1e", "2\n\x1e3\n"],
             None,
-            &["[1]", "[2]"],
+            &["1", "2"],
             FAILED,
         ),
-        (JSON_SEQ, &["\x1e{}\x1e[2]"], None, &["[{}]"], FAILED),
+        (JSON_SEQ, &["\x1e{}\x1e[2]"], None, &["{}"], FAILED),
         (
             "application/geo+json-seq",
             &["\x1e1\n\x1e2\n"],
             None,
-            &["[1]"],
+            &["1"],
             FAILED,
         ),
         // No record ended, or the host handed over no content at all.
@@ -343,12 +369,12 @@ async fn content_cut_off_delivers_the_same_ended_records_offered_or_retained() {
         (JSONL, &[], None, &[], FAILED),
         // A record that cannot be read, or a mapping that fails, before the content is cut
         // off ends the call there, for its own reason.
-        (JSONL, &["1\n", "nope\n3\n4"], None, &["[1]"], CODE_RESPONSE),
+        (JSONL, &["1\n", "nope\n3\n4"], None, &["1"], CODE_RESPONSE),
         (
             JSON_SEQ,
             &["\x1e1\n\x1e2\x1e3\n"],
             None,
-            &["[1]"],
+            &["1"],
             CODE_RESPONSE,
         ),
         (JSONL, &["1\n2\n3\n4"], failing(), &["1"], CODE_RESPONSE),
@@ -408,7 +434,7 @@ async fn content_cut_off_delivers_nothing_outside_a_readable_final_2xx_sequence(
     // Retained content still in its coding holds no records. With the coding removed it does.
     for (provenance, values) in [
         (Provenance::Wire, texts(&[])),
-        (Provenance::Decoded, texts(&["[1]", "[2]"])),
+        (Provenance::Decoded, texts(&["1", "2"])),
     ] {
         let mut host = cut(false);
         host.gzip = Some(provenance);
@@ -424,7 +450,7 @@ async fn records_offered_before_the_content_is_cut_off_are_not_delivered_again()
         let mut host = Host::new(JSONL, &["1\n2", "\n3\n4"], true).ending(BodyState::Failed);
         host.offering = (1, evidence);
         let result = call(&host, None).await;
-        assert_eq!(result, (texts(&["[1]"]), Err(FAILED.into())), "{evidence}");
+        assert_eq!(result, (texts(&["1"]), Err(FAILED.into())), "{evidence}");
         assert_eq!((host.requests.get(), host.offers.get()), (1, 1));
     }
 }
@@ -437,7 +463,7 @@ async fn a_body_past_its_limit_delivers_the_records_within_it() {
         options.limits.body_bytes = 5;
         let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
         let (values, terminal) = sdk::drive(&provider, request(JSONL, None), &["{}"]).await;
-        assert_eq!(values, texts(&["[1]", "[2]"]), "{observe}");
+        assert_eq!(values, texts(&["1", "2"]), "{observe}");
         assert_eq!(terminal.unwrap_err().code(), FAILED, "{observe}");
     }
 }
@@ -467,7 +493,7 @@ async fn cancelling_among_the_records_of_cut_off_content_ends_the_call() {
         }
     };
     // Cancelled, not the exchange failure that would have followed the second record.
-    assert_eq!((values, terminal), (texts(&["[1]"]), Err(CANCELLED.into())));
+    assert_eq!((values, terminal), (texts(&["1"]), Err(CANCELLED.into())));
     assert_eq!(host.requests.get(), 1);
 }
 
@@ -590,7 +616,7 @@ async fn a_host_deadline_while_records_wait_for_the_caller_ends_the_sequence() {
     );
     assert_eq!(
         (values, terminal),
-        (texts(&[r#"[{"n":1}]"#]), Err(FAILED.into()))
+        (texts(&[r#"{"n":1}"#]), Err(FAILED.into()))
     );
     // The failure is the host's own, reported with the status the records came under, not an
     // outcome that disagrees with what was offered.

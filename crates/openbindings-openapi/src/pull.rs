@@ -76,6 +76,7 @@ pub(crate) fn form_reason(rule: &str) -> &'static str {
 }
 const CALLER_BASE_URL: &str = " Context server.baseUrl sets another.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target";
+const UNSPLIT_INPUT: &str = "The operation's input is not a plain object schema of type, properties, required and additionalProperties, so pull cannot tell which part of it concerns the members the binding's map takes. The input differs from what the map gives this target.";
 const COMPARISON: &str =
     "The operation's schemas could not be compared with what the source offers.";
 const CONFLICT: &str =
@@ -90,22 +91,10 @@ const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what pul
 const FAILURE: &str = "Pull cannot judge whether the operation's output accepts the values of the binding's failure map. Review the failure mapping against the operation output.";
 const EXPRESSION: &str = "Pull leaves this binding unjudged, because it adapts with a JSONata expression and pull cannot tell what one takes or gives. Review the expression against the operation and service contracts.";
 const INVENTORY: &str = "The supplied resources do not establish every operation of the source";
-/// The reasons a binding that reads a sequence record by record keeps its authored output:
-/// a value it is known to give is one the output rejects, or pull cannot tell.
-const RECORDS_CONFLICT: &str = "sequence-record-output-conflict";
+/// The reason a binding that reads a sequence record by record keeps its authored output:
+/// pull cannot show that writing the record's schema there widens nothing.
 const RECORDS_INDETERMINATE: &str = "sequence-record-output-indeterminate";
 const RECORDS_KEPT: &str = "Pull keeps the authored output and proposes none in its place.";
-
-/// How the values of a record sequence reach a binding's output.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Via<'a> {
-    /// As they are, each a one-item array.
-    Direct,
-    /// Through an output member map, with the member its `body` names, if it names one.
-    Map(Option<&'a str>),
-    /// Through a JSONata output expression.
-    Expression,
-}
 
 impl<T> SourcePuller for OpenApi<T> {
     type Error = Error;
@@ -701,6 +690,26 @@ enum Why {
 
 const ONLY_UNJUDGED_MEMBERS: &str = "only-unjudged-members";
 
+/// How the input an operation declares is judged for a binding.
+enum Declared {
+    /// Whole.
+    Whole,
+    /// By the part the binding's member map takes.
+    Part(Part),
+    /// Whole, though the map takes only some members and what the input says of the others
+    /// cannot be told apart. A difference may be about those, so it settles nothing.
+    Unsplit,
+}
+
+/// The input an operation declares, where a binding's member map takes a part of it.
+struct Part {
+    /// What the map takes of it, which is what pull judges.
+    judged: SchemaInput,
+    /// All of it, with the members the map ignores.
+    held: JsonValue,
+    ignored: BTreeSet<String>,
+}
+
 /// What pull would write for one held binding, before it is compared with the operation.
 struct Written {
     /// Each side, `None` where there is nothing to compare, or why it stays unjudged.
@@ -708,8 +717,6 @@ struct Written {
     output: Result<Option<through::Side>, Unjudged>,
     /// Whether the binding adapts the output with a member map, and maps other responses.
     maps_output: bool,
-    /// The output member the output map's `body` names, if it names one.
-    output_member: Option<String>,
     failure: bool,
     /// Whether the binding's `responseMedia` goes, as every representation projects alike.
     remove_selector: bool,
@@ -886,6 +893,11 @@ struct Round {
     named_proofs: RefCell<BTreeMap<renames::Pair, Verdict>>,
     /// The whole sides we could project through each binding's maps.
     expected: BTreeMap<String, [Option<JsonValue>; 2]>,
+    /// The input members each binding with a member map takes, or took before a repair. The
+    /// operation can declare others, which are no concern of the binding's.
+    taken: BTreeMap<String, BTreeSet<String>>,
+    /// Those it declares and the binding's map does not take, for the binding's notice.
+    ignored: BTreeMap<String, BTreeSet<String>>,
     edits_slots: bool,
     /// The document and the offers without the annotations a rename can change.
     unannotated: OnceCell<(ComparisonContext, ComparisonContext)>,
@@ -1485,6 +1497,9 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
+                        if let Some(ignored) = self.round.ignored.remove(binding.key()) {
+                            notices.push(self.ignored_members(&ignored)?);
+                        }
                         for parameter in &projection.dropped {
                             notices.push(parameter_notice("code", unit, parameter, false));
                         }
@@ -1694,6 +1709,133 @@ impl<'a> Pull<'a> {
             &Remedy::binding_data("/input"),
             details,
         )))
+    }
+
+    /// The input members the map of `binding` takes: those it names now, which a repair can
+    /// drop, and those of `side`, what pull would write for it. `None` without a map, or when
+    /// a rest slot takes every member.
+    fn taken_by(
+        &self,
+        binding: &openbindings::Binding,
+        side: &through::Side,
+    ) -> Option<BTreeSet<String>> {
+        let data = binding.data()?;
+        let map = data.get("input").filter(|m| m.kind() == JsonKind::Object)?;
+        let named = crate::binding::mapped_members(map);
+        let given = side.value.get("properties").and_then(|p| p.members());
+        (!named.rest).then(|| {
+            (given.into_iter().flatten())
+                .filter_map(|member| member.name.as_str())
+                .chain(named.names)
+                .map(Cow::into_owned)
+                .collect()
+        })
+    }
+
+    /// How the input `operation` declares, itself or through plain references to the
+    /// document's schemas, is judged for a map taking only the members `taken`. What it copies
+    /// is charged to `budget`.
+    fn part_taken(
+        &self,
+        operation: &openbindings::Operation,
+        taken: &BTreeSet<String>,
+        budget: &Cell<usize>,
+    ) -> Result<Declared, Error> {
+        let Some(input) = operation.input().map(|input| input.json()) else {
+            return Ok(Declared::Whole);
+        };
+        let schemas = self.original.document().get("schemas");
+        let mut held = input.view();
+        for _ in 0..32 {
+            let plain = held.members().into_iter().flatten().all(|m| {
+                (m.name.as_str()).is_some_and(|name| name == "$ref" || through::annotation(&name))
+            });
+            let Some(reference) = held.get("$ref").filter(|_| plain) else {
+                break;
+            };
+            let target = reference.as_str().and_then(|reference| {
+                let key = renames::key(&reference)?;
+                schemas?.get(key.as_ref())
+            });
+            let Some(target) = target else {
+                return Ok(Declared::Whole);
+            };
+            held = target;
+        }
+        if through::unsplit(held) {
+            return Ok(Declared::Unsplit);
+        }
+        let Some((text, ignored)) = through::only(held, taken) else {
+            return Ok(Declared::Whole);
+        };
+        through::charge(budget, text.len())?;
+        Ok(Declared::Part(Part {
+            judged: self.original.schema(through::parsed(text)?),
+            held: held.to_owned(),
+            ignored,
+        }))
+    }
+
+    /// The notice of declared input members the binding's map does not take, which changes
+    /// nothing and asks for nothing.
+    fn ignored_members(&self, ignored: &BTreeSet<String>) -> Result<Row, Error> {
+        self.room(ignored.iter().map(|name| name.len() + 3).sum())?;
+        let names: Vec<_> = ignored.iter().cloned().collect();
+        let message = match names.as_slice() {
+            [name] => format!(
+                "The binding's member map does not take the input member {}. A call ignores its value (OA31-044).",
+                crate::stop::quoted(name)
+            ),
+            _ => format!(
+                "The binding's member map does not take the input members {}. A call ignores their values (OA31-044).",
+                listed(&names)
+            ),
+        };
+        let members = names.into_iter().map(J::Str).collect();
+        let details = Row::from([("members", J::Arr(members))]);
+        Ok(notice(
+            "code",
+            "input-members-not-taken",
+            &message,
+            None,
+            details,
+        ))
+    }
+
+    /// Whether the operation declares an input member that pull's own map gives an optional
+    /// slot and the binding's map does not take: the author left it out, so the map is not one
+    /// pull would complete. An input whose members cannot be told apart may declare any.
+    fn leaves_out(
+        &self,
+        operation: &openbindings::Operation,
+        data: &BindingData<'_>,
+        projection: &Projection,
+        profile: &analysis::Profile,
+    ) -> Result<bool, Error> {
+        let (Some(map), Some(written)) = (data.input, projection.data.get("input")) else {
+            return Ok(false);
+        };
+        let taken = crate::binding::mapped_members(map);
+        if taken.rest {
+            return Ok(false);
+        }
+        let names: BTreeSet<_> = taken.names.into_iter().map(Cow::into_owned).collect();
+        let scratch = Cell::new(self.options.result_bytes);
+        let declared = self.part_taken(operation, &names, &scratch)?;
+        let left = |member: JsonRef<'_>| {
+            member.as_str().is_some_and(|name| match &declared {
+                Declared::Whole => false,
+                Declared::Part(part) => part.ignored.contains(&*name),
+                Declared::Unsplit => !names.contains(&*name),
+            })
+        };
+        Ok(LOCATIONS.into_iter().any(|location| {
+            let slots = written.get(location).and_then(|slots| slots.members());
+            slots.into_iter().flatten().any(|slot| {
+                left(slot.value)
+                    && (slot.name.as_str()).is_some_and(|name| !requires(profile, location, &name))
+            })
+        }) || !profile.body_required && written.get("body").is_some_and(left))
     }
 
     /// The input member names an added slot of `map` cannot take: those `map` names, and
@@ -1995,6 +2137,7 @@ impl<'a> Pull<'a> {
         {
             return Ok(None);
         }
+        let leaves_out = self.leaves_out(&operation, &data, projection, profile)?;
         for output in [false, true] {
             let mapped = if output {
                 data.output
@@ -2002,7 +2145,7 @@ impl<'a> Pull<'a> {
                     .map(|map| through::output(map, projection, &self.offered, index, scratch))
             } else {
                 data.input
-                    .filter(|map| !generated_map(*map, projection, profile))
+                    .filter(|map| leaves_out || !generated_map(*map, projection, profile))
                     .map(|map| {
                         through::input(
                             map,
@@ -2021,7 +2164,18 @@ impl<'a> Pull<'a> {
                 Some(_) => return Ok(None),
                 None => self.offered_slot(index, output).map(|s| s.schema().clone()),
             };
-            let held = self.existing_slot(&operation, output);
+            let mut held = self.existing_slot(&operation, output);
+            if !output && let Some(map) = data.input {
+                let named = [original.input, Some(map)].into_iter().flatten();
+                let named: Vec<_> = named.map(crate::binding::mapped_members).collect();
+                if !named.iter().any(|members| members.rest) {
+                    let names = named.into_iter().flat_map(|members| members.names);
+                    let taken = names.map(Cow::into_owned).collect();
+                    if let Declared::Part(part) = self.part_taken(&operation, &taken, scratch)? {
+                        held = Some(part.judged);
+                    }
+                }
+            }
             // A renamed offer spells the document's names and resolves in the original.
             let mut projected = false;
             let side = if let Some(schema) = offered {
@@ -2154,22 +2308,8 @@ impl<'a> Pull<'a> {
         }
         if let Some(row) = expression_unjudged(binding, &data.expressions) {
             // A call refuses what no input can repair, so no expression is worth keeping there.
-            if let Some((code, said, remedy)) = data.unusable_because(profile) {
+            if let Some((code, _, said, remedy)) = data.unusable_because(profile) {
                 return Ok(Err(unassessed(code, &said, &remedy)));
-            }
-            // The binding stays unjudged, with what is known of its records beside it.
-            if let Some(Ok(projection)) = &self.projections[index] {
-                let via = if data.expressions.output.is_some() {
-                    Via::Expression
-                } else if let Some(map) = &data.output {
-                    Via::Map(match &map.body {
-                        Some(Slot::Member(member)) => Some(member.as_ref()),
-                        _ => None,
-                    })
-                } else {
-                    Via::Direct
-                };
-                self.record_conflict(&binding.operation(), projection, via, notices)?;
             }
             return Ok(Err(row));
         }
@@ -2429,10 +2569,12 @@ impl<'a> Pull<'a> {
         } else {
             None
         };
-        // The input side is pull's when its member map is one pull writes.
+        // The input side is pull's when its member map is one pull writes, and the author
+        // left none of the members it would take to the operation alone.
+        let leaves_out = self.leaves_out(&operation, &data, projection, profile)?;
         let generated = data
             .input
-            .filter(|map| generated_map(*map, projection, profile))
+            .filter(|map| !leaves_out && generated_map(*map, projection, profile))
             .or_else(|| {
                 if !projection.authored_body || data.input.is_some() {
                     return None;
@@ -2480,7 +2622,16 @@ impl<'a> Pull<'a> {
             // itself: the input it gives the target now is the input pull would write.
             let map = data.input;
             let taken = map.map(|map| self.taken_members(&operation, map));
-            let taken = taken.unwrap_or_default();
+            let mut taken = taken.unwrap_or_default();
+            // An input whose members cannot be told apart may hold any name, so no optional
+            // slot is added beside it.
+            let scratch = Cell::new(self.options.result_bytes);
+            if let (Some(_), Some(own)) = (map, projection.data.get("input"))
+                && let Declared::Unsplit = self.part_taken(&operation, &taken, &scratch)?
+            {
+                let own = crate::binding::mapped_members(own);
+                taken.extend(own.names.into_iter().map(Cow::into_owned));
+            }
             let repair = |moves: &MovedSlots<'_>| {
                 let raw = raw.view();
                 wire(raw, &data, profile, projection, own_response, moves, &taken)
@@ -2505,8 +2656,10 @@ impl<'a> Pull<'a> {
                     };
                     // A repair can remove the last authored slot, or introduce
                     // a required slot under its generated name. Do not propose
-                    // a subset that the next pull would silently expand.
+                    // a subset that the next pull would silently expand. It expands none
+                    // whose missing member the operation declares.
                     if repaired.is_some()
+                        && !leaves_out
                         && let Some(map) = map
                         && generated_map(map, projection, profile)
                         && projection.data.get("input").is_none_or(|written| {
@@ -2580,10 +2733,6 @@ impl<'a> Pull<'a> {
             input,
             output,
             maps_output: data.output.is_some(),
-            output_member: match data.output.and_then(|map| map.body) {
-                Some(Slot::Member(member)) => Some(member.into_owned()),
-                _ => None,
-            },
             failure: raw.get("failure").is_some(),
             remove_selector,
             proposal,
@@ -2621,7 +2770,6 @@ impl<'a> Pull<'a> {
             input,
             output,
             maps_output,
-            output_member,
             failure,
             remove_selector,
             mut proposal,
@@ -2633,36 +2781,42 @@ impl<'a> Pull<'a> {
             unreachable!("a written side has a projection");
         };
         let operation = binding.operation();
-        let via = if maps_output {
-            Via::Map(output_member.as_deref())
-        } else {
-            Via::Direct
-        };
         match input {
             Ok(Some(side)) => {
-                self.judge_side(&operation, false, &side, &mut proposal, projection)?
+                let declared = match self.taken_by(binding, &side) {
+                    Some(taken) => {
+                        let declared = self.part_taken(&operation, &taken, &self.round.sides)?;
+                        self.round.taken.insert(binding.key().to_owned(), taken);
+                        declared
+                    }
+                    None => Declared::Whole,
+                };
+                if let Declared::Part(part) = &declared
+                    && !part.ignored.is_empty()
+                {
+                    let ignored = part.ignored.clone();
+                    self.round.ignored.insert(binding.key().to_owned(), ignored);
+                }
+                self.judge_side(
+                    &operation,
+                    false,
+                    &side,
+                    &declared,
+                    &mut proposal,
+                    projection,
+                )?
             }
             Ok(None) => {}
             Err(why) => proposal.unassessed(why),
         }
         let mut external = None;
         match output {
-            Err(why) => {
-                proposal.unassessed(why);
-                if maps_output
-                    && let Some(why) = self.record_conflict(&operation, projection, via, notices)?
-                {
-                    proposal.unassessed(why);
-                }
-            }
+            Err(why) => proposal.unassessed(why),
             // `failure` maps other responses to values pull does not project, so beside it
             // only an output equal to what the 2xx gives is judged.
             Ok(side) if failure => {
                 let (verdict, leaves) = self.judge_slot(&operation, true, side.as_ref());
                 if verdict != Verdict::Same {
-                    if let Some(why) = self.record_conflict(&operation, projection, via, notices)? {
-                        proposal.unassessed(why);
-                    }
                     let at = crate::request::pointer_token(binding.key());
                     let remedy = Remedy::obi_document(format!("/bindings/{at}")).stated();
                     proposal.unassessed(("output-adapted", FAILURE.into(), remedy));
@@ -2697,10 +2851,11 @@ impl<'a> Pull<'a> {
                     && schema.get("$ref").and_then(|r| r.as_str()).as_deref() == Some(uri.as_str())
                 {
                     external = Some(uri);
-                } else if projection.records != projection::Records::None {
-                    self.judge_records(&operation, &side, &mut proposal, projection, via, notices)?;
+                } else if projection.records {
+                    self.judge_records(&operation, &side, &mut proposal, projection, notices)?;
                 } else {
-                    self.judge_side(&operation, true, &side, &mut proposal, projection)?;
+                    let whole = &Declared::Whole;
+                    self.judge_side(&operation, true, &side, whole, &mut proposal, projection)?;
                 }
             }
         }
@@ -2860,13 +3015,27 @@ impl<'a> Pull<'a> {
         operation: &openbindings::Operation,
         output: bool,
         side: &through::Side,
+        declared: &Declared,
         proposal: &mut Proposal,
         projection: &Projection,
     ) -> Result<(), Error> {
+        let part = match declared {
+            Declared::Part(part) => Some(part),
+            Declared::Whole | Declared::Unsplit => None,
+        };
         let needs = [&projection.input_needs, &projection.output_needs][usize::from(output)];
         let partial = !side.unjudged.is_empty();
-        let held = self.existing_slot(operation, output);
-        let judged = self.judge_slot(operation, output, Some(side));
+        let (held, judged) = match part {
+            Some(part) => {
+                let offered = self.offered_context.schema(side.value.clone());
+                let judged = self.compare(Some(&offered), Some(&part.judged));
+                (Some(part.judged.clone()), judged)
+            }
+            None => (
+                self.existing_slot(operation, output),
+                self.judge_slot(operation, output, Some(side)),
+            ),
+        };
         let mut relied = judged.1.clone();
         let mut compared = match &held {
             Some(held) if !side.whole && !partial => {
@@ -2971,6 +3140,16 @@ impl<'a> Pull<'a> {
             proposal.reached.append(&mut relied);
             return Ok(());
         }
+        if matches!(declared, Declared::Unsplit) {
+            let place = operation_slot(operation.key(), false);
+            let remedy = Remedy::obi_document(place).stated();
+            proposal.unassessed(("input-map-not-assessed", UNSPLIT_INPUT.into(), remedy));
+            for note in notes {
+                proposal.unassessed(note);
+            }
+            proposal.reached.append(&mut relied);
+            return Ok(());
+        }
         for note in notes {
             proposal.unassessed(note);
         }
@@ -2982,11 +3161,24 @@ impl<'a> Pull<'a> {
                 || self.changed_omits(projection.output_refs.iter().cloned()));
         proposal.change(match &parts {
             Some((offered, held)) => {
-                let members = side.unjudged.keys().cloned().collect();
+                let ignored = part.into_iter().flat_map(|part| &part.ignored);
+                let members = side.unjudged.keys().chain(ignored).cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
                 once(&self.round.classified, key, || {
-                    let offered = self.offered_context.schema(offered.clone());
-                    self.schema_change(output, held, &offered, omits)
+                    // A part is judged as a closed object. An operation whose input admits
+                    // undeclared members loses values where a proposal declares one.
+                    let whole = |schema: &JsonValue| match part {
+                        Some(part) => {
+                            let none = BTreeSet::new();
+                            let text = through::beside(schema.view(), part.held.view(), &none);
+                            through::charge(&self.round.sides, text.len())?;
+                            through::parsed(text)
+                        }
+                        None => Ok(schema.clone()),
+                    };
+                    let offered = self.offered_context.schema(whole(offered)?);
+                    let held = self.original.schema(whole(held.schema())?);
+                    self.schema_change(output, &held, &offered, omits)
                 })?
             }
             None => Change::Dangerous,
@@ -3011,6 +3203,11 @@ impl<'a> Pull<'a> {
             through::charge(&self.round.sides, text.len())?;
             let kept = members.iter().filter(|member| own(member).is_none());
             refs.extend(self.refs(kept.filter_map(|member| projected(member)))?);
+            value = through::parsed(text)?;
+        }
+        if let Some(part) = part {
+            let text = through::beside(value.view(), part.held.view(), &part.ignored);
+            through::charge(&self.round.sides, text.len())?;
             value = through::parsed(text)?;
         }
         // A proposed side relies on every schema it reaches.
@@ -3046,113 +3243,28 @@ impl<'a> Pull<'a> {
         Ok(Some((through::parsed(offered)?, held)))
     }
 
-    /// What pull knows when a binding reads a sequence record by record and the operation's
-    /// output requires more items than one record gives. It is a conflict only when a
-    /// documented 2xx certainly gives one-item arrays and they reach the output as they are.
-    /// A map, an expression or another success reading leaves it open. Either way the
-    /// authored output is kept, and the notice says what is known.
-    ///
-    /// Only a constraint where the values land counts as evidence. Values as they are, and
-    /// what an expression gives, meet the output's root. A map whose `body` names a member
-    /// puts each record there, so the output's own property of that name counts. A map that
-    /// names none gives no evidence, and nothing elsewhere in the output is taken for any.
-    fn record_conflict(
-        &self,
-        operation: &openbindings::Operation,
-        projection: &Projection,
-        via: Via<'_>,
-        notices: &mut Vec<Row>,
-    ) -> Result<Option<Unjudged>, Error> {
-        if projection.records == projection::Records::None {
-            return Ok(None);
-        }
-        let Some(output) = operation.output().map(|schema| schema.json()) else {
-            return Ok(None);
-        };
-        let output = output.view();
-        let mut seen = BTreeSet::new();
-        let (required, member) = match via {
-            Via::Direct | Via::Expression => {
-                (self.required_items(output, &mut seen, 0, false)?, None)
-            }
-            Via::Map(Some(member)) => {
-                let Some(property) = output.get("properties").and_then(|p| p.get(member)) else {
-                    return Ok(None);
-                };
-                // The root's `$id`, if any, is the base the property's references resolve to.
-                let scoped = output.get("$id").is_some();
-                let required = self.required_items(property, &mut seen, 1, scoped)?;
-                (required, Some(member))
-            }
-            Via::Map(None) => return Ok(None),
-        };
-        if required < 2 {
-            return Ok(None);
-        }
-        let held = match member {
-            None => format!("The operation's output requires at least {required} items"),
-            Some(member) => format!(
-                "The operation's output requires its member {}, where present, to hold at least {required} items",
-                crate::stop::quoted(member)
-            ),
-        };
-        let certain = via == Via::Direct && projection.records == projection::Records::Certain;
-        let (reason, said) = if certain {
-            let said = format!(
-                "{held}, but the binding gives each record of a sequential 2xx response as its own one-item array, which that output rejects."
-            );
-            (RECORDS_CONFLICT, said)
-        } else {
-            let cause = match via {
-                Via::Map(_) => {
-                    "pull does not establish whether what the binding's output map puts in that member for each record satisfies it"
-                }
-                Via::Expression => {
-                    "pull cannot tell what the binding's JSONata expression gives for each record"
-                }
-                Via::Direct => {
-                    "the documented successes can also give values other than one-item arrays"
-                }
-            };
-            let said = format!(
-                "{held}. The binding reads a sequential response record by record, but {cause}."
-            );
-            (RECORDS_INDETERMINATE, said)
-        };
-        let message = format!("{said} {RECORDS_KEPT}");
-        let at = crate::request::pointer_token(operation.key());
-        let remedy = Remedy::obi_document(format!("/operations/{at}/output")).stated();
-        let mut details = Row::from([("requiredItems", J::Raw(required.to_string()))]);
-        if let Some(member) = member {
-            details.insert("member", J::str(member));
-        }
-        if certain {
-            details.insert("recordItems", J::Raw("1".into()));
-        }
-        notices.push(notice("code", reason, &message, &remedy, details));
-        Ok(Some((reason, message, remedy)))
-    }
-
-    /// Judge the output of a binding that reads a sequence record by record. An output the
-    /// one-item arrays conflict with is kept ([`Self::record_conflict`]). Otherwise the side
-    /// is judged as any other, except that pull withdraws a proposed output that admits values
+    /// Judge the output of a binding that reads a sequence record by record. The side is
+    /// judged as any other, except that pull withdraws a proposed output that admits values
     /// the held one rejects: what it projects of a record may be wider than what arrives, so
-    /// the change is not shown to be safe, and an authored output is never widened.
+    /// the change is not shown to be safe, and an authored output is never widened. An output
+    /// written for the whole sequence, an array, is one that a record's schema would widen.
     fn judge_records(
         &self,
         operation: &openbindings::Operation,
         side: &through::Side,
         proposal: &mut Proposal,
         projection: &Projection,
-        via: Via<'_>,
         notices: &mut Vec<Row>,
     ) -> Result<(), Error> {
-        if let Some(why) = self.record_conflict(operation, projection, via, notices)? {
-            proposal.unassessed(why);
-            return Ok(());
-        }
         let (change, reached) = (proposal.change, proposal.reached.clone());
-        self.judge_side(operation, true, side, proposal, projection)?;
+        self.judge_side(
+            operation,
+            true,
+            side,
+            &Declared::Whole,
+            proposal,
+            projection,
+        )?;
         if proposal.sides[1].is_none() || operation.output().is_none() {
             return Ok(());
         }
@@ -3171,7 +3283,7 @@ impl<'a> Pull<'a> {
         proposal.change = change;
         proposal.reached = reached;
         let message = format!(
-            "The binding reads a sequential response record by record, and the output pull would write admits values the operation's output rejects, so writing it would widen the authored output. {RECORDS_KEPT}"
+            "The binding reads a sequential response record by record, each record its own output value, and the output pull would write admits values the operation's output rejects, so writing it would widen the authored output. {RECORDS_KEPT}"
         );
         let at = crate::request::pointer_token(operation.key());
         let remedy = Remedy::obi_document(format!("/operations/{at}/output")).stated();
@@ -3184,69 +3296,6 @@ impl<'a> Pull<'a> {
         ));
         proposal.unassessed((RECORDS_INDETERMINATE, message, remedy));
         Ok(())
-    }
-
-    /// The fewest items every array a held schema accepts has, as far as its own `minItems`,
-    /// its `allOf`, `anyOf` and `oneOf` branches, and its references to the document's
-    /// `schemas` tell. Nothing else counts, so the bound is never more than the schema
-    /// requires: `not`, annotations and instances such as `default` say nothing of it. Each
-    /// named schema is entered once, which bounds the work and can only lower the bound.
-    /// `scoped` says an enclosing `$id` may have moved the base references resolve against.
-    /// From there on, as under a schema's own `$id`, `#/schemas/...` need not name the
-    /// document's schemas, so no reference is followed.
-    fn required_items(
-        &self,
-        schema: JsonRef<'_>,
-        seen: &mut BTreeSet<String>,
-        depth: usize,
-        scoped: bool,
-    ) -> Result<u64, Error> {
-        check(self.control)?;
-        if depth > 64 || schema.kind() != JsonKind::Object {
-            return Ok(0);
-        }
-        let scoped = scoped || schema.get("$id").is_some();
-        // The exact number's own u64, however JSON spells it. A `minItems` past u64 counts
-        // for nothing, so the bound stays one the schema requires and none is guessed.
-        let mut least = schema
-            .get("minItems")
-            .and_then(|n| n.as_number()?.to_u64())
-            .unwrap_or(0);
-        if !scoped
-            && let Some(reference) = schema.get("$ref").and_then(|r| r.as_str())
-            && let Some(key) = renames::key(&reference)
-            && seen.insert(key.clone().into_owned())
-            && let Some(target) = self
-                .original
-                .document()
-                .view()
-                .get("schemas")
-                .and_then(|schemas| schemas.get(key.as_ref()))
-        {
-            least = least.max(self.required_items(target, seen, depth + 1, false)?);
-        }
-        for branch in schema
-            .get("allOf")
-            .and_then(|b| b.elements())
-            .into_iter()
-            .flatten()
-        {
-            least = least.max(self.required_items(branch, seen, depth + 1, scoped)?);
-        }
-        for name in ["anyOf", "oneOf"] {
-            let mut fewest: Option<u64> = None;
-            for branch in schema
-                .get(name)
-                .and_then(|b| b.elements())
-                .into_iter()
-                .flatten()
-            {
-                let n = self.required_items(branch, seen, depth + 1, scoped)?;
-                fewest = Some(fewest.map_or(n, |f| f.min(n)));
-            }
-            least = least.max(fewest.unwrap_or(0));
-        }
-        Ok(least)
     }
 
     /// What the change does to callers. `omits` says that `offered`, an output, leaves out a
@@ -5415,7 +5464,7 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
             ));
         }
     };
-    if let Some((_, cause, remedy)) = data.unusable_because(profile) {
+    if let Some((_, _, cause, remedy)) = data.unusable_because(profile) {
         return Err((cause, remedy));
     }
     Ok(value)

@@ -440,16 +440,18 @@ enum Advance {
 }
 
 /// What a 2xx's value becomes under the binding's `output`: its expression's value, its
-/// member map's object, or the value itself.
+/// member map's object, or the value itself. `event` says that the value is an event.
 fn output(
     plan: &Plan,
     work: &CancellationToken,
     status: u16,
     headers: &[Header],
     value: Option<JsonValue>,
+    event: bool,
 ) -> Result<Option<JsonValue>, response::Unread> {
     if let Some(text) = &plan.output_expression {
-        return expression::response(("/output", text), value.as_ref(), status, headers, work);
+        let read = value.as_ref();
+        return expression::response(("/output", text), read, event, status, headers, work);
     }
     match &plan.output {
         Some(output) => output.shape(headers, value).map(Some),
@@ -727,7 +729,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
             }
         };
         let (status, headers) = (sequence.status, &sequence.headers);
-        match record.and_then(|record| output(plan, &self.work, status, headers, Some(record))) {
+        let event = matches!(sequence.records, response::Reader::Events(_));
+        let mapped = record
+            .and_then(|record| output(plan, &self.work, status, headers, Some(record), event));
+        match mapped {
             Ok(Some(value)) => Advance::Output(value),
             Ok(None) => Advance::Yield,
             Err(unread) => Advance::Failed(unread),
@@ -892,6 +897,26 @@ impl<T: Transport> InvocationFuture<'_, T> {
         Some(sequence)
     }
 
+    /// Under [`crate::KIND_32`], the status of a final 2xx sequence whose exchange failed
+    /// after its complete header section, and why its media is not the one the binding's
+    /// `responseMedia` names, which decides the outcome ahead of the failure (OA32-034).
+    fn cut_mismatch(&self, outcome: &Outcome) -> Option<(u16, response::Unread)> {
+        let plan = self.plan.as_ref().filter(|plan| plan.incremental())?;
+        if self.sequence.is_some() || outcome.dispatch() != DispatchEvidence::Dispatched {
+            return None;
+        }
+        let status = response::complete(outcome).ok()?;
+        let unread = response::sequence_mismatch(
+            status,
+            self.head,
+            outcome.headers()?,
+            plan.response_media.as_ref()?,
+            &self.provider.options.limits,
+            |selected, received| self.media_mismatch(plan, status, selected, received),
+        )?;
+        Some((status, unread))
+    }
+
     /// The outcome of a complete final response of `status`.
     fn conclude(
         &self,
@@ -916,14 +941,14 @@ impl<T: Transport> InvocationFuture<'_, T> {
             let headers = outcome
                 .headers()
                 .ok_or_else(InvocationError::execution_failed)?;
-            expression::response((at, text), body, status, headers, &self.work)
+            expression::response((at, text), body, false, status, headers, &self.work)
         };
         if (200..300).contains(&status) {
             let value = content()?;
             let headers = outcome
                 .headers()
                 .ok_or_else(InvocationError::execution_failed)?;
-            return output(plan, &self.work, status, headers, value);
+            return output(plan, &self.work, status, headers, value, false);
         }
         // A 401 that answers the invocation's only transmission asks for credentials for the
         // destination when the target can use some there; it never reaches `failure`. Only
@@ -1227,6 +1252,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                     Err(redirect::End::Failed(cause)) => {
+                        if let Some((status, unread)) = this.cut_mismatch(&outcome) {
+                            break Poll::Ready(Err(this.fail(unread, status, &sent, &outcome)));
+                        }
                         let mut why =
                             OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched);
                         // A retained sequence that was cut off first delivers the records or
@@ -1779,8 +1807,9 @@ fn bound<'d>(
         return Err(unprofiled(&p, unit, failure, control));
     }
     // Check the static slots and any media match already required by the declaration.
-    if let Some((reason, said, remedy)) = data.unusable_because(profile) {
-        return Err(refused_because(reason, said, remedy));
+    if let Some((reason, class, said, remedy)) = data.unusable_because(profile) {
+        let class = class.or(crate::reason::of(reason).class);
+        return Err(classified(reason, said, class, remedy));
     }
     Ok((data, p, unit_index))
 }
@@ -1795,7 +1824,6 @@ fn destination<'s, 'c>(
     supplied: &Supplied<'c>,
     options: &crate::Options,
 ) -> Result<Elected<'s, 'c>, Stop> {
-    security::check_choice(profile, supplied)?;
     match &supplied.base_url {
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
@@ -2255,30 +2283,7 @@ fn prepare_request<T>(
             ));
         }
         let native = match data.input {
-            Some(map) => {
-                if !profile.unavailable.is_empty() {
-                    let taken = crate::binding::mapped_members(map);
-                    if !taken.rest {
-                        for member in value.and_then(|v| v.view().members()).into_iter().flatten() {
-                            if let Some(name) = member.name.as_str()
-                                && !taken.names.contains(&*name)
-                                && let Some(reason) = profile.unavailable("header", &name)
-                            {
-                                return Err(refused_because(
-                                    "input-member-unplaced",
-                                    message!(
-                                        "The binding has no place for {:?} because {}.",
-                                        &*name,
-                                        Message::from(reason)
-                                    ),
-                                    Remedy::input(format!("/{}", request::pointer_token(&name))),
-                                ));
-                            }
-                        }
-                    }
-                }
-                request::mapped(map, value, &options.limits)?
-            }
+            Some(map) => request::mapped(map, value, &options.limits)?,
             None => request::identity(value, &options.limits, profile.kind)?,
         };
         let input = unit.operation.request().cancellation(cancellation.clone());

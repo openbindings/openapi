@@ -2208,10 +2208,11 @@
   },
   {
     "id": "Q32-023",
-    "case": "Whole-query text format is outside the admitted subset",
+    "case": "Whole-query text is the parameter's string, percent-encoded once",
     "rules": [
       "OA32-014",
-      "OA32-026"
+      "OA31-063",
+      "OA31-064"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -2277,13 +2278,27 @@
     ],
     "context": {},
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "excluded",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items?a%3Db",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
     }
   },
   {
@@ -3640,8 +3655,7 @@
       "OA32-033",
       "OA32-009",
       "OA31-020",
-      "OA31-100",
-      "OA31-135"
+      "OA31-100"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -3718,10 +3732,11 @@
   },
   {
     "id": "Q32-038",
-    "case": "Implicit election skips a deprecated scheme",
+    "case": "A credential held for a deprecated scheme neither elects it nor lets the call go on anonymously",
     "rules": [
       "OA32-023",
-      "OA31-100"
+      "OA31-100",
+      "OA31-130"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -3795,27 +3810,21 @@
       }
     },
     "expected": {
-      "operationRequests": [
-        {
-          "method": "GET",
-          "targetUri": "https://api.example/items",
-          "headers": [
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
             [
-              "Host",
-              "api.example"
+              "auth.key"
             ],
-            [
-              "User-Agent",
-              "Corpus/1"
-            ],
-            [
-              "Accept-Encoding",
-              "identity"
-            ]
+            []
           ],
-          "bodyHex": ""
+          "credentialOrigin": "https://api.example"
         }
-      ]
+      }
     }
   },
   {
@@ -16553,12 +16562,10 @@
   },
   {
     "id": "Q32-165",
-    "case": "A local credential alone elects nothing when another scheme resource is unavailable",
+    "case": "A credential held for one login elects nothing when the resource of another is unavailable, so context is asked to choose",
     "rules": [
-      "OA32-022",
       "OA32-033",
-      "OA31-100",
-      "OA31-135"
+      "OA31-130"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -16640,10 +16647,18 @@
     "expected": {
       "operationRequests": [],
       "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "unusable",
-        "valuesJson": []
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
+            [
+              "auth.key"
+            ],
+            []
+          ],
+          "credentialOrigin": "https://api.example"
+        }
       }
     },
     "resources": {
@@ -16656,12 +16671,13 @@
   },
   {
     "id": "Q32-166",
-    "case": "An unavailable elected scheme cannot fall back to a local scheme or anonymous access",
+    "case": "An unavailable elected scheme cannot fall back to a local scheme or anonymous access, so context is asked again",
     "rules": [
       "OA32-022",
       "OA32-033",
       "OA31-100",
-      "OA31-098"
+      "OA31-098",
+      "OA31-130"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -16746,10 +16762,18 @@
     "expected": {
       "operationRequests": [],
       "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "unusable",
-        "valuesJson": []
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
+            [
+              "auth.key"
+            ],
+            []
+          ],
+          "credentialOrigin": "https://api.example"
+        }
       }
     },
     "resources": {
@@ -16762,12 +16786,13 @@
   },
   {
     "id": "Q32-167",
-    "case": "Electing a conjunction requires both the available and the unavailable scheme",
+    "case": "Electing a conjunction requires both the available and the unavailable scheme, so only anonymous access is left to choose",
     "rules": [
       "OA32-022",
       "OA32-033",
       "OA31-100",
-      "OA31-098"
+      "OA31-098",
+      "OA31-130"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -16851,10 +16876,15 @@
     "expected": {
       "operationRequests": [],
       "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "unusable",
-        "valuesJson": []
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
+            []
+          ],
+          "credentialOrigin": "https://api.example"
+        }
       }
     },
     "resources": {
@@ -16867,12 +16897,13 @@
   },
   {
     "id": "Q32-168",
-    "case": "An explicit empty choice cannot create anonymous access",
+    "case": "An explicit empty choice cannot create anonymous access, so context is asked for a declared alternative",
     "rules": [
       "OA32-022",
       "OA32-033",
       "OA31-100",
-      "OA31-096"
+      "OA31-096",
+      "OA31-130"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -16954,10 +16985,17 @@
     "expected": {
       "operationRequests": [],
       "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "unusable",
-        "valuesJson": []
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
+            [
+              "auth.key"
+            ]
+          ],
+          "credentialOrigin": "https://api.example"
+        }
       }
     },
     "resources": {
@@ -16970,7 +17008,7 @@
   },
   {
     "id": "Q32-169",
-    "case": "The same security keys with different roles do not identify a single requirement when an alternative is unavailable",
+    "case": "The same security keys with different roles are one alternative when another is unavailable",
     "rules": [
       "OA32-022",
       "OA32-033",
@@ -17064,13 +17102,31 @@
       "https://docs.example/auth.json"
     ],
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "unusable",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "X-Key",
+              "secret"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
     },
     "resources": {
       "https://docs.example/auth.json": {
@@ -18330,11 +18386,11 @@
   },
   {
     "id": "Q32-180",
-    "case": "An implicit election still works with all scheme resources available",
+    "case": "With every scheme resource available, a credential held for one of two alternatives does not choose it",
     "rules": [
       "OA32-022",
       "OA31-100",
-      "OA31-097"
+      "OA31-130"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -18414,31 +18470,24 @@
       "https://docs.example/auth.json"
     ],
     "expected": {
-      "operationRequests": [
-        {
-          "method": "GET",
-          "targetUri": "https://api.example/items",
-          "headers": [
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
             [
-              "Host",
-              "api.example"
+              "auth.json#/components/securitySchemes/key"
             ],
             [
-              "User-Agent",
-              "Corpus/1"
+              "auth.key"
             ],
-            [
-              "Accept-Encoding",
-              "identity"
-            ],
-            [
-              "X-Key",
-              "secret"
-            ]
+            []
           ],
-          "bodyHex": ""
+          "credentialOrigin": "https://api.example"
         }
-      ]
+      }
     },
     "resources": {
       "https://docs.example/auth.json": {
@@ -18455,7 +18504,7 @@
   },
   {
     "id": "Q32-181",
-    "case": "An explicit OpenID Connect name cannot disambiguate different scopes when a scheme is unavailable",
+    "case": "An explicit OpenID Connect name elects one alternative with different scopes when a scheme is unavailable",
     "rules": [
       "OA32-022",
       "OA32-033",
@@ -18551,13 +18600,31 @@
       "https://docs.example/auth.json"
     ],
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "unusable",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Authorization",
+              "Bearer token"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
     },
     "resources": {
       "https://docs.example/auth.json": {
@@ -19090,6 +19157,1427 @@
             ]
           ],
           "bodyHex": "7b22646f6e65223a747275657d"
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-194",
+    "case": "Only alternatives that can be elected are offered, one for the same keys with different scopes: not one whose resource is missing or one with an unsupported scheme",
+    "rules": [
+      "OA32-033",
+      "OA31-097",
+      "OA31-098",
+      "OA31-130"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {}
+                }
+              },
+              "security": [
+                {
+                  "auth.json#/components/securitySchemes/key": []
+                },
+                {
+                  "digest": []
+                },
+                {
+                  "oid": [
+                    "read"
+                  ]
+                },
+                {
+                  "oid": [
+                    "write"
+                  ]
+                },
+                {
+                  "auth.key": []
+                }
+              ],
+              "components": {
+                "securitySchemes": {
+                  "auth.key": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Key"
+                  },
+                  "digest": {
+                    "type": "http",
+                    "scheme": "digest"
+                  },
+                  "oid": {
+                    "type": "openIdConnect",
+                    "openIdConnectUrl": "https://login.example/.well-known/openid-configuration"
+                  }
+                }
+              },
+              "$self": "https://docs.example/spec.json"
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "resourceReads": [
+      "https://docs.example/auth.json"
+    ],
+    "expected": {
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
+            [
+              "oid"
+            ],
+            [
+              "auth.key"
+            ]
+          ],
+          "credentialOrigin": "https://api.example"
+        }
+      }
+    },
+    "resources": {
+      "https://docs.example/auth.json": {
+        "status": 404,
+        "headers": [],
+        "bodyHex": ""
+      }
+    }
+  },
+  {
+    "id": "Q32-195",
+    "case": "With no alternative that can be elected, there is nothing to choose and the invocation is refused",
+    "rules": [
+      "OA32-033",
+      "OA31-098"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {}
+                }
+              },
+              "security": [
+                {
+                  "auth.json#/components/securitySchemes/key": []
+                },
+                {
+                  "digest": []
+                }
+              ],
+              "components": {
+                "securitySchemes": {
+                  "auth.key": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Key"
+                  },
+                  "digest": {
+                    "type": "http",
+                    "scheme": "digest"
+                  }
+                }
+              },
+              "$self": "https://docs.example/spec.json"
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "resourceReads": [
+      "https://docs.example/auth.json"
+    ],
+    "expected": {
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "refused",
+        "code": "ERR_REFUSED",
+        "refusal": "unusable",
+        "valuesJson": []
+      }
+    },
+    "resources": {
+      "https://docs.example/auth.json": {
+        "status": 404,
+        "headers": [],
+        "bodyHex": ""
+      }
+    }
+  },
+  {
+    "id": "Q32-219",
+    "case": "Whole-query text admits no query credential beside it, since a pair would change the text",
+    "rules": [
+      "OA32-014",
+      "OA31-098",
+      "OA31-100"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {
+                    "parameters": [
+                      {
+                        "name": "q",
+                        "in": "querystring",
+                        "content": {
+                          "text/plain": {}
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              "components": {
+                "securitySchemes": {
+                  "apiKey": {
+                    "type": "apiKey",
+                    "in": "query",
+                    "name": "credential"
+                  }
+                }
+              },
+              "security": [
+                {
+                  "apiKey": []
+                }
+              ]
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"querystring\":{\"q\":\"a\"}}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {
+      "credentials": {
+        "https://api.example": {
+          "apiKey": "key"
+        }
+      }
+    },
+    "expected": {
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "refused",
+        "code": "ERR_REFUSED",
+        "refusal": "unusable",
+        "valuesJson": []
+      }
+    }
+  },
+  {
+    "id": "Q32-275",
+    "case": "A missing login document asks nothing when its alternative is unusable anyway",
+    "rules": [
+      "OA32-033",
+      "OA31-098",
+      "OA31-100"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {}
+                }
+              },
+              "security": [
+                {
+                  "auth.json#/components/securitySchemes/key": [],
+                  "d": []
+                },
+                {
+                  "auth.key": []
+                }
+              ],
+              "components": {
+                "securitySchemes": {
+                  "auth.key": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Key"
+                  },
+                  "d": {
+                    "type": "http",
+                    "scheme": "digest"
+                  }
+                }
+              },
+              "$self": "https://docs.example/spec.json"
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "close": true
+      }
+    ],
+    "context": {
+      "credentials": {
+        "https://api.example": {
+          "auth.key": "secret"
+        }
+      }
+    },
+    "resourceReads": [
+      "https://docs.example/auth.json"
+    ],
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "X-Key",
+              "secret"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
+    },
+    "resources": {
+      "https://docs.example/auth.json": {
+        "status": 404,
+        "headers": [],
+        "bodyHex": ""
+      }
+    }
+  },
+  {
+    "id": "Q32-281",
+    "case": "A deprecated scheme does not count beside the one current scheme, which its credential elects",
+    "rules": [
+      "OA32-023",
+      "OA31-100"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {}
+                }
+              },
+              "security": [
+                {
+                  "auth.key": []
+                },
+                {
+                  "new.key": []
+                }
+              ],
+              "components": {
+                "securitySchemes": {
+                  "auth.key": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Key",
+                    "deprecated": true
+                  },
+                  "new.key": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-New"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "close": true
+      }
+    ],
+    "context": {
+      "credentials": {
+        "https://api.example": {
+          "auth.key": "secret",
+          "new.key": "current"
+        }
+      }
+    },
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "X-New",
+              "current"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-287",
+    "case": "A deprecated scheme does not count, so the one current login with a credential is elected",
+    "rules": [
+      "OA32-023",
+      "OA31-100"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {}
+                }
+              },
+              "security": [
+                {
+                  "auth.key": []
+                },
+                {
+                  "now": []
+                },
+                {}
+              ],
+              "components": {
+                "securitySchemes": {
+                  "auth.key": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Key",
+                    "deprecated": true
+                  },
+                  "now": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Now"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "close": true
+      }
+    ],
+    "context": {
+      "credentials": {
+        "https://api.example": {
+          "auth.key": "secret",
+          "now": "current"
+        }
+      }
+    },
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "X-Now",
+              "current"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-288",
+    "case": "A credential held for a query key that a whole query leaves no room for is not passed over for anonymous access",
+    "rules": [
+      "OA32-014",
+      "OA31-098",
+      "OA31-100",
+      "OA31-130"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {
+                    "parameters": [
+                      {
+                        "name": "filter",
+                        "in": "querystring",
+                        "required": true,
+                        "content": {
+                          "application/json": {}
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              "components": {
+                "securitySchemes": {
+                  "k": {
+                    "type": "apiKey",
+                    "in": "query",
+                    "name": "k"
+                  }
+                }
+              },
+              "security": [
+                {
+                  "k": []
+                },
+                {}
+              ]
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"querystring\":{\"filter\":1}}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {
+      "credentials": {
+        "https://api.example": {
+          "k": "secret"
+        }
+      }
+    },
+    "expected": {
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "contextRequired",
+        "code": "CONTEXT_REQUIRED",
+        "valuesJson": [],
+        "requires": {
+          "securityChoices": [
+            []
+          ],
+          "credentialOrigin": "https://api.example"
+        }
+      }
+    }
+  },
+  {
+    "id": "Q32-289",
+    "case": "A member map uses one member as the whole query and ignores the input's other members",
+    "rules": [
+      "OA32-014",
+      "OA31-044",
+      "OA31-043"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {
+                    "parameters": [
+                      {
+                        "name": "filter",
+                        "in": "querystring",
+                        "required": true,
+                        "content": {
+                          "application/json": {}
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get",
+            "input": {
+              "querystring": {
+                "filter": "f"
+              }
+            }
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"f\":{\"a\":1},\"note\":\"x\",\"filter\":2}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items?%7B%22a%22%3A1%7D",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-290",
+    "case": "The JSONata expression for one member as the whole query gives the same request with the same extra members",
+    "rules": [
+      "OA32-014",
+      "OA31-044",
+      "OA31-042"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {
+                    "parameters": [
+                      {
+                        "name": "filter",
+                        "in": "querystring",
+                        "required": true,
+                        "content": {
+                          "application/json": {}
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get",
+            "input": "{\"querystring\": {\"filter\": f}}"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"f\":{\"a\":1},\"note\":\"x\",\"filter\":2}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items?%7B%22a%22%3A1%7D",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-291",
+    "case": "A member map uses one member as the unnamed parts and one as a part's headers and ignores the input's other members",
+    "rules": [
+      "OA32-042",
+      "OA32-043",
+      "OA31-044",
+      "OA31-043"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "post": {
+                    "requestBody": {
+                      "content": {
+                        "multipart/mixed": {
+                          "itemEncoding": {
+                            "contentType": "application/json",
+                            "headers": {
+                              "X-Kind": {
+                                "schema": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "post",
+            "input": {
+              "body": "parts",
+              "partHeaders": {
+                "/0": "heads"
+              }
+            }
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"parts\":[1,2],\"heads\":{\"X-Kind\":\"a\"},\"done\":false,\"none\":null}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "multipart/mixed; boundary=CorpusBoundary"
+            ],
+            [
+              "Content-Length",
+              "141"
+            ]
+          ],
+          "bodyHex": "2d2d436f72707573426f756e646172790d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a582d4b696e643a20610d0a0d0a310d0a2d2d436f72707573426f756e646172790d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a0d0a320d0a2d2d436f72707573426f756e646172792d2d0d0a"
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-292",
+    "case": "The JSONata expression for one member as the unnamed parts and one as a part's headers gives the same request with the same extra members",
+    "rules": [
+      "OA32-042",
+      "OA32-043",
+      "OA31-044",
+      "OA31-042"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "post": {
+                    "requestBody": {
+                      "content": {
+                        "multipart/mixed": {
+                          "itemEncoding": {
+                            "contentType": "application/json",
+                            "headers": {
+                              "X-Kind": {
+                                "schema": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "post",
+            "input": "{\"body\": parts, \"partHeaders\": {\"/0\": heads}}"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"parts\":[1,2],\"heads\":{\"X-Kind\":\"a\"},\"done\":false,\"none\":null}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "multipart/mixed; boundary=CorpusBoundary"
+            ],
+            [
+              "Content-Length",
+              "141"
+            ]
+          ],
+          "bodyHex": "2d2d436f72707573426f756e646172790d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a582d4b696e643a20610d0a0d0a310d0a2d2d436f72707573426f756e646172790d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a0d0a320d0a2d2d436f72707573426f756e646172792d2d0d0a"
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-293",
+    "case": "A member map uses one member as a form with a nested form and ignores the input's other members",
+    "rules": [
+      "OA32-030",
+      "OA31-044",
+      "OA31-043"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "post": {
+                    "requestBody": {
+                      "content": {
+                        "application/x-www-form-urlencoded": {
+                          "encoding": {
+                            "o": {
+                              "contentType": "application/x-www-form-urlencoded"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "post",
+            "input": {
+              "body": "form"
+            }
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"form\":{\"o\":{\"a\":\"1\",\"b\":\"2\"}},\"list\":[],\"zero\":0}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded"
+            ],
+            [
+              "Content-Length",
+              "15"
+            ]
+          ],
+          "bodyHex": "6f3d61253344312532366225334432"
+        }
+      ]
+    }
+  },
+  {
+    "id": "Q32-294",
+    "case": "The JSONata expression for one member as a form with a nested form gives the same request with the same extra members",
+    "rules": [
+      "OA32-030",
+      "OA31-044",
+      "OA31-042"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "post": {
+                    "requestBody": {
+                      "content": {
+                        "application/x-www-form-urlencoded": {
+                          "encoding": {
+                            "o": {
+                              "contentType": "application/x-www-form-urlencoded"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "post",
+            "input": "{\"body\": form}"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"form\":{\"o\":{\"a\":\"1\",\"b\":\"2\"}},\"list\":[],\"zero\":0}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded"
+            ],
+            [
+              "Content-Length",
+              "15"
+            ]
+          ],
+          "bodyHex": "6f3d61253344312532366225334432"
         }
       ]
     }

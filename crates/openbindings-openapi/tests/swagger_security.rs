@@ -4,11 +4,9 @@
 //! what each call sends, or that it sends nothing. Every credential is a made-up value
 //! containing "fake", so one search finds a leaked one.
 //!
-//! When the held credentials satisfy two alternatives, the caller must choose. That follows
-//! "Consequential choices" in the binding specifications' design principles: neither
-//! declaration order nor the availability of a credential selects an authority. Section 7 of
-//! the `openbindings.openapi-2.0` text still says to use the first alternative listed. These
-//! tests describe what the adapter does and do not settle that difference.
+//! Holding credentials never chooses between alternatives that need different ones: the
+//! caller does, with context `security`, whether the credentials satisfy one or several
+//! (OA20-036, OA31-100).
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -367,16 +365,6 @@ fn cases() -> Vec<Case> {
                 Some(json!([{"Basic": [], "OAuth": []}, {"Key": []}])),
             )
         },
-        Case {
-            held: &["Basic", "Key"],
-            needs: &["Key"],
-            headers: &[KEY],
-            asks: &[&["OAuth"], &["Key"]],
-            ..case(
-                "the one satisfied alternative",
-                Some(json!([{"OAuth": ["read"]}, {"Key": []}])),
-            )
-        },
         // An alternative needing credentials is used before the empty one, in either order.
         Case {
             needs: &["OAuth"],
@@ -387,12 +375,11 @@ fn cases() -> Vec<Case> {
             )
         },
         Case {
-            needs: &["Basic", "Query"],
+            needs: &["Query"],
             target: WITH_QUERY_KEY,
-            headers: &[BASIC],
             ..case(
                 "no credentials, listed first",
-                Some(json!([{}, {"Basic": [], "Query": []}])),
+                Some(json!([{}, {"Query": []}])),
             )
         },
         case("only no credentials", Some(json!([{}]))),
@@ -507,6 +494,52 @@ async fn two_satisfied_alternatives_ask_which_and_an_explicit_choice_is_honored(
             sends(&case, &request, &get(PLAIN, headers)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn holding_the_credentials_of_one_of_several_alternatives_does_not_choose_it() {
+    // Neither order nor an empty alternative beside them changes that.
+    for (security, offers) in [
+        (
+            json!([{"OAuth": ["read"]}, {"Key": []}]),
+            vec![&["OAuth"][..], &["Key"]],
+        ),
+        (
+            json!([{"Key": []}, {"OAuth": ["read"]}]),
+            vec![&["Key"][..], &["OAuth"]],
+        ),
+        (
+            json!([{}, {"Key": []}, {"Basic": [], "Query": []}]),
+            vec![&[][..], &["Key"], &["Basic", "Query"]],
+        ),
+    ] {
+        let name = security.to_string();
+        let mut context = holding(ORIGIN, &["Key", "Second"]);
+        asks(&name, &request(Some(&security), Some(&context)), &offers).await;
+        context["security"] = json!(["Key"]);
+        let request = request(Some(&security), Some(&context));
+        sends(&name, &request, &get(PLAIN, &[KEY])).await;
+    }
+    // With none held, the empty alternative is used where there is one.
+    let security = json!([{}, {"Key": []}, {"OAuth": ["read"]}]);
+    let request = request(Some(&security), Some(&holding(ORIGIN, &["Second"])));
+    sends("none held", &request, &get(PLAIN, &[])).await;
+}
+
+#[tokio::test]
+async fn a_login_held_in_part_asks_before_going_on_without_one() {
+    let security = json!([{}, {"Basic": [], "Query": []}]);
+    let offers = [&[][..], &["Basic", "Query"]];
+    for held in ["Basic", "Query"] {
+        let mut context = holding(ORIGIN, &[held, "Key"]);
+        asks(held, &request(Some(&security), Some(&context)), &offers).await;
+        context["security"] = json!([]);
+        let request = request(Some(&security), Some(&context));
+        sends(held, &request, &get(PLAIN, &[])).await;
+    }
+    let context = holding(ORIGIN, &["Basic", "Query"]);
+    let request = request(Some(&security), Some(&context));
+    sends("both held", &request, &get(WITH_QUERY_KEY, &[BASIC])).await;
 }
 
 #[tokio::test]

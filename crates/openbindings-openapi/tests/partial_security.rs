@@ -1,7 +1,8 @@
-//! OpenAPI 3.2 security with an unavailable scheme resource: only an explicit `security`
-//! set naming a fully resolved alternative is used, and only for the call that names it.
-//! No held credential, earlier call, cached reading or 401 elects or supplies another
-//! alternative. Complete descriptions and the 3.0 and 3.1 kinds keep their own behavior.
+//! Security with an unavailable scheme resource: only an explicit `security` set naming a
+//! usable alternative is used, and only for the call that names it. Without one the call
+//! asks, and offers the alternatives that can be used (OA31-100, OA32-033). No held
+//! credential, earlier call or cached reading elects one. Under OpenAPI 3.2 no other
+//! alternative's credential then fills a shared parameter.
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
@@ -11,14 +12,17 @@ use openbindings_invocation::{BindingInvoker, CancellationToken};
 use openbindings_openapi::{
     KIND_30, KIND_31, KIND_32, OpenApi, Options, Preflight, ResourceInput, ResourceLayout,
 };
-use sdk::{Call, TestCall, alternatives, challenge, selected};
+use sdk::{alternatives, challenge, selected};
 use serde_json_compat::{Map, Value, json};
 use wire::{Seen, Source, Wire, call, host, host_status, source};
 
 const ORIGIN: &str = "https://api.example.test";
 /// Never supplied, except to make the description complete.
 const AUTH: &str = "https://docs.example.test/auth.json";
-const SELECTION_REQUIRED: &str = "security-selection-required";
+/// What a call asks to choose from: each alternative of [`document`] but `Remote`.
+const USABLE: [&[&str]; 3] = [&["Key"], &["Token"], &[]];
+
+const VERSIONS: [(&str, &str); 3] = [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")];
 
 /// `Remote` resolves only through [`AUTH`]; the other alternatives are complete.
 fn document(version: &str) -> Value {
@@ -99,23 +103,21 @@ fn credentials(wire: &Wire) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// The reason code of a call refused before anything is sent.
-async fn refusal<P: BindingInvoker>(
+/// The `security` sets a call asks to choose from before it sends anything.
+async fn asked<P: BindingInvoker>(
     provider: &P,
     src: &Source,
     path: &str,
     context: Option<&Value>,
-) -> String {
-    let binding = json!({"path": path, "method": "get"});
-    let request = sdk::request(&src.kind, &src.data, &binding, context);
-    let (result, why) = sdk::diagnosed(provider, request, &["{}"]).await;
-    assert_eq!(
-        result.unwrap_err().code(),
-        "ERR_REFUSED",
-        "{path} {context:?}"
-    );
-    let why = why.expect("a refusal reports its reason");
-    sdk::openapi(&why).refusal().unwrap().code().to_owned()
+) -> Vec<Vec<String>> {
+    let error = call(provider, src, path, "get", &["{}"], context)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "CONTEXT_REQUIRED", "{path} {context:?}");
+    alternatives(&challenge(&error))
+        .iter()
+        .map(selected)
+        .collect()
 }
 
 #[tokio::test]
@@ -149,8 +151,8 @@ async fn one_cached_profile_never_carries_an_election_into_another_call() {
         for path in ["/items", "/other"] {
             for context in unchosen() {
                 assert_eq!(
-                    refusal(&provider, &src, path, context.as_ref()).await,
-                    SELECTION_REQUIRED,
+                    asked(&provider, &src, path, context.as_ref()).await,
+                    USABLE,
                     "after {choice:?}: {path} {context:?}"
                 );
             }
@@ -166,8 +168,8 @@ async fn one_cached_profile_never_carries_an_election_into_another_call() {
         &["Key", "Remote"][..],
     ] {
         assert_eq!(
-            refusal(&provider, &src, "/items", Some(&elected(choice, &both))).await,
-            SELECTION_REQUIRED,
+            asked(&provider, &src, "/items", Some(&elected(choice, &both))).await,
+            USABLE,
             "{choice:?}"
         );
     }
@@ -181,7 +183,7 @@ async fn one_cached_profile_never_carries_an_election_into_another_call() {
         )
         .unwrap()
     };
-    let required = |outcome: Preflight| matches!(outcome, Preflight::Refused(why) if why.code() == SELECTION_REQUIRED);
+    let required = |outcome: Preflight| matches!(outcome, Preflight::Challenge(_));
     assert!(matches!(
         preflight(Some(&elected(&["Key"], &["Key"]))),
         Preflight::Ready
@@ -217,16 +219,16 @@ async fn one_cached_profile_never_carries_an_election_into_another_call() {
     let wire = seen.borrow_mut().pop().unwrap();
     assert_eq!(credentials(&wire), [("authorization", "Bearer held-Token")]);
     assert_eq!(
-        refusal(&provider, &src, "/other", Some(&held(&both))).await,
-        SELECTION_REQUIRED
+        asked(&provider, &src, "/other", Some(&held(&both))).await,
+        USABLE
     );
 
     // A provider sharing the cached reading inherits no choice from this one.
     let other = Seen::default();
     let shared = provider.share(host(other.clone()));
     assert_eq!(
-        refusal(&shared, &src, "/items", Some(&held(&both))).await,
-        SELECTION_REQUIRED
+        asked(&shared, &src, "/items", Some(&held(&both))).await,
+        USABLE
     );
     call(
         &shared,
@@ -240,8 +242,8 @@ async fn one_cached_profile_never_carries_an_election_into_another_call() {
     .unwrap();
     assert_eq!(credentials(&other.borrow()[0]), [("x-key", "held-Key")]);
     assert_eq!(
-        refusal(&provider, &src, "/items", Some(&held(&both))).await,
-        SELECTION_REQUIRED
+        asked(&provider, &src, "/items", Some(&held(&both))).await,
+        USABLE
     );
     assert!(seen.borrow().is_empty());
 }
@@ -378,32 +380,87 @@ async fn a_shared_parameter_takes_only_the_elected_alternatives_key() {
     assert_eq!(whole.borrow()[0].target, format!("{ORIGIN}/items?k=held-b"));
 }
 
+/// `Remote` cannot be used whatever its document says, since `Digest` is excluded.
 #[tokio::test]
-async fn downlevel_kinds_take_no_election_past_an_unavailable_scheme() {
-    // Partial selection is the 3.2 kind's: under 3.0 and 3.1 a missing scheme resource
-    // leaves the target unusable, whatever the context elects or holds.
-    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
-        let src = source(kind, &document(version), None);
-        let binding = json!({"path": "/items", "method": "get"});
-        let mut codes = vec![];
-        for context in [
-            held(&["Key"]),
-            elected(&["Key"], &["Key"]),
-            elected(&[], &["Key"]),
-        ] {
-            let request = sdk::request(kind, &src.data, &binding, Some(&context));
-            match OpenApi::default()
-                .call_result(&request, Some(&sdk::value(&json!({}))))
-                .await
-            {
-                Ok(Call::Refused(why)) => codes.push(why.code()),
-                outcome => panic!("{version} {context}: {outcome:?}"),
-            }
-        }
-        assert!(
-            codes.iter().all(|code| *code == codes[0]),
-            "{version} {codes:?}"
+async fn a_missing_scheme_of_an_alternative_unusable_anyway_asks_nothing() {
+    for (kind, version) in VERSIONS {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["Digest"] =
+            json!({"type": "http", "scheme": "digest"});
+        document["security"] = json!([{"Remote": [], "Digest": []}, {"Key": []}]);
+        let src = source(kind, &document, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        call(
+            &provider,
+            &src,
+            "/items",
+            "get",
+            &["{}"],
+            Some(&held(&["Key"])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            credentials(&seen.borrow()[0]),
+            [("x-key", "held-Key")],
+            "{version}"
         );
-        assert_ne!(codes[0], SELECTION_REQUIRED, "{version}");
     }
+}
+
+#[tokio::test]
+async fn every_kind_asks_and_refuses_when_nothing_is_left() {
+    for (kind, version) in VERSIONS {
+        let src = source(kind, &document(version), None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        for context in [
+            None,
+            Some(held(&["Key"])),
+            Some(elected(&["Remote"], &["Key"])),
+        ] {
+            assert_eq!(
+                asked(&provider, &src, "/items", context.as_ref()).await,
+                USABLE,
+                "{version} {context:?}"
+            );
+        }
+        assert!(seen.borrow().is_empty(), "{version}");
+        for (choice, expected) in [(vec!["Key"], vec![("x-key", "held-Key")]), (vec![], vec![])] {
+            let context = elected(&choice, &["Key"]);
+            call(&provider, &src, "/items", "get", &["{}"], Some(&context))
+                .await
+                .unwrap();
+            let wire = seen.borrow_mut().pop().unwrap();
+            assert_eq!(credentials(&wire), expected, "{version} {choice:?}");
+        }
+
+        let mut alone = document(version);
+        alone["security"] = json!([{"Remote": []}]);
+        let src = source(kind, &alone, None);
+        for context in [None, Some(elected(&["Remote"], &["Key"]))] {
+            let error = call(&provider, &src, "/items", "get", &["{}"], context.as_ref())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED", "{version} {context:?}");
+        }
+        assert!(seen.borrow().is_empty(), "{version}");
+    }
+}
+
+/// Before OpenAPI 3.2, `b` fills the required parameter it shares with the elected `a`, with
+/// a document missing as without (OA31-098).
+#[tokio::test]
+async fn earlier_kinds_still_take_another_schemes_key_for_a_shared_parameter() {
+    let mut document = shared_parameter_document();
+    document["openapi"] = json!("3.1.2");
+    let src = source(KIND_31, &document, None);
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let context = elected(&["a"], &["b"]);
+    call(&provider, &src, "/items", "get", &["{}"], Some(&context))
+        .await
+        .unwrap();
+    assert_eq!(seen.borrow()[0].target, format!("{ORIGIN}/items?k=held-b"));
 }
