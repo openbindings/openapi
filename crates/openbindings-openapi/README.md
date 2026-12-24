@@ -395,9 +395,9 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 620 vectors give 607 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 278 vectors give 270 passes and 8 refusals,
+the 3.2 delta corpus's 279 vectors give 271 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 204 merged vectors, 90 for 3.1, 11 for 3.0 and 103 for 3.2, and hold 21
+whole merged corpus: the copies lack 203 merged vectors, 90 for 3.1, 11 for 3.0 and 102 for 3.2, and hold 20
 in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
 S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
 [3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
@@ -698,6 +698,8 @@ What the request carries:
   is sent as one `name=value` pair, and an object is sent as `name[member]=value` pairs
   whether `explode` is true, false or absent. An array under `deepObject`, and an array or
   object under exploded `spaceDelimited` or `pipeDelimited`, needs the binding's `arrayFormat`.
+  OAS 3.2 admits only an object under `deepObject`, so there a primitive or an array, or such
+  an item of a form member's array, cannot be sent (OA32-031).
   `deepObject` under a parameter name holding `[` or `]` serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
   refuses. A pull reports a
@@ -2474,7 +2476,7 @@ it: a required request body declaring only `multipart/*` types other than
 alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), and every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
-`OA31-093` (`server-scheme-excluded`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
+`OA31-093` (`server-scheme-excluded`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`, but neither in 3.2, where pull leaves out a shape that admits no object. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
 parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
 a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 (`OA31-091`), `path-dot-segment-unusable` (`OA31-027`),

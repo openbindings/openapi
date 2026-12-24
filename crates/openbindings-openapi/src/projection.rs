@@ -2591,8 +2591,11 @@ impl<'a> Projector<'a> {
                 J::str(method),
             ),
         ];
+        let offered = |at: &str, name: &str| {
+            !(dropped.iter()).any(|dropped| dropped.location == at && dropped.name == name)
+        };
         if let Some(formats) =
-            crate::formats::proposed(profile, media.as_deref(), binding, &mut notes)
+            crate::formats::proposed(profile, media.as_deref(), binding, offered, &mut notes)
         {
             data.push(("arrayFormat", formats));
         }
@@ -3190,11 +3193,17 @@ impl<'a> Projector<'a> {
                 .is_some_and(|s| s.as_str() == Some("deepObject"));
             if deep && location == "query" && param.array_formats.scalar {
                 let explode = declaration.get("explode").and_then(|v| v.as_bool());
+                let object_only = self.kind == Kind::OpenApi32;
                 let mut message = format!(
-                    "The query parameter {} uses deepObject, and a primitive is sent under its name (OA31-059).",
-                    crate::stop::quoted(param.name())
+                    "The query parameter {} uses deepObject, and {}.",
+                    crate::stop::quoted(param.name()),
+                    if object_only {
+                        "a call can send only an object, not a primitive (OA32-031)"
+                    } else {
+                        "a primitive is sent under its name (OA31-059)"
+                    }
                 );
-                if explode != Some(true) {
+                if explode != Some(true) && !object_only {
                     message.push_str(" Its object members use the exploded reading.");
                 }
                 self.charge(message.len())?;
@@ -3229,7 +3238,15 @@ impl<'a> Projector<'a> {
                 }
                 StyleShape::default()
             } else if location == "query" {
-                StyleShape::default()
+                let mut shape = StyleShape::default();
+                if deep
+                    && self.kind == Kind::OpenApi32
+                    && let Some(schema) = &description
+                    && self.excludes(&schema.value, Values::Object)?
+                {
+                    shape.reason = Some(NO_DEEP_OBJECT.into());
+                }
+                shape
             } else if let Some(schema) = &description {
                 self.style_shape(&schema.value, deep)?
             } else {
@@ -3251,16 +3268,21 @@ impl<'a> Projector<'a> {
                         declaration.location().pointer,
                     )));
                 }
+                let rule = if location == "query" {
+                    "OA32-031"
+                } else {
+                    "OA31-059"
+                };
+                let why = if reason == NO_DEEP_OBJECT {
+                    "deepObject takes an object and the parameter schema admits none"
+                } else {
+                    reason
+                };
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
-                    rule: Some("OA31-059"),
-                    why: if reason == NO_DEEP_OBJECT {
-                        "deepObject takes an object and the parameter schema admits none (OA31-059)"
-                            .into()
-                    } else {
-                        format!("{reason} (OA31-059)")
-                    },
+                    rule: Some(rule),
+                    why: format!("{why} ({rule})"),
                 });
                 continue;
             }

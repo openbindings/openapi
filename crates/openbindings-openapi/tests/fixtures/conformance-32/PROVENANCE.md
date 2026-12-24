@@ -18,15 +18,16 @@ With what commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` changes for these ru
 
 - what a body's type decides leaves the choice to `media` (OA32-021): Q32-031, Q32-187 to
   Q32-190 and Q32-282;
-- `partMedia` makes no choice for a whole query (OA32-014): Q32-253.
+- `partMedia` makes no choice for a whole query (OA32-014): Q32-253;
+- `deepObject` takes only an object (OA32-031): Q32-086 and Q32-193.
 
 The counts in `README.md` are those of the earlier commit.
 Each vector is counted once, in the file `format.json` names for it. `README.md` is the
 specification's own account of that corpus. Its relative references refer to the
 specification's source repository, not to this folder.
 
-The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 103
-of them and holds Q32-032, Q32-033, Q32-048, Q32-069, Q32-070, Q32-086, Q32-099, Q32-121, S32-057 and S32-058 in an older form, so a count of passes is one of this copy.
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 102
+of them and holds Q32-032, Q32-033, Q32-048, Q32-069, Q32-070, Q32-099, Q32-121, S32-057 and S32-058 in an older form, so a count of passes is one of this copy.
 
 Seven vectors of the merged corpus are known to fail with this adapter:
 
@@ -40,7 +41,7 @@ Seven vectors of the merged corpus are known to fail with this adapter:
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |
-| `format.json` | `4524d456400da87422c56f4252be651d5a1fb2c146db95a2cd4f3e9e18e5242b` |
-| `requests.json` | `eb906a1c28131a940e0e7a38539fbeaad3f75dad4d62dd4956a2e95532753e93` |
+| `format.json` | `c94bbf32e90ec4b48eae91a287513f3617c910c86199d89ac25975c7d42ce84d` |
+| `requests.json` | `f83ffd764def8fa35f12eb219b5e60f7a6b73ca35798fbe56b4b6ac85ca0bcad` |
 | `responses.json` | `4212b3d2110458d3b4758b7556d660c57c000297809e708a9551519e90bfce6f` |
 | `sequence-values.md` | `eb378872a74c5d1419082ab3113cecad98a34f54e92f07e47af2045afd68042e` |

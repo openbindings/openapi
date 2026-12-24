@@ -5152,9 +5152,7 @@ fn part_media_for_pull<'a>(
             || media.is_some_and(|m| b.applies_chosen(m, projected.as_deref()))
     });
     let mut parts = BTreeMap::new();
-    parts.extend(
-        part_entries(projection.data.get("partMedia")).filter(|_| same_body),
-    );
+    parts.extend(part_entries(projection.data.get("partMedia")).filter(|_| same_body));
     parts.extend(
         part_entries(data.part_media)
             .filter(|(name, choice)| profile.matches_part_media(media, name, choice)),
@@ -5355,7 +5353,8 @@ fn wire(
         }
         (media, _) => media,
     };
-    let formats = crate::formats::proposed(profile, media, Some(data), &mut Vec::new());
+    let formats =
+        crate::formats::proposed(profile, media, Some(data), |_, _| true, &mut Vec::new());
     let formatted = formats.as_ref().and_then(|value| {
         JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()
     });

@@ -106,6 +106,7 @@ pub(crate) fn proposed(
     profile: &Profile,
     media: Option<&str>,
     held: Option<&BindingData<'_>>,
+    offered: impl Fn(&str, &str) -> bool,
     notes: &mut Vec<(&'static str, String, Option<Remedy>)>,
 ) -> Option<crate::projection::J> {
     use crate::projection::J;
@@ -113,6 +114,9 @@ pub(crate) fn proposed(
     for (at, entries) in profile.formats(media) {
         let mut fields = Vec::new();
         for (field, choice) in entries {
+            if !offered(at, field) {
+                continue;
+            }
             if choice.formats.item_unrepresentable {
                 notes.push(("form-item-not-sendable", message!("The {} field {:?} has a declared array item that no form can write as one pair (OA32-030).", at, field).into(), None));
                 continue;

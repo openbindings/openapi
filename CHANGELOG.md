@@ -16,6 +16,11 @@
   choices only. The adapter reads no choice for a whole query yet, so such a member
   cannot be sent. Leave it out where it is optional.
 
+- Refuse a primitive or an array under `deepObject` in OpenAPI 3.2, whose style table admits an
+  object alone, in a query parameter, a form and a whole query. It was sent as `name=value`,
+  as OpenAPI 3.0 and 3.1 still send a primitive. A pull leaves out a 3.2 parameter or form
+  member whose schema admits no object.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and

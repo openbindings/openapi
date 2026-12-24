@@ -208,10 +208,7 @@ async fn whole_query_and_body_use_their_own_named_encodings() {
     let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
     let result = sdk::result_json(&sdk::pulled(&provider, KIND_32, &source.data).await);
     let data = &result["additions"]["bindings"]["sales.api"]["data"];
-    assert_eq!(
-        data["partMedia"],
-        json!({"tag":"application/json"})
-    );
+    assert_eq!(data["partMedia"], json!({"tag":"application/json"}));
     let input = r#"{"filter":{"from":"x"},"payload":{"tag":"y","from":"z"}}"#;
     wire::call_bound(&provider, &source, data, &[input], None)
         .await

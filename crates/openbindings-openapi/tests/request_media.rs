@@ -2899,3 +2899,73 @@ async fn wildcard_ambiguity_uses_the_applicable_key_and_its_body_schema() {
         }
     }
 }
+
+/// OAS 3.2 gives `deepObject` a row for an object alone, so a primitive or an array cannot be
+/// sent, in a parameter, a form or a whole query (OA32-031). 3.1 leaves it undefined and
+/// OA31-059 sends a primitive as `name=value`.
+#[tokio::test]
+async fn openapi32_deep_object_takes_only_an_object() {
+    use openbindings_openapi::KIND_32;
+    let deep = json!({"q":{"style":"deepObject","explode":true}});
+    let open = json!({"type":["integer","string","object"]});
+    let form = json!({"application/x-www-form-urlencoded":{"schema":{"type":"object",
+        "properties":{"q":open}},"encoding":deep}});
+    let api = |version: &str| {
+        let mut api = json!({"openapi":version,"info":{"title":"Deep","version":"1"},
+            "servers":[{"url":"https://media.example.test"}],"paths":{
+                "/query":{"post":{"parameters":[{"name":"q","in":"query","style":"deepObject",
+                    "explode":true,"schema":open}],"responses":{"204":{"description":"empty"}}}},
+                "/form":{"post":{"requestBody":{"content":form},"responses":{"204":{"description":"empty"}}}}
+        }});
+        if version.starts_with("3.2") {
+            api["paths"]["/whole"] = json!({"post":{"parameters":[
+                {"name":"all","in":"querystring","content":form}],"responses":{"204":{"description":"empty"}}}});
+        }
+        api
+    };
+    let held = source(KIND_32, &api("3.2.1"), None);
+    let inputs = |value: &str| {
+        [
+            ("/query", format!(r#"{{"query":{{"q":{value}}}}}"#)),
+            ("/form", format!(r#"{{"body":{{"q":{value}}}}}"#)),
+            (
+                "/whole",
+                format!(r#"{{"querystring":{{"all":{{"q":{value}}}}}}}"#),
+            ),
+        ]
+    };
+    for value in ["1", r#""a""#, "false", "[1]", r#"[{"a":1},2]"#] {
+        for (path, input) in inputs(value) {
+            let provider = OpenApi::default().with_transport(host(Seen::default()));
+            let data = json!({"path":path,"method":"post"});
+            let request = sdk::request(KIND_32, &held.data, &data, None);
+            let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+            let why = why.unwrap().to_string();
+            assert!(why.contains("OA32-031"), "{path} {value}: {why}");
+        }
+    }
+    for (path, input) in inputs(r#"{"a":"1"}"#) {
+        let provider = OpenApi::default().with_transport(host(Seen::default()));
+        let data = json!({"path":path,"method":"post"});
+        let request = sdk::request(KIND_32, &held.data, &data, None);
+        let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+        assert!(why.is_none(), "{path}: {}", why.unwrap());
+        let wire = send(&held, path, "post", None, &input).await.unwrap();
+        let sent = format!("{} {}", wire.target, wire.body.unwrap_or_default());
+        assert!(sent.contains("q%5Ba%5D=1"), "{path} {sent}");
+    }
+    // Undefined values are left out before the value's type is read (OA32-030).
+    for value in ["null", "[]", "{}"] {
+        for (path, input) in inputs(value) {
+            send(&held, path, "post", None, &input).await.unwrap();
+        }
+    }
+    let earlier = source(KIND_31, &api("3.1.2"), None);
+    let [query, form, _] = inputs("1");
+    let wire = send(&earlier, query.0, "post", None, &query.1)
+        .await
+        .unwrap();
+    assert_eq!(wire.target, "https://media.example.test/query?q=1");
+    let wire = send(&earlier, form.0, "post", None, &form.1).await.unwrap();
+    assert_eq!(wire.body.as_deref(), Some("q=1"));
+}

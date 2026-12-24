@@ -584,6 +584,12 @@ async fn nulls_that_an_array_format_would_have_to_write_are_refused() {
             let binding =
                 json!({"path":"/items","method":"get","arrayFormat":{"query":{"c":format}}});
             for field in [json!(["x", null]), json!([null]), json!({"a":null})] {
+                // 3.2 takes no array under deepObject, whatever it holds.
+                let rule = if style == "deepObject" && field.is_array() {
+                    "OA32-031"
+                } else {
+                    "OA31-059"
+                };
                 let input = JsonValue::parse(json!({"query":{"c":field}}).to_string()).unwrap();
                 let result = OpenApi::default()
                     .call_result(
@@ -595,7 +601,7 @@ async fn nulls_that_an_array_format_would_have_to_write_are_refused() {
                 assert!(
                     matches!(result, Call::Refused(ref refused)
                     if refused.class() == Some(openbindings_openapi::RefusalClass::CannotBeSent)
-                    && refused.message().is_some_and(|text| text.contains("OA31-059") && text.contains("\"c\""))),
+                    && refused.message().is_some_and(|text| text.contains(rule) && text.contains("\"c\""))),
                     "{style} {format} {field}: {result:?}"
                 );
             }

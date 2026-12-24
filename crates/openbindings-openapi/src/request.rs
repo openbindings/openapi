@@ -1409,9 +1409,41 @@ fn checked<'n>(
             ));
         }
         if *location == "querystring" {
+            if let Some(query) = &profile.whole_query
+                && let Some((member, why)) = crate::form::deep_object_member(*value, query.view())
+            {
+                return Err(crate::stop::classified(
+                    "body-unsendable",
+                    message!(
+                        "The form member {:?} cannot be sent: {}.",
+                        member,
+                        why.message
+                    ),
+                    crate::RefusalClass::CannotBeSent,
+                    origin
+                        .remedy(location, name)
+                        .member(&pointer_token(&member)),
+                ));
+            }
             let value = crate::form::canonical_field(*value, limits).map_err(unsendable)?;
             place_value(parameter_location, name, &value);
             continue;
+        }
+        // 3.1 leaves a scalar or array under `deepObject` undefined, which OA31-059 fills in.
+        // 3.2's style table admits an object alone.
+        if *location == "query"
+            && profile.kind == Kind::OpenApi32
+            && value.kind() != JsonKind::Object
+            && let Some(style) = profile.query_styles.get(name)
+            && style.style == QueryKind::DeepObject
+            && !undefined(*value, Some(style))
+        {
+            return Err(unsendable(wrong_kind(
+                *value,
+                origin,
+                name,
+                "deepObject takes an object (OA32-031)",
+            )));
         }
         if *location == "cookie" && profile.raw_cookies.contains(name)
             || *location == "query"
@@ -1571,9 +1603,42 @@ pub(super) fn scalar_text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, st
     }
 }
 
+/// Why a query value of this JSON type cannot be sent, with what its style `needs`.
+fn wrong_kind(
+    value: JsonRef<'_>,
+    origin: &ParameterInput<'_>,
+    name: &str,
+    needs: &'static str,
+) -> ValueProblem {
+    ValueProblem::from(message!(
+        "{}{} is {}, and {}",
+        Message::from(if matches!(origin, ParameterInput::Constant) {
+            "the binding's constant at "
+        } else {
+            "the value at "
+        }),
+        origin.query_pointer(name),
+        Message::from(kind_name(value.kind())),
+        Message::from(needs)
+    ))
+}
+
+/// A JSON type as a refusal names a value of it.
+pub(super) fn kind_name(kind: JsonKind) -> &'static str {
+    match kind {
+        JsonKind::Array => "an array",
+        JsonKind::Object => "an object",
+        JsonKind::Number => "a number",
+        JsonKind::Boolean => "a boolean",
+        JsonKind::String => "a string",
+        JsonKind::Null => "null",
+    }
+}
+
 /// Why a query value cannot be sent under its style before the client writes it. A
 /// `spaceDelimited` or `pipeDelimited` scalar has no row in OAS's style table and cannot be.
-/// A `deepObject` scalar has none either, but the kinds send it as one pair (OA31-059). Nor can
+/// A `deepObject` scalar has none either, but the kinds up to 3.1 send it as one pair
+/// (OA31-059), and 3.2 refuses it first (OA32-031). Nor can
 /// data whose written form holds the written form of its style's delimiter (OA31-067).
 /// So under `spaceDelimited` and `pipeDelimited` a name or value holding a space or `|`,
 /// which encode to the delimiter's `%20` or `%7C`, cannot be sent, nor, under
@@ -1595,30 +1660,11 @@ fn query_problem(
         QueryKind::Form => "form",
     };
     if !query_accepts_kind(query.style, value.kind()) {
-        let needs = if query.style == QueryKind::DeepObject {
-            " takes an object"
-        } else {
-            " takes an array or object"
+        let needs = match query.style {
+            QueryKind::SpaceDelimited => "spaceDelimited takes an array or object (OA31-059)",
+            _ => "pipeDelimited takes an array or object (OA31-059)",
         };
-        let kind = match value.kind() {
-            JsonKind::Array => "an array",
-            JsonKind::Number => "a number",
-            JsonKind::Boolean => "a boolean",
-            JsonKind::String => "a string",
-            _ => "an undefined value",
-        };
-        return Some(ValueProblem::from(message!(
-            "{}{} is {}, and {}{} (OA31-059)",
-            Message::from(if matches!(origin, ParameterInput::Constant) {
-                "the binding's constant at "
-            } else {
-                "the value at "
-            }),
-            origin.query_pointer(name),
-            Message::from(kind),
-            Message::from(style),
-            Message::from(needs)
-        )));
+        return Some(wrong_kind(value, origin, name, needs));
     }
     let triple = |text: &str, hex: &[u8]| {
         text.as_bytes()

@@ -116,11 +116,11 @@ fn cases() -> [Case; 8] {
             invoked: Err("body-unsendable"),
         },
         Case {
-            name: "control: each array item is one pair",
+            name: "array item is no object",
             schema: json!({"type": "array"}),
             value: json!(["x", "y"]),
             entry: false,
-            invoked: Ok("v=x&v=y"),
+            invoked: Err("body-unsendable"),
         },
     ]
 }

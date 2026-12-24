@@ -391,6 +391,37 @@ fn deep_object(encoding: &Value) -> bool {
         .get("style")
         .is_some_and(|s| s.as_str() == Some("deepObject"))
 }
+
+/// Why a style-branch form member's value cannot be sent under `deepObject` in 3.2, whose
+/// table admits an object alone, for each item of an array (OA32-019, OA32-031).
+fn deep_object_value(encoding: Option<&Value>, value: JsonRef<'_>) -> Option<ValueProblem> {
+    if !encoding.is_some_and(deep_object) {
+        return None;
+    }
+    let refused = |v: JsonRef<'_>| !matches!(v.kind(), JsonKind::Object | JsonKind::Null);
+    let (lead, kind) = match value.elements() {
+        Some(mut items) => ("one of its items is ", items.find(|v| refused(*v))?.kind()),
+        None => ("its value is ", Some(value).filter(|v| refused(*v))?.kind()),
+    };
+    Some(ValueProblem::from(message!(
+        "{}{}, and deepObject takes an object (OA32-031)",
+        Message::from(lead),
+        Message::from(crate::request::kind_name(kind))
+    )))
+}
+
+/// The first member of a 3.2 whole query's form that [`deep_object_value`] refuses.
+pub(crate) fn deep_object_member(
+    value: JsonRef<'_>,
+    form: Form<'_>,
+) -> Option<(String, ValueProblem)> {
+    value.members()?.find_map(|member| {
+        let name = member.name.as_str()?;
+        let why = deep_object_value(form.encoding?.get(&name).as_ref(), member.value)?;
+        Some((name.into_owned(), why))
+    })
+}
+
 /// The `multipart/form-data` fields of `body`, for the client or adapter to frame, within the client's
 /// request limits as it charges them ([`Charges`]), or why they cannot be sent here. A
 /// member that contributes no part is left out. A boundary attempt selects adapter framing.
@@ -1233,6 +1264,12 @@ fn plan<'a>(
         let identity = multipart && !form.openapi30 && styled && identity_part(part_schema);
         if !sends(member.value, styled && !identity) {
             continue;
+        }
+        if form.openapi32
+            && styled
+            && let Some(why) = deep_object_value(encoding.as_ref(), member.value)
+        {
+            return Err(Unsendable::member(&name, why));
         }
         sending.push((name, member.value, encoding, property));
     }
@@ -2187,6 +2224,28 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 return Err(excluded(part_name_problem(name)));
             }
             Ok(Plan::NestedForm) => Projected::AsDeclared,
+            // Each item of an array takes the style by itself (OA32-019).
+            Ok(Plan::Styled(encoding))
+                if form.openapi32
+                    && deep_object(&encoding)
+                    && match property_type {
+                        Some("array") => (property.get("items").as_ref())
+                            .and_then(|items| rules.property_type(Some(items)))
+                            .is_some_and(|ty| ty != "object"),
+                        ty => ty.is_some_and(|ty| ty != "object"),
+                    } =>
+            {
+                let why = message!(
+                    "The form member {:?} uses deepObject, which takes an object, and its schema admits none (OA32-031).",
+                    name
+                );
+                if requires_member(schema, name) {
+                    return Err(ProjectionProblem::Member(name.to_owned(), why));
+                }
+                let remedy = crate::Remedy::description(property.location().pointer);
+                out.unusable_members.push((name.to_owned(), why, remedy));
+                Projected::Omitted
+            }
             Ok(Plan::Styled(encoding)) => {
                 let required = requires_member(schema, name);
                 out.styled_members
