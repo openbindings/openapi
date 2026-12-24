@@ -549,6 +549,8 @@ struct Key {
     formats: crate::formats::Choices,
     excluded: Option<Exclusion>,
 }
+/// The code of a body whose media type this implementation does not write.
+const MEDIA_UNIMPLEMENTED: &str = "request-media-unimplemented";
 /// Why a body under a declared key is not sent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Exclusion {
@@ -556,13 +558,15 @@ enum Exclusion {
     Kind(&'static str),
     /// A 3.2 form whose parts may be a list, which this implementation does not write.
     ListForm,
+    /// A 3.2 sequence of items, which this implementation does not write.
+    Sequence,
 }
-/// A selection that is not sent: why, what to do, and whether the kind admits it, so that
-/// only this implementation stands in the way.
+/// A selection that is not sent: why, what to do, and a pull's code for it where the kind
+/// admits it, so that only this implementation stands in the way.
 pub(crate) struct ExcludedChoice {
     pub cause: Message,
     pub remedy: crate::Remedy,
-    pub unsupported: bool,
+    pub unsupported: Option<&'static str>,
 }
 /// Whether a body under this declared key may be read as a form: a form media type, or a
 /// range a binding's form `media` can apply.
@@ -730,7 +734,7 @@ impl RequestMedia {
         let swagger =
             reader.document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
         if body.media_unrestricted && !unrestricted && (body.required || !swagger) {
-            return Ok(Err("request-media-unimplemented"));
+            return Ok(Err(MEDIA_UNIMPLEMENTED));
         }
         let content = body.declaration.target.get("content");
         let written: Vec<&str> = match content.as_ref().and_then(Value::members) {
@@ -897,9 +901,16 @@ impl RequestMedia {
                     media.unusable = true;
                 }
                 // An `itemSchema` describes the items of a sequential type alone (OA32-041).
-                key.excluded = key.media.sequential().then_some(Exclusion::Kind(
-                    "sequential content has no single input value mapping (OA32-021)",
-                ));
+                key.excluded =
+                    key.media
+                        .sequential()
+                        .then_some(if key.media.is("multipart", "mixed") {
+                            Exclusion::Kind(
+                                "sequential content has no single input value mapping (OA32-021)",
+                            )
+                        } else {
+                            Exclusion::Sequence
+                        });
             }
             use dynamic_openapi_client::inspect::BodyFields;
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
@@ -993,12 +1004,15 @@ impl RequestMedia {
             && media.keys.iter().enumerate().all(|(index, key)| {
                 key.media.excluded_multipart()
                     || (query
-                        && (matches!(key.excluded, Some(Exclusion::Kind(_)))
+                        && (matches!(key.excluded, Some(Exclusion::Kind(_) | Exclusion::Sequence))
                             || key.media.concrete() && key.media.charset_unsendable()
                             || media.non_object_form_key(index, key)))
             })
         {
-            return Ok(Err(if query {
+            let sequence = |key: &Key| key.excluded == Some(Exclusion::Sequence);
+            return Ok(Err(if media.keys.iter().any(sequence) {
+                MEDIA_UNIMPLEMENTED
+            } else if query {
                 crate::analysis::QUERY_BODY_EXCLUDED
             } else {
                 crate::pull::MEDIA_EXCLUDED
@@ -1450,14 +1464,27 @@ impl RequestMedia {
                     sent,
                     Message::from(reason)
                 ),
-                false,
+                None,
+            ),
+            Exclusion::Sequence => (
+                message!(
+                    "This implementation does not send {:?}, whose content is a sequence of items (OA32-041).",
+                    sent
+                ),
+                Some((
+                    MEDIA_UNIMPLEMENTED,
+                    "request content that is a sequence of items",
+                )),
             ),
             Exclusion::ListForm => (
                 message!(
                     "This implementation does not send a {:?} form whose parts may be a list. It sends one whose schema describes an object (OA32-042).",
                     sent
                 ),
-                true,
+                Some((
+                    crate::projection::FORM_UNIMPLEMENTED,
+                    "multipart forms whose parts are a list",
+                )),
             ),
         };
         let (cause, remedy) = match self.usable_media(None) {
@@ -1465,19 +1492,18 @@ impl RequestMedia {
                 message!("{} Set the binding's media to {:?}.", cause, media),
                 crate::Remedy::binding_data("/media").stated(),
             ),
-            None if unsupported => (
-                cause,
-                crate::Remedy::implementation("multipart forms whose parts are a list"),
-            ),
             None => (
                 cause,
-                crate::Remedy::description(format!("{}/content", self.body_pointer)),
+                match unsupported {
+                    Some((_, what)) => crate::Remedy::implementation(what),
+                    None => crate::Remedy::description(format!("{}/content", self.body_pointer)),
+                },
             ),
         };
         Some(ExcludedChoice {
             cause,
             remedy,
-            unsupported,
+            unsupported: unsupported.map(|(code, _)| code),
         })
     }
 

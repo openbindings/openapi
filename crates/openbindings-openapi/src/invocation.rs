@@ -61,6 +61,9 @@ pub(crate) mod read_only;
 /// declaration itself. Report a redirect as the received 3xx with its complete header
 /// section, so the adapter can follow it.
 ///
+/// Before sending, [`PreparedRequest::ignored_reference`] says whether the operation holds a
+/// `$ref`, which the call ignores (OA31-023). A host shows this to whoever makes the call.
+///
 /// The kinds let a request be sent again in two cases only: a request whose method is
 /// idempotent (RFC 9110 section 9.2.2) when no response to it was received, and any
 /// request the protocol shows was not processed (an HTTP/2 `REFUSED_STREAM`, or a stream
@@ -1350,8 +1353,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         if let Some((status, unread)) = this.cut_mismatch(&outcome) {
                             break Poll::Ready(Err(this.fail(unread, status, &sent, &outcome)));
                         }
-                        let mut why =
-                            OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched);
+                        let mut why = OpenApiDiagnostic::exchange(
+                            &outcome,
+                            cause,
+                            this.hops == 0,
+                            !this.unsafe_dispatched,
+                        );
                         // A retained sequence that was cut off first delivers the records or
                         // events its received octets ended, as an observing host's does.
                         let cut = this.cut_sequence(&sent, &outcome);
@@ -2670,7 +2677,7 @@ fn content_media<'p>(
     media: Option<&'p str>,
 ) -> Result<(&'p str, crate::media::Form<'p>), Stop> {
     if let Some(choice) = declared.excluded_choice(media) {
-        let class = if choice.unsupported {
+        let class = if choice.unsupported.is_some() {
             crate::RefusalClass::NotSupported
         } else {
             crate::RefusalClass::Excluded

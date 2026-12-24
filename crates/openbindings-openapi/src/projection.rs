@@ -2165,6 +2165,18 @@ impl<'a> Projector<'a> {
                 ));
             }
         }
+        if d.ignored_reference
+            && let Some(reference) = unit.operation.value().get("$ref")
+        {
+            let message = message!(
+                "{} A call ignores it and what it points to (OA31-023).",
+                analysis::operation_reference(&reference)
+            )
+            .to_string();
+            self.charge(message.len())?;
+            let remedy = crate::Remedy::description(reference.location().pointer);
+            notes.push(("operation-reference-ignored", message, Some(remedy)));
+        }
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",
@@ -2230,11 +2242,9 @@ impl<'a> Projector<'a> {
                     requested.excluded_choice(binding.and_then(|b| b.media.as_deref()))
             {
                 return Ok(Err(Omission {
-                    code: if choice.unsupported {
-                        FORM_UNIMPLEMENTED
-                    } else {
-                        "request-representation-excluded"
-                    },
+                    code: choice
+                        .unsupported
+                        .unwrap_or("request-representation-excluded"),
                     message: Some(choice.cause.into()),
                     remedy: choice.remedy,
                 }));

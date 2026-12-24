@@ -23,6 +23,7 @@ use std::{
 fn code(s: &str) -> Code {
     match s {
         "TransportFailure" => Code::TransportFailure,
+        "NotSent" => Code::NotSent,
         "InvalidDestination" => Code::InvalidDestination,
         "Limit" => Code::Limit,
         "HostCapability" => Code::HostCapability,

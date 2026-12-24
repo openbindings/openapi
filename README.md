@@ -2,7 +2,7 @@ The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invo
 
 The packages are unpublished. This repository depends on the SDK at
 `aa7bffa25ac9e4bf04134110f615536666403b97` and the independent client at
-`3b418a1ac4f33487f2a4eb446561da381d7c81cb`. The SDK defines the traits.
+`a8d75b86474861418dcc236af3289e78dde7d6a7`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
@@ -58,7 +58,7 @@ the project's candidate `openbindings.openapi-3.1@1` text, and its conformance c
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 294 vectors give 284 passes and 10 refusals,
+the 3.2 delta corpus's 294 vectors give 283 passes and 11 refusals,
 and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals.
 Each count is of the copy in this repository, not of the whole merged corpus: the copies lack
 122 merged vectors, 32 for 3.1, 3 for 3.0 and 87 for 3.2, and hold 3 in an older form.

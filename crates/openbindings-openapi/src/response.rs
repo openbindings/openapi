@@ -525,7 +525,7 @@ impl Unread {
                 (
                     crate::invocation::unmapped(),
                     message!(
-                        "The final status {} is not a 2xx (OA31-117). {}",
+                        "The server answered with status {}, so the call did not succeed (OA31-117). {}",
                         status,
                         detail
                     ),
