@@ -878,6 +878,9 @@ struct Round {
     /// How an existing operation's slot compares with a side pull would write, so bindings
     /// sharing both are compared once.
     judged: Memo<Slots, Judged>,
+    /// The same for the part of an operation's input a binding's map takes, by the members it
+    /// ignores as well.
+    judged_parts: Memo<(Slots, Vec<String>), Judged>,
     /// The directional result for bindings sharing the same old and proposed contract, by
     /// the members left unjudged.
     classified: Memo<(Slots, Vec<String>), Result<Change, Error>>,
@@ -3061,8 +3064,12 @@ impl<'a> Pull<'a> {
         let partial = !side.unjudged.is_empty();
         let (held, judged) = match part {
             Some(part) => {
-                let offered = self.offered_context.schema(side.value.clone());
-                let judged = self.compare(Some(&offered), Some(&part.judged));
+                let ignored = part.ignored.iter().cloned().collect();
+                let key = (slot_key(operation, output, Some(side)), ignored);
+                let judged = once(&self.round.judged_parts, key, || {
+                    let offered = self.offered_context.schema(side.value.clone());
+                    self.compare(Some(&offered), Some(&part.judged))
+                });
                 (Some(part.judged.clone()), judged)
             }
             None => (
@@ -6405,6 +6412,43 @@ mod tests {
         assert!(existing.iter().all(|e| e["status"] == "current"));
         // Bindings giving the operation the same input are compared once.
         assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn bindings_taking_the_same_part_of_an_input_are_compared_once() {
+        use serde_json_compat::{Map, json};
+        let text = json!({"type": "string"});
+        let parameters: Vec<_> = ["q", "r"]
+            .map(|name| json!({"name": name, "in": "query", "schema": text}))
+            .into();
+        let description = json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Parts", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {"parameters": parameters,
+                "responses": {"204": {"description": "empty"}}}}}
+        });
+        let bindings: Map<_, _> = (0..40)
+            .map(|n| {
+                let member = ["q", "r"][n % 2];
+                let binding = json!({"operation": "op", "source": "api", "data": {"path": "/items",
+                    "method": "get", "input": {"query": {member: member}}}});
+                (format!("b{n}"), binding)
+            })
+            .collect();
+        let operations = json!({"op": {"input": {"type": "object", "additionalProperties": false,
+            "properties": {"q": text, "r": text, "note": text}}}});
+        let document = document(&description, operations, bindings.into());
+        let provider = OpenApi::default();
+        let result = (provider.pull(
+            &PullRequest::new(document, "api"),
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+        let text = result.value().value().text().into_owned();
+        assert_eq!(text.matches(r#""status":"current""#).count(), 40, "{text}");
+        // One comparison for each part, not for each binding.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 2);
     }
 
     #[test]
