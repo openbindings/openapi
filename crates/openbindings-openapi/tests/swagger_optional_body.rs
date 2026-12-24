@@ -285,26 +285,15 @@ async fn media_names_a_listed_type() {
     check(&wildcard, Some(MULTIPART), r#"{"a":"b"}"#, Err(UNSENDABLE)).await;
 }
 
-/// A pull offers the body under the type that is chosen, writes `media` where it can choose
-/// one, and leaves an open string to the author.
+/// A pull offers the body under the type the declarations choose, and leaves one they leave
+/// open to the author, in the words of `consumes` (OA20-045).
 #[tokio::test]
 async fn a_pull_offers_what_the_declarations_choose() {
-    for (consumes, schema, media, sent) in [
-        (
-            Some(&[TEXT, JSON][..]),
-            json!({"type": "object"}),
-            None,
-            JSON,
-        ),
-        (Some(&[FORM, JSON]), json!({"type": "object"}), None, JSON),
-        (None, json!({"type": "object"}), None, JSON),
-        (
-            Some(&[VENDOR, JSON]),
-            json!({"type": "object"}),
-            Some(VENDOR),
-            VENDOR,
-        ),
-        (Some(&[JSON]), json!({"type": "string"}), None, JSON),
+    for (consumes, schema) in [
+        (Some(&[TEXT, JSON][..]), json!({"type": "object"})),
+        (Some(&[FORM, JSON]), json!({"type": "object"})),
+        (None, json!({"type": "object"})),
+        (Some(&[JSON]), json!({"type": "string"})),
     ] {
         let api = typed(consumes, schema);
         let pulled = pull(&sdk::source_data(&api, None)).await;
@@ -312,20 +301,59 @@ async fn a_pull_offers_what_the_declarations_choose() {
         let key = sdk::binding_for(&pulled.result, "/items", "post")
             .unwrap_or_else(|| panic!("{consumes:?}: {result}"));
         let written = &result["additions"]["bindings"][key.as_str()]["data"]["media"];
-        assert_eq!(written.as_str(), media, "{consumes:?}");
+        assert!(written.is_null(), "{consumes:?}");
         let request = BindingRequest::new(pulled.document.clone(), key.as_str());
         let made = call_request(request, &supplied()).await;
-        made.sent(&format!("{consumes:?}"), Some(sent), Some(BODY));
+        made.sent(&format!("{consumes:?}"), Some(JSON), Some(BODY));
         let (row, _) = repull(pulled.document, &key).await;
         assert_eq!(row["status"], "current", "{consumes:?}: {row}");
     }
-    for consumes in [None, Some(&[JSON, TEXT][..])] {
-        let api = typed(consumes, json!({"type": "string"}));
+    for (consumes, schema) in [
+        (None, json!({"type": "string"})),
+        (Some(&[JSON, TEXT][..]), json!({"type": "string"})),
+        (Some(&[VENDOR, JSON]), json!({"type": "object"})),
+        (Some(&[TEXT, TAR]), json!({"type": "object"})),
+    ] {
+        let mut api = typed(consumes, schema);
         let pulled = pull(&sdk::source_data(&api, None)).await;
         let result = sdk::result_json(&pulled.result);
-        let omitted = &result["report"]["omitted"][0]["reasonCode"];
-        assert_eq!(omitted, &format!("openbindings.openapi.{UNCHOSEN}"));
+        let omitted = &result["report"]["omitted"][0];
+        let code = format!("openbindings.openapi.{UNCHOSEN}");
+        assert_eq!(omitted["reasonCode"], code.as_str(), "{omitted}");
+        for entry in consumes.into_iter().flatten() {
+            assert!(omitted["message"].as_str().unwrap().contains(entry));
+        }
+        // A refresh chooses none for a binding without `media` either, and keeps the author's.
+        for (media, status) in [(None, "unassessed"), (Some(JSON), "current")] {
+            if media.is_some() && consumes.is_some_and(|c| !c.contains(&JSON)) {
+                continue;
+            }
+            for required in [true, false] {
+                api["paths"]["/items"]["post"]["parameters"][1]["required"] = json!(required);
+                let (row, _) = repull(stored(&api, &data("post", media)), sdk::BINDING).await;
+                let written = &row["proposal"]["data"]["media"];
+                assert!(written.is_null() || written.as_str() == media, "{row}");
+                if media.is_none() {
+                    assert_eq!(row["status"], status, "{consumes:?}: {row}");
+                }
+            }
+        }
     }
+}
+
+/// The client counts an entry listed twice as two, so a body beside one is refused, at the list.
+#[tokio::test]
+async fn a_type_listed_twice_is_named_where_it_is_listed() {
+    let api = api("post", Some(&[JSON, JSON]), true);
+    let request = BindingRequest::new(stored(&api, &data("post", None)), sdk::BINDING);
+    let Preflight::Refused(why) = preflight(&request) else {
+        panic!("check must refuse");
+    };
+    assert!(why.message().unwrap().contains("lists a media type twice"));
+    assert_eq!(why.remedy().target(), "/paths/~1items/post/consumes");
+    let pulled = pull(&sdk::source_data(&api, None)).await;
+    let omitted = &sdk::result_json(&pulled.result)["report"]["omitted"][0];
+    assert_eq!(omitted["status"], "implementation-unsupported", "{omitted}");
 }
 
 /// An optional body that only a form's type could carry, or whose type stays open, leaves the

@@ -514,7 +514,8 @@ fn projects_authored_body(
     default: Option<&Projection>,
 ) -> bool {
     let Some(body) = &profile.body else {
-        return false;
+        // The author's `media` can settle what kept the form out of the default projection.
+        return profile.form.is_some() && data.media.is_some();
     };
     let Some(selected) = body.selection(data.media.as_deref()) else {
         return false;
@@ -5427,10 +5428,6 @@ fn wire(
     // A `media` no declared key matches makes the binding unusable, so it goes, with the
     // request body or alone; where content can still be sent, pull's own choice replaces it.
     let media = match (data.media.as_deref(), &profile.body) {
-        (None, None) if profile.form.is_some() && content && projected_media.is_some() => {
-            changed = true;
-            projected_media.as_deref()
-        }
         (media, None) if profile.form.is_some() => media,
         (Some(_), None) => {
             changed = true;

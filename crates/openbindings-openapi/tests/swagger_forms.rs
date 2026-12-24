@@ -5,7 +5,7 @@ mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 
-use openbindings_openapi::{KIND_20, KIND_31, OpenApi, Options};
+use openbindings_openapi::{KIND_20, KIND_31, OpenApi, Options, Preflight};
 use serde_json_compat::{Value, json};
 
 const FORM: &str = "application/x-www-form-urlencoded";
@@ -226,8 +226,10 @@ async fn a_form_that_cannot_be_sent_is_refused_before_a_request() {
         (json!({"plain":["a"]}), value),
         (json!({"many":[]}), value),
         (json!({"many":["a",""]}), value),
-        (json!({"many":"a"}), value),
+        (json!({"many":{}}), value),
+        (json!({"many":""}), value),
         (json!({"joined":["a,b"]}), value),
+        (json!({"joined":"a,b"}), value),
         (json!({"joined":[""]}), value),
         (json!({"other":"a"}), "parameter-undeclared"),
         (json!({"untyped":"a"}), "parameter-unsendable"),
@@ -238,6 +240,12 @@ async fn a_form_that_cannot_be_sent_is_refused_before_a_request() {
     let absent = "parameter-required-absent";
     refused(&form, &native, json!({}), absent).await;
     refused(&form, &native, json!({"formData":{}}), absent).await;
+    // One value for an array parameter is one item (OA20-023).
+    let one = json!({"formData":{"need":"n","many":"a b","joined":7}});
+    assert_eq!(
+        sent(&form, &native, &one).await.1,
+        "need=n&many=a+b&joined=7"
+    );
     let blank = json!({"formData":{"need":"n","blank":""}});
     assert_eq!(sent(&form, &native, &blank).await.1, "need=n&blank=");
 
@@ -326,6 +334,24 @@ async fn a_form_slot_needs_a_form_and_a_form_no_body() {
     );
     let (class, said) = why(&mixed, &native, json!({})).await;
     assert_eq!(class, "unusable", "{said}");
+    assert!(
+        said.contains("a body parameter beside formData parameters"),
+        "{said}"
+    );
+    let two = api(
+        json!([{"name":"a","in":"body","schema":{}}, {"name":"b","in":"body","schema":{}}]),
+        None,
+    );
+    let (class, said) = why(&two, &native, json!({})).await;
+    assert_eq!(class, "unusable", "{said}");
+    assert!(said.contains("two body parameters"), "{said}");
+    let untyped = api(json!([{"name":"payload","in":"body"}]), None);
+    let (class, said) = why(&untyped, &native, json!({"body":{"a":1}})).await;
+    assert_eq!(class, "unusable", "{said}");
+    assert!(
+        said.contains("The body parameter \"payload\" declares no schema"),
+        "{said}"
+    );
     // The member is this kind's alone.
     let other = json!({"openapi":"3.1.0","info":{"title":"t","version":"1"},
         "servers":[{"url":"https://api.example.test"}],
@@ -399,12 +425,16 @@ async fn a_pull_writes_a_form_a_call_can_send() {
     let data = document["bindings"][KEY]["data"].clone();
     assert_eq!(
         data,
-        json!({"path":"/items","method":"post","media":PARTS,"input":{
+        json!({"path":"/items","method":"post","input":{
             "query":{"title":"title"},
             "formData":{"title":"formData_title","mode":{"const":"add"},"photo":"photo"}}})
     );
     let given = json!({"formData_title":"t","photo":"QUI="});
     assert_eq!(parts(sent(&api, &data, &given).await).len(), 3);
+    // Only the author can choose the type of a form without the file (OA20-045).
+    let bare = json!({"formData_title":"t"});
+    refused(&api, &data, bare, UNCHOSEN).await;
+    assert!(told(&added).contains("a form without a file"), "{added}");
 
     // The report shows how to name the file, and doing what it says names it.
     let said: Vec<_> = (added["lossy"].as_array().into_iter().flatten())
@@ -425,6 +455,93 @@ async fn a_pull_writes_a_form_a_call_can_send() {
     assert!(sent[2].contains("filename=\"p.png\""), "{sent:?}");
     let row = refresh(&document).await;
     assert_eq!(row["status"], "current", "{row}");
+}
+
+const UNCHOSEN: &str = "request-media-unchosen";
+/// What an added row says of the form's type.
+fn told(added: &Value) -> String {
+    let code = format!("openbindings.openapi.{UNCHOSEN}");
+    let notes = added["lossy"].as_array().into_iter().flatten();
+    let mut said = notes.filter(|note| note["reasonCode"] == code.as_str());
+    said.next().map_or(String::new(), |note| note.to_string())
+}
+
+/// Where every call would have to choose the form's type, check refuses and pull leaves the
+/// operation out, both naming the `consumes` entries, until the author's `media` chooses.
+#[tokio::test]
+async fn a_required_form_whose_type_is_open_waits_for_media() {
+    let need = || with(text("need"), json!({"required":true}));
+    let both = json!([FORM, PARTS]);
+    for (parameters, consumes, code) in [
+        (json!([need()]), json!(["application/json"]), UNCHOSEN),
+        (json!([need()]), both.clone(), UNCHOSEN),
+        (
+            json!([need()]),
+            json!([FORM, FORM]),
+            "swagger-profile-unimplemented",
+        ),
+    ] {
+        let api = api(parameters, Some(consumes.clone()));
+        let data = sdk::source_data(&api, None);
+        let request = sdk::request(KIND_20, &data, &binding(json!({})), None);
+        let checked = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
+        let Preflight::Refused(why) = checked else {
+            panic!("{consumes}: {checked:?}");
+        };
+        assert_eq!(why.code(), code, "{why}");
+        let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &data).await;
+        let pulled = pulled.unwrap_or_else(|_| panic!("the pull completes"));
+        assert!(sdk::added(&pulled.result).is_empty(), "{consumes}");
+        let omitted = &sdk::result_json(&pulled.result)["report"]["omitted"][0];
+        let code = format!("openbindings.openapi.{code}");
+        assert_eq!(omitted["reasonCode"], code.as_str(), "{omitted}");
+        for entry in consumes.as_array().unwrap() {
+            let entry = entry.as_str().unwrap();
+            assert!(omitted["message"].as_str().unwrap().contains(entry));
+        }
+    }
+
+    // A form that can stay away, or go with its file, keeps its operation and says so.
+    for parameters in [json!([text("a")]), json!([need(), file("f")])] {
+        let (document, added) = pulled(&api(parameters, Some(both.clone()))).await;
+        assert!(document["bindings"][KEY]["data"].get("media").is_none());
+        assert!(told(&added).contains(FORM), "{added}");
+        assert_eq!(refresh(&document).await["status"], "current");
+    }
+    // One that always holds its file has one type.
+    let always = with(file("f"), json!({"required":true}));
+    let (_, added) = pulled(&api(json!([need(), always]), Some(both.clone()))).await;
+    assert_eq!(told(&added), "");
+
+    // A refresh writes no `media` of its own, and keeps the author's.
+    let one = api(json!([need()]), Some(json!([FORM])));
+    let (mut document, _) = pulled(&one).await;
+    let open = api(json!([need()]), Some(both));
+    document["sources"][sdk::SOURCE] = json!({"kind":KIND_20,"data":{"document":open}});
+    let row = refresh(&document).await;
+    assert_eq!(row["status"], "unassessed", "{row}");
+    assert!(row["proposal"].get("data").is_none(), "{row}");
+    document["bindings"][KEY]["data"]["media"] = json!(FORM);
+    let row = refresh(&document).await;
+    assert_eq!(row["status"], "current", "{row}");
+}
+
+/// The client describes no operation beside a `consumes` or `produces` entry that is no media
+/// type. The refusal names the entry.
+#[tokio::test]
+async fn an_entry_that_is_no_media_type_is_named() {
+    let native = binding(json!({}));
+    let body = json!([{"name":"b","in":"body","schema":{}}]);
+    for parameters in [json!([text("a")]), body] {
+        let mut api = api(parameters, Some(json!(["form", PARTS])));
+        let (class, said) = why(&api, &native, json!({})).await;
+        assert_eq!(class, "notSupported", "{said}");
+        assert!(said.contains(r#"consumes lists "form""#), "{said}");
+        api["paths"]["/items"]["post"]["consumes"] = json!([PARTS]);
+        api["produces"] = json!(["json"]);
+        let (_, said) = why(&api, &native, json!({})).await;
+        assert!(said.contains(r#"produces lists "json""#), "{said}");
+    }
 }
 
 #[tokio::test]

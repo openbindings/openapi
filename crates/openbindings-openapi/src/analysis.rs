@@ -468,6 +468,8 @@ fn parameter_defect(
     let defect = |code, sentence| Ok(Some(ProfileFailure::said(code, sentence)));
     let unusable = |sentence| defect(DECLARATION_UNUSABLE, sentence);
     let (mut query, mut whole_queries) = (false, 0);
+    let swagger = document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
+    let (mut bodies, mut forms) = (0, 0);
     for (list, entry, parameter, identity) in entries {
         check(control)?;
         let reference = |before: &'static str| {
@@ -536,7 +538,13 @@ fn parameter_defect(
                 ),
             )));
         }
-        if !whole_query && !matches!(location, "path" | "query" | "header" | "cookie") {
+        let known = match location {
+            "path" | "query" | "header" => true,
+            "cookie" => !swagger,
+            "body" | "formData" => swagger,
+            _ => whole_query,
+        };
+        if !known {
             return unusable(message!(
                 "The parameter at {} has in {:?}, which names no parameter location (OA31-023).",
                 at(),
@@ -545,6 +553,18 @@ fn parameter_defect(
         }
         if list == 0 && seen[1].contains_key(&identity) {
             continue;
+        }
+        bodies += usize::from(location == "body");
+        forms += usize::from(location == "formData");
+        if bodies > 1 || bodies > 0 && forms > 0 {
+            return unusable(message!(
+                "The operation declares {}, and Swagger 2.0 allows one body parameter or formData parameters, not both (OA20-018).",
+                Message::from(if bodies > 1 {
+                    "two body parameters"
+                } else {
+                    "a body parameter beside formData parameters"
+                })
+            ));
         }
         if location == "cookie"
             && edition32
@@ -561,7 +581,14 @@ fn parameter_defect(
             return unusable("A whole-query parameter cannot share the query with another query or querystring parameter (OA32-014).".into());
         }
         let required = parameter.get("required");
-        if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+        if location == "body" && parameter.get("schema").is_none() {
+            return unusable(message!(
+                "The body parameter {:?}{} declares no schema (OA20-018).",
+                name,
+                via()
+            ));
+        }
+        if !swagger && parameter.get("schema").is_none() && parameter.get("content").is_none() {
             if location != "path" && required.as_ref().is_none_or(|v| v.as_bool() == Some(false)) {
                 // The target does not depend on this optional declaration (OA31-023).
                 continue;
@@ -573,7 +600,7 @@ fn parameter_defect(
                 via()
             ));
         }
-        if let Some(content) = parameter.get("content")
+        if let Some(content) = parameter.get("content").filter(|_| !swagger)
             && let Some(cause) = content_parameter_defect(&parameter, &content, whole_query)
         {
             return unusable(message!(
@@ -616,6 +643,38 @@ pub(crate) fn non_boolean(value: &Value) -> Message {
     } else {
         Message::default().value(value.raw())
     }
+}
+
+/// The effective Swagger 2.0 `consumes`: the Operation Object's when present, else the entry
+/// document's (OA20-027).
+pub(crate) fn consumes(document: &Document, operation: &Operation) -> Option<Value> {
+    effective(document, operation, "consumes")
+}
+fn effective(document: &Document, operation: &Operation, list: &str) -> Option<Value> {
+    (operation.value().get(list)).or_else(|| document.root().get(list))
+}
+
+/// The first entry of a Swagger 2.0 target's media type lists that is no media type. The
+/// client describes no operation beside one.
+fn swagger_media_defect(document: &Document, operation: &Operation) -> Option<ProfileFailure> {
+    ["consumes", "produces"].into_iter().find_map(|name| {
+        let list = effective(document, operation, name)?;
+        let entry = list.elements()?.find(|entry| {
+            (entry.as_str()).is_some_and(|text| crate::media::Media::parse(text).is_none())
+        })?;
+        Some(ProfileFailure {
+            class: Some(crate::RefusalClass::NotSupported),
+            remedy: Some(Box::new(Remedy::description(entry.location().pointer))),
+            ..ProfileFailure::said(
+                "operation-description-unavailable",
+                message!(
+                    "The effective {} lists {:?}, which is no media type, and this implementation does not call an operation beside one. Correct or remove that entry.",
+                    Message::from(name),
+                    entry.as_str().unwrap_or_default()
+                ),
+            )
+        })
+    })
 }
 
 /// A parameter's content must name exactly one media type and takes the place of schema.
@@ -2189,6 +2248,11 @@ fn profile(
             {
                 return Err(defect.into());
             }
+            if kind == Kind::Swagger20
+                && let Some(defect) = swagger_media_defect(document, operation)
+            {
+                return Err(defect.into());
+            }
             return Err(match response_defect(document, operation, &diagnostic) {
                 Some(said) => {
                     ProfileFailure::said("response-declaration-unusable", said.into()).into()
@@ -2333,11 +2397,7 @@ fn profile(
             && compared == "content-type"
             && !param.required()
         {
-            let consumes = operation
-                .value()
-                .get("consumes")
-                .or_else(|| document.root().get("consumes"))
-                .map(|declared| declared.location().pointer);
+            let consumes = consumes(document, operation).map(|list| list.location().pointer);
             content_type = Some(crate::content_type::Declared::read(
                 param.name(),
                 raw.clone(),

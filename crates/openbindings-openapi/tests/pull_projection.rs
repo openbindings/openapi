@@ -5935,18 +5935,11 @@ async fn swagger20_repeated_query() {
     );
     let (get, _) = run(&doc, "list", r#"{"tag":["x"]}"#, None, reply(204, None, "")).await;
     assert_eq!(get.target, "https://legacy.example/list?tag=x");
+    let (get, _) = run(&doc, "list", r#"{"tag":"x"}"#, None, reply(204, None, "")).await;
+    assert_eq!(get.target, "https://legacy.example/list?tag=x");
     let (get, _) = run(&doc, "list", "{}", None, reply(204, None, "")).await;
     assert_eq!(get.target, "https://legacy.example/list");
-    for bad in [
-        "null",
-        "[]",
-        "[null]",
-        "[1,null]",
-        "{}",
-        "[{}]",
-        "[[1]]",
-        r#""scalar""#,
-    ] {
+    for bad in ["null", "[]", "[null]", "[1,null]", "{}", "[{}]", "[[1]]"] {
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
         let req = BindingRequest::new(doc.clone(), format!("list.{}", sdk::SOURCE));

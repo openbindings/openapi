@@ -183,6 +183,14 @@ impl BindingData<'_> {
         &self,
         profile: &crate::analysis::Profile,
     ) -> Option<(&'static str, Message, Remedy)> {
+        let required = profile.body.as_ref().filter(|_| profile.body_required);
+        if let Some(body) = required.filter(|body| body.repeated()) {
+            return Some((
+                "swagger-profile-unimplemented",
+                body.unchosen(None),
+                Remedy::description(body.content_pointer()),
+            ));
+        }
         // A required body whose format only `media` can choose refuses before input, and so
         // does any other method's body under a sole malformed key. An optional body needing election stays
         // omissible without `media`, and a call refuses a supplied one.
@@ -198,15 +206,14 @@ impl BindingData<'_> {
                 Remedy::binding_data("/media").stated(),
             ));
         }
-        let media = self.media.as_deref()?;
-        // A form's `media` is judged when content is sent (OA20-020), as each call that must
+        // A form's type is judged when content is sent (OA20-020), as each call that must
         // send a form does.
         if let Some(form) = &profile.form {
-            return (form.fields.iter().any(|f| f.required))
-                .then(|| form.elect(Some(media), false).err())
-                .flatten()
-                .map(|(reason, _, said, remedy)| (reason, said, remedy));
+            return (form.unsendable(self.media.as_deref()))
+                .filter(|(_, every)| *every)
+                .map(|((reason, _, said, remedy), _)| (reason, said, remedy));
         }
+        let media = self.media.as_deref()?;
         match &profile.body {
             None => Some((
                 "media-unmatched",

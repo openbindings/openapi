@@ -678,8 +678,10 @@ enum ByFormat {
 pub(crate) struct RequestMedia {
     keys: Vec<Key>,
     body_pointer: String,
+    /// Where the media types are declared: `content`, or the effective Swagger 2.0 `consumes`.
+    content_pointer: String,
     pub(crate) sole_malformed: bool,
-    /// A body elected by format declares several, a sole range or a sole malformed key, and none
+    /// A body elected by format, or a Swagger 2.0 one, declares several, a sole range or a sole malformed key, and none
     /// is elected without `media`, whether or not the body is required. Pull never chooses one by order or by
     /// what this implementation can send, nor `application/json` for a range.
     pub(crate) unelected: bool,
@@ -771,6 +773,10 @@ impl RequestMedia {
             }
         }
         media.body_pointer = body.declaration.target.location().pointer;
+        media.content_pointer = match crate::analysis::consumes(reader.document, operation) {
+            Some(consumes) if swagger => consumes.location().pointer,
+            _ => format!("{}/content", media.body_pointer),
+        };
         media.openapi30 = reader.openapi30;
         media.binary_format_default = !reader.openapi30
             && media.keys.iter().any(|key| form_read(&key.media))
@@ -805,6 +811,9 @@ impl RequestMedia {
                 let schemas = [&declared.schema, &declared.item_schema];
                 Some(schemas.map(|schema| schema.as_ref().map(|schema| &schema.value)))
             });
+        }
+        // Nor does pull choose what a Swagger body's entries leave open (OA20-045).
+        if media.by_format.is_some() || swagger {
             media.hold_election();
         }
         // With no declared key, content cannot be sent. An optional body still leaves
@@ -1145,6 +1154,7 @@ impl RequestMedia {
         Ok(Self {
             keys,
             body_pointer: String::new(),
+            content_pointer: String::new(),
             sole_malformed: false,
             unelected: false,
             wildcard_hold: None,
@@ -1451,8 +1461,7 @@ impl RequestMedia {
                 cause,
                 match unsupported {
                     Some((_, what)) => crate::Remedy::implementation(what),
-                    None if self.swagger => crate::Remedy::description(self.body_pointer.clone()),
-                    None => crate::Remedy::description(format!("{}/content", self.body_pointer)),
+                    None => crate::Remedy::description(self.content_pointer()),
                 },
             ),
         };
@@ -1560,7 +1569,7 @@ impl RequestMedia {
             ));
             crate::Remedy::binding_data("/media")
         } else {
-            crate::Remedy::description(format!("{}/content", self.body_pointer))
+            crate::Remedy::description(self.content_pointer())
         };
         let excluded = |(at, key): &(usize, &Key)| *at != index && key.media.excluded_multipart();
         let excluded: Vec<_> = self.keys.iter().enumerate().filter(excluded).collect();
@@ -1569,6 +1578,16 @@ impl RequestMedia {
             note.push(&message!(" The kind excludes {} (OA31-073).", keys));
         }
         Some((note, remedy.stated()))
+    }
+
+    pub fn content_pointer(&self) -> String {
+        self.content_pointer.clone()
+    }
+
+    /// Whether a Swagger 2.0 body cannot be sent because `consumes` lists an entry twice. It
+    /// counts once (OA20-027), but the client counts it as two.
+    pub fn repeated(&self) -> bool {
+        self.swagger && self.unusable && !self.keys.iter().any(|key| key.media.defective())
     }
 
     /// The declared keys as written, as a refusal lists them.
@@ -1599,6 +1618,9 @@ impl RequestMedia {
                 "The only request content key {} is malformed, so a binding's media must name the type (OA31-033).",
                 keys
             );
+        }
+        if self.repeated() {
+            return repeated_entry(keys);
         }
         if self.unusable {
             return message!(
@@ -1645,7 +1667,7 @@ impl RequestMedia {
                 "The request body declares {}, and a patch document changes a resource where another type can replace it, so the binding's media must name a concrete type (OA31-033).",
                 keys
             ),
-            None if self.unelected => message!(
+            None if self.unelected && self.patch() => message!(
                 "The PATCH request body declares {}, and no single patch format follows from the declaration, so the binding's media must name a concrete type.",
                 keys
             ),
@@ -2016,6 +2038,15 @@ impl RequestMedia {
         }
         Ok(None)
     }
+}
+
+/// What a refusal says of an effective Swagger 2.0 `consumes` that lists one of its `entries`
+/// twice.
+pub(crate) fn repeated_entry(entries: Message) -> Message {
+    message!(
+        "The effective consumes {} lists a media type twice, which this implementation does not send yet, though it counts once (OA20-027). List it once.",
+        entries
+    )
 }
 
 /// The content table's rows (OA31-073, OA31-121): how a body value becomes content and how

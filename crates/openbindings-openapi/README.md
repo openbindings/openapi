@@ -298,6 +298,7 @@ The table lists the refusal codes and the facts each message explains.
 | `server-unusable` | The server context names and why it cannot be used |
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
+| `swagger-profile-unimplemented` | The declared Swagger 2.0 feature that the experimental profile of this implementation cannot realize |
 | `target-absent` | The binding's path and its method or additional method, or the Path Item reference that does not lead to one |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
@@ -1672,8 +1673,10 @@ no full Swagger 2.0 conformance is claimed.
   listed (OA20-048). A JSON body is the value, a `text/*` body the string itself, and any
   other the octets of a Base64 string. The types of forms count for nothing, and a body is
   never written as a form (OA20-030). An operation that requires a body and lists no other
-  type is not offered (`request-body-form-excluded`). `consumes` that lists one type twice
-  refuses the operation, though the entry should count once.
+  type is not offered (`request-body-form-excluded`). Where `consumes` leaves the type open, a
+  pull writes no `media`. It names the types listed, and offers the operation without an
+  optional body and not at all with a required one (OA20-045). A body or form beside a type
+  listed twice is refused, though the entry should count once.
   When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
   needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
@@ -1683,7 +1686,8 @@ no full Swagger 2.0 conformance is claimed.
 - **Forms.** `formData` in the native request holds the values of the `formData`
   parameters by name, and in a member map their slots, or `*` for every other member. A
   form goes as the form type `consumes` lists. Where it lists both, a call that gives a file
-  goes as `multipart/form-data`, and any other needs the binding's `media`. Where it lists
+  goes as `multipart/form-data`, and any other needs the binding's `media`. A pull writes none,
+  says so, and leaves out an operation whose every call would need it. Where `consumes` lists
   nothing, the type is `multipart/form-data` if a parameter is a file, else URL-encoded
   (OA20-029). Fields go in the order they are declared, each array under its
   `collectionFormat`. A file is a Base64 string, sent as the part's octets with the name
@@ -1694,7 +1698,7 @@ no full Swagger 2.0 conformance is claimed.
 - **`Accept`.** The field lists the effective `produces` whether or not a response declares
   a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
-  An entry that is no media type still refuses the operation, though it should count for
+  An entry that is no media type still refuses the operation by name, though it should count for
   nothing. A value supplied for an
   `Accept` header parameter is sent in its place until a redirect leaves the
   destination's origin. Later requests carry the field (OA20-032, OA20-041).
@@ -1762,8 +1766,8 @@ no full Swagger 2.0 conformance is claimed.
   space, tab or `|` between items. A header carries both as they are. A number is written
   as the canonical numeral of its exact value. Swagger 2.0 defines no escape, so an item
   holding the character that joins the items refuses before any request
-  (`parameter-value-unsendable`), a single item included. So does anything but an array of
-  strings, numbers and booleans, a `null` included. An empty array is one empty value: an
+  (`parameter-value-unsendable`), a single item included. One string, number or boolean is
+  one item (OA20-023). Anything else but an array of them refuses, a `null` included. An empty array is one empty value: an
   empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
   empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
   the array with its items, and does not state the refused character in the schema. A

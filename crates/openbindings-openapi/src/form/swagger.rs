@@ -96,8 +96,7 @@ impl FormData {
         if fields.is_empty() {
             return None;
         }
-        let consumes =
-            (operation.value().get("consumes")).or_else(|| document.root().get("consumes"));
+        let consumes = crate::analysis::consumes(document, operation);
         let written: Vec<_> = (consumes
             .as_ref()
             .and_then(Value::elements)
@@ -182,6 +181,21 @@ impl FormData {
             ));
         }
         let sent = |media: &'a str, multipart| {
+            // The client counts an entry listed twice as two, though it is one (OA20-027).
+            let form = Media::parse(media).expect("a form media type");
+            let mut admitting = self.entries.iter().map(|(_, entry)| entry);
+            while let Some(entry) = admitting.next() {
+                if entry.rank(&form).is_some()
+                    && (admitting.clone()).any(|other| entry.identity(other).is_eq())
+                {
+                    return Err((
+                        "swagger-profile-unimplemented",
+                        RefusalClass::NotSupported,
+                        crate::media::repeated_entry(self.entries()),
+                        consumes(),
+                    ));
+                }
+            }
             if multipart && !client_charset(media) {
                 return Err((
                     "body-unsendable",
@@ -258,7 +272,7 @@ impl FormData {
             (None, Some(media)) => sent(media, true),
             (Some(_), Some(media)) if file => sent(media, true),
             (Some(_), Some(_)) => Err(unchosen(message!(
-                "The effective consumes {} admits both {} and {}, and this form holds no file, so the binding's media must name one (OA20-029).",
+                "The effective consumes {} admits both {} and {}, and a form without a file can go as either, so the binding's media must name one (OA20-029).",
                 self.entries(),
                 Message::from(URLENCODED),
                 Message::from(MULTIPART)
@@ -277,18 +291,19 @@ impl FormData {
         }
     }
 
-    /// The `media` a pull writes: `None` where the declarations choose for every form, else
-    /// the type that carries every parameter, `multipart/form-data` where one is a file.
-    pub fn proposed(&self) -> Option<&str> {
-        let settled = |file| self.elect(None, file).is_ok();
-        let file = self.fields.iter().any(|f| f.file);
-        if settled(false) || settled(true) && self.fields.iter().any(|f| f.file && f.required) {
-            return None;
-        }
-        [MULTIPART, URLENCODED]
-            .into_iter()
-            .filter(|essence| file || *essence == URLENCODED)
-            .find(|essence| self.elect(Some(essence), file).is_ok())
+    /// Why a form cannot go under `media`, for one with a file or one without, and whether
+    /// that leaves nothing a call can send: every call gives a required parameter a value.
+    pub fn unsendable(&self, media: Option<&str>) -> Option<(Unsent, bool)> {
+        let files = self.fields.iter().any(|f| f.file);
+        let always = self.fields.iter().any(|f| f.file && f.required);
+        let forms = [(false, !always), (true, files)];
+        let sent: Vec<_> = (forms.into_iter().filter(|(_, can)| *can))
+            .map(|(file, _)| self.elect(media, file))
+            .collect();
+        let every = self.fields.iter().any(|f| f.required) && sent.iter().all(Result::is_err);
+        sent.into_iter()
+            .find_map(Result::err)
+            .map(|why| (why, every))
     }
 
     /// The files a pull tells the author how to name: those of a form sent as

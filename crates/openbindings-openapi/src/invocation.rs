@@ -2748,6 +2748,13 @@ fn content_media<'p>(
             choice.remedy,
         ));
     }
+    if declared.repeated() {
+        return Err(refused_because(
+            "swagger-profile-unimplemented",
+            declared.unchosen(media),
+            Remedy::description(declared.content_pointer()),
+        ));
+    }
     declared.elect(media).ok_or_else(|| {
         // An invalid declaration or a mismatched binding selector is unusable.
         // Without a selector, a supplied body can require a choice (OA31-033).

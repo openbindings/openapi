@@ -2286,16 +2286,21 @@ impl<'a> Projector<'a> {
                 )));
             }
             if chosen.is_none() && profile.body_required {
-                let pointer = declared.declaration.target.location().pointer;
-                let (code, remedy) = if requested.unusable() {
+                let (code, remedy) = if requested.repeated() {
+                    return Ok(Err(Omission {
+                        code: "swagger-profile-unimplemented",
+                        message: Some(requested.unchosen(None).into()),
+                        remedy: crate::Remedy::description(requested.content_pointer()),
+                    }));
+                } else if requested.unusable() {
                     (
                         crate::pull::MEDIA_UNUSABLE,
-                        crate::Remedy::description(format!("{pointer}/content")),
+                        crate::Remedy::description(requested.content_pointer()),
                     )
                 } else if requested.charsets_unsendable() {
                     (
                         crate::pull::CHARSET_UNSENDABLE,
-                        crate::Remedy::description(format!("{pointer}/content")),
+                        crate::Remedy::description(requested.content_pointer()),
                     )
                 } else if requested.needs_election()
                     && !requested.all_media_unreadable()
@@ -2593,10 +2598,22 @@ impl<'a> Projector<'a> {
             properties.push((PAYLOAD_MEMBER.into(), schema.clone()));
         }
         if let Some(form) = &profile.form {
-            media = (binding
+            // Only the author can choose what the declarations leave open (OA20-045).
+            media = binding
                 .and_then(|b| b.media.clone())
-                .map(std::borrow::Cow::into_owned))
-            .or_else(|| form.proposed().map(str::to_owned));
+                .map(std::borrow::Cow::into_owned);
+            if let Some(((code, _, why, remedy), every)) = form.unsendable(media.as_deref()) {
+                if every {
+                    return Ok(Err(Omission {
+                        code,
+                        message: Some(why.into()),
+                        remedy,
+                    }));
+                }
+                let message = String::from(why);
+                self.charge(message.len())?;
+                notes.push((code, message, Some(remedy)));
+            }
             files = form.sent_files(media.as_deref());
         }
         // A required body can still be left out above, but its members are then in no input.

@@ -675,7 +675,7 @@ impl<'n> FormValues<'n> {
         let Some(array) = self.profile.swagger_arrays.get(&slot) else {
             return Ok(Some(vec![text(*value)?]));
         };
-        let items = (value.elements().into_iter().flatten())
+        let items = swagger_items(*value)
             .map(text)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(match array.delimiter {
@@ -1568,7 +1568,7 @@ fn checked<'n>(
                 let remedy = origin.remedy(location, name);
                 value_problem(location, name, SWAGGER_ITEMS.into(), remedy)
             };
-            for item in value.elements().ok_or_else(invalid)? {
+            for item in swagger_items(*value) {
                 if control.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
@@ -2071,6 +2071,8 @@ fn empty_pair(
     name: &str,
 ) -> Option<ValueProblem> {
     let constant = matches!(origin, ParameterInput::Constant);
+    // One value for an array parameter writes one pair, as for any other.
+    let array = array.filter(|_| value.kind() == JsonKind::Array);
     if array.is_some_and(|array| array.delimiter.is_none()) && value.elements()?.next().is_none() {
         return Some(ValueProblem::from(message!(
             "{}{} is an empty array, which collectionFormat multi cannot tell from an absent parameter (OA20-024). To leave the parameter out, supply no value for it",
@@ -2276,9 +2278,16 @@ fn canonical<'v>(
 
 /// Why a null, array or object cannot be sent for a Swagger 2.0 parameter declaring no array.
 const SWAGGER_SCALAR: &str = "a Swagger 2.0 parameter that declares no array needs a string, number or boolean value, and is left out by giving it no value";
-/// Why a value for a Swagger 2.0 array parameter is no array of scalars, all it can write.
-const SWAGGER_ITEMS: &str =
-    "a Swagger 2.0 array parameter needs an array of string, number or boolean values";
+/// Why a value for a Swagger 2.0 array parameter is neither a scalar nor an array of them, all
+/// it can write.
+const SWAGGER_ITEMS: &str = "a Swagger 2.0 array parameter needs an array of string, number or boolean values, or one such value";
+
+/// The items of a Swagger 2.0 array parameter's value: a value that is no array is one item,
+/// whatever the declared `type` (OA20-023).
+fn swagger_items(value: JsonRef<'_>) -> impl Iterator<Item = JsonRef<'_>> {
+    let one = (value.kind() != JsonKind::Array).then_some(value);
+    (value.elements().into_iter().flatten()).chain(one)
+}
 
 /// A Swagger 2.0 array parameter's value as the JSON array the client writes under `array`:
 /// the client percent-encodes each item once, outside a header, and puts the delimiter
@@ -2303,7 +2312,7 @@ fn collected(
         Ok(())
     };
     let (mut text, mut joined) = (String::from("["), String::new());
-    for (index, item) in value.elements().ok_or(SWAGGER_ITEMS)?.enumerate() {
+    for (index, item) in swagger_items(value).enumerate() {
         let scalar =
             scalar_text(item, limits.number_conversion_chars).ok_or_else(|| match item.kind() {
                 JsonKind::Number => numeral(limits),

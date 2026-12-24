@@ -63,11 +63,15 @@
   Base64 in the input and takes its name from `filename` and its type from `partMedia`. An operation
   with a `formData` parameter was refused.
 
+- Take one string, number or boolean for a Swagger 2.0 array parameter as its one item. It was
+  refused.
+
 - Send a Swagger 2.0 body whatever `consumes` lists. JSON is chosen beside other types, and where
   none is listed, unless the body's schema says a string or binary value that another type would
   carry as it is; then the binding's `media` chooses. Text goes as the string and any other type as
   the octets of its Base64. The preview sent only JSON, and needed `media` for an optional body
-  beside another type.
+  beside another type. A pull no longer writes a `media` that a Swagger 2.0 description leaves open.
+  It names the types listed.
 
 - Offer only the Swagger 2.0 servers that context `server.url` can name when the URL it gives is none
   of them. With none left, the call asks for a base URL.
