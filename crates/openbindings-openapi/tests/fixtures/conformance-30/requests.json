@@ -6237,12 +6237,10 @@
  },
  {
   "id": "Q30-061",
-  "case": "A multipart member with a contentType list and no choice is excluded",
+  "case": "A multipart member with a contentType list and no choice cannot be sent",
   "rules": [
    "OA30-003",
-   "OA31-078",
-   "OA31-132",
-   "OA31-135"
+   "OA31-078"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -6326,7 +6324,7 @@
    "terminal": {
     "outcome": "refused",
     "code": "ERR_REFUSED",
-    "refusal": "excluded",
+    "refusal": "cannotBeSent",
     "valuesJson": []
    }
   }

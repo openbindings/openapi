@@ -136,7 +136,7 @@ pub struct TransportReport {
 type Admitted = (MediaType, u16, Vec<Header>);
 
 /// What a host's response observation and the invocation share for one request of a
-/// [`crate::KIND_32`] call. Neither side holds the lock across a wait or a wake.
+/// call that reads records one at a time. Neither side holds the lock across a wait or a wake.
 #[derive(Default)]
 struct Relay {
     /// Set before the request is sent, for a call whose source is of the 3.2 kind.
@@ -181,7 +181,8 @@ impl TransportReport {
     /// to retain at most `n` octets as the outcome's diagnostic prefix, reporting them as
     /// stream evidence. `None` leaves the response buffered, as without observation.
     ///
-    /// Only a [`crate::KIND_32`] call answers `Some`, for a 2xx with content in a JSON
+    /// Only a call that reads records one at a time answers `Some`: a [`crate::KIND_32`] call,
+    /// or one whose binding sets `responseRecords`. It does so for a 2xx with content in a JSON
     /// sequence media type or in `text/event-stream` that the binding accepts. Each record or
     /// dispatched event, as it completes, is then mapped by the binding's `output` and sent as
     /// an output, unless the mapping leaves it undefined.
@@ -378,7 +379,7 @@ fn forward(mut output: ProviderOutput, value: JsonValue) -> Forward {
 /// Octets a sequence reads before it yields, when no record completes among them.
 const SCAN: usize = 8192;
 
-/// A [`crate::KIND_32`] response read record by record, or event by event.
+/// A response read record by record, or event by event.
 struct Sequence {
     records: response::Reader,
     status: u16,
@@ -400,9 +401,9 @@ struct Received {
     whole: bool,
 }
 impl Sequence {
-    fn new(media: &MediaType, status: u16, headers: Vec<Header>) -> Self {
+    fn new(media: &MediaType, kind: Kind, status: u16, headers: Vec<Header>) -> Self {
         Self {
-            records: response::Reader::new(media),
+            records: response::Reader::new(media, kind),
             status,
             headers,
             chunk: Vec::new(),
@@ -488,6 +489,8 @@ struct Plan {
     /// The binding's `failure` response keys.
     failure: Vec<crate::binding::Selector>,
     response_media: Option<crate::media::Media>,
+    /// The binding's `responseRecords`.
+    response_records: bool,
     /// The binding's output member map, which shapes a complete final 2xx.
     output: Option<response::Output>,
     /// The binding's `output` and `failure`, where each is an expression.
@@ -520,10 +523,11 @@ impl Plan {
     fn maps(&self, status: u16) -> bool {
         self.failure.iter().any(|key| key.matches(status))
     }
-    /// Whether the source's edition is OpenAPI 3.2, whose kind reads a 2xx JSON sequence
-    /// record by record and sends each record's output as it completes.
+    /// Whether a 2xx JSON sequence or event stream is read record by record, and each
+    /// record's output sent as it completes: always under OpenAPI 3.2 (OA32-034, OA32-039),
+    /// and where the binding asks for it under the earlier 3.x kinds (OA31-137).
     fn incremental(&self) -> bool {
-        self.prepared.kind == Kind::OpenApi32
+        self.prepared.kind == Kind::OpenApi32 || self.response_records
     }
 }
 /// Enough to write a first-request 401's challenge, which is built only when one arrives.
@@ -564,7 +568,7 @@ pub struct InvocationFuture<'a, T: Transport> {
     /// Number of credential schemes applied to the initial request.
     initial_credentials: usize,
     emitting: Option<Emit>,
-    /// A [`crate::KIND_32`] response being read, and the send of one record's output
+    /// A response being read one record at a time, and the send of one record's output
     /// while it is in flight.
     sequence: Option<Sequence>,
     forwarding: Option<Forward>,
@@ -676,19 +680,20 @@ impl<T: Transport> InvocationFuture<'_, T> {
         error
     }
 
-    /// Take what the transport offered of a [`crate::KIND_32`] response since the last
+    /// Take what the transport offered of a response read by records since the last
     /// poll, its admission and then its octets. Whether there is anything new to read.
     fn offered(&mut self, cx: &Context<'_>) -> bool {
-        if !self.plan.as_ref().is_some_and(Plan::incremental) {
+        let Some(plan) = self.plan.as_ref().filter(|plan| plan.incremental()) else {
             return false;
-        }
+        };
+        let kind = plan.prepared.kind;
         let (admitted, chunk) = self.transport_report.offered(cx.waker());
         if self.late.is_some() {
             return false;
         }
         let mut new = false;
         if let Some((media, status, headers)) = admitted {
-            self.sequence = Some(Sequence::new(&media, status, headers));
+            self.sequence = Some(Sequence::new(&media, kind, status, headers));
             new = true;
         }
         if let Some(chunk) = chunk
@@ -796,11 +801,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
     }
 
-    /// Under [`crate::KIND_32`], read a final 2xx in a JSON sequence media type record by
+    /// Where the call reads records one at a time, read a final 2xx in a JSON sequence media type record by
     /// record, or in `text/event-stream` event by event: after the octets the host offered
     /// while receiving it, or from the content the outcome retains when it offered none.
-    /// `None` reads the response whole, as every other response and every earlier edition's
-    /// kind is read.
+    /// `None` reads the response whole, as every other response is read.
     fn incremental(
         &mut self,
         sent: &PreparedRequest,
@@ -811,9 +815,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
         if !plan.incremental() {
             return None;
         }
+        let kind = plan.prepared.kind;
         let observed = self.sequence.take().or_else(|| {
             let (media, status, headers) = self.transport_report.admission()?;
-            Some(Sequence::new(&media, status, headers))
+            Some(Sequence::new(&media, kind, status, headers))
         });
         let (consumed, owed) = self.transport_report.delivery();
         let headers = outcome.headers().unwrap_or_default();
@@ -844,7 +849,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 if let Err(unread) = response::representation(outcome, self.head, invalid) {
                     return Some(Err(unread));
                 }
-                let mut sequence = Sequence::new(&media, status, headers.to_vec());
+                let mut sequence = Sequence::new(&media, kind, status, headers.to_vec());
                 sequence.received = Some(received(true));
                 sequence
             }
@@ -884,7 +889,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         InvocationError::execution_failed()
     }
 
-    /// Under [`crate::KIND_32`], the records or events of a final 2xx sequence whose exchange
+    /// Where the call reads records one at a time, those of a final 2xx sequence whose exchange
     /// failed after its complete header section, from the content the outcome retains when
     /// the host offered none: those its received octets ended, as a host offering them while
     /// receiving them delivers, before the failure ends the call. `None` for anything else,
@@ -907,7 +912,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let media = response::incremental(status, self.head, headers, selected)?;
         let invalid = self.transport_report.has_invalid_content_coding();
         response::decoded(headers, outcome.provenance(), invalid).ok()?;
-        let mut sequence = Sequence::new(&media, status, headers.to_vec());
+        let kind = plan.prepared.kind;
+        let mut sequence = Sequence::new(&media, kind, status, headers.to_vec());
         sequence.received = Some(Received {
             sent: sent.clone(),
             outcome: outcome.clone(),
@@ -916,16 +922,19 @@ impl<T: Transport> InvocationFuture<'_, T> {
         Some(sequence)
     }
 
-    /// Under [`crate::KIND_32`], the status of a final 2xx sequence whose exchange failed
-    /// after its complete header section, and why its media is not the one the binding's
-    /// `responseMedia` names, which decides the outcome ahead of the failure (OA32-034).
+    /// Where the call reads records one at a time, the status of a final 2xx whose exchange
+    /// failed after its complete header section, and why its media is not the one the binding's
+    /// `responseMedia` names, which decides the outcome ahead of the failure
+    /// (OA31-117, OA32-034).
     fn cut_mismatch(&self, outcome: &Outcome) -> Option<(u16, response::Unread)> {
         let plan = self.plan.as_ref().filter(|plan| plan.incremental())?;
         if self.sequence.is_some() || outcome.dispatch() != DispatchEvidence::Dispatched {
             return None;
         }
         let status = response::complete(outcome).ok()?;
+        let octets = outcome.raw().is_some_and(|raw| !raw.is_empty());
         let unread = response::sequence_mismatch(
+            plan.response_records.then_some(octets),
             status,
             self.head,
             outcome.headers()?,
@@ -2569,6 +2578,7 @@ fn prepare_request<T>(
             unit: unit_index,
             failure: data.failure,
             response_media: data.response_media,
+            response_records: data.response_records,
             output: data.output.as_ref().map(response::Output::of),
             output_expression: data.expressions.output.map(Cow::into_owned),
             failure_expression: data.expressions.failure.map(Cow::into_owned),
@@ -3279,7 +3289,7 @@ fn unbuildable_where(
         }
         (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PartMediaRequired))) => {
             let (message, remedy) = crate::form::part_media_required(name);
-            classified("body-unsendable", message, Excluded, remedy)
+            classified("body-unsendable", message, CannotBeSent, remedy)
         }
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {
             classified(
@@ -3543,9 +3553,8 @@ fn unbuildable_class(
     use dynamic_openapi_client::form::FormReason;
     match (code, reason) {
         (_, Some(Why::Limit { .. })) => Some(NotSupported),
-        (_, Some(Why::UnsupportedStyleCombination | Why::Form(FormReason::PartMediaRequired))) => {
-            Some(Excluded)
-        }
+        (_, Some(Why::UnsupportedStyleCombination)) => Some(Excluded),
+        (_, Some(Why::Form(FormReason::PartMediaRequired))) => Some(CannotBeSent),
         (Code::InvalidDeclaration, Some(Why::Form(FormReason::UnsupportedCoding))) => {
             Some(Unusable)
         }
@@ -3874,7 +3883,7 @@ mod tests {
             (DiagnosticReason::UnsupportedStyleCombination, Excluded),
             (
                 DiagnosticReason::Form(FormReason::PartMediaRequired),
-                Excluded,
+                CannotBeSent,
             ),
             (
                 DiagnosticReason::Form(FormReason::PartMediaMismatch),

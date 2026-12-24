@@ -1,7 +1,8 @@
-//! The 3.2 kind reads a final 2xx `text/event-stream` with content event by event: each
+//! The 3.2 kind reads a final 2xx `text/event-stream` with content event by event, and so do
+//! the 3.0 and 3.1 kinds where the binding sets `responseRecords`: each
 //! dispatched event becomes its own output, an event object, with the binding's `output` applied once to each. The outputs are the same whether the
 //! host offers the content while receiving it or retains it whole, and when the content ends
-//! early. Other statuses and the earlier kinds read such a response as before. Pull offers it
+//! early. Other statuses, and the earlier kinds unasked, read such a response as before. Pull offers it
 //! as one event per value, which `itemSchema` constrains, and claims nothing that the whole stream's `schema` says.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -217,9 +218,39 @@ async fn call_with(host: &Host, request: BindingRequest) -> (Vec<String>, Result
     let (values, terminal) = sdk::drive(&provider, request, &["{}"]).await;
     (values, terminal.map_err(|error| error.code().to_owned()))
 }
-/// The outputs of the 3.2 GET through `host`, and the terminal's code.
+/// The outputs of the 3.2 GET through `host`, and the terminal's code. The earlier kinds,
+/// asked for events, must give the same and read the host as far.
 async fn call(host: &Host, output: Option<Value>) -> (Vec<String>, Result<(), String>) {
-    call_with(host, request(output)).await
+    let mut earlier = vec![];
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let host = Host {
+            offers: Rc::default(),
+            refused: Rc::default(),
+            token: Rc::default(),
+            requests: Rc::default(),
+            accept: Rc::default(),
+            ..host.clone()
+        };
+        let responses = json!({"200": {"description": "events"}});
+        let mut binding = json!({"path": "/events", "method": "get", "responseRecords": true});
+        if let Some(output) = &output {
+            binding["output"] = output.clone();
+        }
+        let document = described(version, Some(responses));
+        let data = json!({"document": document.to_string()}).to_string();
+        let request = sdk::request(kind, &data, &binding, None);
+        let ended = call_with(&host, request).await;
+        earlier.push((version, ended, host.offers.get(), host.refused.get()));
+    }
+    let (offers, refused_before) = (host.offers.get(), host.refused.get());
+    let ended = call_with(host, request(output)).await;
+    for (version, same, offered, refused) in earlier {
+        assert_eq!(same, ended, "{version}");
+        assert_eq!(offered, host.offers.get() - offers, "{version}");
+        // The host's flag stays set from an earlier call through it.
+        assert!(refused_before || refused == host.refused.get(), "{version}");
+    }
+    ended
 }
 
 fn texts(values: &[&str]) -> Vec<String> {

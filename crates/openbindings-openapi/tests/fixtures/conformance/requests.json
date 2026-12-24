@@ -7051,9 +7051,9 @@
  },
  {
   "id": "Q078",
-  "case": "Multipart part declares media range",
+  "case": "A multipart part under a media range cannot be sent without a choice",
   "rules": [
-   "OA31-132"
+   "OA31-078"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -7137,7 +7137,7 @@
    "terminal": {
     "outcome": "refused",
     "code": "ERR_REFUSED",
-    "refusal": "excluded",
+    "refusal": "cannotBeSent",
     "valuesJson": []
    }
   }
@@ -34976,11 +34976,9 @@
  },
  {
   "id": "Q350",
-  "case": "A multipart member with a contentType list and no choice is excluded",
+  "case": "A multipart member with a contentType list cannot be sent without a choice",
   "rules": [
-   "OA31-078",
-   "OA31-132",
-   "OA31-135"
+   "OA31-078"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -35064,7 +35062,7 @@
    "terminal": {
     "outcome": "refused",
     "code": "ERR_REFUSED",
-    "refusal": "excluded",
+    "refusal": "cannotBeSent",
     "valuesJson": []
    }
   }
@@ -38986,8 +38984,7 @@
   "id": "Q387",
   "case": "A URL-encoded field with distinct representations requires a media choice",
   "rules": [
-   "OA31-078",
-   "OA31-132"
+   "OA31-078"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -39071,7 +39068,7 @@
    "terminal": {
     "outcome": "refused",
     "code": "ERR_REFUSED",
-    "refusal": "excluded",
+    "refusal": "cannotBeSent",
     "valuesJson": []
    }
   }
@@ -41372,8 +41369,7 @@
   "id": "Q410",
   "case": "A URL-encoded JSON suffix range requires a concrete choice",
   "rules": [
-   "OA31-078",
-   "OA31-132"
+   "OA31-078"
   ],
   "obi": {
    "openbindings": "0.2.0",
@@ -41457,7 +41453,7 @@
    "terminal": {
     "outcome": "refused",
     "code": "ERR_REFUSED",
-    "refusal": "excluded",
+    "refusal": "cannotBeSent",
     "valuesJson": []
    }
   }
@@ -54116,6 +54112,95 @@
     "outcome": "refused",
     "code": "ERR_REFUSED",
     "refusal": "unusable",
+    "valuesJson": []
+   }
+  }
+ },
+ {
+  "id": "Q503",
+  "case": "responseRecords takes only true",
+  "rules": [
+   "OA31-024"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "parameters": [
+           {
+            "name": "X-Filter",
+            "in": "header",
+            "schema": {
+             "type": "object",
+             "properties": {
+              "tags": {
+               "type": "array",
+               "items": {
+                "type": "string"
+               }
+              }
+             }
+            }
+           }
+          ],
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get",
+      "responseRecords": false
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "expected": {
+   "operationRequests": [],
+   "terminal": {
+    "outcome": "refused",
+    "code": "ERR_REFUSED",
+    "refusal": "notValid",
     "valuesJson": []
    }
   }

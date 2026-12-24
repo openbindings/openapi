@@ -2113,8 +2113,9 @@ pub(crate) fn sequence_array(media: &MediaType) -> bool {
 pub(crate) fn event_stream(media: &MediaType) -> bool {
     media.essence() == "text/event-stream"
 }
-/// Whether a final 2xx in this media is read one item at a time under the 3.2 kind: a JSON
-/// sequence's records or an event stream's dispatched events.
+/// Whether a final 2xx in this media is read one item at a time under the 3.2 kind, or where
+/// `responseRecords` asks for it under 3.0 and 3.1: a JSON sequence's records or an event
+/// stream's dispatched events.
 pub(crate) fn item_sequence(media: &MediaType) -> bool {
     sequence_array(media) || event_stream(media)
 }

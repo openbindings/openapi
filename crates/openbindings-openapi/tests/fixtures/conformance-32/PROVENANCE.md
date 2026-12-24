@@ -30,6 +30,9 @@ With what commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` changes for these ru
 With what commit `f43ba8945510b22f8d8763b1099cefa2fb2a1741` changes, `filename` names the files
 of a form (OA31-136): Q32-283.
 
+With what commit `79130cf355601ad4c81618ae8cd0216c69da7e92` changes for a part whose type nobody
+chose, which cannot be sent (OA31-078): Q32-106 and Q32-253.
+
 The counts in `README.md` are those of the earlier commit.
 Each vector is counted once, in the file `format.json` names for it. `README.md` is the
 specification's own account of that corpus. Its relative references refer to the
@@ -42,6 +45,6 @@ of them and holds Q32-032, Q32-033, Q32-048, Q32-069, Q32-070, Q32-099 and Q32-1
 | --- | --- |
 | `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |
 | `format.json` | `1b96ff4afdef3a4c8fea0296ab6045790f4ba501e592451ff500c6d1b6a27fe6` |
-| `requests.json` | `143c247400cb17836c588bcb01ec0e6416340f4ace79e9337cf35fcf6b26a656` |
+| `requests.json` | `d232d9260437010b2161c1e1c71b1932b05952e2ef75a38002442ddfb4392dc8` |
 | `responses.json` | `34929d033da3d64161a575d3d5cc465daec6db5064419fad9c7eb26341014975` |
 | `sequence-values.md` | `eb378872a74c5d1419082ab3113cecad98a34f54e92f07e47af2045afd68042e` |

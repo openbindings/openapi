@@ -16,7 +16,10 @@ They hold these as commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has them:
 - a `charset` on a JSON type is not compared with `responseMedia` (OA31-117): S143 and S144;
 - a redirect back at the destination origin that repeats the key is followed (OA31-113): Q479;
 - a key that the Paths key writes is no caller's credential (OA31-113): Q480;
+- a part whose type nobody chose cannot be sent (OA31-078): Q078, Q350, Q387 and Q410;
 - `filename` names the files of a form (OA31-054, OA31-082, OA31-136): Q488 to Q502;
+- `responseRecords` gives one value for each record or event (OA31-137 to OA31-143): Q503,
+  S125 to S142, S147 to S155 and S157 to S164;
 - an expression sees an empty list as it is (OA31-047, OA31-052): Q530, Q538 and S156.
 
 `format.json` has the text on `credentialSchemes` of commit
@@ -25,12 +28,12 @@ They hold these as commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has them:
 A case whose title or rule list alone changed for these rules has the later one. The counts
 in `README.md` are those of the earlier commit.
 
-The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 710 vectors. This copy lacks 68
-of them and holds Q078, Q283, Q350, Q387 and Q410 in an older form, so a count of passes is one of this copy.
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 710 vectors. This copy lacks 32
+of them and holds Q283 in an older form, so a count of passes is one of this copy.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `bd64cce0042e53bfc3f543d9339fe584334922f435384aedf262a96ea5f43f31` |
-| `format.json` | `34ab3cd03d5bad6202455c26052473c2e1924284182eaef244060ad768ff8af2` |
-| `requests.json` | `567a8fe02fa2021dcda88ec1e83a994eff4a0966f2d6e2630cf5fc9c0602ffc2` |
-| `responses.json` | `12280547b2ee46f82545efe18ec823d23f100a9b653f3c397155f7582c095fe3` |
+| `format.json` | `39fa529c1fe355ef24487d34ad91c30a5e2d344e5a14579dc6b2f1df539c5086` |
+| `requests.json` | `33deb85d75842f558a583a19d874e3c07b41207f09f88b2830b2ec6505be4ea2` |
+| `responses.json` | `879cfe7f11698ed780418ff2200e7af417f483f2c52d5caf6633816c32bcf0fe` |

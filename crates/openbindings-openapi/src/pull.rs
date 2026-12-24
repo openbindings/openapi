@@ -2165,6 +2165,7 @@ impl<'a> Pull<'a> {
         let mut data = BindingData::read(fixed.view()).expect("retargeted binding");
         if data.unusable(profile).is_some()
             || !data.failure.is_empty()
+            || data.response_records
             || projects_authored_body(&mut data, profile, Some(projection))
             || data.part_media.is_some()
             || original.part_media.is_some()
@@ -2766,6 +2767,12 @@ impl<'a> Pull<'a> {
                 "output-adapted",
                 "Pull leaves the operation's output unjudged, because the binding selects another responseMedia than pull projects.".into(),
                 Remedy::binding_data("/responseMedia"),
+            ))
+        } else if data.response_records {
+            Err((
+                "output-adapted",
+                "Pull leaves the operation's output unjudged, because the binding's responseRecords gives one value for each record or event, and the description does not say whether its response schema describes one or the whole content. Compare the output with one record or event yourself.".into(),
+                Remedy::binding_data("/responseRecords").stated(),
             ))
         } else if let Some(map) = &data.output {
             through::output(map, projection, &self.offered, index, &self.round.sides)?
@@ -5148,7 +5155,7 @@ fn with_authored(
     let authored = data.members().into_iter().flatten().filter(|member| {
         member.name.as_str().is_some_and(|name| {
             name.starts_with("x-")
-                || matches!(&*name, "output" | "failure")
+                || matches!(&*name, "output" | "failure" | "responseRecords")
                 || response_media && name == "responseMedia"
                 || name == "partMedia"
                     && parts.is_empty()

@@ -197,7 +197,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             json!({"path": "/search", "method": "get", "parameters": {}}),
             None,
             None,
-            "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-",
+            "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, responseRecords, input, output, failure and members beginning x-",
             "secret",
         ),
         (

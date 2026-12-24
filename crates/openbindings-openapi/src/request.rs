@@ -1134,7 +1134,7 @@ pub(crate) fn parameter_fields(
         return Err(crate::stop::classified(
             "body-unsendable",
             message,
-            crate::RefusalClass::Excluded,
+            crate::RefusalClass::CannotBeSent,
             remedy,
         ));
     }
