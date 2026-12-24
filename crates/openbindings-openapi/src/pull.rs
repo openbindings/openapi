@@ -2771,8 +2771,8 @@ impl<'a> Pull<'a> {
         } else if data.response_records {
             Err((
                 "output-adapted",
-                "Pull leaves the operation's output unjudged, because the binding's responseRecords gives one value for each record or event, and the description does not say whether its response schema describes one or the whole content.".into(),
-                Remedy::binding_data("/responseRecords"),
+                "Pull leaves the operation's output unjudged, because the binding's responseRecords gives one value for each record or event, and the description does not say whether its response schema describes one or the whole content. Compare the output with one record or event yourself.".into(),
+                Remedy::binding_data("/responseRecords").stated(),
             ))
         } else if let Some(map) = &data.output {
             through::output(map, projection, &self.offered, index, &self.round.sides)?

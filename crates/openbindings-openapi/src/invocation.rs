@@ -922,8 +922,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
         Some(sequence)
     }
 
-    /// Where the call reads records one at a time, the status of a final 2xx sequence whose
-    /// exchange failed after its complete header section, and why its media is not the one the binding's
+    /// Where the call reads records one at a time, the status of a final 2xx whose exchange
+    /// failed after its complete header section, and why its media is not the one the binding's
     /// `responseMedia` names, which decides the outcome ahead of the failure
     /// (OA31-117, OA32-034).
     fn cut_mismatch(&self, outcome: &Outcome) -> Option<(u16, response::Unread)> {
@@ -932,7 +932,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
             return None;
         }
         let status = response::complete(outcome).ok()?;
+        let octets = outcome.raw().is_some_and(|raw| !raw.is_empty());
         let unread = response::sequence_mismatch(
+            plan.response_records.then_some(octets),
             status,
             self.head,
             outcome.headers()?,

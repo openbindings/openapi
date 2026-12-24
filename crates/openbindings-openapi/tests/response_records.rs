@@ -14,7 +14,8 @@ use dynamic_openapi_client::{
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken, OutputEvent};
 use openbindings_openapi::{
-    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, Outcome, Transport, TransportReport,
+    CODE_RESPONSE, KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, Outcome, Transport,
+    TransportReport,
 };
 use serde_json_compat::{Value, json};
 use std::{
@@ -195,6 +196,65 @@ async fn an_unreadable_record_names_its_own_kinds_rule() {
     }
 }
 
+/// A response's media is decided before any of its content, so a binding that asks for
+/// events and gets other media fails as a mismatch, also when the content is cut off (OA31-117).
+#[tokio::test]
+async fn a_media_mismatch_comes_before_a_cut() {
+    for (kind, version) in EDITIONS {
+        let data = sdk::source_data(&api(version, json!({SSE:{},"application/json":{}})), None);
+        for (asked, received, body, code) in [
+            (true, Some("application/json"), "{\"a", CODE_RESPONSE),
+            (true, Some("text/html"), "", CODE_RESPONSE),
+            // Content that no field types is octets, and a cut before any octet shows none.
+            (true, None, "{", CODE_RESPONSE),
+            (true, None, "", "ERR_EXECUTION_FAILED"),
+            // The media asked for is no mismatch.
+            (true, Some(SSE), "data: 1", "ERR_EXECUTION_FAILED"),
+            // Without the member, the cut decides as for any other response.
+            (
+                false,
+                Some("application/json"),
+                "{\"a",
+                "ERR_EXECUTION_FAILED",
+            ),
+        ] {
+            let mut binding = json!({"path":"/feed","method":"get","responseMedia":SSE});
+            if asked {
+                binding["responseRecords"] = json!(true);
+            }
+            for state in [BodyState::Truncated, BodyState::Failed] {
+                let respond = move |_, _| async move {
+                    let headers = received.map(|media| Header::new("content-type", media));
+                    let mut response = ResponseInput::new(
+                        200,
+                        headers.into_iter().collect(),
+                        body.as_bytes().into(),
+                        state,
+                        Provenance::Wire,
+                    );
+                    response.header_delivery = HeaderDelivery::Complete;
+                    TransportResult {
+                        response: Some(response),
+                        upload: UploadState::Complete,
+                        error_detail: None,
+                    }
+                };
+                let provider = OpenApi::default().with_transport(
+                    move |request: PreparedRequest, cancellation: Cancellation| async move {
+                        let host = HostCapabilities::programmable();
+                        request.invoke(cancellation, &host, respond).await
+                    },
+                );
+                let request = sdk::request(kind, &data, &binding, None);
+                let (values, end) = sdk::drive(&provider, request, &["{}"]).await;
+                assert_eq!(values, Vec::<String>::new());
+                let end = end.unwrap_err();
+                assert_eq!(end.code(), code, "{version} {received:?} {state:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_the_kinds_that_need_the_member_take_it() {
     let swagger = json!({"swagger":"2.0","info":{"title":"Feed","version":"1"},
@@ -278,6 +338,8 @@ async fn a_pull_says_how_to_get_each_event_and_doing_so_works() {
                 assert_eq!(data["responseMedia"], SSE, "{version}: {row}");
             }
             assert!(row.to_string().contains("responseRecords"), "{row}");
+            // The member is right as it stands, so nothing says to correct it.
+            assert!(!row.to_string().contains("Correct"), "{row}");
         }
     }
 }

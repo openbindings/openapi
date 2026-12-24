@@ -719,10 +719,14 @@ pub(crate) fn incremental(
     Some(media)
 }
 
-/// Why a 2xx that [`incremental`] would deliver one record at a time does not have the media
-/// the binding's `responseMedia` names, `None` when it has. The header section decides this
-/// before any content, so it holds for content that is then cut off (OA32-034).
+/// Why a final 2xx of a call that reads records one at a time does not have the media the
+/// binding's `responseMedia` names, `None` when it has. The header section decides this before
+/// any content, so it holds for content that is then cut off. Where the binding asked for
+/// records, that is any received media (OA31-117), `asked` saying whether octets came, which
+/// show content that no `Content-Type` announces. In 3.2, where no binding asks, it is a JSON
+/// sequence or an event stream (OA32-034).
 pub(crate) fn sequence_mismatch(
+    asked: Option<bool>,
     status: u16,
     head: bool,
     headers: &[Header],
@@ -730,12 +734,30 @@ pub(crate) fn sequence_mismatch(
     limits: &Limits,
     mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Option<Unread> {
-    incremental(status, head, headers, None)?;
-    if incremental(status, head, headers, Some(selected)).is_some() {
-        return None;
+    if let Some(octets) = asked {
+        let typed = headers
+            .iter()
+            .any(|h| h.name().eq_ignore_ascii_case("content-type"));
+        if !(200..300).contains(&status)
+            || status == 205
+            || !carries_content(status, head)
+            || !(typed || octets)
+        {
+            return None;
+        }
+    } else {
+        incremental(status, head, headers, None)?;
     }
     let reading = crate::Kind::OpenApi32.into();
-    value(reading, headers, &[], Some(selected), limits, mismatch).err()
+    match value(reading, headers, &[], Some(selected), limits, mismatch) {
+        Err(
+            unread @ Unread::Content(
+                ResponseReason::ResponseMediaMismatch | ResponseReason::ResponseMediaUndeclared,
+                ..,
+            ),
+        ) => Some(unread),
+        _ => None,
+    }
 }
 
 /// An output member map, owned: the member holding the value content becomes, or `None`

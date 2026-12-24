@@ -60,8 +60,11 @@ Records and events are delivered as they arrive only when the transport offers t
 content through its `TransportReport` while receiving it. Otherwise they are read from the
 retained content once the response ends. Either way, the configured limits still apply.
 The kinds promise no unbounded streaming, and no streaming on every host. A stream that never
-ends goes on until the caller cancels or `limits.body_bytes` is reached, which counts every
-octet of it, also those of records already delivered. Raise that limit for a long stream.
+ends goes on until the caller cancels or a limit is reached. Three limits count the whole
+stream, also what was already delivered: `limits.body_bytes` (4 MiB unless set) every octet,
+`limits.nodes` (500,000 unless set) every JSON value in the records or event objects, and for
+a JSON sequence the SDK's 32 MiB for JSON text, which no option changes, the records' text.
+Raise the first two for a long stream.
 Without `responseRecords`, a 3.0 or 3.1 binding gives such content as one value once it is
 complete, an event stream as one string.
 
