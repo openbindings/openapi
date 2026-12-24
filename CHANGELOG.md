@@ -58,6 +58,9 @@
   a text part without a name. A pull that adds a binding now says so for each member sent as a file,
   and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
 
+- Offer only the Swagger 2.0 servers that context `server.url` can name when the URL it gives is none
+  of them. With none left, the call asks for a base URL.
+
 - Follow a redirect that repeats at another origin an API key written in the binding's path. The
   description publishes that key, so it is no caller's credential. The 3xx was the final response.
   A 401 after a redirect that left the key out says so.

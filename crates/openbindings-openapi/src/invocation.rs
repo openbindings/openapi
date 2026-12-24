@@ -1762,7 +1762,18 @@ fn elect<'s, 'c>(
     let (server, choice) = match server::choose(&profile.servers, supplied.server, base_url)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(offered, kept) => {
-            let declared: Vec<_> = offered.iter().map(|s| s.declared()).collect();
+            // Swagger 2.0 offers only the schemes a `server.url` can name for this document
+            // (OA20-035, OA31-130). The others take a base URL of the caller's own.
+            let bytes = options.limits.target_bytes;
+            let declared: Vec<_> = (offered.iter())
+                .filter(|s| {
+                    !s.swagger || s.nameable(p.location_origin.as_deref(), p.retrieved, bytes)
+                })
+                .map(|s| s.declared())
+                .collect();
+            if declared.is_empty() {
+                return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED.into()));
+            }
             return Err(challenge::server(
                 SERVER,
                 Remedy::context("/server/url").stated(),
