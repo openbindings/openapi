@@ -21,6 +21,9 @@
   as OpenAPI 3.0 and 3.1 still send a primitive. A pull leaves out a 3.2 parameter or form
   member whose schema admits no object.
 
+- Name `text/event-stream` in `Accept` in OpenAPI 3.2 wherever a response declares it. One declared
+  only under an error status, a 204 or a `default` beside `2XX` was left out.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and

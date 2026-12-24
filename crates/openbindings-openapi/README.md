@@ -395,9 +395,9 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 620 vectors give 607 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 279 vectors give 271 passes and 8 refusals,
+the 3.2 delta corpus's 280 vectors give 272 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 203 merged vectors, 90 for 3.1, 11 for 3.0 and 102 for 3.2, and hold 20
+whole merged corpus: the copies lack 202 merged vectors, 90 for 3.1, 11 for 3.0 and 101 for 3.2, and hold 20
 in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
 S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
 [3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
@@ -1286,11 +1286,8 @@ binding member is added for this case.
   without weights, so declaration order never changes the field. It is omitted when none
   is declared. A malformed response media key is ignored. A key carrying `q` makes
   the target unusable (`openbindings.openapi.response-media-key-unusable`). In 3.2,
-  `multipart/mixed`, and `text/event-stream` under a key no final 2xx with content
-  dispatches to, are left out, since the kind cannot read them there (OA32-021). A 2xx goes
-  to its exact code, else `2XX`, else `default`, and a 204 or 205 carries no content, so an
-  event stream declared only under a non-2xx status, a 204 or 205, or a `default` beside
-  `2XX` is not named.
+  `multipart/mixed` is left out, since the kind cannot read it (OA32-021).
+  `text/event-stream` is named under any status, an error's included.
 - **Header names an API key cannot use:** connection-specific fields (`Connection`,
   `Keep-Alive`, `Proxy-Connection`), `Host`, `Transfer-Encoding`, `TE`, `Trailer`,
   `Upgrade`, `Expect` and every name beginning `Proxy-`; the fields the kinds

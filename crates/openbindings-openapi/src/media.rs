@@ -259,8 +259,7 @@ pub(crate) struct ResponseMedia {
     swagger: Option<SwaggerProduces>,
     all: Option<String>,
     /// Whether the 3.2 kind writes the field itself: it left out a declared key it cannot
-    /// read, or keeps an event stream a 2xx reads, which the client's field leaves out
-    /// (OA32-021).
+    /// read, or names an event stream, which the client's field leaves out (OA32-021).
     narrowed: bool,
     keys: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -352,22 +351,8 @@ impl ResponseMedia {
             });
         }
         let mut narrowed = false;
-        // The declarations a final 2xx with content dispatches to: its exact code's, else
-        // `2XX`, else `default`. A 204 or 205 carries no content.
-        let declared: std::collections::BTreeSet<&str> = d
-            .responses
-            .iter()
-            .map(|(status, _)| status.as_str())
-            .collect();
-        let successes: std::collections::BTreeSet<&str> = (200..300u16)
-            .filter(|code| !matches!(code, 204 | 205))
-            .filter_map(|code| {
-                let exact = code.to_string();
-                [exact.as_str(), "2XX", "default"]
-                    .into_iter()
-                    .find_map(|key| declared.get(key).copied())
-            })
-            .collect();
+        // Whether a 2xx declares a content key, and whether one is a media range (OA31-105).
+        let (mut success_keys, mut success_range) = (false, false);
         for (status, declaration) in &d.responses {
             let mut ranges = Vec::new();
             let content = declaration.target.get("content");
@@ -375,18 +360,13 @@ impl ResponseMedia {
                 .iter()
                 .flat_map(|v| v.members().into_iter().flatten())
             {
+                success_keys |= status.starts_with('2');
                 let Some(media) = Media::parse(key) else {
                     continue;
                 };
-                // Under 3.2, sequential media the kind cannot read are not accepted. An event
-                // stream is read only in a 2xx with content, so only a declaration such a
-                // response dispatches to names it (OA32-021).
-                let success = successes.contains(status.as_str());
-                if kind == crate::Kind::OpenApi32
-                    && media.sequential()
-                    && !sequence_array(&media)
-                    && !(success && event_stream(&media))
-                {
+                success_range |= status.starts_with('2');
+                // Under 3.2, sequential media the kind cannot read are not accepted (OA32-021).
+                if kind == crate::Kind::OpenApi32 && media.sequential() && !item_sequence(&media) {
                     narrowed = true;
                     continue;
                 }
@@ -397,13 +377,15 @@ impl ResponseMedia {
                         key
                     )
                 })?;
-                // Without a selection the client names no 3.2 event stream, and names nothing
-                // when one is a success's only readable key, so the kind writes the field.
+                // The client names no 3.2 event stream, so the kind writes the field.
                 narrowed |= kind == crate::Kind::OpenApi32 && event_stream(&media);
                 all.insert(canonical.clone());
                 ranges.push(canonical);
             }
             keys.insert(status.clone(), ranges);
+        }
+        if success_keys && !success_range {
+            all.clear();
         }
         let all = accept_field(all);
         Ok(Self {
@@ -418,6 +400,22 @@ impl ResponseMedia {
     /// `None` leaves the field to the client, as for every other operation and kind.
     pub fn accept(&self) -> Option<Option<&str>> {
         self.narrowed.then_some(self.all.as_deref())
+    }
+    /// The `Accept` field with a selection, only when a status `failure` lists declares a 3.2
+    /// event stream, which the client's field leaves out (OA31-105, OA32-039).
+    pub fn accept_with_failures(&self, selected: &str, failures: &[u16]) -> Option<String> {
+        if !self.narrowed {
+            return None;
+        }
+        let mut ranges = self.covering(failures.iter().copied());
+        if !ranges
+            .iter()
+            .any(|r| Media::parse(r).is_some_and(|m| event_stream(&m)))
+        {
+            return None;
+        }
+        ranges.insert(selected);
+        accept_field(ranges.into_iter().map(str::to_owned).collect())
     }
     pub fn key(key: &str) -> Option<String> {
         let media = Media::parse(key)?;

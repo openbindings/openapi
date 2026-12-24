@@ -2172,7 +2172,7 @@ fn acceptance(
             .filter(|&status| data.failure.iter().any(|f| f.matches(status)))
             .collect()
     };
-    operation
+    let line = operation
         .accept(selected.as_deref(), &failures)
         .map_err(|e| {
             unbuildable_refusal(
@@ -2183,7 +2183,11 @@ fn acceptance(
                     Remedy::implementation_limit,
                 ),
             )
-        })
+        })?;
+    Ok(selected
+        .and_then(|selected| profile.responses.accept_with_failures(&selected, &failures))
+        .map(|line| Header::new("accept", line))
+        .or(line))
 }
 
 fn at_destination(
