@@ -3100,6 +3100,7 @@ async fn a_notice_states_a_step_only_where_a_declared_part_needs_one() {
         [
             // The description is right and the binding can be called: nothing to do.
             ("callbacks-not-represented", false, ""),
+            ("file-name-not-given", false, "/input/filename/f"),
             ("operation-id-not-used", false, ""),
             ("parameter-bound-as-constant", false, ""),
             ("parameter-credential", false, ""),
