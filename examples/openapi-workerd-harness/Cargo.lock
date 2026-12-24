@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=a3e1564c4dad15a56e263a530cc451ef76bee449#a3e1564c4dad15a56e263a530cc451ef76bee449"
+source = "git+https://github.com/openbindings/openapi-client?rev=a8d75b86474861418dcc236af3289e78dde7d6a7#a8d75b86474861418dcc236af3289e78dde7d6a7"
 dependencies = [
  "base64",
  "flate2",
@@ -145,7 +145,7 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client-fetch"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=a3e1564c4dad15a56e263a530cc451ef76bee449#a3e1564c4dad15a56e263a530cc451ef76bee449"
+source = "git+https://github.com/openbindings/openapi-client?rev=a8d75b86474861418dcc236af3289e78dde7d6a7#a8d75b86474861418dcc236af3289e78dde7d6a7"
 dependencies = [
  "dynamic-openapi-client",
  "js-sys",
