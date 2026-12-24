@@ -844,7 +844,7 @@ async fn a_required_authorization_parameter_takes_only_the_chosen_logins_credent
         ),
         // A key of its own field chosen, a login held.
         (&or_key, Some(json!(["Key"])), &["Basic", "Key"], Refuses),
-        (&every, Some(json!(["Key"])), &EVERY[..], Refuses),
+        (&every, Some(json!(["Key"])), EVERY, Refuses),
         // Only the login that gives the value is held: it is offered and not elected, though
         // every other alternative leaves the field empty.
         (&or_key, None, &["Basic"], Asks(&[&["Basic"]])),
