@@ -376,7 +376,8 @@ fn forward(mut output: ProviderOutput, value: JsonValue) -> Forward {
     })
 }
 
-/// Octets a sequence reads before it yields, when no record completes among them.
+/// Octets a sequence reads before it yields, when no record completes among them, in however
+/// many pieces they come.
 const SCAN: usize = 8192;
 
 /// A response read record by record, or event by event.
@@ -387,6 +388,10 @@ struct Sequence {
     /// Offered octets, read from `at`.
     chunk: Vec<u8>,
     at: usize,
+    /// Octets read in all, held to `limits.stream_bytes`.
+    total: usize,
+    /// Octets read since the call last let go of its thread, never more than `SCAN`.
+    scanned: usize,
     /// The final response, once received: its content follows, and ends the records.
     received: Option<Received>,
     finished: bool,
@@ -408,6 +413,8 @@ impl Sequence {
             headers,
             chunk: Vec::new(),
             at: 0,
+            total: 0,
+            scanned: 0,
             received: None,
             finished: false,
             cut: None,
@@ -713,18 +720,24 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let Some(sequence) = self.sequence.as_mut() else {
             return Advance::Idle;
         };
-        let mut scanned = 0;
         let record = loop {
             if let Some(&byte) = sequence.bytes().get(sequence.at) {
-                if scanned == SCAN {
+                if sequence.scanned == SCAN {
+                    sequence.scanned = 0;
                     return Advance::Yield;
                 }
+                // The largest count is no total, also where 32 bits hold it.
+                if sequence.total == limits.stream_bytes && limits.stream_bytes != usize::MAX {
+                    let (name, bound) = ("limits.stream_bytes", limits.stream_bytes);
+                    break Err(response::Unread::Bound(name, bound));
+                }
                 sequence.at += 1;
-                scanned += 1;
+                sequence.total = sequence.total.saturating_add(1);
+                sequence.scanned += 1;
                 match sequence.records.push(byte, limits) {
                     Ok(None) => continue,
                     Ok(Some(record)) => break Ok(record),
-                    Err(unread) => break Err(unread),
+                    Err(unread) => break Err(unread.of_item()),
                 }
             }
             if sequence.received.is_none() {
@@ -749,7 +762,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
             match sequence.records.finish(limits) {
                 Ok(Some(record)) => break Ok(record),
                 Ok(None) => return Advance::Ended,
-                Err(unread) => break Err(unread),
+                Err(unread) => break Err(unread.of_item()),
             }
         };
         let (status, headers) = (sequence.status, &sequence.headers);
@@ -1202,7 +1215,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     let execution = this.execution.as_mut().expect("a pending execution");
                     match execution.as_mut().poll(cx) {
                         Poll::Pending if this.offered(cx) => continue,
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            if let Some(sequence) = &mut this.sequence {
+                                sequence.scanned = 0;
+                            }
+                            return Poll::Pending;
+                        }
                         Poll::Ready(outcome) => outcome,
                     }
                 };

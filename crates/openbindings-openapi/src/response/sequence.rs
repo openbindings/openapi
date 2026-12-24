@@ -25,6 +25,9 @@ fn unlocated(error: Unread) -> Unread {
     }
 }
 
+/// The room kept from one record to the next.
+const KEPT: usize = 64 * 1024;
+
 /// An error already returned, to return again.
 fn again(error: &Unread, rule: &'static str) -> Unread {
     match *error {
@@ -176,34 +179,28 @@ pub(super) fn read(
 /// Incremental delivery of a JSON-based sequence (OA31-138, OA32-021, OA32-034). Each record is its
 /// own value as soon as its end is received, and is checked as `read` checks it: the same
 /// framing, the same JSON validation, exact numbers and last-occurrence member names. Only
-/// the record being received is kept, within the room `read` would leave for it.
+/// the record being received is kept.
 ///
 /// - `push` returns the record its octet ends: a line feed in JSON Lines and NDJSON, the
 ///   next RS of an RFC 7464 sequence. `finish` returns a last record without one. An empty
 ///   sequence delivers nothing, and a final line feed or an empty NDJSON line adds no record.
-/// - `read`'s array still bounds the sequence as a whole: received octets count against
-///   `limits.body_bytes`, values against `limits.nodes` (the array counting one, even for
-///   an empty sequence), and the array's length against `JsonLimits::max_bytes`. Depth
-///   applies to each record alone. Pass the same limits to every call.
+/// - Every limit applies to each record alone, since no array holds them all: its octets from
+///   one delimiter to the next against `limits.body_bytes`, its token against
+///   `JsonLimits::max_bytes`, and its values and depth against `limits.nodes` and
+///   `limits.depth`. Empty NDJSON lines and runs of RS keep nothing and count for nothing. The
+///   caller counts the sequence as a whole. Pass the same limits to every call.
 /// - Records delivered before an error stay delivered. The error ends the sequence, and
 ///   every later call returns it again. The first fault in wire order is reported, so with
-///   several faults the error can differ from `read`'s, which checks the framing and bounds
-///   of every record before any JSON.
+///   several faults the error can differ from `read`'s, which checks the framing of every
+///   record before any JSON.
 pub(crate) struct Records {
     mode: Framing,
     /// The rule of the source's kind that an unreadable record breaks.
     rule: &'static str,
-    /// `JsonLimits::max_bytes`, the bound of `read`'s array.
+    /// `JsonLimits::max_bytes`, a bound of each record.
     max: usize,
-    /// Octets received, counted against `limits.body_bytes`.
-    received: usize,
     /// The last octet received.
     last: Option<u8>,
-    delivered: usize,
-    /// The length `read`'s array would have so far, its `[` included.
-    array: usize,
-    /// The values `read`'s array would hold so far, itself included.
-    values: usize,
     /// The current record's token as received, without leading whitespace.
     buffer: Vec<u8>,
     part: Part,
@@ -219,16 +216,16 @@ struct Part {
     last: u8,
     /// The length of `buffer` through the last octet that is not whitespace.
     end: usize,
-    /// Octets beyond the room `read` leaves for this token were not kept.
+    /// Octets beyond `JsonLimits::max_bytes` were not kept.
     full: bool,
-    /// The token itself exceeds that room.
+    /// The token itself exceeds that bound.
     over: bool,
     /// NDJSON: the previous octet was a CR, which must end the line.
     cr: bool,
     /// The record cannot be read, whatever follows until it ends.
     broken: bool,
-    /// The octets received, up to two.
-    octets: u8,
+    /// The octets received, counted against `limits.body_bytes`.
+    octets: usize,
 }
 
 enum State {
@@ -247,11 +244,7 @@ impl Records {
                 _ => "(OA31-138)",
             },
             max: JsonLimits::default().max_bytes,
-            received: 0,
             last: None,
-            delivered: 0,
-            array: 1,
-            values: 1,
             buffer: Vec::new(),
             part: Part::default(),
             state: State::Open,
@@ -295,10 +288,6 @@ impl Records {
     }
 
     fn receive(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
-        self.received = self.received.saturating_add(1);
-        if self.received > limits.body_bytes {
-            return Err(Unread::Bound("limits.body_bytes", limits.body_bytes));
-        }
         let first = self.last.replace(byte).is_none();
         match self.mode {
             // Runs of RS are not records (RFC 7464 section 2.1).
@@ -309,7 +298,7 @@ impl Records {
                     Ok(None)
                 }
             }
-            Framing::Ndjson if byte == b'\n' && self.part.octets == u8::from(self.part.cr) => {
+            Framing::Ndjson if byte == b'\n' && self.part.octets == usize::from(self.part.cr) => {
                 self.part = Part::default();
                 Ok(None)
             }
@@ -323,6 +312,10 @@ impl Records {
                     Framing::JsonLines => false,
                 };
                 self.part.cr = matches!(mode, Framing::Ndjson) && byte == b'\r';
+                // Compared first, so that no octet past the bound is stored.
+                if self.part.octets >= limits.body_bytes {
+                    return Err(Unread::Bound("limits.body_bytes", limits.body_bytes));
+                }
                 self.add(byte);
                 Ok(None)
             }
@@ -331,8 +324,7 @@ impl Records {
 
     fn end(&mut self, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         let Some(last) = self.last else {
-            // `read` still checks its empty array against the limits.
-            return super::checked_json(b"[]", &aggregate(limits), |_, _| Ok(())).map(|_| None);
+            return Ok(None);
         };
         match (self.mode, last) {
             (Framing::RecordSeparator, 0x1e) => Err(invalid()),
@@ -344,13 +336,9 @@ impl Records {
     }
 
     fn add(&mut self, byte: u8) {
-        let comma = usize::from(self.delivered > 0);
-        let room = self
-            .max
-            .saturating_sub(self.array.saturating_add(1 + comma));
         let part = &mut self.part;
         part.started = true;
-        part.octets = part.octets.saturating_add(1).min(2);
+        part.octets = part.octets.saturating_add(1);
         part.last = byte;
         if part.broken {
             return;
@@ -362,8 +350,8 @@ impl Records {
             }
             part.first = Some(byte);
         }
-        if part.full || self.buffer.len() >= room {
-            // Only trailing whitespace may lie beyond the room.
+        if part.full || self.buffer.len() >= self.max {
+            // Only trailing whitespace may lie beyond the bound.
             part.full = true;
             part.over |= !blank;
         } else {
@@ -374,8 +362,7 @@ impl Records {
         }
     }
 
-    /// The record just ended, checked in `read`'s order: its framing, the record count, the
-    /// array's length, then its JSON.
+    /// The record just ended, checked for its framing, its length, then its JSON.
     fn record(&mut self, limits: &Limits) -> Result<JsonValue, Unread> {
         let part = std::mem::take(&mut self.part);
         let Some(first) = part.first else {
@@ -384,39 +371,22 @@ impl Records {
         if part.broken || !self.mode.complete(first, part.last) {
             return Err(invalid());
         }
-        if self.delivered.saturating_add(1) >= limits.nodes {
-            return Err(Unread::ValueLimit(limits.nodes));
-        }
         if part.over {
             return Err(Unread::Bound("JsonLimits.max_bytes", self.max));
         }
         self.buffer.truncate(part.end);
         let token = self.buffer.as_slice();
-        let own = Limits {
-            // The values left in `read`'s array.
-            nodes: limits.nodes.saturating_sub(self.values),
-            ..limits.clone()
-        };
-        let mut counted = 0;
-        let checked = super::checked_json(token, &own, |value, count| {
+        let checked = super::checked_json(token, limits, |value, _| {
             // A byte order mark is no part of a record, as it is none of `read`'s array.
             if value.text().as_bytes() != token {
                 return Err(invalid());
             }
-            // Counted before duplicate names are removed, as `read` counts them.
-            counted = count;
             Ok(())
         });
-        let length = token.len();
         self.buffer.clear();
-        let value = checked.map_err(|e| match e {
-            Unread::ValueLimit(_) => Unread::ValueLimit(limits.nodes),
-            e => unlocated(e),
-        })?;
-        self.values += counted;
-        self.array += length + usize::from(self.delivered > 0);
-        self.delivered += 1;
-        Ok(value)
+        // A stream can stay open long after one large record.
+        self.buffer.shrink_to(KEPT);
+        checked.map_err(unlocated)
     }
 }
 
@@ -809,92 +779,84 @@ mod tests {
     }
 
     #[test]
-    fn records_keep_aggregate_and_per_value_limits() {
+    fn no_octet_past_the_bound_is_stored_and_a_large_buffer_is_dropped() {
+        let ndjson = MediaType::parse("application/x-ndjson").unwrap();
+        let limits = Limits {
+            body_bytes: 64,
+            ..Limits::default()
+        };
+        let mut records = Records::new(&ndjson, crate::Kind::OpenApi32);
+        for _ in 0..64 {
+            assert!(records.push(b'1', &limits).unwrap().is_none());
+        }
+        assert!(matches!(
+            records.push(b'1', &limits),
+            Err(Unread::Bound("limits.body_bytes", 64))
+        ));
+        assert_eq!(records.buffer.capacity(), 64);
+        let mut records = Records::new(&ndjson, crate::Kind::OpenApi32);
+        for _ in 0..4 * KEPT {
+            assert!(records.push(b'1', &Limits::default()).unwrap().is_none());
+        }
+        assert!(records.push(b'\n', &Limits::default()).unwrap().is_some());
+        assert!(records.buffer.capacity() <= 2 * KEPT);
+    }
+
+    #[test]
+    fn each_record_meets_the_limits_alone() {
         let limits = |body_bytes, nodes, depth| Limits {
             body_bytes,
             nodes,
             depth,
             ..Limits::default()
         };
-        let exact = |media, bytes: &str, limits| parity(media, bytes.as_bytes(), &limits);
-        // Values accumulate across records. Member names are not values.
-        let jsonl = "application/jsonl";
-        assert_eq!(
-            exact(jsonl, "[1]\n2", limits(64, 4, 64)).unwrap(),
-            "[[1],2]"
-        );
-        assert!(matches!(
-            exact(jsonl, "[1]\n2", limits(64, 3, 64)),
-            Err(Unread::ValueLimit(3))
-        ));
-        assert!(
-            exact(
-                jsonl,
-                r#"{"a":1}
-{"b":[]}"#,
-                limits(64, 5, 64)
-            )
-            .is_ok()
-        );
-        assert!(matches!(
-            exact(
-                jsonl,
-                r#"{"a":1}
-{"b":[]}"#,
-                limits(64, 4, 64)
-            ),
-            Err(Unread::ValueLimit(4))
-        ));
-        // Received octets accumulate across records. Depth applies to each record alone,
-        // where `read` counts its array too.
-        let ndjson = "application/x-ndjson";
-        assert_eq!(exact(ndjson, "1\n2\n", limits(4, 64, 64)).unwrap(), "[1,2]");
-        assert!(matches!(
-            exact(ndjson, "1\n2\n", limits(3, 64, 64)),
-            Err(Unread::Bound("limits.body_bytes", 3))
-        ));
-        let seq = "application/json-seq";
-        let nested = b"\x1e[[1]]\x1e2\n";
-        assert!(read_as(seq, nested, &limits(64, 64, 3)).is_ok());
-        assert!(read_as(seq, nested, &limits(64, 64, 2)).is_err());
-        assert!(records_as(seq, nested, &limits(64, 64, 2)).is_ok());
-        assert!(matches!(
-            records_as(seq, nested, &limits(64, 64, 1)),
-            Err(Unread::Bound("limits.depth", 1))
-        ));
-        // An empty sequence delivers nothing yet is charged as `read` charges it.
-        for media in MEDIA {
-            assert_eq!(exact(media, "", limits(0, 1, 1)).unwrap(), "[]");
-            assert!(matches!(
-                exact(media, "", limits(0, 0, 1)),
-                Err(Unread::ValueLimit(0))
-            ));
-            let _ = exact(media, "", limits(0, 1, 0));
-        }
-        // Every combination of small limits gives the same outcome, `read`'s array one level
-        // deeper; with several limits exceeded, the one reported may differ.
-        for (media, bytes) in [
-            (seq, "\x1e[1,{\"a\":[]}]\x1e2\n\x1e\"x\""),
-            (jsonl, "[1,{\"a\":[]}]\n2\n\"x\""),
-            (ndjson, "[1,{\"a\":[]}]\n2\n\"x\"\n"),
+        let [seq, jsonl, ndjson] = MEDIA;
+        let run = |media, bytes: &str, limits| records_as(media, bytes.as_bytes(), &limits);
+        // Octets count from one delimiter to the next, spaces and a CR included.
+        assert_eq!(run(jsonl, "[1]\n2", limits(3, 64, 64)).unwrap(), "[[1],2]");
+        for (media, bytes, least) in [
+            (jsonl, "1\n[2]", 3),
+            (jsonl, "1\n  2 \n", 4),
+            (ndjson, "1\n2\r\n", 2),
+            (seq, "\x1e1\x1e[2]\n", 4),
         ] {
-            for body_bytes in 0..=bytes.len() + 1 {
-                for nodes in 0..=8 {
+            assert!(run(media, bytes, limits(least, 64, 64)).is_ok());
+            let (delivered, end) = deliveries(media, bytes.as_bytes(), &limits(least - 1, 64, 64));
+            assert_eq!(delivered.len(), 1, "{media}");
+            assert!(
+                matches!(end, Err((_, Unread::Bound("limits.body_bytes", n))) if n == least - 1),
+                "{media}"
+            );
+        }
+        // What keeps nothing counts for nothing.
+        for (media, bytes) in [(ndjson, "\n\r\n\n\n1\n\n"), (seq, "\x1e\x1e\x1e\x1e1\n")] {
+            assert_eq!(run(media, bytes, limits(2, 1, 0)).unwrap(), "[1]");
+        }
+        for media in MEDIA {
+            assert_eq!(run(media, "", limits(0, 0, 0)).unwrap(), "[]");
+        }
+        // Every combination of small limits gives each record what `read` gives a sequence of
+        // it alone, whose array is one value and one level more.
+        for (media, records) in [
+            (seq, ["\x1e[1,{\"a\":[]}]", "\x1e2\n", "\x1e\"x\""]),
+            (jsonl, ["[1,{\"a\":[]}]\n", "2\n", "\"x\"\n"]),
+            (ndjson, ["[1,{\"a\":[]}]\n", "2\n", "\"x\"\n"]),
+        ] {
+            let bytes = records.concat();
+            for body_bytes in 0..=bytes.len() {
+                for nodes in 0..=6 {
                     for depth in 0..=4 {
-                        let whole = limits(body_bytes, nodes, depth + 1);
-                        let whole = read_as(media, bytes.as_bytes(), &whole);
+                        let whole = limits(body_bytes + 1, nodes + 1, depth + 1);
+                        let alone: Vec<_> = records
+                            .iter()
+                            .map_while(|r| read_as(media, r.as_bytes(), &whole).ok())
+                            .collect();
                         let limits = limits(body_bytes, nodes, depth);
-                        let records = records_as(media, bytes.as_bytes(), &limits);
-                        match (&whole, &records) {
-                            (Ok(whole), Ok(records)) => assert_eq!(whole, records),
-                            (
-                                Err(Unread::Bound(..) | Unread::ValueLimit(_)),
-                                Err(Unread::Bound(..) | Unread::ValueLimit(_)),
-                            ) => {}
-                            _ => panic!(
-                                "{media} {body_bytes} {nodes} {depth}: {whole:?} {records:?}"
-                            ),
-                        }
+                        let (delivered, end) = deliveries(media, bytes.as_bytes(), &limits);
+                        let delivered: Vec<_> =
+                            delivered.iter().map(|(_, r)| format!("[{r}]")).collect();
+                        assert_eq!(delivered, alone, "{media} {body_bytes} {nodes} {depth}");
+                        assert_eq!(end.is_ok(), alone.len() == records.len());
                     }
                 }
             }
@@ -902,26 +864,25 @@ mod tests {
     }
 
     #[test]
-    fn records_keep_the_bound_of_the_whole_array() {
+    fn each_record_keeps_the_bound_on_json_text() {
         let max = JsonLimits::default().max_bytes;
         let limits = Limits {
             body_bytes: max.saturating_mul(2),
             ..Limits::default()
         };
         let string = |length: usize| format!("\"{}\"", "a".repeat(length - 2));
-        // `[1,` and `]` leave max - 4 octets for the second record. Trailing whitespace
-        // beyond them is not part of it.
+        // Trailing whitespace is no part of the token.
         for (bytes, within) in [
-            (format!("1\n{}", string(max - 4)), true),
-            (format!("1\n{}    \n", string(max - 4)), true),
-            (format!("1\n{}", string(max - 3)), false),
+            (format!("1\n{}    \n2", string(max)), true),
+            (format!("1\n{}", string(max + 1)), false),
             (format!("1\n[{}]", " ".repeat(max)), false),
         ] {
-            let records = parity("application/jsonl", bytes.as_bytes(), &limits);
-            assert_eq!(records.is_ok(), within);
+            let (delivered, end) = deliveries("application/jsonl", bytes.as_bytes(), &limits);
+            assert_eq!(delivered.len(), if within { 3 } else { 1 });
+            assert_eq!(end.is_ok(), within);
             if !within {
                 assert!(
-                    matches!(records, Err(Unread::Bound("JsonLimits.max_bytes", m)) if m == max)
+                    matches!(end, Err((_, Unread::Bound("JsonLimits.max_bytes", m))) if m == max)
                 );
             }
         }
@@ -929,23 +890,24 @@ mod tests {
 
     #[test]
     fn records_retain_one_record_at_a_time() {
+        // Far more records, octets and values than one record may have.
         let limits = Limits {
-            body_bytes: usize::MAX,
-            nodes: usize::MAX,
+            body_bytes: 4,
+            nodes: 2,
             ..Limits::default()
         };
         let mut records = Records::new(
             &MediaType::parse("application/x-ndjson").unwrap(),
             crate::Kind::OpenApi32,
         );
-        let count = (JsonLimits::default().max_bytes / 8).min(100_000);
-        for _ in 0..count {
+        let mut delivered = 0;
+        for _ in 0..100_000 {
             for &byte in b"[12]\n" {
-                records.push(byte, &limits).unwrap();
+                delivered += usize::from(records.push(byte, &limits).unwrap().is_some());
             }
         }
         assert!(records.finish(&limits).unwrap().is_none());
-        assert_eq!(records.delivered, count);
+        assert_eq!(delivered, 100_000);
         assert!(records.buffer.capacity() <= 16);
     }
 }

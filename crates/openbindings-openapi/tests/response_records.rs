@@ -107,8 +107,8 @@ fn api(version: &str, content: Value) -> Value {
 
 /// Read `request` through `provider`, cancelling after `stop` values. The number of values,
 /// the terminal's code and the limit its reason names.
-async fn read(
-    provider: &OpenApi<Feed>,
+async fn read<T: Transport>(
+    provider: &OpenApi<T>,
     request: BindingRequest,
     stop: usize,
 ) -> (usize, Result<(), String>, Option<String>) {
@@ -146,7 +146,7 @@ fn feeds() -> [Feed; 2] {
 }
 
 #[tokio::test]
-async fn a_stream_that_never_ends_stops_when_asked_and_at_the_size_bound() {
+async fn a_stream_that_never_ends_stops_when_asked_and_at_a_total_the_host_sets() {
     for (kind, version) in EDITIONS {
         for feed in feeds() {
             let data = sdk::source_data(&api(version, json!({(feed.media):{}})), None);
@@ -159,18 +159,292 @@ async fn a_stream_that_never_ends_stops_when_asked_and_at_the_size_bound() {
             assert!(feed.sent.get() <= 4, "{version} {}", feed.sent.get());
             assert_eq!(feed.accept.borrow().as_deref(), Some(feed.media));
 
-            // Unstopped, it ends as an exchange failure at the bound on the whole content,
-            // after every value before it.
+            // Unstopped, it ends as an exchange failure at the total the host set, after every
+            // value before it.
             let mut options = Options::default();
-            options.limits.body_bytes = feed.chunk.len() * 10;
+            options.limits.stream_bytes = feed.chunk.len() * 10;
             feed.sent.set(0);
             let provider = OpenApi::new(options).unwrap().with_transport(feed.clone());
             let (values, end, limit) = read(&provider, request(), usize::MAX).await;
             assert_eq!(values, 20, "{version}");
             assert_eq!(end, Err("ERR_EXECUTION_FAILED".into()));
-            assert_eq!(limit.as_deref(), Some("limits.body_bytes"));
+            assert_eq!(limit.as_deref(), Some("limits.stream_bytes"));
             assert_eq!(feed.sent.get(), 11);
         }
+    }
+}
+
+const SEQ: &str = "application/json-seq";
+
+/// `text` for the rest of the test's process, as a [`Feed`] takes it.
+fn kept(text: String) -> &'static [u8] {
+    Box::leak(text.into_boxed_str()).as_bytes()
+}
+
+/// A call of `kind` that reads records or events of `media`.
+fn asking(kind: &str, version: &str, media: &str) -> BindingRequest {
+    let data = sdk::source_data(&api(version, json!({(media):{}})), None);
+    let mut binding = json!({"path":"/feed","method":"get"});
+    if kind != KIND_32 {
+        binding["responseRecords"] = json!(true);
+    }
+    sdk::request(kind, &data, &binding, None)
+}
+
+/// With the limits unchanged, a stream goes on past every size that bounds one value: 4 MiB,
+/// 500,000 JSON values, and for JSON text 32 MiB.
+#[tokio::test]
+async fn a_stream_goes_on_past_every_limit_on_one_value() {
+    let long = "x".repeat(1 << 20);
+    for (media, chunk, times) in [
+        (SSE, format!("data: {long}\n\n"), 6),
+        (NDJSON, format!("[1{}]\n", ",1".repeat(99_999)), 6),
+        (SEQ, format!("\x1e\"{long}\"\n"), 33),
+    ] {
+        let feed = Feed::new(media, kept(chunk), times);
+        let provider = OpenApi::default().with_transport(feed.clone());
+        let request = asking(KIND_31, "3.1.2", media);
+        let (values, end, _) = read(&provider, request, usize::MAX).await;
+        assert_eq!((values, end), (times, Ok(())), "{media}");
+    }
+}
+
+/// What a server sends that gives no value: what holds nothing goes on until the host's total
+/// or the caller ends it, and what would have to be held ends at the limit on one value.
+#[tokio::test]
+async fn a_server_that_gives_no_value_is_bounded_in_what_is_held() {
+    const PIECE: usize = 1 << 16;
+    let many = |text: &str| kept(text.repeat(PIECE / text.len()));
+    let quiet = [
+        (SSE, many(": idle\n")),
+        (SSE, many("\n")),
+        (SSE, many("id: 1\n\n")),
+        (NDJSON, many("\n")),
+        (SEQ, many("\x1e")),
+    ];
+    let heavy = [
+        // One line, one comment, and one block of many lines.
+        (SSE, many("data")),
+        (SSE, many(":")),
+        (SSE, many("data: x\n")),
+        (NDJSON, many("1")),
+        (NDJSON, many(" ")),
+        (SEQ, many("1")),
+    ];
+    for (media, chunk) in quiet {
+        let feed = Feed::new(media, chunk, usize::MAX);
+        let mut options = Options::default();
+        // Twice what one value may have.
+        let total = options.limits.body_bytes * 2;
+        options.limits.stream_bytes = total;
+        let provider = OpenApi::new(options).unwrap().with_transport(feed.clone());
+        let request = asking(KIND_31, "3.1.2", media);
+        let (values, end, limit) = read(&provider, request, usize::MAX).await;
+        assert_eq!((values, end), (0, Err("ERR_EXECUTION_FAILED".into())));
+        assert_eq!(limit.as_deref(), Some("limits.stream_bytes"), "{media}");
+        assert_eq!(feed.sent.get(), total / chunk.len() + 1, "{media}");
+
+        // The caller can end it at any time, though no value ever comes.
+        feed.sent.set(0);
+        let provider = OpenApi::default().with_transport(feed.clone());
+        let token = CancellationToken::new();
+        let call = provider.invoke(asking(KIND_31, "3.1.2", media), token.clone());
+        let (mut input, mut output) = call.unwrap().split();
+        input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+        input.close();
+        let stop = async {
+            while feed.sent.get() < 3 {
+                tokio::task::yield_now().await;
+            }
+            token.cancel();
+        };
+        let end = async {
+            loop {
+                match output.next().await {
+                    Some(OutputEvent::Error(error)) => break error.code().to_owned(),
+                    Some(OutputEvent::Output(_) | OutputEvent::Complete) | None => panic!(),
+                    Some(_) => {}
+                }
+            }
+        };
+        let (end, ()) = tokio::join!(end, stop);
+        assert_eq!(end, "ERR_CANCELLED", "{media}");
+    }
+    for (media, chunk) in heavy {
+        for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+            let feed = Feed::new(media, chunk, usize::MAX);
+            let provider = OpenApi::default().with_transport(feed.clone());
+            let request = asking(kind, version, media);
+            let (values, end, limit) = read(&provider, request, usize::MAX).await;
+            assert_eq!((values, end), (0, Err("ERR_EXECUTION_FAILED".into())));
+            assert_eq!(limit.as_deref(), Some("limits.body_bytes"), "{media}");
+            // A block keeps two of the eight octets of each of its lines.
+            let most = Options::default().limits.body_bytes * 4 / PIECE + 1;
+            assert!(feed.sent.get() <= most, "{media} {}", feed.sent.get());
+        }
+    }
+}
+
+/// A host whose octets are always ready, in pieces of any size, still lets go of the thread
+/// while no value comes, so a deadline beside the call can end it.
+#[tokio::test]
+async fn small_pieces_that_are_always_ready_let_go_of_the_thread() {
+    for (media, piece) in [
+        (SSE, ": idle\n".to_owned()),
+        (NDJSON, "\n".into()),
+        (NDJSON, "\n".repeat(512)),
+        (SSE, ": idle\n".repeat(150)),
+    ] {
+        let feed = Feed::new(media, kept(piece), 20_000);
+        let provider = OpenApi::default().with_transport(feed.clone());
+        let mut call = std::pin::pin!(read(&provider, asking(KIND_31, "3.1.2", media), usize::MAX));
+        let (mut before, mut most) = (0, 0);
+        let (values, end, _) = std::future::poll_fn(|cx| {
+            let polled = call.as_mut().poll(cx);
+            let sent = feed.sent.get();
+            most = most.max(sent - std::mem::replace(&mut before, sent));
+            polled
+        })
+        .await;
+        assert_eq!((values, end), (0, Ok(())), "{media}");
+        assert_eq!(feed.sent.get(), 20_000);
+        // At most one run of octets a poll, and the piece that waits for the next.
+        let octets = most * feed.chunk.len();
+        assert!(octets <= 8192 + 2 * feed.chunk.len(), "{media} {octets}");
+    }
+}
+
+/// A record that nests too deep or holds too many values cannot be read, though it was taken in
+/// whole. Only one past a size ends as an exchange failure (OA32-034, OA31-117).
+#[tokio::test]
+async fn a_record_past_a_bound_that_is_no_size_cannot_be_read() {
+    let deep = format!("{}{}", "[".repeat(40), "]".repeat(40));
+    let many = format!("[1{}]", ",1".repeat(2000));
+    let long = format!("\"{}\"", "x".repeat(1 << 16));
+    for (record, limit, code) in [
+        (deep, "limits.depth", CODE_RESPONSE),
+        (many, "limits.nodes", CODE_RESPONSE),
+        (long, "limits.body_bytes", "ERR_EXECUTION_FAILED"),
+    ] {
+        for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+            let feed = Feed::new(NDJSON, kept(format!("1\n{record}\n")), 3);
+            let mut options = Options::default();
+            options.limits.depth = 32;
+            options.limits.nodes = 1000;
+            options.limits.body_bytes = 1 << 15;
+            let provider = OpenApi::new(options).unwrap().with_transport(feed);
+            let end = read(&provider, asking(kind, version, NDJSON), usize::MAX).await;
+            let expected = (1, Err(code.to_owned()), Some(limit.to_owned()));
+            assert_eq!(end, expected, "{version}");
+        }
+    }
+}
+
+/// Every response that is not read one value at a time keeps `limits.body_bytes` as its total:
+/// ordinary JSON, an error's content, a stream given as one value, and one its host holds whole.
+#[tokio::test]
+async fn a_response_that_is_held_whole_ends_at_its_size() {
+    let events = "data: 1\n\n".repeat(8);
+    let json = format!("[1{}]", ",1".repeat(40));
+    for (status, media, body, records, asks, offered) in [
+        (200, "application/json", &json, true, true, false),
+        (200, "application/json", &json, false, true, false),
+        (500, "application/json", &json, true, true, false),
+        (500, SSE, &events, true, true, false),
+        (200, SSE, &events, false, true, false),
+        (200, SSE, &events, true, false, false),
+        // The same stream, asked for and offered as it arrives, has no such total.
+        (200, SSE, &events, true, true, true),
+    ] {
+        for (kind, version) in EDITIONS {
+            let content = json!({"application/json":{},SSE:{}});
+            let data = sdk::source_data(&api(version, content), None);
+            let mut binding = json!({"path":"/feed","method":"get"});
+            if records {
+                binding["responseRecords"] = json!(true);
+            }
+            let request = sdk::request(kind, &data, &binding, None);
+            let host = Whole {
+                status,
+                media,
+                body: body.clone(),
+                asks,
+                offered: Rc::default(),
+            };
+            let mut options = Options::default();
+            options.limits.body_bytes = 64;
+            let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
+            let label = format!("{version} {status} {media} {records} {asks}");
+            let (values, end, limit) = read(&provider, request, usize::MAX).await;
+            assert_eq!(host.offered.get(), offered, "{label}");
+            if offered {
+                assert_eq!((values, end), (8, Ok(())), "{label}");
+                continue;
+            }
+            // A stream asked for gives the events within the limit, also from held content.
+            let within = if records && !asks { 7 } else { 0 };
+            let failed = Err("ERR_EXECUTION_FAILED".into());
+            assert_eq!((values, end), (within, failed), "{label}");
+            assert_eq!(limit.as_deref(), Some("limits.body_bytes"), "{label}");
+        }
+    }
+}
+
+/// A host that offers `body` when the report asks for it, unless it never `asks`, and
+/// otherwise delivers it whole.
+#[derive(Clone)]
+struct Whole {
+    status: u16,
+    media: &'static str,
+    body: String,
+    asks: bool,
+    offered: Rc<Cell<bool>>,
+}
+impl Transport for Whole {
+    type Execution<'a> = Pin<Box<dyn Future<Output = Outcome> + 'a>>;
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.execute_with_report(request, cancellation, TransportReport::default())
+    }
+    fn execute_with_report(
+        &self,
+        request: PreparedRequest,
+        cancellation: Cancellation,
+        mut report: TransportReport,
+    ) -> Self::Execution<'_> {
+        Box::pin(async move {
+            let host = HostCapabilities::programmable();
+            let send = move |_, _| async move {
+                let headers = vec![Header::new("content-type", self.media)];
+                let mut bytes = self.body.as_bytes();
+                let mut stream = None;
+                if self.asks
+                    && let Some(prefix) = report.retain_prefix(self.status, &headers)
+                {
+                    self.offered.set(true);
+                    assert!(report.chunk(self.status, &headers, bytes).await);
+                    stream = Some(StreamEvidence {
+                        offered: bytes.len(),
+                        limit: None,
+                    });
+                    bytes = &bytes[..prefix.min(bytes.len())];
+                }
+                let mut response = ResponseInput::new(
+                    self.status,
+                    headers,
+                    bytes.into(),
+                    BodyState::Complete,
+                    Provenance::Wire,
+                );
+                response.stream = stream;
+                response.header_delivery = HeaderDelivery::Complete;
+                TransportResult {
+                    response: Some(response),
+                    upload: UploadState::Complete,
+                    error_detail: None,
+                }
+            };
+            request.invoke(cancellation, &host, send).await
+        })
     }
 }
 
@@ -299,7 +573,7 @@ async fn a_pull_says_how_to_get_each_event_and_doing_so_works() {
         assert_eq!(
             said(&result["report"]["added"][0]),
             [
-                "The response content \"text/event-stream\" is given as one value, and only once it is complete. To get one value for each event as it arrives, set \"responseMedia\" to \"text/event-stream\" and \"responseRecords\" to true in the binding's data, and make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead (OA31-137, OA31-143)."
+                "The response content \"text/event-stream\" is given as one value, and only once it is complete. To get one value for each event as it arrives, set \"responseMedia\" to \"text/event-stream\" and \"responseRecords\" to true in the binding's data, and make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead. If the stream ends with [DONE], use \"data = '[DONE]' ? () : $json(data)\" (OA31-137, OA31-143)."
             ],
             "{version}: {result}"
         );
@@ -315,6 +589,20 @@ async fn a_pull_says_how_to_get_each_event_and_doing_so_works() {
         assert_eq!(values, [r#"{"data":"{\"n\":1}"}"#; 2]);
         assert!(end.is_ok(), "{end:?}");
         assert_eq!(feed.accept.borrow().as_deref(), Some(SSE));
+
+        // The expression the note gives for a stream that ends with [DONE] does so too.
+        let message = said(&result["report"]["added"][0])[0].to_owned();
+        let expression = message.split("ends with [DONE], use \"").nth(1).unwrap();
+        let mut mapped = document.clone();
+        mapped["bindings"]["feed.api"]["data"]["output"] =
+            json!(expression.split('"').next().unwrap());
+        mapped["operations"]["feed"]["output"] = json!({"type":"object"});
+        let feed = Feed::new(SSE, b"data: {\"n\":1}\n\ndata: [DONE]\n\n", 1);
+        let provider = OpenApi::default().with_transport(feed);
+        let request = BindingRequest::new(sdk::conformant(&mapped.to_string()), "feed.api");
+        let (values, end) = sdk::drive(&provider, request, &["{}"]).await;
+        assert_eq!(values, [r#"{"n":1}"#]);
+        assert!(end.is_ok(), "{end:?}");
 
         // A refresh changes neither the member nor the output the author settled, also when
         // it repairs the binding for another reason.
@@ -362,6 +650,21 @@ async fn a_pull_says_it_for_records_and_for_nothing_else() {
             for message in said {
                 assert!(message.contains("describe one record"), "{message}");
                 assert!(message.contains(media), "{message}");
+                assert!(message.contains("one value, in Base64, and"), "{message}");
+                // As the call then gives it: `1` and a line feed.
+                let binding = json!({"path":"/feed","method":"get"});
+                let request = sdk::request(kind, &data, &binding, None);
+                let host = Whole {
+                    status: 200,
+                    media,
+                    body: "1\n".into(),
+                    asks: true,
+                    offered: Rc::default(),
+                };
+                let provider = OpenApi::default().with_transport(host);
+                let (values, end) = sdk::drive(&provider, request, &["{}"]).await;
+                assert_eq!(values, [r#""MQo=""#], "{version} {media}");
+                assert!(end.is_ok(), "{end:?}");
             }
         }
     }

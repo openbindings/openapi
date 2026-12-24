@@ -60,11 +60,13 @@ Records and events are delivered as they arrive only when the transport offers t
 content through its `TransportReport` while receiving it. Otherwise they are read from the
 retained content once the response ends. Either way, the configured limits still apply.
 The kinds promise no unbounded streaming, and no streaming on every host. A stream that never
-ends goes on until the caller cancels or a limit is reached. Three limits count the whole
-stream, also what was already delivered: `limits.body_bytes` (4 MiB unless set) every octet,
-`limits.nodes` (500,000 unless set) every JSON value in the records or event objects, and for
-a JSON sequence the SDK's 32 MiB for JSON text, which no option changes, the records' text.
-Raise the first two for a long stream.
+ends goes on until the caller cancels. The limits then hold for what is held, which is one
+record or event at a time: `limits.body_bytes` for the octets of one record, of one line of an
+event stream and of what one event keeps, `limits.nodes` and `limits.depth` for its value, and
+the SDK's 32 MiB for its JSON text. Values already delivered, and any number of comments and
+blank lines, add up to nothing, so a server can keep a call open and send for as long as it
+likes. A host that wants a total sets `limits.stream_bytes`. Content that the host does not
+offer as it arrives is held whole, and stays within `limits.body_bytes` as a whole.
 Without `responseRecords`, a 3.0 or 3.1 binding gives such content as one value once it is
 complete, an event stream as one string.
 
@@ -314,13 +316,14 @@ not offered, with `openbindings.openapi.*` codes.
 | `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
 | `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text; and a call's values together, as the client takes them: each parameter's name and text, the media type, a JSON body's text or each multipart field's name and value, the `Accept` line, the base URL, and each credential's scheme name, value and origin | `document-limit`; a call is refused (`input-limit`; see below) |
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |
-| `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused |
-| `limits.nodes` | 500,000 | JSON values in a document, in JSON response content, and in a call's values together, as the client takes them | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused (`input-limit`) |
+| `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response cannot become a value (`openbindings.openapi.response`); a call is refused |
+| `limits.nodes` | 500,000 | JSON values in a document, in JSON response content or one record or event of it, and in a call's values together, as the client takes them | the source is refused; a response cannot become a value (`openbindings.openapi.response`); a call is refused (`input-limit`) |
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, separately what authored member maps copy, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
-| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body, or one record or event of a response [read as it arrives](#records-and-events) | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.stream_bytes` | None (`usize::MAX`) | All the octets of a response read one record or event at a time as it arrives, separately as received and after decoding its content codings | the call fails as `ERR_EXECUTION_FAILED` after the values before it |
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
@@ -1402,11 +1405,12 @@ most one value.
   maps, including a 3xx that is not followed, which [redirects](#redirects) describe.
   `openbindings.openapi.response` is a complete final response that cannot become a
   value: content in a media or charset the kinds cannot read, malformed JSON, a coding
-  still on the body, or content on a 205. Neither carries data, so no status, header or
+  still on the body, content on a 205, or content that nests deeper than `limits.depth` or
+  holds more values than `limits.nodes`. Neither carries data, so no status, header or
   body reaches the caller; the host may have that response's status, `Retry-After` and
-  content as [diagnostics](#embedding) of its own. Content beyond a bound this
-  implementation keeps, such as `body_bytes`, `depth` or `nodes`, is an exchange failure,
-  since bounds are host policy. They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
+  content as [diagnostics](#embedding) of its own. Content beyond a size this
+  implementation bounds, such as `body_bytes`, was not taken in whole, so it is an exchange
+  failure (OA31-117). They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
 
 How content becomes a value:
 

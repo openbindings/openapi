@@ -2,6 +2,15 @@
 
 ## Working draft
 
+- Let a stream read one record or event at a time go on for as long as the caller wants. The
+  limits of 4 MiB, 500,000 JSON values and, for a JSON sequence, 32 MiB of JSON text now hold for
+  each record or event instead of the whole stream. A host that wants a total sets the new
+  `limits.stream_bytes`. Every other response keeps its limits.
+
+- End a call whose response nests too deep or holds too many JSON values with
+  `openbindings.openapi.response`, as content that cannot be read (OA31-117, OA32-034). It was
+  `ERR_EXECUTION_FAILED`, which stays the end of a response past a size.
+
 - Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
   nothing about the request. The operation was refused and left out of a pull. An operation of
   any edition that holds a `$ref`, which OpenAPI does not define there, is still refused, and

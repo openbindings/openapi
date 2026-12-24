@@ -4167,20 +4167,22 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
 /// gives as one value unless it asks for each (OA31-137, OA31-143).
 fn one_value_note(media: &Media) -> String {
     let events = crate::media::event_stream(media);
-    let (item, output) = if events {
+    let (item, form, output) = if events {
         (
             "event",
-            "make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead (OA31-137, OA31-143)",
+            ",",
+            "make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead. If the stream ends with [DONE], use \"data = '[DONE]' ? () : $json(data)\" (OA31-137, OA31-143)",
         )
     } else {
         (
             "record",
+            ", in Base64,",
             "make the operation's output describe one record (OA31-137)",
         )
     };
     let media = crate::stop::quoted(&media.canonical());
     format!(
-        "The response content {media} is given as one value, and only once it is complete. To get one value for each {item} as it arrives, set \"responseMedia\" to {media} and \"responseRecords\" to true in the binding's data, and {output}."
+        "The response content {media} is given as one value{form} and only once it is complete. To get one value for each {item} as it arrives, set \"responseMedia\" to {media} and \"responseRecords\" to true in the binding's data, and {output}."
     )
 }
 

@@ -496,10 +496,19 @@ async fn a_body_past_its_limit_delivers_the_records_within_it() {
         let host = Host::new(JSONL, &["1\n2\n", "3\n"], observe);
         let mut options = Options::default();
         options.limits.body_bytes = 5;
-        let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
-        let (values, terminal) = sdk::drive(&provider, request(JSONL, None), &["{}"]).await;
-        assert_eq!(values, texts(&["1", "2"]), "{observe}");
-        assert_eq!(terminal.unwrap_err().code(), FAILED, "{observe}");
+        let read = async |options| {
+            let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
+            let (values, end) = sdk::drive(&provider, request(JSONL, None), &["{}"]).await;
+            (values, end.map_err(|error| error.code().to_owned()))
+        };
+        // Content held whole stays within that limit. Content offered as it arrives has no
+        // total unless the host sets one, and each record is within the limit.
+        let within = (texts(&["1", "2"]), Err(FAILED.into()));
+        let all = (texts(&["1", "2", "3"]), Ok(()));
+        let expected = if observe { &all } else { &within };
+        assert_eq!(&read(options.clone()).await, expected, "{observe}");
+        options.limits.stream_bytes = 5;
+        assert_eq!(read(options).await, within, "{observe}");
     }
 }
 

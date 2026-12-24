@@ -19,11 +19,13 @@
 //! - Nothing is implied, unlike an `EventSource`: no `message` type, no last event ID
 //!   carried to a later event, no reconnection and no replay. An event the content ends
 //!   before its blank line is discarded.
-//! - Received octets count against `limits.body_bytes`, values against `limits.nodes` as an
-//!   array of every event would hold them (the array counting one), and each event object
-//!   against `limits.depth` and `JsonLimits::max_bytes`. A block is bounded as it
-//!   is received, whether or not it dispatches. Events delivered before an error stay
-//!   delivered. The error ends the stream, and every later call returns it again.
+//! - Every limit applies to each event alone, since no array holds them all: what its block
+//!   keeps, and the octets of each line, against `limits.body_bytes`, and its object against
+//!   `limits.nodes`, `limits.depth` and `JsonLimits::max_bytes`. A block is bounded as it
+//!   is received, whether or not it dispatches. Comments and ignored fields keep nothing, so
+//!   any number of them may pass, each a line within the bound. The caller counts the stream
+//!   as a whole. Events delivered before an error stay delivered. The error ends the stream,
+//!   and every later call returns it again.
 //! - Content that ends early, offered while received or retained, delivers the events its
 //!   received octets dispatched and no other; the exchange then fails as a truncated one
 //!   does, so a host's choice of observing or retaining changes no output.
@@ -77,9 +79,12 @@ enum State {
 }
 
 /// Read complete content whole, as the array of every event it dispatches: what `failure`
-/// sees of a non-2xx (OA32-039). The limits are those of [`Events`], and the array's length
-/// stays within `JsonLimits::max_bytes`.
+/// sees of a non-2xx (OA32-039). The content stays within `limits.body_bytes`, the array's
+/// length within `JsonLimits::max_bytes` and its values within `limits.nodes`.
 pub(super) fn read(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
+    if content.len() > limits.body_bytes {
+        return Err(Unread::Bound("limits.body_bytes", limits.body_bytes));
+    }
     let mut events = Events::new();
     let mut array = String::from("[");
     for &byte in content {
@@ -96,7 +101,7 @@ pub(super) fn read(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread>
     }
     events.finish(limits)?;
     array.push(']');
-    // `Events` counted the received octets; escapes can make the array longer than they are.
+    // The content is within its bound; escapes can make the array longer than it is.
     let own = Limits {
         body_bytes: usize::MAX,
         ..limits.clone()
@@ -107,8 +112,8 @@ pub(super) fn read(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread>
 pub(crate) struct Events {
     /// `JsonLimits::max_bytes`, the bound of each event object.
     max: usize,
-    /// Octets received, counted against `limits.body_bytes`.
-    received: usize,
+    /// The octets of the current line, counted against `limits.body_bytes`.
+    length: usize,
     /// The octets of a leading byte order mark matched so far, until the stream's first
     /// octets settle whether it has one.
     mark: Option<usize>,
@@ -126,8 +131,6 @@ pub(crate) struct Events {
     event: Option<Vec<u8>>,
     id: Option<Vec<u8>>,
     retry: Option<Vec<u8>>,
-    /// The values an array of every event so far would hold, itself included.
-    values: usize,
     state: State,
 }
 
@@ -135,7 +138,7 @@ impl Events {
     pub(crate) fn new() -> Self {
         Self {
             max: JsonLimits::default().max_bytes,
-            received: 0,
+            length: 0,
             mark: Some(0),
             cr: false,
             line: Line::Name,
@@ -147,7 +150,6 @@ impl Events {
             event: None,
             id: None,
             retry: None,
-            values: 1,
             state: State::Open,
         }
     }
@@ -185,10 +187,6 @@ impl Events {
     }
 
     fn receive(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
-        self.received = self.received.saturating_add(1);
-        if self.received > limits.body_bytes {
-            return Err(Unread::Bound("limits.body_bytes", limits.body_bytes));
-        }
         if let Some(matched) = self.mark {
             if byte == BYTE_ORDER_MARK[matched] {
                 self.mark = (matched + 1 < BYTE_ORDER_MARK.len()).then_some(matched + 1);
@@ -214,13 +212,17 @@ impl Events {
             }
             b'\n' => self.end_line(limits),
             _ => {
-                self.add(byte)?;
+                self.length = self.length.saturating_add(1);
+                if self.length > limits.body_bytes {
+                    return Err(Unread::Bound("limits.body_bytes", limits.body_bytes));
+                }
+                self.add(byte, limits)?;
                 Ok(None)
             }
         }
     }
 
-    fn add(&mut self, byte: u8) -> Result<(), Unread> {
+    fn add(&mut self, byte: u8, limits: &Limits) -> Result<(), Unread> {
         match self.line {
             Line::Name if byte == b':' => {
                 // An empty name, a comment, names no field either.
@@ -239,11 +241,11 @@ impl Events {
                 if first && byte == b' ' {
                     return Ok(());
                 }
+                self.room(limits)?;
                 match field {
                     Field::Data => self.data.push(byte),
                     _ => self.value.push(byte),
                 }
-                self.bounded()?;
             }
             Line::Skip => {}
         }
@@ -252,6 +254,7 @@ impl Events {
 
     fn end_line(&mut self, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         let line = std::mem::replace(&mut self.line, Line::Name);
+        self.length = 0;
         let named = std::mem::take(&mut self.named);
         let field = match line {
             Line::Name if named == 0 => return self.dispatch(limits),
@@ -265,6 +268,7 @@ impl Events {
         let value = std::mem::take(&mut self.value);
         match field {
             Field::Data => {
+                self.room(limits)?;
                 self.data.push(b'\n');
                 self.has_data = true;
             }
@@ -275,18 +279,21 @@ impl Events {
             }
             Field::Id | Field::Retry => {}
         }
-        self.bounded()?;
         Ok(None)
     }
 
-    /// The octets the block keeps stay within the room of one event object.
-    fn bounded(&self) -> Result<(), Unread> {
+    /// Whether the block may keep one octet more, within the bound on one item and the room of
+    /// one event object.
+    fn room(&self, limits: &Limits) -> Result<(), Unread> {
         let kept = [&self.event, &self.id, &self.retry]
             .into_iter()
             .flatten()
             .map(Vec::len)
             .fold(self.data.len() + self.value.len(), usize::saturating_add);
-        if kept > self.max {
+        if kept >= limits.body_bytes {
+            return Err(Unread::Bound("limits.body_bytes", limits.body_bytes));
+        }
+        if kept >= self.max {
             return Err(Unread::Bound("JsonLimits.max_bytes", self.max));
         }
         Ok(())
@@ -325,22 +332,15 @@ impl Events {
         // the event object applies to its length.
         let own = Limits {
             body_bytes: usize::MAX,
-            // The values left in the array of every event.
-            nodes: limits.nodes.saturating_sub(self.values),
             ..limits.clone()
         };
-        let mut counted = 0;
-        let value = super::checked_json(text.as_bytes(), &own, |_, count| {
-            counted = count;
-            Ok(())
-        })
-        .map_err(|error| match error {
-            Unread::ValueLimit(_) => Unread::ValueLimit(limits.nodes),
-            Unread::Bound(limit, maximum) => Unread::Bound(limit, maximum),
-            _ => InvocationError::execution_failed().into(),
-        })?;
-        self.values += counted;
-        Ok(Some(value))
+        super::checked_json(text.as_bytes(), &own, |_, _| Ok(()))
+            .map(Some)
+            .map_err(|error| match error {
+                Unread::ValueLimit(maximum) => Unread::ValueLimit(maximum),
+                Unread::Bound(limit, maximum) => Unread::Bound(limit, maximum),
+                _ => InvocationError::execution_failed().into(),
+            })
     }
 }
 
@@ -384,6 +384,31 @@ mod tests {
         let (delivered, end) = deliveries(&mut Events::new(), bytes, &Limits::default());
         assert!(end.is_ok(), "{:?}", String::from_utf8_lossy(bytes));
         delivered.into_iter().map(|(_, e)| e).collect()
+    }
+
+    #[test]
+    fn no_octet_past_the_bound_is_stored() {
+        let limits = Limits {
+            body_bytes: 64,
+            ..Limits::default()
+        };
+        // The last octet over the bound is one of the value, then the LF that ends a line.
+        for (bytes, at) in [
+            (b"data:xxxxxxx\n".repeat(8), 13 * 8),
+            (b"data:xxxxxxx\n".repeat(9), 13 * 8 + 5),
+            (
+                [b"data:xxxxxxx\n".repeat(7), b"data:xxxxxxxx\n".to_vec()].concat(),
+                13 * 8,
+            ),
+        ] {
+            let mut events = Events::new();
+            let (_, end) = deliveries(&mut events, &bytes, &limits);
+            match end {
+                Err((index, Unread::Bound("limits.body_bytes", 64))) => assert_eq!(index, at),
+                other => assert!(other.is_ok() && bytes.len() == at, "{other:?}"),
+            }
+            assert!(events.data.capacity() <= 64, "{}", events.data.capacity());
+        }
     }
 
     #[test]
@@ -538,31 +563,45 @@ mod tests {
         fn run(bytes: &[u8], limits: Limits) -> Deliveries {
             deliveries(&mut Events::new(), bytes, &limits)
         }
-        // Received octets accumulate across events, comments included.
-        let (delivered, end) = run(two, limits(18, 64, 64));
+        // The octets of each line count alone, a comment's too.
+        let (delivered, end) = run(two, limits(7, 64, 64));
         assert_eq!((delivered.len(), end.is_ok()), (2, true));
-        let (delivered, end) = run(two, limits(17, 64, 64));
-        assert_eq!(delivered.len(), 1);
-        assert!(matches!(
-            end,
-            Err((17, Unread::Bound("limits.body_bytes", 17)))
-        ));
-        let (delivered, end) = run(b":keepalive\n:keepalive\n", limits(21, 64, 64));
+        let (delivered, end) = run(two, limits(6, 64, 64));
         assert!(delivered.is_empty());
         assert!(matches!(
             end,
-            Err((21, Unread::Bound("limits.body_bytes", 21)))
+            Err((6, Unread::Bound("limits.body_bytes", 6)))
         ));
-        // Values accumulate: one for the array of every event, then each event's object and
-        // member values.
-        let (delivered, end) = run(two, limits(64, 5, 64));
+        assert!(
+            run(&b":keepalive\n".repeat(9), limits(10, 64, 64))
+                .1
+                .is_ok()
+        );
+        assert!(matches!(
+            run(b"\n:\n:keepalive\n", limits(9, 64, 64)).1,
+            Err((12, Unread::Bound("limits.body_bytes", 9)))
+        ));
+        // So does what a block keeps: here two octets a line, each value with its LF.
+        assert!(matches!(
+            run(&b"data: a\n".repeat(9), limits(7, 64, 64)).1,
+            Err((31, Unread::Bound("limits.body_bytes", 7)))
+        ));
+        // The values of each event count alone: its object and member values.
+        let (delivered, end) = run(two, limits(64, 2, 64));
         assert_eq!((delivered.len(), end.is_ok()), (2, true));
-        let (delivered, end) = run(two, limits(64, 4, 64));
+        let (delivered, end) = run(b"data: a\n\nid: 1\ndata: a\n\n", limits(64, 2, 64));
         assert_eq!(delivered.len(), 1);
-        assert!(matches!(end, Err((17, Unread::ValueLimit(4)))));
-        let (delivered, end) = run(b"id: 1\ndata: a\n\n", limits(64, 3, 64));
-        assert!(delivered.is_empty());
-        assert!(matches!(end, Err((14, Unread::ValueLimit(3)))));
+        assert!(matches!(end, Err((23, Unread::ValueLimit(2)))));
+        // Content read whole counts as a whole, with the array of every event.
+        assert!(super::read(two, &limits(18, 5, 64)).is_ok());
+        assert!(matches!(
+            super::read(two, &limits(17, 5, 64)),
+            Err(Unread::Bound("limits.body_bytes", 17))
+        ));
+        assert!(matches!(
+            super::read(two, &limits(18, 4, 64)),
+            Err(Unread::ValueLimit(4))
+        ));
         // Depth applies to each event object.
         assert_eq!(run(two, limits(64, 64, 1)).0.len(), 2);
         assert!(matches!(
@@ -604,7 +643,7 @@ mod tests {
         // The error ends the stream.
         let limits = limits(9, 64, 64);
         let mut events = Events::new();
-        let (delivered, end) = deliveries(&mut events, two, &limits);
+        let (delivered, end) = deliveries(&mut events, b"data: a\n\ndata: long\n\n", &limits);
         assert_eq!(delivered.len(), 1);
         let failed = format!("{:?}", end.map_err(|(_, e)| e));
         assert_eq!(
@@ -616,18 +655,21 @@ mod tests {
 
     #[test]
     fn events_retain_one_block_at_a_time() {
+        // Far more events, octets and values than one event may have.
         let limits = Limits {
-            body_bytes: usize::MAX,
-            nodes: usize::MAX,
+            body_bytes: 8,
+            nodes: 4,
             ..Limits::default()
         };
         let mut events = Events::new();
+        let mut delivered = 0;
         for _ in 0..10_000 {
-            for &byte in b"event: e\nid: 1\ndata: 12\n\n" {
-                events.push(byte, &limits).unwrap();
+            for &byte in b":idle\nevent: e\nid: 1\ndata: 12\n\n" {
+                delivered += usize::from(events.push(byte, &limits).unwrap().is_some());
             }
         }
         assert!(events.finish(&limits).unwrap().is_none());
+        assert_eq!(delivered, 10_000);
         assert!(events.data.capacity() <= 16 && events.value.capacity() <= 16);
     }
 }
