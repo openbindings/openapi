@@ -34,20 +34,22 @@ With what commit `79130cf355601ad4c81618ae8cd0216c69da7e92` changes for these ru
 
 - a part whose type nobody chose cannot be sent (OA31-078): Q32-106 and Q32-253;
 - `itemSchema` changes nothing where the kind frames no items (OA32-041): Q32-048, Q32-069,
-  Q32-070, Q32-121 and Q32-208.
+  Q32-070, Q32-121 and Q32-208;
+- `deepObject` takes only an object, so a declared array there needs no `arrayFormat`
+  (OA32-031): Q32-191 and Q32-192.
 
 The counts in `README.md` are those of the earlier commit.
 Each vector is counted once, in the file `format.json` names for it. `README.md` is the
 specification's own account of that corpus. Its relative references refer to the
 specification's source repository, not to this folder.
 
-The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 89
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 87
 of them and holds Q32-032, Q32-033 and Q32-099 in an older form, so a count of passes is one of this copy.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |
-| `format.json` | `e9520d925de533cafe8135a26f54a0b80747a12d9d7b9501dbace6e42ef14db5` |
-| `requests.json` | `ec7f1a1fdfa6ac25299e5722ddc4ce6905a07c1c65c108cc4df65ac894c99ca6` |
+| `format.json` | `66de58c5a2a81ed91a0c8d064dec18c8017e6e26b301cff578b8972a43cf65f1` |
+| `requests.json` | `bbd094ff1e585cb1749f2e505dd32de56a9384cd5821775fdd30bf45cee5e9d0` |
 | `responses.json` | `34929d033da3d64161a575d3d5cc465daec6db5064419fad9c7eb26341014975` |
 | `sequence-values.md` | `eb378872a74c5d1419082ab3113cecad98a34f54e92f07e47af2045afd68042e` |

@@ -58,10 +58,10 @@ the project's candidate `openbindings.openapi-3.1@1` text, and its conformance c
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 292 vectors give 284 passes and 8 refusals,
+the 3.2 delta corpus's 294 vectors give 286 passes and 8 refusals,
 and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals.
 Each count is of the copy in this repository, not of the whole merged corpus: the copies lack
-124 merged vectors, 32 for 3.1, 3 for 3.0 and 89 for 3.2, and hold 3 in an older form.
+122 merged vectors, 32 for 3.1, 3 for 3.0 and 87 for 3.2, and hold 3 in an older form.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,

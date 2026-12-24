@@ -23,6 +23,10 @@
   `itemEncoding` say. Those fields describe items that such content lacks. The binding was refused as `excluded`, a whole
   query with an `itemSchema` too, and a pull left such a response type out of `Accept`.
 
+- Use an OpenAPI 3.2 `deepObject` parameter that declares an array beside an object without an
+  `arrayFormat`. That style takes only an object there, so no array is ever sent. The
+  binding was refused.
+
 - Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
   OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
   choice makes the body sendable.
