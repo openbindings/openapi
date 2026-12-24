@@ -9,12 +9,15 @@ also hold these cases as commit `7bee7d77f8462086e1eadc085f7e297fb45df0d7` has t
 - a login is asked for where the call does not settle it (OA31-100): Q101, Q117, Q124,
   Q207, Q211, Q272, Q310, Q482, Q483, Q504 to Q508, Q518 to Q527 and Q543.
 
+`format.json` has the text on `credentialSchemes` of commit
+`833649e5e2aaa91ce619e25287154ac7b8e8533f`.
+
 A case whose title or rule list alone changed for these rules has the later one. The counts
 in `README.md` are those of the earlier commit.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `bd64cce0042e53bfc3f543d9339fe584334922f435384aedf262a96ea5f43f31` |
-| `format.json` | `6320cdeed20ad4e02ead5d621e5842f0b2c3b707e6b4e6d8493b2bdee4751d15` |
+| `format.json` | `a12105a28e2beac342882763976e3889e06e3803e3835f1d5cd4128954f65a25` |
 | `requests.json` | `a6ce8ea50ad5af01c8dd36fb97768c4a25fda6e2dcfd27feb42f8fc5d5be7ddf` |
 | `responses.json` | `89a5bc38b1cd54357f7962fdbd04d8388b3c339e03070b9a63ab7400e988cfe4` |

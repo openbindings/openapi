@@ -8849,11 +8849,11 @@
    "operationRequests": [
     {
      "method": "GET",
-     "targetUri": "https://api.example/items?q=a",
+     "targetUri": "https://api.example.com/v1/items?q=a",
      "headers": [
       [
        "Host",
-       "api.example"
+       "api.example.com"
       ],
       [
        "User-Agent",
@@ -8948,11 +8948,11 @@
    "operationRequests": [
     {
      "method": "GET",
-     "targetUri": "https://api.example/items?q=a",
+     "targetUri": "https://api.example.com/v1/items?q=a",
      "headers": [
       [
        "Host",
-       "api.example"
+       "api.example.com"
       ],
       [
        "User-Agent",

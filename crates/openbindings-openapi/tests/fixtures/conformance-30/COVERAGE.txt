@@ -5,5 +5,3 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q30-090 known request 1: target https://api.example.com/v1/items?q=a where https://api.example/items?q=a is expected -- The vector's own document declares the server https://api.example.com/v1, and the request goes there. Its expected target names another host and path.
-Q30-091 known request 1: target https://api.example.com/v1/items?q=a where https://api.example/items?q=a is expected -- The vector's own document declares the server https://api.example.com/v1, and the request goes there. Its expected target names another host and path.
