@@ -3,9 +3,9 @@
 ## Working draft
 
 - Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
-  nothing about the request. The operation was refused and left out of a pull. Where an Operation
-  Object of any edition holds a `$ref`, which OpenAPI does not define there, a pull now says
-  that the call ignores it (`operation-reference-ignored`).
+  nothing about the request. The operation was refused and left out of a pull. An operation of
+  any edition that holds a `$ref`, which OpenAPI does not define there, is still refused, and
+  the refusal names what it points to.
 
 - Send an OpenAPI 3.0 form whose member has a `type` that is not one type name, such as
   `["string", "null"]`. In `multipart/form-data` a list leaves the member without a default

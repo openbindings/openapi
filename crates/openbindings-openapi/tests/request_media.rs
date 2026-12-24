@@ -1200,6 +1200,7 @@ async fn a_30_type_that_is_no_one_name_leaves_the_part_to_its_content_type() {
     let transfer = json!({"meta": {"contentType": "application/json", "headers": {
         "Content-Transfer-Encoding": {"schema": {"type": "string", "enum": ["base64"]}}}}});
     let binary = json!({"type": ["string", "null"], "format": "binary"});
+    let byte = json!({"type": ["string", "null"], "format": "byte"});
     let items = json!({"type": "array", "items": listed.clone()});
     let others = [
         ("/text", multipart, body(listed.clone()), own("text/plain")),
@@ -1212,6 +1213,25 @@ async fn a_30_type_that_is_no_one_name_leaves_the_part_to_its_content_type() {
             None,
         ),
         ("/items-absent", multipart, body(items.clone()), None),
+        (
+            "/open-items-absent",
+            multipart,
+            body(json!({"items": listed.clone()})),
+            None,
+        ),
+        (
+            "/byte-all-of-absent",
+            multipart,
+            body(json!({"allOf": [{"type": "string", "format": "byte"}, listed.clone()]})),
+            None,
+        ),
+        ("/byte-absent", multipart, body(byte.clone()), None),
+        (
+            "/byte-items-absent",
+            multipart,
+            body(json!({"type": "array", "items": byte})),
+            None,
+        ),
         ("/items", multipart, body(items), as_json.clone()),
         (
             "/named-absent",
@@ -1296,6 +1316,12 @@ async fn a_30_type_that_is_no_one_name_leaves_the_part_to_its_content_type() {
     for (path, meta, first) in [
         ("/json", r#"{"n":1}"#, part("meta", &json, r#"{"n":1}"#)),
         ("/text", r#""x""#, part("meta", &typed("text/plain"), "x")),
+        // Only an array reads `items`: one value of a member without a `type` decides.
+        (
+            "/open-items-absent",
+            r#""x""#,
+            part("meta", &typed("text/plain"), "x"),
+        ),
         (
             "/items",
             r#"["x",{"n":1}]"#,
@@ -1336,6 +1362,10 @@ async fn a_30_type_that_is_no_one_name_leaves_the_part_to_its_content_type() {
         "/ref-absent",
         "/all-of-absent",
         "/items-absent",
+        "/open-items-absent",
+        "/byte-absent",
+        "/byte-all-of-absent",
+        "/byte-items-absent",
         "/list",
         "/wildcard",
     ] {
@@ -1358,6 +1388,10 @@ async fn a_30_type_that_is_no_one_name_leaves_the_part_to_its_content_type() {
         ("/ref-absent", r#""x""#, cannot, no_default),
         ("/all-of-absent", r#""x""#, cannot, no_default),
         ("/items-absent", r#"["x"]"#, cannot, no_default),
+        ("/open-items-absent", r#"["x"]"#, cannot, no_default),
+        ("/byte-absent", r#""QUI=""#, cannot, no_default),
+        ("/byte-all-of-absent", r#""QUI=""#, cannot, no_default),
+        ("/byte-items-absent", r#"["QUI="]"#, cannot, no_default),
         ("/list", r#""x""#, cannot, choose),
         ("/wildcard", r#""x""#, cannot, choose),
         ("/text", r#"{"n":1}"#, cannot, "meta"),
@@ -2835,6 +2869,22 @@ async fn fields_for_items_leave_a_form_described_as_an_object() {
             let src = source(KIND_32, &api, None);
             let result = send(&src, "/x", "post", None, r#"{"body":{"a":"b"}}"#).await;
             assert_eq!(result.is_ok(), sent, "{fields} {schema:?}: {result:?}");
+            if !sent {
+                // OA32-042 admits such a form, so only this implementation stands in the way.
+                let provider = OpenApi::default().with_transport(host(Seen::default()));
+                let data = json!({"path": "/x", "method": "post"});
+                let request = sdk::request(KIND_32, &src.data, &data, None);
+                let (_, why) = sdk::diagnosed(&provider, request, &[r#"{"body":{"a":"b"}}"#]).await;
+                let why = why.unwrap();
+                let refusal = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(
+                    refusal.class(),
+                    Some(openbindings_openapi::RefusalClass::NotSupported)
+                );
+                assert_eq!(refusal.remedy().kind(), "implementation");
+                let why = why.to_string();
+                assert!(why.contains("whose parts may be a list"), "{why}");
+            }
             if let Ok(wire) = result {
                 let body = wire.body.unwrap();
                 assert!(

@@ -2392,14 +2392,20 @@ impl<'a> Pull<'a> {
                 Row::new(),
             ));
         }
-        if let Some((cause, remedy)) = profile
+        if let Some(choice) = profile
             .body
             .as_ref()
             .and_then(|body| body.excluded_choice(data.media.as_deref()))
         {
-            // Only another choice is a step. A description that declares no other is not wrong.
-            let remedy = Some(&remedy).filter(|remedy| remedy.kind() == "bindingData");
-            notices.push(notice("code", MEDIA_EXCLUDED, &cause, remedy, Row::new()));
+            // Another choice or implementation is a step. A description that declares no
+            // other media type is not wrong.
+            let code = if choice.unsupported {
+                projection::FORM_UNIMPLEMENTED
+            } else {
+                MEDIA_EXCLUDED
+            };
+            let remedy = Some(&choice.remedy).filter(|remedy| remedy.kind() != "description");
+            notices.push(notice("code", code, &choice.cause, remedy, Row::new()));
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,

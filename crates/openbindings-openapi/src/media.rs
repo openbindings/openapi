@@ -547,7 +547,22 @@ struct Key {
     encoding: Option<Value>,
     described: Option<usize>,
     formats: crate::formats::Choices,
-    excluded: Option<&'static str>,
+    excluded: Option<Exclusion>,
+}
+/// Why a body under a declared key is not sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exclusion {
+    /// The kind has no content for it, for this reason.
+    Kind(&'static str),
+    /// A 3.2 form whose parts may be a list, which this implementation does not write.
+    ListForm,
+}
+/// A selection that is not sent: why, what to do, and whether the kind admits it, so that
+/// only this implementation stands in the way.
+pub(crate) struct ExcludedChoice {
+    pub cause: Message,
+    pub remedy: crate::Remedy,
+    pub unsupported: bool,
 }
 /// Whether a body under this declared key may be read as a form: a form media type, or a
 /// range a binding's form `media` can apply.
@@ -882,10 +897,9 @@ impl RequestMedia {
                     media.unusable = true;
                 }
                 // An `itemSchema` describes the items of a sequential type alone (OA32-041).
-                key.excluded = key
-                    .media
-                    .sequential()
-                    .then_some("sequential content has no single input value mapping (OA32-021)");
+                key.excluded = key.media.sequential().then_some(Exclusion::Kind(
+                    "sequential content has no single input value mapping (OA32-021)",
+                ));
             }
             use dynamic_openapi_client::inspect::BodyFields;
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
@@ -933,9 +947,7 @@ impl RequestMedia {
                 && !matches!(&key.schema, Schema::Readable { wire, .. }
                     if crate::form::describes_object(wire))
             {
-                key.excluded = key.excluded.or(Some(
-                    "its parts may be a list, unless its schema describes an object (OA32-042)",
-                ));
+                key.excluded = key.excluded.or(Some(Exclusion::ListForm));
             }
         }
         use dynamic_openapi_client::inspect::Method;
@@ -981,7 +993,7 @@ impl RequestMedia {
             && media.keys.iter().enumerate().all(|(index, key)| {
                 key.media.excluded_multipart()
                     || (query
-                        && (key.excluded.is_some()
+                        && (matches!(key.excluded, Some(Exclusion::Kind(_)))
                             || key.media.concrete() && key.media.charset_unsendable()
                             || media.non_object_form_key(index, key)))
             })
@@ -1419,7 +1431,7 @@ impl RequestMedia {
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
     }
     /// Explain a declared selection the kind excludes, even when an omitted body can dispatch.
-    pub fn excluded_choice(&self, media: Option<&str>) -> Option<(Message, crate::Remedy)> {
+    pub fn excluded_choice(&self, media: Option<&str>) -> Option<ExcludedChoice> {
         let (sent, index) = self.elect_key(media).or_else(|| {
             (media.is_none() && !self.unusable && self.keys.iter().all(|k| k.excluded.is_some()))
                 .then(|| self.keys.first().map(|k| (k.written.as_str(), 0)))
@@ -1427,24 +1439,45 @@ impl RequestMedia {
         })?;
         let parsed = Media::parse(sent)?;
         let reason = self.keys[index].excluded.or_else(|| {
-            parsed
-                .excluded_multipart()
-                .then_some("the kind sends multipart bodies only as multipart/form-data (OA31-073)")
+            parsed.excluded_multipart().then_some(Exclusion::Kind(
+                "the kind sends multipart bodies only as multipart/form-data (OA31-073)",
+            ))
         })?;
-        let cause = message!(
-            "The selected request media {:?} is excluded because {}.",
-            sent,
-            Message::from(reason)
-        );
-        Some(match self.usable_media(None) {
+        let (cause, unsupported) = match reason {
+            Exclusion::Kind(reason) => (
+                message!(
+                    "The selected request media {:?} is excluded because {}.",
+                    sent,
+                    Message::from(reason)
+                ),
+                false,
+            ),
+            Exclusion::ListForm => (
+                message!(
+                    "This implementation does not send a {:?} form whose parts may be a list. It sends one whose schema describes an object (OA32-042).",
+                    sent
+                ),
+                true,
+            ),
+        };
+        let (cause, remedy) = match self.usable_media(None) {
             Some(media) => (
                 message!("{} Set the binding's media to {:?}.", cause, media),
                 crate::Remedy::binding_data("/media").stated(),
+            ),
+            None if unsupported => (
+                cause,
+                crate::Remedy::implementation("multipart forms whose parts are a list"),
             ),
             None => (
                 cause,
                 crate::Remedy::description(format!("{}/content", self.body_pointer)),
             ),
+        };
+        Some(ExcludedChoice {
+            cause,
+            remedy,
+            unsupported,
         })
     }
 

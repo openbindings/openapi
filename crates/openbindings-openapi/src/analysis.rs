@@ -2160,6 +2160,22 @@ fn profile(
             {
                 return Err(defect.into());
             }
+            // The client reads no operation that holds a `$ref`, whatever it points to.
+            if let Some(reference) = operation.value().get("$ref") {
+                let cause = match reference.as_str() {
+                    Some(spelling) => message!(
+                        "The Operation Object holds \"$ref\": {:?}, which OpenAPI does not define there. This implementation cannot call such an operation.",
+                        crate::needs::display_uri(spelling)
+                    ),
+                    None => "The Operation Object holds a \"$ref\", which OpenAPI does not define there. This implementation cannot call such an operation.".into(),
+                };
+                return Err(ProfileFailure {
+                    class: Some(crate::RefusalClass::NotSupported),
+                    remedy: Some(Box::new(Remedy::description(reference.location().pointer))),
+                    ..ProfileFailure::said("operation-description-unavailable", cause)
+                }
+                .into());
+            }
             return Err(match response_defect(document, operation, &diagnostic) {
                 Some(said) => {
                     ProfileFailure::said("response-declaration-unusable", said.into()).into()

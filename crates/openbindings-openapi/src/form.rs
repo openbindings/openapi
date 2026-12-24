@@ -1658,6 +1658,16 @@ fn member(
     };
     let coded_member = coded(part_schema, openapi30);
     let identity = multipart && !openapi30 && identity_part(part_schema);
+    // Without a `contentType` a member that has no default media type cannot be sent, a coded
+    // one in multipart too, whose text needs a media type like any other's (OA30-017). An
+    // array's items take theirs from `items`, also where the property names no type.
+    let property_type = rules.property_type(property);
+    let no_default = conflict.is_some_and(|facts| {
+        facts.property || (facts.items && array && matches!(property_type, None | Some("array")))
+    }) && (encoding.as_ref()).is_none_or(|e| e.get("contentType").is_none());
+    if multipart && no_default && !rules.styled(encoding.as_ref()) {
+        return Err(CONFLICTED_DEFAULT);
+    }
     if multipart && coded_member && !identity {
         return Ok(Plan::Media {
             declared: None,
@@ -1688,15 +1698,7 @@ fn member(
         }
         return encoding.map(Plan::Styled).ok_or(MALFORMED_ENCODING);
     }
-    if encoding
-        .as_ref()
-        .and_then(|e| e.get("contentType"))
-        .is_none()
-        && conflict.is_some_and(|facts| {
-            facts.property
-                || (array && rules.property_type(property) == Some("array") && facts.items)
-        })
-    {
+    if no_default {
         return Err(CONFLICTED_DEFAULT);
     }
     if unread(property) {
@@ -2057,8 +2059,9 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 #[derive(Default)]
 pub(crate) struct FormProjection {
     pub transfer: Vec<(String, String)>,
-    /// Each part header that is declared as required and left out, after its member (OA31-083).
-    pub headers_left_out: Vec<(String, String)>,
+    /// Each part header that a declared member's part may go without, after the member, with
+    /// its Header Object or the reference to one (OA31-083).
+    pub headers_left_out: Vec<(String, String, Value)>,
     pub members: Vec<(String, Projected)>,
     /// String schemas annotated for binary data whose form media defaults to text/plain.
     pub legacy_binary: Vec<String>,
@@ -2200,6 +2203,10 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
     let mut out = FormProjection::default();
     let encodings = form.encoding.and_then(Value::members).into_iter().flatten();
     for (name, entry) in encodings.filter(|_| multipart) {
+        // An entry for no member makes no part.
+        if properties.as_ref().and_then(|p| p.get(name)).is_none() {
+            continue;
+        }
         let headers = entry.get("headers");
         for (header, declaration) in headers
             .as_ref()
@@ -2207,11 +2214,8 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             .into_iter()
             .flatten()
         {
-            let sent = ["content-type", "content-transfer-encoding"];
-            if !sent.iter().any(|known| header.eq_ignore_ascii_case(known))
-                && declaration.get("required").and_then(|r| r.as_bool()) == Some(true)
-            {
-                out.headers_left_out.push((name.into(), header.into()));
+            if !header.eq_ignore_ascii_case("content-type") {
+                (out.headers_left_out).push((name.into(), header.into(), declaration));
             }
         }
     }
@@ -2431,6 +2435,9 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                     crate::Remedy::description(at),
                 ));
                 out.members.push((name.to_owned(), Projected::Omitted));
+                // It makes no part to say anything of.
+                out.transfer.retain(|(field, _)| field != name);
+                out.headers_left_out.retain(|(field, ..)| field != name);
                 unsendable.get_or_insert(ProjectionProblem::Member(
                     name.to_owned(),
                     why.message.into(),
@@ -2991,6 +2998,18 @@ fn transfer_header(entry: &Value) -> Option<bool> {
             .members()?
             .any(|(key, _)| key.eq_ignore_ascii_case("content-transfer-encoding")),
     )
+}
+
+/// Whether a `Content-Transfer-Encoding` Header Object may require one coding (OA31-084): by
+/// a `const` or a sole `enum` value, or in a schema that this does not follow.
+pub(crate) fn may_settle_coding(header: &Value) -> bool {
+    let Some(schema) = header.get("schema") else {
+        return header.get("content").is_some();
+    };
+    ["const", "$ref", "$dynamicRef", "allOf", "anyOf", "oneOf"]
+        .iter()
+        .any(|key| schema.get(key).is_some())
+        || (schema.get("enum")).is_some_and(|values| values.elements().is_none_or(|e| e.len() < 2))
 }
 
 pub(crate) fn identity_coding(coding: &Value) -> bool {

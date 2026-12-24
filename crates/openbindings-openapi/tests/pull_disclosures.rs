@@ -466,6 +466,66 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
         left[0]["message"],
         r#"The part of the multipart member "f" is sent without the header "X-Rate", which its Encoding Object requires. RFC 7578 allows a form part no such header (OA31-083)."#
     );
+    // A member that cannot be sent is left out, and no note says how it goes (OA30-017).
+    let listed = json!({"type": ["string", "null"], "format": "byte"});
+    let api = form(
+        "3.0.4",
+        json!({"type": "object", "properties": {"f": listed, "g": string}}),
+        json!({}),
+    );
+    let rows = report(KIND_30, &api).await;
+    let notes = added(&rows, "post_upload")["lossy"].to_string();
+    assert!(notes.contains("OA30-017"), "{notes}");
+    assert!(!notes.contains("part-transfer-encoding"), "{notes}");
+    // The note is true and complete: a declared member, a header behind a reference, and a
+    // transfer header that settles no coding.
+    let required = |schema: Value| json!({"required": true, "schema": schema});
+    let transfer = "Content-Transfer-Encoding";
+    let sent_without = |header: &str, why: &str| {
+        Some(format!(
+            r#"The part of the multipart member "f" is sent without the header "{header}", which its Encoding Object requires{why} (OA31-083)."#
+        ))
+    };
+    for (member, name, header, said) in [
+        ("ghost", "X-A", required(string.clone()), None),
+        (
+            "f",
+            "X-A",
+            json!({"$ref": "#/components/headers/Need"}),
+            sent_without("X-A", ". RFC 7578 allows a form part no such header"),
+        ),
+        (
+            "f",
+            "X-A",
+            json!({"$ref": "#/components/headers/None"}),
+            None,
+        ),
+        (
+            "f",
+            transfer,
+            required(string.clone()),
+            sent_without(transfer, " without saying which coding"),
+        ),
+        (
+            "f",
+            transfer,
+            required(json!({"type": "string", "enum": ["base64"]})),
+            None,
+        ),
+    ] {
+        let mut api = form(
+            "3.1.2",
+            json!({"type": "object", "properties": {"f": string}}),
+            json!({member: {"headers": {name: header}}}),
+        );
+        api["components"]["headers"] = json!({"Need": required(string.clone())});
+        let rows = report(KIND_31, &api).await;
+        let notes = added(&rows, "post_upload")["lossy"].as_array().cloned();
+        let left = (notes.into_iter().flatten())
+            .find(|n| n["reasonCode"] == "openbindings.openapi.part-header-left-out")
+            .map(|n| n["message"].as_str().unwrap().to_owned());
+        assert_eq!(left, said, "{member} {name}: {rows}");
+    }
     // Required and optional byte members both offer the encoded text and disclose the header.
     for required in [json!(["f"]), json!([])] {
         let mut schema =
@@ -2065,32 +2125,43 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
 }
 
 #[tokio::test]
-async fn a_reference_in_place_of_an_operation_is_disclosed_and_ignored() {
+async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
         let api = description(
             version,
-            json!({"/jobs":{"get":{"operationId":"jobs","$ref":"jobs.yaml#/list"}},"/private":{"get":{"operationId":"private","$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},"/other":{"get":{"operationId":"other"}}}),
+            json!({
+                "/jobs":{"get":{"$ref":"jobs.yaml#/list"}},
+                "/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},
+                "/number":{"get":{"$ref":5,"responses":empty()}},
+                "/other":{"get":{"operationId":"other"}}
+            }),
             json!({}),
         );
         let report = report(kind, &api).await;
         for (name, shown) in [
-            ("jobs", Some("jobs.yaml#/list")),
-            ("private", Some("https://docs.example.test/a@b.yaml#/list")),
-            ("other", None),
+            ("jobs", r#"holds "$ref": "jobs.yaml#/list""#),
+            (
+                "private",
+                r#"holds "$ref": "https://docs.example.test/a@b.yaml#/list""#,
+            ),
+            ("number", r#"holds a "$ref""#),
         ] {
-            let row = added(&report, name);
-            let notes = row["lossy"].as_array().cloned().unwrap_or_default();
-            let note = notes.iter().find(|note| {
-                note["reasonCode"] == "openbindings.openapi.operation-reference-ignored"
-            });
-            let message = shown.map(|shown| {
+            let row = omitted(&report, &format!("/paths/~1{name}/get"));
+            assert_eq!(row["status"], "implementation-unsupported", "{row}");
+            assert_eq!(row["class"], "notSupported", "{row}");
+            assert_eq!(
+                row["reasonCode"],
+                "openbindings.openapi.operation-description-unavailable"
+            );
+            assert_eq!(
+                row["message"],
                 format!(
-                    r#"The Operation Object holds "$ref": "{shown}", which OpenAPI does not define there. The call ignores it and what it points to (OA31-023). Correct the description at /paths/~1{name}/get/$ref."#
-                )
-            });
-            let said = note.map(|note| note["message"].as_str().unwrap().to_owned());
-            assert_eq!(said, message, "{version}: {row}");
+                    "The Operation Object {shown}, which OpenAPI does not define there. This implementation cannot call such an operation. Correct the description at /paths/~1{name}/get/$ref."
+                ),
+                "{version}"
+            );
         }
+        added(&report, "other");
     }
 }
 

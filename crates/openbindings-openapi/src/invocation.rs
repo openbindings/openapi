@@ -2642,12 +2642,17 @@ fn content_media<'p>(
     declared: &'p crate::media::RequestMedia,
     media: Option<&'p str>,
 ) -> Result<(&'p str, crate::media::Form<'p>), Stop> {
-    if let Some((cause, remedy)) = declared.excluded_choice(media) {
+    if let Some(choice) = declared.excluded_choice(media) {
+        let class = if choice.unsupported {
+            crate::RefusalClass::NotSupported
+        } else {
+            crate::RefusalClass::Excluded
+        };
         return Err(classified(
             "body-unsendable",
-            cause,
-            crate::RefusalClass::Excluded,
-            remedy,
+            choice.cause,
+            class,
+            choice.remedy,
         ));
     }
     if let Some((cause, remedy)) = declared.unimplemented(media) {

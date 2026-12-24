@@ -2165,18 +2165,6 @@ impl<'a> Projector<'a> {
                 ));
             }
         }
-        // A whole operation kept in another file reads as one that declares nothing.
-        let reference = unit.operation.value().get("$ref");
-        if let Some(spelling) = reference.as_ref().and_then(Value::as_str) {
-            let message = format!(
-                "The Operation Object holds \"$ref\": {}, which OpenAPI does not define there. The call ignores it and what it points to (OA31-023).",
-                crate::stop::quoted(&crate::needs::display_uri(spelling))
-            );
-            self.charge(message.len())?;
-            let pointer = unit.operation.value().location().pointer;
-            let remedy = crate::Remedy::description(format!("{pointer}/$ref"));
-            notes.push(("operation-reference-ignored", message, Some(remedy)));
-        }
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",
@@ -2238,13 +2226,17 @@ impl<'a> Projector<'a> {
             // rule names the reason, as it does for a form chosen alone.
             let parts = binding.and_then(|b| b.part_media);
             if profile.body_required
-                && let Some((message, remedy)) =
+                && let Some(choice) =
                     requested.excluded_choice(binding.and_then(|b| b.media.as_deref()))
             {
                 return Ok(Err(Omission {
-                    code: "request-representation-excluded",
-                    message: Some(message.into()),
-                    remedy,
+                    code: if choice.unsupported {
+                        FORM_UNIMPLEMENTED
+                    } else {
+                        "request-representation-excluded"
+                    },
+                    message: Some(choice.cause.into()),
+                    remedy: choice.remedy,
                 }));
             }
             // An optional body elected by format, a PATCH's among them, is left out under a sole
@@ -2458,9 +2450,27 @@ impl<'a> Projector<'a> {
                         );
                         notes.push(("part-transfer-encoding", message, None));
                     }
-                    for (field, header) in &form.headers_left_out {
+                    for (field, header, declaration) in &form.headers_left_out {
+                        // One that does not resolve requires nothing.
+                        let Ok(declaration) =
+                            analysis::resolved(&self.document, declaration, ReferenceKind::Header)
+                        else {
+                            continue;
+                        };
+                        if declaration.get("required").and_then(|r| r.as_bool()) != Some(true) {
+                            continue;
+                        }
+                        let why = if !header.eq_ignore_ascii_case("content-transfer-encoding") {
+                            ". RFC 7578 allows a form part no such header"
+                        } else if form.transfer.iter().any(|(coded, _)| coded == field)
+                            || crate::form::may_settle_coding(&declaration)
+                        {
+                            continue;
+                        } else {
+                            " without saying which coding"
+                        };
                         let message = format!(
-                            "The part of the multipart member {} is sent without the header {}, which its Encoding Object requires. RFC 7578 allows a form part no such header (OA31-083).",
+                            "The part of the multipart member {} is sent without the header {}, which its Encoding Object requires{why} (OA31-083).",
                             crate::stop::quoted(field),
                             crate::stop::quoted(header)
                         );

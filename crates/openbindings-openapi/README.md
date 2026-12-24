@@ -1241,7 +1241,8 @@ charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii
 reads in the form's charset. A non-identity coding sends the supplied encoded string as text with one `Content-Transfer-Encoding` header. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
 `"null"` chooses by its other type. A part goes without any other header its
 Encoding Object declares, also a required one, since RFC 7578 allows a form part none
-(OA31-083), and pull says so for a required one (`part-header-left-out`). In either form a
+(OA31-083), and pull says so for a required one of a member the schema declares
+(`part-header-left-out`), a transfer header that names no coding included. In either form a
 `contentType` that is not a media type makes the request body unusable, even for a member not sent. A member whose media type OAS's defaults take
 from its value, with no property schema or a `type` naming no row of the default table,
 is a part under that value's media type: an object or array `application/json`, any other
@@ -1272,7 +1273,9 @@ In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no mea
 (OA30-013). The kind refuses supplied request content, and pull omits the payload member.
 In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109).
 A 3.0 operation without `responses` lacks a required field, but the field says nothing about the
-request, so the call is sent, with no `Accept` (OA30-009).
+request, so the call is sent, with no `Accept` (OA30-009). An operation that holds a `$ref`,
+which no edition defines there, is not supported yet: OA31-023 ignores the field, but this
+implementation refuses the operation and names what it points to.
 
 A 3.0 form body follows OAS 3.0.4's form rules (OA30-014 to OA30-020), which differ from
 the above in four places. In `multipart/form-data` an Encoding Object's `style`, `explode`
