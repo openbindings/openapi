@@ -74,8 +74,13 @@ impl Framing {
         let delimiter = if rs { 0x1e } else { b'\n' };
         content
             .split(move |&b| b == delimiter)
-            // Runs of RS are not records (RFC 7464 section 2.1).
-            .filter(move |part| !rs || !part.is_empty())
+            // Runs of RS are not records (RFC 7464 section 2.1), nor are the empty lines of
+            // NDJSON (NDJSON section 3.2, OA32-021).
+            .filter(move |&part| match self {
+                Self::RecordSeparator => !part.is_empty(),
+                Self::Ndjson => !matches!(part, b"" | b"\r"),
+                Self::JsonLines => true,
+            })
             .map(move |part| {
                 if matches!(self, Self::Ndjson)
                     && part.strip_suffix(b"\r").unwrap_or(part).contains(&b'\r')
@@ -169,7 +174,7 @@ pub(super) fn read(
 ///
 /// - `push` returns the record its octet ends: a line feed in JSON Lines and NDJSON, the
 ///   next RS of an RFC 7464 sequence. `finish` returns a last record without one. An empty
-///   sequence delivers nothing, and a final line feed adds no record.
+///   sequence delivers nothing, and a final line feed or an empty NDJSON line adds no record.
 /// - `read`'s array still bounds the sequence as a whole: received octets count against
 ///   `limits.body_bytes`, values against `limits.nodes` (the array counting one, even for
 ///   an empty sequence), and the array's length against `JsonLimits::max_bytes`. Depth
@@ -212,6 +217,8 @@ struct Part {
     over: bool,
     /// NDJSON: the previous octet was a CR, which must end the line.
     cr: bool,
+    /// The octets received, up to two.
+    octets: u8,
 }
 
 enum State {
@@ -286,6 +293,10 @@ impl Records {
                 }
             }
             Framing::RecordSeparator if first => Err(invalid()),
+            Framing::Ndjson if byte == b'\n' && self.part.octets == u8::from(self.part.cr) => {
+                self.part = Part::default();
+                Ok(None)
+            }
             Framing::JsonLines | Framing::Ndjson if byte == b'\n' => self.record(limits).map(Some),
             Framing::Ndjson if self.part.cr => Err(invalid()),
             mode => {
@@ -317,6 +328,7 @@ impl Records {
             .saturating_sub(self.array.saturating_add(1 + comma));
         let part = &mut self.part;
         part.started = true;
+        part.octets = part.octets.saturating_add(1).min(2);
         part.last = byte;
         let blank = whitespace(byte);
         if part.first.is_none() {
@@ -407,6 +419,8 @@ mod tests {
             ("application/json-seq", "", "[]"),
             ("application/jsonl", "", "[]"),
             ("application/x-ndjson", "", "[]"),
+            ("application/x-ndjson", "\n1\r\n\r\n\n2\n\n", "[1,2]"),
+            ("application/x-ndjson", "\n\r\n", "[]"),
         ] {
             assert_eq!(
                 read_as(media, bytes.as_bytes(), &Limits::default()).unwrap(),
@@ -428,7 +442,9 @@ mod tests {
             ),
             (
                 "application/x-ndjson",
-                &["1", "\n", "1\n2", "\r1\n", "[1\n2]\n", "1\r\r\n"],
+                &[
+                    "1", " \n", "1\n \r\n", "\n1", "\n\r", "1\n2", "\r1\n", "[1\n2]\n", "1\r\r\n",
+                ],
             ),
             (
                 "application/json-seq",
@@ -586,6 +602,11 @@ mod tests {
             ("application/x-ndjson", b"1\r2\n"),
             ("application/x-ndjson", b"\r\n"),
             ("application/x-ndjson", b"1\n\r\n"),
+            ("application/x-ndjson", b"\n1\r\n\r\n\n2\n\n"),
+            ("application/x-ndjson", b" \n"),
+            ("application/x-ndjson", b"1\n \r\n2\n"),
+            ("application/x-ndjson", b"\n\r"),
+            ("application/x-ndjson", b"\r\r\n"),
             ("application/json-seq", b"1\n"),
             ("application/json-seq", b"\x1e"),
             ("application/json-seq", b"\x1e1"),
@@ -649,6 +670,13 @@ mod tests {
             ("application/jsonl", b"null", &[(4, "null")]),
             ("application/jsonl", b"null\n", &[(4, "null")]),
             ("application/x-ndjson", b"null\n", &[(4, "null")]),
+            // An empty NDJSON line adds none either.
+            (
+                "application/x-ndjson",
+                b"\n1\n\r\n\n2\r\n\n",
+                &[(2, "1"), (8, "2")],
+            ),
+            ("application/x-ndjson", b"\n\r\n", &[]),
             ("application/json-seq", b"\x1enull\n", &[(6, "null")]),
             ("application/json-seq", b"\x1e\x1e\x1enull ", &[(8, "null")]),
         ] {

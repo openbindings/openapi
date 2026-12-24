@@ -28,6 +28,9 @@
   names another. `responseMedia` of `application/json; charset=utf-8` refused a plain
   `application/json` answer. JSON is read as UTF-8 either way.
 
+- Ignore an empty line in an OpenAPI 3.2 `application/x-ndjson` response, before, between or after
+  its records. The call used to fail at the first one with `openbindings.openapi.response`.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and
