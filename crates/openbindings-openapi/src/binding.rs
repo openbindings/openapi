@@ -191,20 +191,13 @@ impl BindingData<'_> {
         &self,
         profile: &crate::analysis::Profile,
     ) -> Option<(&'static str, Message, Remedy)> {
-        let required = profile.body.as_ref().filter(|_| profile.body_required);
-        if let Some(body) = required.filter(|body| body.repeated()) {
-            return Some((
-                "swagger-profile-unimplemented",
-                body.unchosen(None),
-                Remedy::description(body.content_pointer()),
-            ));
-        }
         // A required body whose format only `media` can choose refuses before input, and so
-        // does any other method's body under a sole malformed key. An optional body needing election stays
-        // omissible without `media`, and a call refuses a supplied one.
+        // does a body under a sole malformed key, but for an optional Swagger 2.0 one. An
+        // optional body needing election stays omissible without `media`, and a call refuses a
+        // supplied one.
         if self.media.is_none()
             && let Some(body) = profile.body.as_ref().filter(|b| {
-                b.sole_malformed && !b.by_format()
+                b.sole_malformed && (profile.body_required || !b.omissible())
                     || b.unelected_before_input() && profile.body_required
             })
         {

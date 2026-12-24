@@ -344,10 +344,11 @@ async fn a_login_held_in_part_or_that_cannot_be_used_never_becomes_an_anonymous_
                 json!([["Key", "Second"], []]),
             ),
             (
+                // Without the login nothing would give the required parameter a value.
                 "/required-or-anonymous",
                 "{}",
                 vec![],
-                json!([["Key", "Second"], []]),
+                json!([["Key", "Second"]]),
             ),
             // The login cannot be used at all, so only going on without one is offered.
             ("/unusable-or-anonymous", "{}", vec!["HostKey"], json!([[]])),
@@ -1733,5 +1734,121 @@ async fn relative_credential_endpoints_follow_each_calls_server_election() {
         );
         assert!(matches!(provider.call_result(&request, None).await,
             Ok(sdk::Call::Refused(ref why)) if why.code() == "server-needs-base-url"));
+    }
+}
+
+/// A required parameter of an API key's own field says that the field needs a value. It chooses
+/// no login and takes no credential of one that was not chosen, in each 3.x kind, for a header
+/// and for a query key (OA31-098, OA31-100).
+#[tokio::test]
+async fn a_required_parameter_takes_only_the_chosen_logins_key() {
+    for (kind, version) in [(KIND_32, "3.2.0"), KINDS[0], KINDS[1]] {
+        for (location, field) in [("header", "X-Key"), ("query", "key")] {
+            let mut document = document(version);
+            document["components"]["securitySchemes"]["Key"] =
+                json!({"type": "apiKey", "in": location, "name": field});
+            document["components"]["securitySchemes"]["Alias"] =
+                json!({"type": "apiKey", "in": location, "name": field});
+            let get = |security: Value, required: bool| {
+                json!({"get": {"security": security, "parameters": [{"name": field, "in": location,
+                    "required": required, "schema": {"type": "string"}}],
+                    "responses": {"204": {"description": "empty"}}}})
+            };
+            let several = json!([{"Key": []}, {"Second": []}, {}]);
+            document["paths"]["/several"] = get(several.clone(), true);
+            document["paths"]["/optional"] = get(several, false);
+            document["paths"]["/together"] =
+                get(json!([{"Key": [], "Second": []}, {"Token": []}]), true);
+            document["paths"]["/alias"] = get(json!([{"Key": []}, {"Alias": []}]), true);
+            document["paths"]["/sole"] = get(json!([{"Key": []}]), true);
+            let src = source(kind, &document, None);
+            let chosen = |choice: &[&str], held: &[&str]| {
+                let mut context = context(held);
+                context["security"] = json!(choice);
+                context
+            };
+            // The value sent in the field, and how many requests there were.
+            let run = async |path: &str, input: &str, context: Value| {
+                let seen = Seen::default();
+                let provider = OpenApi::default().with_transport(host(seen.clone()));
+                let input = [input];
+                let result = call(&provider, &src, path, "get", &input, Some(&context)).await;
+                let seen = seen.borrow();
+                let values: Vec<_> = (seen.iter())
+                    .map(|wire| match location {
+                        "header" => wire.header("x-key").map(str::to_owned),
+                        _ => (wire.target.split_once("?key=")).map(|(_, value)| value.to_owned()),
+                    })
+                    .collect();
+                (result.map(drop), values)
+            };
+            let case = format!("{version} {location}");
+            let sent = |value: &str| vec![Some(value.to_owned())];
+
+            // Another login, or none, chosen while the key is held: refused, nothing sent.
+            for (path, choice) in [
+                ("/several", &["Second"][..]),
+                ("/several", &[]),
+                ("/together", &["Token"]),
+            ] {
+                let given = chosen(choice, &["Key", "Second", "Token"]);
+                let (result, values) = run(path, "{}", given.clone()).await;
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "ERR_REFUSED",
+                    "{case} {choice:?}"
+                );
+                assert!(values.is_empty(), "{case} {choice:?}");
+                // Its own value is sent under the same choice.
+                let own = json!({location: {field: "typed"}}).to_string();
+                let (result, values) = run(path, &own, given).await;
+                assert!(result.is_ok(), "{case} {choice:?}");
+                assert_eq!(values, sent("typed"), "{case} {choice:?}");
+            }
+            // An optional parameter is left out.
+            let given = chosen(&["Second"], &["Key", "Second"]);
+            let (result, values) = run("/optional", "{}", given).await;
+            assert!(result.is_ok() && values == [None], "{case}: {values:?}");
+
+            // The chosen key fills the field once, alone or with the scheme required beside it.
+            let given = chosen(&["Key"], &["Key", "Second"]);
+            assert_eq!(
+                run("/several", "{}", given).await.1,
+                sent("fixture-Key"),
+                "{case}"
+            );
+            let given = chosen(&["Key", "Second"], &["Key", "Second"]);
+            assert_eq!(
+                run("/together", "{}", given).await.1,
+                sent("fixture-Key"),
+                "{case}"
+            );
+            assert_eq!(
+                run("/sole", "{}", context(&["Key"])).await.1,
+                sent("fixture-Key"),
+                "{case}"
+            );
+
+            // The same field under another name is another login.
+            let (result, values) = run("/alias", "{}", chosen(&["Key"], &["Alias"])).await;
+            assert_eq!(offered(&result.unwrap_err()), [["Key"]], "{case}");
+            assert!(values.is_empty(), "{case}");
+            for held in [&["Key"][..], &["Key", "Alias"]] {
+                let (result, values) = run("/alias", "{}", context(held)).await;
+                assert_eq!(
+                    offered(&result.unwrap_err()),
+                    [["Key"], ["Alias"]],
+                    "{case} {held:?}"
+                );
+                assert!(values.is_empty(), "{case} {held:?}");
+            }
+            // Without a choice the parameter elects nothing, and only the login that gives it a
+            // value is offered.
+            for held in [&[][..], &["Second"], &["Key"]] {
+                let (result, values) = run("/several", "{}", context(held)).await;
+                assert_eq!(offered(&result.unwrap_err()), [["Key"]], "{case} {held:?}");
+                assert!(values.is_empty(), "{case} {held:?}");
+            }
+        }
     }
 }

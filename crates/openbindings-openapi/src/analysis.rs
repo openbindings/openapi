@@ -329,7 +329,7 @@ pub(crate) const UNSENT_MISSING_DESCRIPTION: Unsent = Unsent {
     rule: "OA31-023",
     why: "it declares neither schema nor content (OA31-023)",
 };
-const UNSENT_FORM_TYPE: Unsent = Unsent {
+const UNSENT_TYPE: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA20-018",
     why: "it declares no type that Swagger 2.0 defines (OA20-018)",
@@ -701,33 +701,7 @@ pub(crate) fn non_boolean(value: &Value) -> Message {
 /// The effective Swagger 2.0 `consumes`: the Operation Object's when present, else the entry
 /// document's (OA20-027).
 pub(crate) fn consumes(document: &Document, operation: &Operation) -> Option<Value> {
-    effective(document, operation, "consumes")
-}
-fn effective(document: &Document, operation: &Operation, list: &str) -> Option<Value> {
-    (operation.value().get(list)).or_else(|| document.root().get(list))
-}
-
-/// The first entry of a Swagger 2.0 target's media type lists that is no media type. The
-/// client describes no operation beside one.
-fn swagger_media_defect(document: &Document, operation: &Operation) -> Option<ProfileFailure> {
-    ["consumes", "produces"].into_iter().find_map(|name| {
-        let list = effective(document, operation, name)?;
-        let entry = list.elements()?.find(|entry| {
-            (entry.as_str()).is_some_and(|text| crate::media::Media::parse(text).is_none())
-        })?;
-        Some(ProfileFailure {
-            class: Some(crate::RefusalClass::NotSupported),
-            remedy: Some(Box::new(Remedy::description(entry.location().pointer))),
-            ..ProfileFailure::said(
-                "operation-description-unavailable",
-                message!(
-                    "The effective {} lists {:?}, which is no media type, and this implementation does not call an operation beside one. Correct or remove that entry.",
-                    Message::from(name),
-                    entry.as_str().unwrap_or_default()
-                ),
-            )
-        })
-    })
+    (operation.value().get("consumes")).or_else(|| document.root().get("consumes"))
 }
 
 /// A parameter's content must name exactly one media type and takes the place of schema.
@@ -2314,11 +2288,6 @@ fn profile(
             {
                 return Err(defect.into());
             }
-            if kind == Kind::Swagger20
-                && let Some(defect) = swagger_media_defect(document, operation)
-            {
-                return Err(defect.into());
-            }
             return Err(match response_defect(document, operation, &diagnostic) {
                 Some(said) => {
                     ProfileFailure::said("response-declaration-unusable", said.into()).into()
@@ -2610,7 +2579,11 @@ fn profile(
             param.unsupported_reason(),
             Some(DiagnosticReason::MissingParameterValueDescription)
         ) {
-            unsent((location, name.clone()), UNSENT_MISSING_DESCRIPTION);
+            let why = match kind {
+                Kind::Swagger20 => UNSENT_TYPE,
+                _ => UNSENT_MISSING_DESCRIPTION,
+            };
+            unsent((location, name.clone()), why);
         }
         if trace && (matches!(location, "header" | "cookie") || !param.api_keys.is_empty()) {
             if required {
@@ -2822,7 +2795,7 @@ fn profile(
             }
             Some("string" | "number" | "integer" | "boolean" | "file") => {}
             _ => {
-                unsendable.insert(slot.clone(), UNSENT_FORM_TYPE);
+                unsendable.insert(slot.clone(), UNSENT_TYPE);
             }
         }
         if (field.declaration.get("allowEmptyValue")).and_then(|v| v.as_bool()) != Some(true) {

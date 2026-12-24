@@ -80,6 +80,26 @@
 - Say what is wrong with the version of a Swagger 2.0 document at `/swagger`. The rejection named
   `/openapi`.
 
+- Read a Swagger 2.0 description as far as its text allows (openapi-client). Schemes in capitals, an
+  unquoted `swagger: 2.0` in YAML, an entry of `consumes` or `produces` that is no media type or is
+  listed twice, an optional parameter without a type, `responses` with nothing but a key such as
+  `2XX`, and an API key in a place other than a query or header no longer refuse the operation.
+
+- Never send the credential of a login that was not chosen to fill a required parameter, in any
+  kind. Such a parameter shares its field with an API key or, in Swagger 2.0, is `Authorization`
+  beside a basic or OAuth 2 login. It took any credential held for the field, and it could also
+  choose the login. Now it takes its own value or a credential of the chosen alternative. Without
+  either the call asks for the choice or the credential, or is refused and names the parameter.
+
+- Take a Swagger 2.0 `Authorization` header parameter beside a login that uses the same field. A
+  supplied value takes the credential's place.
+
+- Describe each login of a credential request by its own scheme, also where several names share one
+  credential. They all took the description of one.
+
+- Take the binding's `media` for a Swagger 2.0 body or form whose only `consumes` entry is no media
+  type. Without `media`, the refusal names the entry and where it is.
+
 - Send Swagger 2.0 forms. The native request takes `formData`, and a member map slots for it. A form
   goes URL-encoded or as `multipart/form-data`, as `consumes` and its files decide. A file is
   Base64 in the input and takes its name from `filename` and its type from `partMedia`. An operation

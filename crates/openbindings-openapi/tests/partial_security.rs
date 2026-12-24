@@ -255,8 +255,8 @@ async fn a_shared_parameter_takes_only_the_elected_alternatives_key() {
     let provider = OpenApi::default().with_transport(host(seen.clone()));
     let all = ["a", "b", "c"];
 
-    // `b` would fill `k` for an elected `a` in a complete description. Here it is another
-    // alternative's credential, so the chosen `a` is asked for, and nothing is sent.
+    // `b` is another alternative's credential, so the chosen `a` is asked for, and nothing is
+    // sent.
     let error = call(
         &provider,
         &src,
@@ -361,23 +361,16 @@ async fn a_shared_parameter_takes_only_the_elected_alternatives_key() {
         );
     }
 
-    // A complete description keeps enlisting another alternative's key for the required
-    // parameter, as it did before.
+    // A complete description asks for the chosen key just the same.
     let whole = Seen::default();
     let provider = OpenApi::new(complete())
         .unwrap()
         .with_transport(host(whole.clone()));
-    call(
-        &provider,
-        &src,
-        "/items",
-        "get",
-        &["{}"],
-        Some(&elected(&["a"], &["b"])),
-    )
-    .await
-    .unwrap();
-    assert_eq!(whole.borrow()[0].target, format!("{ORIGIN}/items?k=held-b"));
+    assert_eq!(
+        asked(&provider, &src, "/items", Some(&elected(&["a"], &["b"]))).await,
+        [["a"]]
+    );
+    assert!(whole.borrow().is_empty());
 }
 
 /// `Remote` cannot be used whatever its document says, since `Digest` is excluded.

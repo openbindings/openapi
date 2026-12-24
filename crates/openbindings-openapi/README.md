@@ -971,8 +971,8 @@ instance, `{"security":["companyKey"]}` chooses the alternative requiring exactl
 scheme, and `[]` a declared anonymous one. Credentials are supplied separately for the
 destination origin. The operation and its input carry no scheme names. An alternative that
 could not be used with its document either asks nothing, and a call left with no usable
-alternative is refused. Under 3.2 the adapter then never borrows credentials from other
-alternatives to fill parameters, nor offers those alternatives after a 401 (OA32-033). A
+alternative is refused. Under 3.2 the adapter then offers no other alternative after a 401
+(OA32-033). A
 pull cannot assume a host's election and reports the missing declaration.
 
 Otherwise the adapter selects an alternative in this order.
@@ -981,8 +981,8 @@ Otherwise the adapter selects an alternative in this order.
    the anonymous one. A set naming no usable alternative is asked for again, offering
    each usable alternative; it is checked before an anonymous alternative is used, so an
    explicit choice of authentication never becomes an anonymous request;
-2. otherwise, an alternative whose every credential is also a declared parameter that the
-   request supplies or must supply;
+2. otherwise, an alternative whose every credential is also a declared parameter to which the
+   request gives a value;
 3. otherwise, the only usable alternative that needs credentials, deprecated ones not
    counted, when every scheme it names has one for the destination origin. Holding the credentials of one of several
    does not choose it, since different logins can act as different identities;
@@ -994,6 +994,14 @@ Otherwise the adapter selects an alternative in this order.
 
 A caller answers in advance by giving `security` with the credentials, and the adapter
 keeps no choice between calls.
+
+A required parameter that shares a login's field, such as an `api_key` query parameter, says
+only that the field needs a value. It chooses no login, in any kind. Without a value of its own it
+takes a credential of the chosen alternative and never one held for another. So steps 2 to 4
+pass over an alternative that would leave it without a value, and a challenge does not offer
+one. Where context names such an alternative, or no other is left, the call is refused as
+`parameter-required-absent`, naming the parameter. A preflight does not know the input, so it
+does not predict that refusal.
 
 All schemes of the chosen alternative apply together.
 Alternatives with the same schemes count once, whatever scope
@@ -1676,8 +1684,9 @@ no full Swagger 2.0 conformance is claimed.
   never written as a form (OA20-030). An operation that requires a body and lists no other
   type is not offered (`request-body-form-excluded`). Where `consumes` leaves the type open, a
   pull writes no `media`. It names the types listed, and offers the operation without an
-  optional body and not at all with a required one (OA20-045). A body or form beside a type
-  listed twice is refused, though the entry should count once.
+  optional body and not at all with a required one (OA20-045). An entry listed twice
+  counts once, and one that is no media type is passed over beside others. Where it is the only
+  entry, a body or form needs the binding's `media`, which then supplies the type (OA20-027).
   When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
   needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
@@ -1699,8 +1708,7 @@ no full Swagger 2.0 conformance is claimed.
 - **`Accept`.** The field lists the effective `produces` whether or not a response declares
   a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
-  An entry that is no media type still refuses the operation by name, though it should count for
-  nothing. A value supplied for an
+  An entry that is no media type counts for nothing. A value supplied for an
   `Accept` header parameter is sent in its place until a redirect leaves the
   destination's origin. Later requests carry the field (OA20-032, OA20-041).
 - **File replies.** Where the response a status selects declares a `schema` whose root
@@ -1716,7 +1724,7 @@ no full Swagger 2.0 conformance is claimed.
   type is listed, the operation stays usable without it, and the call carries no body and
   no `Content-Type`. A supplied body is refused before any request. Pull offers the
   operation without the body and says why, and a refresh leaves an authored body slot for
-  its author. A `consumes` entry that is not a media type refuses the operation.
+  its author.
 - **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
@@ -1780,9 +1788,9 @@ no full Swagger 2.0 conformance is claimed.
   its refusal, and a pull projects the array as it does without those keys.
 - **An `Authorization` header parameter.** A value supplied for it takes the place of a
   basic or OAuth 2 credential. Where it supplies only a part of a login beside `{}`, the call
-  asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
-  context `security` elects, or where the operation needs one, and never puts a credential in
-  a required one.
+  asks which is meant (OA20-038, OA31-100). A required one without a value takes the credential of
+  the chosen login alone ([security selection](#security-selection)). Over HTTP a supplied value
+  leaves no bearer token to need, so an OAuth 2 login can then be used.
 - **Responses.** An operation without `responses`, or with one that declares nothing, is
   called all the same, and its reply is read by its `Content-Type` (OA20-010). Where
   `produces` lists no media type, no `Accept` is sent, and a pull leaves the output open and

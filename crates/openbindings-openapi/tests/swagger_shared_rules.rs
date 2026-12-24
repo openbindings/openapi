@@ -109,12 +109,11 @@ async fn a_redirect_repeats_a_query_key_only_at_its_own_origin() {
 }
 
 /// Each flaw a Swagger 2.0 parameter can have refuses its target with the reason, before any
-/// request (OA20-018). An optional parameter that only lacks a known type is no such flaw, though
-/// this implementation cannot call the operation beside it yet.
+/// request (OA20-018). An optional parameter that only lacks a known type is no such flaw: the
+/// operation is called without it, and only a value for it is refused.
 #[tokio::test]
 async fn a_flawed_parameter_is_named_with_its_flaw() {
     const UNUSABLE: (&str, Option<&str>) = ("parameter-declaration-unusable", Some("unusable"));
-    let unread = ("operation-description-unavailable", None);
     let array = |more: Value| {
         let mut array = json!({"type": "array", "items": {"type": "string"}});
         (array.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
@@ -153,18 +152,23 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
                 }
                 let mut parameter = json!({"name": "p", "in": location, "required": required});
                 (parameter.as_object_mut().unwrap()).extend(flaw.as_object().unwrap().clone());
-                let (code, class, said) = flawed(parameter).await;
-                let expected = if words == untyped && !required {
-                    unread
-                } else {
-                    UNUSABLE
-                };
-                assert_eq!(
-                    (code.as_str(), class.as_deref()),
-                    expected,
-                    "{location} {flaw}: {said}"
-                );
-                assert!(expected == unread || said.contains(words), "{said}");
+                if words == untyped && !required {
+                    given(&parameter, "{}").await.unwrap();
+                    let value = json!({location: {"p": "a"}}).to_string();
+                    let (code, class, said) = given(&parameter, &value).await.unwrap_err();
+                    let got = (code.as_str(), class.as_deref());
+                    assert_eq!(
+                        got,
+                        ("parameter-unsendable", Some("cannotBeSent")),
+                        "{said}"
+                    );
+                    assert!(said.contains("type"), "{said}");
+                    continue;
+                }
+                let (code, class, said) = given(&parameter, "{}").await.unwrap_err();
+                let got = (code.as_str(), class.as_deref());
+                assert_eq!(got, UNUSABLE, "{location} {flaw}: {said}");
+                assert!(said.contains(words), "{said}");
             }
         }
     }
@@ -174,7 +178,7 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
     ] {
         let mut parameter = json!({"name": "p", "in": location, "required": "yes"});
         (parameter.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
-        let (code, class, said) = flawed(parameter).await;
+        let (code, class, said) = given(&parameter, "{}").await.unwrap_err();
         assert_eq!((code.as_str(), class.as_deref()), UNUSABLE, "{said}");
         assert!(
             said.contains("declares required as the string \"yes\""),
@@ -182,8 +186,9 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
         );
     }
 }
-/// The code, class and words that refuse a call of an operation with this parameter.
-async fn flawed(parameter: Value) -> (String, Option<String>, String) {
+/// A call with `input` of an operation with this parameter: that it is sent, or the code, class
+/// and words that refuse it before any request.
+async fn given(parameter: &Value, input: &str) -> Result<(), (String, Option<String>, String)> {
     let mut api = api(json!([JSON]));
     let item = json!({"post": {"parameters": [parameter],
         "responses": {"204": {"description": "empty"}}}});
@@ -197,11 +202,19 @@ async fn flawed(parameter: Value) -> (String, Option<String>, String) {
     let binding = json!({"path": path, "method": "post"});
     let request = sdk::request(KIND_20, &source.data, &binding, None);
     let seen = Seen::default();
-    let provider = OpenApi::default().with_transport(host_replies(seen.clone(), vec![]));
-    let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
-    assert!(result.is_err() && seen.borrow().is_empty(), "{parameter}");
+    let provider =
+        OpenApi::default().with_transport(host_replies(seen.clone(), vec![(204, vec![], b"")]));
+    let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+    assert_eq!(
+        seen.borrow().len(),
+        usize::from(result.is_ok()),
+        "{parameter}"
+    );
+    if result.is_ok() {
+        return Ok(());
+    }
     let why = sdk::openapi(why.as_ref().expect("a reason"));
     let code = why.refusal().map_or("", |refusal| refusal.code());
     let class = why.class().map(|class| class.as_str().to_owned());
-    (code.to_owned(), class, why.to_string())
+    Err((code.to_owned(), class, why.to_string()))
 }

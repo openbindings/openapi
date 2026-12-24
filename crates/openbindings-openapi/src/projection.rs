@@ -2256,10 +2256,10 @@ impl<'a> Projector<'a> {
                     remedy: choice.remedy,
                 }));
             }
-            // An optional body elected by format, a PATCH's among them, is left out under a sole
-            // malformed key, as for any other format left open.
+            // An optional body elected by format, a PATCH's among them, or a Swagger 2.0 one is
+            // left out under a sole malformed key, as for any other format left open.
             if requested.sole_malformed
-                && (profile.body_required || !requested.by_format())
+                && (profile.body_required || !requested.omissible())
                 && binding.and_then(|b| b.media.as_deref()).is_none()
             {
                 return Ok(Err(Omission {
@@ -2286,13 +2286,7 @@ impl<'a> Projector<'a> {
                 )));
             }
             if chosen.is_none() && profile.body_required {
-                let (code, remedy) = if requested.repeated() {
-                    return Ok(Err(Omission {
-                        code: "swagger-profile-unimplemented",
-                        message: Some(requested.unchosen(None).into()),
-                        remedy: crate::Remedy::description(requested.content_pointer()),
-                    }));
-                } else if requested.unusable() {
+                let (code, remedy) = if requested.unusable() {
                     (
                         crate::pull::MEDIA_UNUSABLE,
                         crate::Remedy::description(requested.content_pointer()),
@@ -2391,7 +2385,7 @@ impl<'a> Projector<'a> {
                 .and_then(|at| declared.media.get(at))
                 .and_then(|m| m.schema.as_ref())
                 .map(|schema| &schema.value)
-                .or_else(|| requested.unrestricted_schema(index));
+                .or_else(|| requested.own_schema(index));
             let mut own = Emit::default();
             // The caller supplies the RFC 9264 JSON model, even though the
             // request carries text. Resolve the actual medium for ranges too.

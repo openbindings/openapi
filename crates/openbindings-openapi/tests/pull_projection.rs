@@ -6299,12 +6299,14 @@ async fn swagger_mixed_consumes_preserves_overrides_and_independent_projections(
     let (ok, why, sent) = outcome(request, r#"{"payload":{"value":1}}"#).await;
     assert!(!ok && sent.is_empty(), "{why} {sent:?}");
     assert_eq!(why, "request-media-unchosen");
-    for invalid in [
-        json!([json_type, "invalid", yaml]),
-        json!([json_type, 7]),
-        json!([json_type, json_type, yaml]),
-        json!([yaml]),
-    ] {
+    // An entry that is no media type counts for nothing, and a repeated one once (OA20-027).
+    for beside in ["invalid", json_type] {
+        api["paths"]["/items"]["patch"]["consumes"] = json!([json_type, beside, yaml]);
+        let request = sdk::request(KIND_20, &sdk::source_data(&api, None), &binding, None);
+        let (ok, why, sent) = outcome(request, r#"{"payload":{"value":1}}"#).await;
+        assert!(ok && sent.len() == 1, "{why} {sent:?}");
+    }
+    for invalid in [json!([json_type, 7]), json!([yaml])] {
         api["paths"]["/items"]["patch"]["consumes"] = invalid;
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));

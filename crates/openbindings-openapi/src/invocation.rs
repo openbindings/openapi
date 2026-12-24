@@ -2563,7 +2563,7 @@ fn prepare_request<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        let emitted = request::emitted(Some(&native), profile, &data.path)?;
+        let emitted = request::emitted(Some(&native), true, profile, &data.path)?;
         // Every other parameter that is also an API key was refused with its own name.
         if profile.trace && emitted.keys.len() > profile.fixed_keys.len() {
             return Err(refused_because(
@@ -2773,13 +2773,6 @@ fn content_media<'p>(
             choice.remedy,
         ));
     }
-    if declared.repeated() {
-        return Err(refused_because(
-            "swagger-profile-unimplemented",
-            declared.unchosen(media),
-            Remedy::description(declared.content_pointer()),
-        ));
-    }
     declared.elect(media).ok_or_else(|| {
         // An invalid declaration or a mismatched binding selector is unusable.
         // Without a selector, a supplied body can require a choice (OA31-033).
@@ -2791,7 +2784,7 @@ fn content_media<'p>(
             crate::RefusalClass::CannotBeSent
         };
         let media_remedy = if declared.unusable() {
-            Remedy::description("/requestBody/content")
+            Remedy::description(declared.content_pointer())
         } else if declared.all_media_unreadable() {
             Remedy::implementation("the declared request media")
         } else if media.is_none() {
@@ -3227,12 +3220,12 @@ pub(crate) fn constant_defects<'d>(
                 totals.add(sent.2);
             }
             (
-                request::emitted(Some(&constants), profile, &data.path)?,
+                request::emitted(Some(&constants), false, profile, &data.path)?,
                 totals,
             )
         }
         None => (
-            request::emitted(None, profile, &data.path)?,
+            request::emitted(None, false, profile, &data.path)?,
             request::Totals::default(),
         ),
     };

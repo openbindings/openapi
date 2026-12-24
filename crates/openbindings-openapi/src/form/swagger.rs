@@ -31,8 +31,8 @@ pub(crate) struct FormData {
     places: BTreeMap<String, usize>,
     /// The `consumes` entries that are media types or ranges, each as written.
     entries: Vec<(String, Media)>,
-    /// Whether `consumes` has any entry.
-    declared: bool,
+    /// Every text `consumes` lists, for a message.
+    written: Vec<String>,
     /// Where the effective `consumes` is, or the operation without one.
     consumes: String,
 }
@@ -105,14 +105,10 @@ impl FormData {
         .filter_map(|entry| entry.as_str().map(str::to_owned))
         .collect();
         Some(Self {
-            declared: !written.is_empty(),
-            entries: written
-                .into_iter()
-                .filter_map(|text| {
-                    let media = Media::parse(&text)?;
-                    Some((text, media))
-                })
+            entries: (written.iter())
+                .filter_map(|text| Some((text.clone(), Media::parse(text)?)))
                 .collect(),
+            written,
             consumes: consumes.map_or_else(
                 || operation.value().location().pointer,
                 |consumes| consumes.location().pointer,
@@ -125,6 +121,7 @@ impl FormData {
     pub fn retained_bytes(&self) -> usize {
         crate::analysis::kept(self.places.keys(), 128)
             + crate::analysis::kept(self.entries.iter().map(|(text, _)| text), 128)
+            + crate::analysis::kept(&self.written, 32)
             + self.consumes.len()
     }
 
@@ -137,14 +134,24 @@ impl FormData {
 
     /// The effective `consumes` entries, as a message lists them.
     pub fn entries(&self) -> Message {
-        Message::list(self.entries.iter().map(|(text, _)| text))
+        Message::list(&self.written)
+    }
+    /// Whether `consumes` has any entry.
+    fn declared(&self) -> bool {
+        !self.written.is_empty()
+    }
+    /// Whether its sole entry is no media type, so that the binding's `media` supplies the type
+    /// (OA20-027, OA31-033).
+    fn sole_malformed(&self) -> bool {
+        self.entries.is_empty()
+            && (self.written.first()).is_some_and(|one| self.written.iter().all(|text| text == one))
     }
 
     /// The spelling of the form type `essence` that `consumes` admits: the one entry of that
     /// type as written, or the bare type where a range or no entry admits it. `Err` when
     /// entries of that type differ in their parameters.
     fn admitted<'a>(&'a self, essence: &'static str) -> Result<Option<&'a str>, ()> {
-        if !self.declared {
+        if !self.declared() {
             return Ok(Some(essence));
         }
         let bare = Media::parse(essence).expect("a form media type");
@@ -181,21 +188,6 @@ impl FormData {
             ));
         }
         let sent = |media: &'a str, multipart| {
-            // The client counts an entry listed twice as two, though it is one (OA20-027).
-            let form = Media::parse(media).expect("a form media type");
-            let mut admitting = self.entries.iter().map(|(_, entry)| entry);
-            while let Some(entry) = admitting.next() {
-                if entry.rank(&form).is_some()
-                    && (admitting.clone()).any(|other| entry.identity(other).is_eq())
-                {
-                    return Err((
-                        "swagger-profile-unimplemented",
-                        RefusalClass::NotSupported,
-                        crate::media::repeated_entry(self.entries()),
-                        consumes(),
-                    ));
-                }
-            }
             if multipart && !client_charset(media) {
                 return Err((
                     "body-unsendable",
@@ -211,7 +203,8 @@ impl FormData {
         };
         if let Some(media) = media {
             let chosen = Media::parse(media).filter(|chosen| {
-                !self.declared
+                !self.declared()
+                    || self.sole_malformed()
                     || self
                         .entries
                         .iter()
@@ -223,7 +216,7 @@ impl FormData {
                 _ => Err((
                     "media-unmatched",
                     RefusalClass::Unusable,
-                    if self.declared {
+                    if self.declared() {
                         message!(
                             "The binding names the request media {:?}. The operation's formData goes only as {} or {}, and as one the effective consumes {} admits (OA20-027, OA20-029).",
                             media,
@@ -251,12 +244,26 @@ impl FormData {
                 Remedy::binding_data("/media").stated(),
             )
         };
-        if !self.declared {
+        if !self.declared() {
             return if self.fields.iter().any(|f| f.file) {
                 sent(MULTIPART, true)
             } else {
                 sent(URLENCODED, false)
             };
+        }
+        if self.sole_malformed() {
+            return Err((
+                "request-media-unchosen",
+                RefusalClass::Unusable,
+                message!(
+                    "The effective consumes at {} lists only {}, which is no media type, so the binding's media must name {} or {} (OA20-027, OA20-029, OA31-033). Correcting that entry also settles it.",
+                    &self.consumes,
+                    self.entries(),
+                    Message::from(URLENCODED),
+                    Message::from(MULTIPART)
+                ),
+                Remedy::binding_data("/media").stated(),
+            ));
         }
         let spelled = |essence: &'static str| {
             self.admitted(essence).map_err(|()| {
