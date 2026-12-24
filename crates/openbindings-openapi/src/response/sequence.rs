@@ -818,7 +818,7 @@ mod tests {
             (jsonl, "1\n[2]", 3),
             (jsonl, "1\n  2 \n", 4),
             (ndjson, "1\n2\r\n", 2),
-            (seq, "\x1e1\x1e[2]\n", 4),
+            (seq, "\x1e1\n\x1e[2]\n", 4),
         ] {
             assert!(run(media, bytes, limits(least, 64, 64)).is_ok());
             let (delivered, end) = deliveries(media, bytes.as_bytes(), &limits(least - 1, 64, 64));

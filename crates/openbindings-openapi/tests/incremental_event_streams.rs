@@ -699,7 +699,10 @@ async fn failure_reads_an_event_stream_as_one_array() {
         let host = Host::new(503, &[b"data: abcdef\n\n"], observe);
         let binding = json!({"path": "/events", "method": "get", "failure": ["503"]});
         let request = sdk::request(KIND_32, &data, &binding, None);
-        let (values, end) = sdk::drive(&provider(&host, Some(4)), request, &["{}"]).await;
+        let mut options = Options::default();
+        options.limits.body_bytes = 4;
+        let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
+        let (values, end) = sdk::drive(&provider, request, &["{}"]).await;
         assert!(values.is_empty() && end.is_err());
     }
 }

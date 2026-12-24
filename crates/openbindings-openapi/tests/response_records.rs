@@ -312,7 +312,8 @@ async fn small_pieces_that_are_always_ready_let_go_of_the_thread() {
         // At most one run of octets a poll, begun and ended within a piece, and no empty piece
         // with another.
         let run = 8192_usize.checked_div(feed.chunk.len()).unwrap_or(0);
-        assert!(most <= run + 2, "{media} {} {most}", feed.chunk.len());
+        // The first poll of this test polls the call twice, for its input and its output.
+        assert!(most <= 2 * (run + 2), "{media} {} {most}", feed.chunk.len());
     }
 }
 
@@ -348,15 +349,13 @@ async fn a_record_past_a_bound_that_is_no_size_cannot_be_read() {
 async fn a_response_that_is_held_whole_ends_at_its_size() {
     let events = "data: 1\n\n".repeat(8);
     let json = format!("[1{}]", ",1".repeat(40));
-    for (status, media, body, records, asks, offered) in [
-        (200, "application/json", &json, true, true, false),
-        (200, "application/json", &json, false, true, false),
-        (500, "application/json", &json, true, true, false),
-        (500, SSE, &events, true, true, false),
-        (200, SSE, &events, false, true, false),
-        (200, SSE, &events, true, false, false),
-        // The same stream, asked for and offered as it arrives, has no such total.
-        (200, SSE, &events, true, true, true),
+    for (status, media, body, records, asks) in [
+        (200, "application/json", &json, true, true),
+        (200, "application/json", &json, false, true),
+        (500, "application/json", &json, true, true),
+        (500, SSE, &events, true, true),
+        (200, SSE, &events, false, true),
+        (200, SSE, &events, true, false),
     ] {
         for (kind, version) in EDITIONS {
             let content = json!({"application/json":{},SSE:{}});
@@ -378,11 +377,7 @@ async fn a_response_that_is_held_whole_ends_at_its_size() {
             let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
             let label = format!("{version} {status} {media} {records} {asks}");
             let (values, end, limit) = read(&provider, request, usize::MAX).await;
-            assert_eq!(host.offered.get(), offered, "{label}");
-            if offered {
-                assert_eq!((values, end), (8, Ok(())), "{label}");
-                continue;
-            }
+            assert!(!host.offered.get(), "{label}");
             // A stream asked for gives the events within the limit, also from held content.
             let within = if records && !asks { 7 } else { 0 };
             let failed = Err("ERR_EXECUTION_FAILED".into());

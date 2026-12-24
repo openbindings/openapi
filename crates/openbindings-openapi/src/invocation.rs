@@ -186,7 +186,7 @@ impl TransportReport {
     /// sequence media type or in `text/event-stream` that the binding accepts. Each record or
     /// dispatched event, as it completes, is then mapped by the binding's `output` and sent as
     /// an output, unless the mapping leaves it undefined.
-    /// `n` is [`crate::Options::diagnostic_content_bytes`].
+    /// `n` is [`crate::Options::diagnostic_content_bytes`], at most `limits.body_bytes`.
     ///
     /// `Some` commits the host to that response: an outcome that then claims no dispatch, no
     /// response or another status fails the call, with no redirect, challenge, refusal or
@@ -626,7 +626,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
             self.transport_report.arm(Armed {
                 selected: plan.response_media.clone(),
                 head: self.head,
-                retain: self.provider.options.diagnostic_content_bytes,
+                // More would be past what the client keeps of a response, and count as cut off.
+                retain: (self.provider.options.diagnostic_content_bytes)
+                    .min(self.provider.options.limits.body_bytes),
             });
         }
         self.execution = Some(Box::pin(self.provider.transport.execute_with_report(

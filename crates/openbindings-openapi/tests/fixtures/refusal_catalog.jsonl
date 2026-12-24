@@ -96,8 +96,6 @@
 [103,"form-body-unimplemented \u00b7 No body is offered under the required request body's form media: this implementation offers a form only when it can send every member its schema declares. The multipart member \"v\"'s schema declares a contentEncoding other than 7bit, 8bit or binary, so its part cannot be sent (OA31-084) (implementation-unsupported)","form-body-unimplemented"]
 [104,"form-body-unimplemented \u00b7 No body is offered under the required request body's form media: this implementation\u2026","form-body-unimplemented"]
 [105,"form-body-unimplemented \u00b7 No body is offered under the required request body's form media: this implementation\u2026 (pull and omissions)","form-body-unimplemented"]
-[106,"form-body-unimplemented \u00b7 No body is offered under the required request body's form media: this implementation\u2026 (pull and omissions) (implementation-unsupported)","form-body-unimplemented"]
-[107,"form-body-unimplemented \u00b7 No body is offered under the required request body's form media: this implementation\u2026 (pull and omissions) (unassessed)","form-body-unimplemented"]
 [108,"form-body-unimplemented \u00b7 The reference \"./file.json\" at\u2026","form-body-unimplemented"]
 [109,"form-body-unimplemented \u00b7 The reference \"https://specs.example.test/api/v1/file.json\" at\u2026","form-body-unimplemented"]
 [111,"form-content-type-unusable \u00b7 The binding's partMedia choice \"text/plain\" for \"photo\" matches no type in its\u2026","form-content-type-unusable"]

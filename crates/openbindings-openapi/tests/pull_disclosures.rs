@@ -489,6 +489,9 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
     };
     for (member, name, header, said) in [
         ("ghost", "X-A", required(string.clone()), None),
+        // What is not sent is not read, so a wrong declaration of it changes nothing (OA31-023).
+        ("f", "X-A", json!(5), None),
+        ("f", "X-A", json!({"$ref": 3}), None),
         (
             "f",
             "X-A",
@@ -2149,7 +2152,7 @@ async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
         ] {
             let row = omitted(&report, &format!("/paths/~1{name}/get"));
             assert_eq!(row["status"], "implementation-unsupported", "{row}");
-            assert_eq!(row["class"], "notSupported", "{row}");
+            assert_eq!(row["details"]["class"], "notSupported", "{row}");
             assert_eq!(
                 row["reasonCode"],
                 "openbindings.openapi.operation-description-unavailable"
@@ -2607,7 +2610,7 @@ async fn a_pull_offers_a_30_form_whose_member_has_a_type_list() {
             "/bare": form(false, json!(["note"])),
             "/needed": form(false, json!(["meta"]))
         }),
-        json!({"Listed": {"type": ["string", "null"]}}),
+        json!({"schemas": {"Listed": {"type": ["string", "null"]}}}),
     );
     let data = sdk::source_data(&doc, None);
     let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_30, &data).await);
@@ -2627,7 +2630,7 @@ async fn a_pull_offers_a_30_form_whose_member_has_a_type_list() {
     let note = note.unwrap_or_else(|| panic!("{bare}"));
     assert_eq!(
         note["message"],
-        "The form member \"meta\" was omitted. Its schema gives no default media type, and its Encoding Object no contentType (OA30-017)."
+        "The form member \"meta\" was omitted. Its schema gives no default media type, and its Encoding Object no contentType (OA30-017). Correct the description at /components/schemas/Listed."
     );
     assert_eq!(
         note["details"]["remedy"],
@@ -2638,6 +2641,10 @@ async fn a_pull_offers_a_30_form_whose_member_has_a_type_list() {
     assert!(
         message.contains("meta") && message.contains("(OA30-017)"),
         "{message}"
+    );
+    assert_eq!(
+        needed["details"]["remedy"],
+        remedy("description", "/components/schemas/Listed")
     );
 }
 

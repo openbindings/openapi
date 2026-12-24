@@ -2130,14 +2130,23 @@ impl PartChoice {
 
 /// Why no body is offered under a form ([`projected`]), as a pull's report says it: the
 /// member at fault and why it cannot be sent here, or why the form as a whole cannot.
-/// `None` when a body is offered. The remedy is another implementation, and is `None` where
-/// the kind rules the member out.
+/// `None` when a body is offered. The remedy is another implementation, or the description
+/// where it gives a member no media type, and is `None` where the kind rules the member out.
 pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Unprojected> {
     let kind = if multipart { "multipart" } else { "form" };
     let mut remedy = Some(crate::Remedy::implementation("the declared form"));
+    let conflicts = form.conflicts;
     let (member, why) = match projection(form, multipart).err()? {
         ProjectionProblem::Body(why) => (None, why),
-        ProjectionProblem::Member(name, why) => (Some(name), why),
+        ProjectionProblem::Member(name, why) => {
+            // No implementation can choose that member's media type.
+            if why.starts_with(CONFLICTED_DEFAULT.message)
+                && let Some(facts) = conflicts.and_then(|conflicts| conflicts.get(&name))
+            {
+                remedy = Some(crate::Remedy::description(facts.at.clone()));
+            }
+            (Some(name), why)
+        }
         ProjectionProblem::Excluded(name, why) => {
             remedy = None;
             (Some(name), why)
