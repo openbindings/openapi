@@ -481,6 +481,19 @@ fn the_whole_input_is_itself_wherever_it_is_placed() {
     );
 }
 
+#[test]
+fn an_array_constructor_takes_the_items_of_the_whole_input() {
+    for value in ["[]", "[1]", "[null]", "[[1]]", "[[]]", "[1,2]"] {
+        assert_eq!(
+            over("{\"body\": [$$], \"in\": {\"v\": [$$]}}", value).unwrap(),
+            Some(format!(r#"{{"body":{value},"in":{{"v":{value}}}}}"#))
+        );
+    }
+    // `[[$$]]` holds the array itself.
+    assert_eq!(over("[[$$]]", "[]").unwrap().as_deref(), Some("[[]]"));
+    assert_eq!(over("[[$$]]", "[1]").unwrap().as_deref(), Some("[[1]]"));
+}
+
 /// The result of `expression` over the event whose `data` is `text`.
 fn event(expression: &str, text: &str) -> Result<Option<String>, Error> {
     let data = JsonValue::string(text).unwrap();
