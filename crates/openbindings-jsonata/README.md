@@ -72,6 +72,15 @@ and `$millis` there.
 
 ## Compatibility and limits with jsonata-js 2.2.2
 
+Building an object from an empty array leaves that array empty, as the kinds direct
+(OA31-047), so `{'body': {'value': $$}}` over `[]` holds `[]`. jsonata-js 2.2.2 changes the
+array while it builds the object, and gives `[null]`.
+
+`evaluate_with_json` also gives the expression `$json(text)`, which JSONata does not have.
+A number copied from the text keeps its exact value. A text that holds both an integer
+binary64 cannot hold and a decimal longer than binary64 keeps declines where the expression
+computes with either.
+
 Syntax checks can decline dynamic evaluation, partial applications except on
 inline lambdas and certain regex patterns. These checks include unselected
 branches. Other limits depend on evaluation. Examples include conflicting
@@ -112,7 +121,7 @@ An output or failure expression can reach a limit after the request was sent.
 ## The module
 
 `src/guest.wasm` is the evaluator, compiled to WebAssembly. Its SHA-256 is
-`94b04638b8923c21d620bdff14fbc94e112ec852d876243d9f379da3412cc78e`, which a test checks. The
+`4208aa785b0ef9c9144ca055f5d120dffead3178e42bc2d6250f6e29a442a502`, which a test checks. The
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter runs it on every target, with a new
 instance for each call, so nothing passes from one call to another. The module imports only
 its memory. It cannot reach a file, the network or the host.

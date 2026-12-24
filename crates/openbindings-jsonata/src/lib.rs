@@ -80,7 +80,23 @@ pub fn evaluate(
     root: Option<&JsonValue>,
     variables: &[(&str, &JsonValue)],
 ) -> Result<Option<JsonValue>, Error> {
-    let request = wire::evaluation(expression, root, variables)?;
+    let request = wire::evaluation(expression, root, variables, false)?;
+    wire::result(module::call(&request, now())?)
+}
+
+/// [`evaluate`] for an expression that can also call `$json(text)`, which gives the JSON value
+/// that `text` reads as.
+///
+/// Text that is not JSON fails the evaluation, as `$number` fails for text that is no number.
+/// No text gives no value, and JSON `null` is a value. A leading byte order mark is ignored,
+/// the last of two members of one name counts, and the numbers read are as exact as those of
+/// `root`.
+pub fn evaluate_with_json(
+    expression: &str,
+    root: Option<&JsonValue>,
+    variables: &[(&str, &JsonValue)],
+) -> Result<Option<JsonValue>, Error> {
+    let request = wire::evaluation(expression, root, variables, true)?;
     wire::result(module::call(&request, now())?)
 }
 

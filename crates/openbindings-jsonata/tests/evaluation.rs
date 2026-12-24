@@ -1,5 +1,5 @@
 use openbindings::JsonValue;
-use openbindings_jsonata::{Error, Limit, check, evaluate};
+use openbindings_jsonata::{Error, Limit, check, evaluate, evaluate_with_json};
 
 fn json(text: &str) -> JsonValue {
     JsonValue::parse(text).unwrap()
@@ -19,7 +19,7 @@ fn the_module_is_the_recorded_one() {
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         hex,
-        "94b04638b8923c21d620bdff14fbc94e112ec852d876243d9f379da3412cc78e"
+        "4208aa785b0ef9c9144ca055f5d120dffead3178e42bc2d6250f6e29a442a502"
     );
 }
 
@@ -451,4 +451,140 @@ fn date_offsets_and_picture_widths_follow_radix_inference() {
         alone(r#"$fromMillis(0,"[H,0x4]")"#).unwrap().as_deref(),
         Some(r#""0000""#)
     );
+}
+
+#[test]
+fn the_whole_input_is_itself_wherever_it_is_placed() {
+    let placed = "{\"body\": {\"value\": $$}}";
+    for value in [
+        "[]", "[1]", "[null]", "[[1]]", "[[]]", "[1,2]", "null", "{}", "\"\"",
+    ] {
+        assert_eq!(
+            over(placed, value).unwrap(),
+            Some(format!(r#"{{"body":{{"value":{value}}}}}"#))
+        );
+    }
+    // Absent input leaves the member out, which null does not.
+    assert_eq!(alone(placed).unwrap().as_deref(), Some(r#"{"body":{}}"#));
+    assert_eq!(
+        over("{\"a\": {\"n\": $count($$)}}", "[]")
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"a":{"n":0}}"#)
+    );
+    // In a nested constructor `$` is each item in turn, as in JSONata.
+    assert_eq!(
+        over("{\"body\": {\"value\": $}}", "[1]")
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"body":{"value":1}}"#)
+    );
+}
+
+#[test]
+fn an_array_constructor_takes_the_items_of_the_whole_input() {
+    for value in ["[]", "[1]", "[null]", "[[1]]", "[[]]", "[1,2]"] {
+        assert_eq!(
+            over("{\"body\": [$$], \"in\": {\"v\": [$$]}}", value).unwrap(),
+            Some(format!(r#"{{"body":{value},"in":{{"v":{value}}}}}"#))
+        );
+    }
+    // `[[$$]]` holds the array itself.
+    assert_eq!(over("[[$$]]", "[]").unwrap().as_deref(), Some("[[]]"));
+    assert_eq!(over("[[$$]]", "[1]").unwrap().as_deref(), Some("[[1]]"));
+}
+
+/// The result of `expression` over the event whose `data` is `text`.
+fn event(expression: &str, text: &str) -> Result<Option<String>, Error> {
+    let data = JsonValue::string(text).unwrap();
+    let event = json(&format!(r#"{{"data":{}}}"#, data.text()));
+    evaluate_with_json(expression, Some(&event), &[]).map(|v| v.map(|v| v.text().into_owned()))
+}
+
+#[test]
+fn json_text_reads_as_the_value_it_holds() {
+    let chat = "data != '[DONE]' ? $json(data)";
+    for text in [
+        "null",
+        "[]",
+        "[1]",
+        "[[1]]",
+        "[null]",
+        "{\"a\":[]}",
+        "\"\"",
+        "false",
+    ] {
+        assert_eq!(event(chat, text).unwrap().as_deref(), Some(text));
+        assert_eq!(
+            event("{\"v\": {\"j\": $json(data)}}", text).unwrap(),
+            Some(format!(r#"{{"v":{{"j":{text}}}}}"#))
+        );
+    }
+    assert_eq!(event(chat, "[DONE]").unwrap(), None);
+    assert_eq!(event("$json(missing)", "1").unwrap(), None);
+    assert_eq!(
+        event(chat, "\u{feff}{\"a\":1,\"a\":2}").unwrap().as_deref(),
+        Some(r#"{"a":2}"#)
+    );
+}
+
+#[test]
+fn text_that_is_not_json_fails_and_runs_nothing() {
+    for text in [
+        "",
+        "hello",
+        "{broken",
+        "[1,]",
+        "{'a':1}",
+        "NaN",
+        "01",
+        "1 2",
+        "$string(6*7)",
+        "\"\\ud800\"",
+    ] {
+        assert!(
+            matches!(event("$json(data)", text), Err(Error::Failed)),
+            "{text}"
+        );
+    }
+    // Only where the expression asks for it.
+    assert_eq!(
+        event("data", "{broken").unwrap().as_deref(),
+        Some(r#""{broken""#)
+    );
+    let deep = "[".repeat(100_000);
+    assert!(event("$json(data)", &deep).is_err());
+}
+
+#[test]
+fn numbers_in_json_text_keep_their_exact_value() {
+    let text = r#"{"id":9007199254740993,"d":[0.12345678901234567890123]}"#;
+    assert_eq!(event("$json(data)", text).unwrap().as_deref(), Some(text));
+    assert_eq!(
+        event("[$json(data).id, $json(data).id]", text)
+            .unwrap()
+            .as_deref(),
+        Some("[9007199254740993,9007199254740993]")
+    );
+    // Arithmetic never rounds such an integer. Beside another long number in the same text the
+    // evaluator declines instead, since it cannot tell which of the two was used.
+    assert!(matches!(
+        event("$json(data).id + 1", r#"{"id":9007199254740993,"n":5}"#),
+        Err(Error::Failed)
+    ));
+    assert!(matches!(
+        event("$json(data).id + 1", text),
+        Err(Error::Declined(_))
+    ));
+    assert_eq!(
+        event("$json(data).n + 1", r#"{"id":9007199254740993,"n":5}"#)
+            .unwrap()
+            .as_deref(),
+        Some("6")
+    );
+}
+
+#[test]
+fn json_is_a_name_only_where_it_is_given() {
+    assert!(over("$json(data)", r#"{"data":"1"}"#).is_err());
 }

@@ -440,16 +440,18 @@ enum Advance {
 }
 
 /// What a 2xx's value becomes under the binding's `output`: its expression's value, its
-/// member map's object, or the value itself.
+/// member map's object, or the value itself. `event` says that the value is an event.
 fn output(
     plan: &Plan,
     work: &CancellationToken,
     status: u16,
     headers: &[Header],
     value: Option<JsonValue>,
+    event: bool,
 ) -> Result<Option<JsonValue>, response::Unread> {
     if let Some(text) = &plan.output_expression {
-        return expression::response(("/output", text), value.as_ref(), status, headers, work);
+        let read = value.as_ref();
+        return expression::response(("/output", text), read, event, status, headers, work);
     }
     match &plan.output {
         Some(output) => output.shape(headers, value).map(Some),
@@ -727,7 +729,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
             }
         };
         let (status, headers) = (sequence.status, &sequence.headers);
-        match record.and_then(|record| output(plan, &self.work, status, headers, Some(record))) {
+        let event = matches!(sequence.records, response::Reader::Events(_));
+        let mapped = record
+            .and_then(|record| output(plan, &self.work, status, headers, Some(record), event));
+        match mapped {
             Ok(Some(value)) => Advance::Output(value),
             Ok(None) => Advance::Yield,
             Err(unread) => Advance::Failed(unread),
@@ -936,14 +941,14 @@ impl<T: Transport> InvocationFuture<'_, T> {
             let headers = outcome
                 .headers()
                 .ok_or_else(InvocationError::execution_failed)?;
-            expression::response((at, text), body, status, headers, &self.work)
+            expression::response((at, text), body, false, status, headers, &self.work)
         };
         if (200..300).contains(&status) {
             let value = content()?;
             let headers = outcome
                 .headers()
                 .ok_or_else(InvocationError::execution_failed)?;
-            return output(plan, &self.work, status, headers, value);
+            return output(plan, &self.work, status, headers, value, false);
         }
         // A 401 that answers the invocation's only transmission asks for credentials for the
         // destination when the target can use some there; it never reaches `failure`. Only

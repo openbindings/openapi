@@ -12,11 +12,12 @@ pub(crate) fn check(expression: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// A request to evaluate `expression`. The values keep their own JSON text, so no number is
-/// read and written again.
+/// read and written again. With `json` it can call `$json`.
 pub(crate) fn evaluation(
     expression: &str,
     root: Option<&JsonValue>,
     variables: &[(&str, &JsonValue)],
+    json: bool,
 ) -> Result<Vec<u8>, Error> {
     let mut members = vec![Part::Text(r#","bindings":{"#)];
     for (at, (name, value)) in variables.iter().enumerate() {
@@ -34,6 +35,9 @@ pub(crate) fn evaluation(
         ]);
     }
     members.push(Part::Text("}"));
+    if json {
+        members.push(Part::Text(r#","json":true"#));
+    }
     if let Some(root) = root {
         members.extend([Part::Text(r#","input":"#), Part::Value(root)]);
     }
@@ -192,18 +196,23 @@ mod tests {
             r#"a."b""#,
             Some(&root),
             &[("status", &status), ("headers", &headers)],
+            false,
         );
         assert_eq!(
             String::from_utf8(request.unwrap()).unwrap(),
             r#"{"expr":"a.\"b\"","bindings":{"status":404,"headers":{"etag":"\"é\""}},"input":{"n":9007199254740993,"f":1.10e+2}}"#
         );
         assert_eq!(
-            evaluation("$", None, &[]).unwrap(),
+            evaluation("$", None, &[], false).unwrap(),
             br#"{"expr":"$","bindings":{}}"#
+        );
+        assert_eq!(
+            evaluation("$", None, &[], true).unwrap(),
+            br#"{"expr":"$","bindings":{},"json":true}"#
         );
         assert_eq!(check("$").unwrap(), br#"{"expr":"$","limits":{"steps":0}}"#);
         assert_eq!(
-            evaluation("$", None, &[("other", &status)]),
+            evaluation("$", None, &[("other", &status)], false),
             Err(Error::Declined(
                 "it binds no variables but status and headers"
             ))
@@ -223,6 +232,6 @@ mod tests {
         limits.max_bytes = usize::MAX;
         let root = format!("\"{}\"", &longest[3..]);
         let root = JsonValue::parse_with_limits(root.as_str(), limits);
-        assert_eq!(evaluation("", Some(&root.unwrap()), &[]), over);
+        assert_eq!(evaluation("", Some(&root.unwrap()), &[], false), over);
     }
 }
