@@ -2085,7 +2085,7 @@ impl FormFile {
             "without a filename"
         };
         format!(
-            "The multipart member {name} is sent {sent} {filename} in its Content-Disposition. To send {names}, add the member {member}, {value}, to the operation's input, and \"filename\": {{{name}: {member}}} beside \"body\" in the binding's input (OA31-136)."
+            "The multipart member {name} is sent {sent} {filename} in its Content-Disposition. To send {names}, add the member {member}, {value}, to the operation's input, and \"filename\": {{{name}: {member}}} beside \"body\" in the binding's input (OA31-136). A quotation mark or a backslash in a name needs a backslash before it."
         )
     }
 }
@@ -2252,10 +2252,23 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         let range_only = encoding
             .as_ref()
             .is_some_and(|entry| lacks_choice(form, name, entry, rules));
+        // The media type of encoded text, which a part carries as it is (OA31-084).
+        let mut coded_media = None;
         if range_only && property_type != Some("null") {
             out.missing_part_media.push(name.to_owned());
         } else if multipart && let Some(coding) = transfer(Some(&property), form.openapi30, array) {
             out.transfer.push((name.into(), coding));
+            if !rules.styled(encoding.as_ref()) {
+                let declared = || {
+                    encoding
+                        .as_ref()?
+                        .get("contentType")?
+                        .as_str()
+                        .map(Into::into)
+                };
+                let media: Option<String> = chosen.map(Into::into).or_else(declared);
+                coded_media = Some(media.unwrap_or_else(|| "application/octet-stream".into()));
+            }
         }
         let plan = member(
             Some(&property),
@@ -2299,7 +2312,12 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                     .push((out.members.len(), deep_object(&encoding), required));
                 Projected::AsDeclared
             }
-            Ok(Plan::Media { kind, declared, .. }) => {
+            Ok(Plan::Media {
+                kind,
+                declared,
+                style_octets,
+                ..
+            }) => {
                 if multipart
                     && kind != Kind::Octets
                     && let Some((media, _)) = &declared
@@ -2313,14 +2331,18 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                             excluded,
                         ));
                 }
-                if multipart
-                    && (kind == Kind::Octets
-                        || (declared.as_ref()).is_some_and(|(media, _)| file_media(media)))
-                {
+                let media =
+                    (coded_media.as_deref()).or(declared.as_ref().map(|(media, _)| media.as_str()));
+                let blob = match &coded_media {
+                    Some(media) => matches!(content_type(media), Ok(Kind::Octets)),
+                    None => kind == Kind::Octets,
+                };
+                // A part serialized by style takes no name (OA31-136).
+                if multipart && !style_octets && (blob || media.is_some_and(file_media)) {
                     out.files.push(FormFile {
                         name: name.to_owned(),
                         array,
-                        blob: kind == Kind::Octets,
+                        blob,
                     });
                 }
                 match kind {

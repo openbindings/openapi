@@ -241,9 +241,9 @@ async fn a_pull_shows_the_slot_and_following_it_names_the_file() {
         assert_eq!(
             said,
             [
-                "The multipart member \"file\" is sent as a file with filename=\"blob\" in its Content-Disposition. To send the file's own name, add the member \"filename_file\", a string, to the operation's input, and \"filename\": {\"file\": \"filename_file\"} beside \"body\" in the binding's input (OA31-136).",
-                "The multipart member \"files\" is sent as files, each with filename=\"blob\" in its Content-Disposition. To send the files' own names, add the member \"filename_files\", an array of one string or null per file, to the operation's input, and \"filename\": {\"files\": \"filename_files\"} beside \"body\" in the binding's input (OA31-136).",
-                "The multipart member \"table\" is sent as a file without a filename in its Content-Disposition. To send the file's own name, add the member \"filename_table\", a string, to the operation's input, and \"filename\": {\"table\": \"filename_table\"} beside \"body\" in the binding's input (OA31-136).",
+                "The multipart member \"file\" is sent as a file with filename=\"blob\" in its Content-Disposition. To send the file's own name, add the member \"filename_file\", a string, to the operation's input, and \"filename\": {\"file\": \"filename_file\"} beside \"body\" in the binding's input (OA31-136). A quotation mark or a backslash in a name needs a backslash before it.",
+                "The multipart member \"files\" is sent as files, each with filename=\"blob\" in its Content-Disposition. To send the files' own names, add the member \"filename_files\", an array of one string or null per file, to the operation's input, and \"filename\": {\"files\": \"filename_files\"} beside \"body\" in the binding's input (OA31-136). A quotation mark or a backslash in a name needs a backslash before it.",
+                "The multipart member \"table\" is sent as a file without a filename in its Content-Disposition. To send the file's own name, add the member \"filename_table\", a string, to the operation's input, and \"filename\": {\"table\": \"filename_table\"} beside \"body\" in the binding's input (OA31-136). A quotation mark or a backslash in a name needs a backslash before it.",
             ],
             "{version}"
         );
@@ -258,6 +258,77 @@ async fn a_pull_shows_the_slot_and_following_it_names_the_file() {
         assert!(sent[0].starts_with(&disposition("file", Some("plan.pdf"))));
         let row = refresh(&document).await;
         assert_eq!(row["status"], "current", "{version}: {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_pull_offers_a_name_for_each_encoded_file_and_for_no_styled_member() {
+    for (kind, version) in EDITIONS {
+        let encoded = |coding: &str| match version {
+            "3.0.4" => json!({"type":"string","format":"byte"}),
+            _ => json!({"type":"string","contentEncoding":coding}),
+        };
+        let mut api = api(version, FORM);
+        api["paths"]["/files"]["post"]["requestBody"]["content"][FORM] = json!({
+            "schema":{"type":"object","properties":{
+                "bare":encoded("base64"), "list":{"type":"array","items":encoded("base64")},
+                "note":encoded("base64"), "photo":encoded("base64"),
+                "styled":encoded("binary"), "styled64":encoded("base64"), "table":encoded("base64")
+            }},
+            "encoding":{
+                "note":{"contentType":"text/plain"}, "photo":{"contentType":"image/png"},
+                "styled":{"style":"form"}, "styled64":{"style":"form"},
+                "table":{"contentType":"text/csv"}
+            }
+        });
+        let (_, said) = first_pull(kind, &api).await;
+        let said: Vec<_> = said
+            .iter()
+            .map(|said| said.split(" in its Content-Disposition").next().unwrap())
+            .collect();
+        let file = |name: &str| {
+            format!("The multipart member \"{name}\" is sent as a file with filename=\"blob\"")
+        };
+        let mut expected = vec![
+            file("bare"),
+            "The multipart member \"list\" is sent as files, each with filename=\"blob\"".into(),
+            file("photo"),
+        ];
+        // OAS 3.0 ignores `style` in a multipart body (OA30-015).
+        if version == "3.0.4" {
+            expected.extend([file("styled"), file("styled64")]);
+        }
+        expected.push("The multipart member \"table\" is sent as a file without a filename".into());
+        assert_eq!(said, expected, "{version}");
+
+        // What it says is what a call sends, and each member it offers a name for takes one.
+        let body = json!({"bare":"QQ==","list":["QQ=="],"note":"QQ==","photo":"QQ==",
+            "styled":"QQ==","styled64":"QQ==","table":"QQ=="});
+        let sent = parts(kind, &api, None, &json!({"body":body})).await;
+        for (name, part) in body.as_object().unwrap().keys().zip(&sent) {
+            let start = format!("The multipart member \"{name}\"");
+            let said = expected.iter().find(|said| said.starts_with(&start));
+            let blob = said.is_some_and(|said| said.contains("blob"));
+            let expected = disposition(name, blob.then_some("blob"));
+            assert!(part.starts_with(expected.trim_end()), "{version}: {part}");
+            let given = if name == "list" {
+                json!(["a"])
+            } else {
+                json!("a")
+            };
+            let named = json!({"body":body,"filename":{name:given}});
+            if said.is_some() || name == "note" {
+                let sent = parts(kind, &api, None, &named).await;
+                let part = disposition(name, Some("a"));
+                assert!(
+                    sent.iter().any(|p| p.starts_with(&part)),
+                    "{version}: {sent:?}"
+                );
+            } else {
+                let native = json!({"path":"/files","method":"post"});
+                sdk::assert_refused(kind, &api, &native, &named, "file-name-unsendable").await;
+            }
+        }
     }
 }
 

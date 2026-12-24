@@ -5,8 +5,8 @@
 - Name the files of a `multipart/form-data` body in OpenAPI 3.x. The native request takes `filename`,
   keyed by form member, and a member map takes slots for it, as in
   `{"filename": {"file": "name"}, "body": "*"}`. Every binary part went as `filename="blob"`, and
-  a text part without a name. A pull now says so for each member sent as a file, and gives the slot
-  that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
+  a text part without a name. A pull that adds a binding now says so for each member sent as a file,
+  and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
 
 - Follow a redirect that repeats at another origin an API key written in the binding's path. The
   description publishes that key, so it is no caller's credential. The 3xx was the final response.
