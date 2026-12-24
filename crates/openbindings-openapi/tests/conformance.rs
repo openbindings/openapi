@@ -1214,7 +1214,21 @@ fn requirement_differs(
     }
     if let Some(schemes) = requires.get("credentialSchemes") {
         // The entries every context that proceeds holds, whichever alternative it elects.
-        // Beyond them an alternative asks only for the credentials of its own schemes.
+        // Beyond them an alternative asks only for the credentials of its own schemes. A
+        // challenge describes the whole context of the next attempt, so it can also ask for
+        // what the supplied context already holds there, which the vector need not list.
+        let held: BTreeSet<String> = (string(requires, "credentialOrigin").as_deref())
+            .and_then(|origin| {
+                vector
+                    .get("context")?
+                    .get("credentials")?
+                    .get(origin)?
+                    .members()
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.name.as_str().map(|name| name.into_owned()))
+            .collect();
         let want: BTreeSet<String> = names(schemes).into_iter().collect();
         let asked: Vec<BTreeSet<String>> = alternatives
             .iter()
@@ -1225,7 +1239,7 @@ fn requirement_differs(
             .cloned()
             .reduce(|all, one| &all & &one)
             .unwrap_or_default();
-        if want != have {
+        if !want.is_subset(&have) || !(&have - &want).is_subset(&held) {
             return Some(format!("credentials {have:?} where {want:?} are expected"));
         }
         for (alternative, asked) in alternatives.iter().zip(&asked) {
