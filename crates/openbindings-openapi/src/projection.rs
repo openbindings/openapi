@@ -1899,6 +1899,26 @@ impl<'a> Projector<'a> {
         Ok(loss)
     }
 
+    /// Whether a schema's `required` names this member, through the references it starts with.
+    fn requires_member(&mut self, schema: &Value, name: &str) -> Result<bool, Error> {
+        let Some(mut handle) = self.handle(schema) else {
+            return Ok(false);
+        };
+        for _ in 0..32 {
+            let value = handle.authored();
+            if crate::form::requires_member(Some(&value), name) {
+                return Ok(true);
+            }
+            if value.get("$ref").is_none() {
+                break;
+            }
+            match self.target(&handle)? {
+                Some(target) => handle = target,
+                None => break,
+            }
+        }
+        Ok(false)
+    }
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
@@ -2292,11 +2312,7 @@ impl<'a> Projector<'a> {
             // of the input and the binding. A form's members sent as octets are projected
             // as the Base64 strings their values are.
             let mut projected = chosen.as_ref().and_then(|(written, ..)| {
-                requested.projected_with_parts(
-                    written.as_deref(),
-                    parts,
-                    profile.whole_query.as_ref(),
-                )
+                requested.projected_with_parts(written.as_deref(), parts)
             });
             if projected.is_none() && profile.body_required {
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
@@ -2584,56 +2600,21 @@ impl<'a> Projector<'a> {
             data.push(("media", J::str(media)));
         }
         if let Some(query) = &profile.whole_query {
-            // A binding has just one partMedia map. Never emit duplicate
-            // keys when a body and a whole query choose the same member.
-            let body_choices: BTreeMap<_, _> = part_choices
-                .iter()
-                .map(|part| (part.name.clone(), part.media.clone()))
-                .collect();
-            for choice in query.choices() {
-                let name = match &choice {
-                    Ok(part) => &part.name,
-                    Err(name) => *name,
-                };
-                if binding
-                    .and_then(|b| b.part_media)
-                    .and_then(|p| p.get(name)?.as_str())
-                    .is_some_and(|choice| {
-                        profile.matches_part_media(media.as_deref(), name, &choice)
-                    })
+            let required = profile.required().any(|(at, _)| at == "querystring");
+            for name in query.open_members() {
+                let (message, remedy) = crate::form::whole_query_media_open(name);
+                if required
+                    && let Some(schema) = &query.schema
+                    && self.requires_member(schema, name)?
                 {
-                    continue;
+                    return Ok(Err(Omission {
+                        code: FORM_UNIMPLEMENTED,
+                        message: Some(message.into()),
+                        remedy,
+                    }));
                 }
-                if let Some(selected) = body_choices.get(name) {
-                    if !query.matches(name, selected) {
-                        return Ok(Err(Omission {
-                            code: FORM_UNIMPLEMENTED,
-                            message: Some(format!(
-                                "Pull chose {} for the body member {}, but the whole query does not admit that choice (OA31-078, OA32-014). Use one partMedia value that both admit or give the members distinct names in the description.",
-                                crate::stop::quoted(selected),
-                                crate::stop::quoted(name)
-                            )),
-                            remedy: crate::Remedy::description(
-                                query
-                                    .encoding
-                                    .as_ref()
-                                    .expect("named encoding")
-                                    .location()
-                                    .pointer,
-                            )
-                            .stated(),
-                        }));
-                    }
-                    continue;
-                }
-                match choice {
-                    Ok(part) => part_choices.push(part),
-                    Err(name) => {
-                        let (message, remedy) = crate::form::part_media_required(name);
-                        self.charge(message.len())?;
-                        notes.push(("part-media-required", message.into(), Some(remedy)));
-                    }
-                }
+                self.charge(message.len())?;
+                notes.push(("part-media-required", message.into(), Some(remedy)));
             }
         }
         if !part_choices.is_empty() || binding.and_then(|b| b.part_media).is_some() {
@@ -2643,11 +2624,7 @@ impl<'a> Projector<'a> {
                 .collect();
             if let Some(authored) = binding.and_then(|b| b.part_media).and_then(|p| p.members()) {
                 parts.extend(authored.filter_map(|p| {
-                    let name = p.name.as_str()?;
-                    let choice = p.value.as_str()?;
-                    (profile.whole_query.is_none()
-                        || profile.matches_part_media(media.as_deref(), &name, &choice))
-                    .then(|| (name.into_owned(), J::str(&choice)))
+                    Some((p.name.as_str()?.into_owned(), J::str(&p.value.as_str()?)))
                 }));
             }
             data.push(("partMedia", J::Obj(parts)));

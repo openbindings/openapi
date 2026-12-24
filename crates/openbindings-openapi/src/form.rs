@@ -106,12 +106,10 @@ impl WholeQuery {
         }
     }
 
-    pub fn matches(&self, name: &str, choice: &str) -> bool {
-        check_part_media(self.view(), false, name, choice).is_ok()
-    }
-
-    /// Named encodings also apply to pattern and additional properties in 3.2.
-    pub fn choices(&self) -> impl Iterator<Item = Result<PartChoice, &str>> {
+    /// The members whose `contentType` list or range leaves their type open. Named encodings
+    /// also apply to pattern and additional properties in 3.2. A binding's `partMedia` makes
+    /// a body's choices only (OA32-014), so a call cannot send one of these members yet.
+    pub fn open_members(&self) -> impl Iterator<Item = &str> {
         let rules = self.view().rules(false);
         self.encoding
             .as_ref()
@@ -119,11 +117,22 @@ impl WholeQuery {
             .into_iter()
             .flatten()
             .filter_map(move |(name, entry)| {
-                first_part_media(name, Some(&entry), rules)
-                    .map(Ok)
-                    .or_else(|| range_only_encoding(name, &entry, rules).then_some(Err(name)))
+                (first_part_media(name, Some(&entry), rules).is_some()
+                    || range_only_encoding(name, &entry, rules))
+                .then_some(name)
             })
     }
+}
+
+/// Why a whole query cannot carry this member, and that only another implementation can.
+pub(crate) fn whole_query_media_open(name: &str) -> (Message, crate::Remedy) {
+    (
+        message!(
+            "The whole-query member {:?} cannot be sent: its contentType is a list or range, and this implementation reads no choice for a whole query. The binding's partMedia chooses for a body only (OA32-014, OA32-026).",
+            name
+        ),
+        crate::Remedy::implementation("a media choice for a whole-query member"),
+    )
 }
 
 /// How a member's value becomes octets in the media branch.
@@ -2007,13 +2016,6 @@ pub(crate) struct PartChoice {
 
 impl PartChoice {
     pub fn message(&self) -> Message {
-        if self.other.is_empty() {
-            return message!(
-                "Pull chose {:?} for member {:?}. The binding's partMedia must match both the body and the whole query (OA31-078, OA32-014).",
-                &self.media,
-                &self.name
-            );
-        }
         message!(
             "Pull chose {:?} for the {} member {:?}. The binding's partMedia can also choose from {} (OA31-078).",
             &self.media,
@@ -2155,28 +2157,11 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
             .part_media
             .and_then(|parts| parts.get(name)?.as_str())
             .filter(|_| form.takes_choice(name, multipart));
-        let mut choice = if authored.is_none() {
+        let choice = if authored.is_none() {
             first_part_media(name, encoding.as_ref(), rules)
         } else {
             None
         };
-        // Choose before computing the body schema: changing representation
-        // can also change the value the caller has to supply.
-        if let (Some(query), Some(part)) = (form.whole_query, choice.as_mut())
-            && query.view().takes_choice(name, false)
-        {
-            if !query.matches(name, &part.media)
-                && let Some(common) = part.other.iter_mut().find(|candidate| {
-                    !candidate.contains('*')
-                        && Media::parse(candidate).is_some_and(|m| m.concrete())
-                        && query.matches(name, candidate)
-                })
-            {
-                std::mem::swap(&mut part.media, common);
-            }
-            part.other
-                .retain(|candidate| query.matches(name, candidate));
-        }
         let chosen = authored
             .as_deref()
             .or(choice.as_ref().map(|part| part.media.as_str()));
@@ -2279,7 +2264,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
     Ok(out)
 }
 
-fn requires_member(schema: Option<&Value>, name: &str) -> bool {
+pub(crate) fn requires_member(schema: Option<&Value>, name: &str) -> bool {
     schema.and_then(|s| s.get("required")).is_some_and(|r| {
         r.elements()
             .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
@@ -2372,21 +2357,16 @@ pub(crate) fn malformed_content_type(
         })
 }
 
-/// Check all entries, including absent members. A body and a whole query
-/// share the binding's map. A choice belonging only to the other form does
-/// not set this form's representation.
+/// Check all entries, including those of absent members.
 pub(crate) fn check_choices(
     form: Form<'_>,
     multipart: bool,
     parts: JsonRef<'_>,
-    other_matches: impl Fn(&str, &str) -> bool,
 ) -> Result<(), crate::stop::Stop> {
     for part in parts.members().into_iter().flatten() {
         let name: &str = &part.name.as_str().expect("validated partMedia name");
         let choice: &str = &part.value.as_str().expect("validated partMedia value");
-        if let Err(why) = check_part_media(form, multipart, name, choice)
-            && (form.takes_choice(name, multipart) || !other_matches(name, choice))
-        {
+        if let Err(why) = check_part_media(form, multipart, name, choice) {
             return Err(crate::stop::refused_because(
                 "part-media-unmatched",
                 why,

@@ -395,9 +395,9 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 620 vectors give 607 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 277 vectors give 269 passes and 8 refusals,
+the 3.2 delta corpus's 278 vectors give 270 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 205 merged vectors, 90 for 3.1, 11 for 3.0 and 104 for 3.2, and hold 21
+whole merged corpus: the copies lack 204 merged vectors, 90 for 3.1, 11 for 3.0 and 103 for 3.2, and hold 21
 in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
 S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
 [3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
@@ -520,7 +520,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
-| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded form member whose declared list or range needs a choice (OA31-024, OA31-078) |
+| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
@@ -1565,6 +1565,11 @@ a query API key are unavailable for that invocation, including after a
 401. An explicit election of such an alternative requires reselection
 if another is usable. Otherwise the call is refused. Omitting an optional
 parameter leaves a query API key available.
+
+A `querystring` form sends each member under its one declared or default type. A member whose
+`contentType` is a range, or a list of different kinds of type, is refused with class
+`excluded`, since `partMedia` makes a body's choices only (OA32-014). Pull withholds
+an operation that must send such a member and otherwise says that the member cannot be sent.
 
 For a Link header or body declared with `application/linkset`, supply
 the modeled link set. For example,

@@ -816,31 +816,10 @@ impl Profile {
     pub(crate) fn sent_body(&self) -> Option<&crate::media::RequestMedia> {
         self.sent_body.as_ref().or(self.body.as_ref())
     }
-    /// partMedia is keyed by member name only. A shared choice must work
-    /// in every form that takes it, even when the caller omits the field.
+    /// Whether a `partMedia` choice fits the body's form. It makes no whole query's
+    /// (OA32-014).
     pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
-        let query = self.whole_query.as_ref().map(|q| (q.view(), false));
-        let body = self
-            .body
-            .as_ref()
-            .and_then(|b| b.elect(media))
-            .map(|(sent, form)| {
-                (
-                    form,
-                    crate::media::Media::parse(sent)
-                        .is_some_and(|m| m.is("multipart", "form-data")),
-                )
-            });
-        let mut matched = false;
-        for (form, multipart) in [query, body].into_iter().flatten() {
-            if form.takes_choice(name, multipart) {
-                if crate::form::check_part_media(form, multipart, name, choice).is_err() {
-                    return false;
-                }
-                matched = true;
-            }
-        }
-        matched
+        (self.body.as_ref()).is_some_and(|b| b.matches_part_media(media, name, choice))
     }
 
     /// Whether the target declares a parameter of this name in `location`.

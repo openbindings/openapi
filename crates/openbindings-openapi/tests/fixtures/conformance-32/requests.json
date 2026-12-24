@@ -19788,6 +19788,96 @@
     }
   },
   {
+    "id": "Q32-253",
+    "case": "A whole-query member with a range needs a querystringPartMedia choice, which partMedia does not make",
+    "rules": [
+      "OA32-014",
+      "OA32-026",
+      "OA31-078",
+      "OA31-132"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "get": {
+                    "parameters": [
+                      {
+                        "name": "q",
+                        "in": "querystring",
+                        "content": {
+                          "application/x-www-form-urlencoded": {
+                            "encoding": {
+                              "m": {
+                                "contentType": "text/*"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "get",
+            "partMedia": {
+              "m": "text/plain"
+            }
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"querystring\":{\"q\":{\"m\":\"a b\"}}}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [],
+      "terminal": {
+        "outcome": "refused",
+        "code": "ERR_REFUSED",
+        "refusal": "excluded",
+        "valuesJson": []
+      }
+    }
+  },
+  {
     "id": "Q32-275",
     "case": "A missing login document asks nothing when its alternative is unusable anyway",
     "rules": [

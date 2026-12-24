@@ -952,15 +952,20 @@ pub(crate) fn parameter_fields(
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let formats = data.and_then(|d| d.array_format);
-    let part_media = data.and_then(|d| d.part_media);
-    if let (Some(query), Some(parts)) = (&profile.whole_query, part_media)
-        && native.parameters.iter().any(|p| p.0 == "querystring")
+    if let Some(query) = &profile.whole_query
+        && let Some((_, _, value, _)) = native.parameters.iter().find(|p| p.0 == "querystring")
+        && let Some(name) = query.open_members().find(|name| {
+            // A null is left out of a form, whatever its type (OA31-080).
+            value.get(name).is_some_and(|v| v.kind() != JsonKind::Null)
+        })
     {
-        crate::form::check_choices(query.view(), false, parts, |name, choice| {
-            profile.sent_body().is_some_and(|b| {
-                b.matches_part_media(data.and_then(|d| d.media.as_deref()), name, choice)
-            })
-        })?;
+        let (message, remedy) = crate::form::whole_query_media_open(name);
+        return Err(crate::stop::classified(
+            "body-unsendable",
+            message,
+            crate::RefusalClass::Excluded,
+            remedy,
+        ));
     }
     let mut input = Some(input);
     let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
@@ -972,21 +977,11 @@ pub(crate) fn parameter_fields(
                     .flatten()
                     .map(|(field, value)| (field.to_owned(), value))
                     .collect();
-                // Each field's media choice, held for the whole call, which borrows them.
-                let choices: BTreeMap<&str, Cow<'_, str>> = fields
-                    .iter()
-                    .filter_map(|(field, _)| {
-                        let choice = part_media?.get(field)?.as_str()?;
-                        (profile.body.is_none()
-                            || profile.whole_query.as_ref()?.matches(field, &choice))
-                        .then_some((field.as_str(), choice))
-                    })
-                    .collect();
                 return crate::form::send_fields(
                     input,
                     Some(name),
                     &fields,
-                    |field| choices.get(field).map(|choice| &**choice),
+                    |_| None,
                     formats,
                     true,
                 );

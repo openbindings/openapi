@@ -11,6 +11,11 @@
   types, and the adapter no longer sends another type because of it. A pull offers no
   binding for a required body that needs `media`.
 
+- Refuse an OpenAPI 3.2 whole-query member whose `contentType` is a list of different kinds of
+  type or a range. The binding's `partMedia` chose its type, and it makes a body's
+  choices only. The adapter reads no choice for a whole query yet, so such a member
+  cannot be sent. Leave it out where it is optional.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and

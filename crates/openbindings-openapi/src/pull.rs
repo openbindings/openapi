@@ -535,7 +535,6 @@ fn projects_authored_body(
         data.part_media = None;
     }
     different_media
-        || default.is_none() && profile.whole_query.is_some() && data.part_media.is_some()
         || data
             .part_media
             .is_some_and(|parts| body.chooses_range_part(selected, parts))
@@ -5154,13 +5153,7 @@ fn part_media_for_pull<'a>(
     });
     let mut parts = BTreeMap::new();
     parts.extend(
-        part_entries(projection.data.get("partMedia")).filter(|(name, choice)| {
-            same_body
-                || profile
-                    .whole_query
-                    .as_ref()
-                    .is_some_and(|q| q.matches(name, choice))
-        }),
+        part_entries(projection.data.get("partMedia")).filter(|_| same_body),
     );
     parts.extend(
         part_entries(data.part_media)
@@ -5197,9 +5190,8 @@ fn changes_part_projection(
     else {
         return true;
     };
-    let original = body.projected_with_parts(media, None, profile.whole_query.as_ref());
-    let adapted =
-        body.projected_with_parts(media, Some(authored.view()), profile.whole_query.as_ref());
+    let original = body.projected_with_parts(media, None);
+    let adapted = body.projected_with_parts(media, Some(authored.view()));
     match (original, adapted) {
         (Some(original), Some(adapted)) => original.members != adapted.members,
         _ => true,
@@ -5375,8 +5367,7 @@ fn wire(
     if let Some(formats) = formats {
         members.push(("arrayFormat".into(), formats));
     }
-    let has_parts = content || profile.whole_query.is_some();
-    if has_parts {
+    if content {
         let parts = part_media_for_pull(data, projection, profile, media);
         changed |= part_entries(data.part_media).collect::<PartMedia<'_>>() != parts;
         if !parts.is_empty() {
@@ -5400,7 +5391,7 @@ fn wire(
         match &*name {
             "media" => {}
             "arrayFormat" => {}
-            "partMedia" if has_parts => {}
+            "partMedia" if content => {}
             "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {
