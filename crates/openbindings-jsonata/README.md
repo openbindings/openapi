@@ -69,6 +69,12 @@ and `$millis` there.
 
 ## Compatibility and limits with jsonata-js 2.2.2
 
+Building an object from an empty array leaves that array empty, as the kinds direct
+(OA31-047), so `{'body': {'value': $$}}` over `[]` holds `[]`. jsonata-js 2.2.2 changes the
+array while it builds the object, and gives `[null]`.
+
+`evaluate_with_json` also gives the expression `$json(text)`, which JSONata does not have.
+
 Syntax checks can decline dynamic evaluation, partial applications except on
 inline lambdas and certain regex patterns. These checks include unselected
 branches. Other limits depend on evaluation. Examples include conflicting

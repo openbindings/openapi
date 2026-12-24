@@ -298,6 +298,29 @@ async fn vector_s32_008s_stream_delivers_its_two_events() {
 }
 
 #[tokio::test]
+async fn an_output_reads_the_json_text_of_an_event_where_it_asks() {
+    let chat = Some(json!("data != '[DONE]' ? $json(data)"));
+    let stream: &[u8] = b"data: {\"id\":9007199254740993}\n\ndata: null\n\ndata: [1]\n\n\
+        data: [DONE]\n\ndata: []\n\n";
+    let broken: &[u8] = b"data: [1]\n\ndata: {broken\n\ndata: [2]\n\n";
+    for observe in [false, true] {
+        let host = Host::new(200, &[stream], observe);
+        let read = texts(&[r#"{"id":9007199254740993}"#, "null", "[1]", "[]"]);
+        assert_eq!(call(&host, chat.clone()).await, (read, Ok(())), "{observe}");
+        // Text that is not JSON fails where it is read, after the outputs before it.
+        let host = Host::new(200, &[broken], observe);
+        assert_eq!(
+            call(&host, chat.clone()).await,
+            (texts(&["[1]"]), Err(FAILED.into())),
+            "{observe}"
+        );
+        // An output that asks for the text alone gets it.
+        let (values, end) = call(&host, Some(json!("data"))).await;
+        assert_eq!((values.len(), end), (3, Ok(())));
+    }
+}
+
+#[tokio::test]
 async fn the_earlier_kinds_and_other_statuses_read_an_event_stream_as_before() {
     let whole = || (texts(&[r#""data: a\n\n""#]), Ok(()));
     for observe in [false, true] {

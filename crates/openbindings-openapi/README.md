@@ -604,6 +604,12 @@ There is nothing to set up. The evaluator comes with the adapter on every target
 | `output` | `$`, the value a final 2xx's content becomes, with `$status` and `$headers` | The output value | A success with no value |
 | `failure` | The same of a final 3xx, 4xx or 5xx except 407, and except a 401 that asks for credentials (see Outcomes). `$` is undefined when its content cannot be read | The output value, `null` and `false` included | `openbindings.openapi.status` |
 
+- An `output` that reads an event can call `$json(text)`, which gives the JSON value that
+  `text` reads as (OA31-143): `data != '[DONE]' ? $json(data)` gives each event's JSON and no
+  output for `[DONE]`. Text that is not JSON fails the expression. Without `$json` the text
+  stays text.
+- In a nested constructor, `$` is each item of a list in turn, so a list of one becomes its
+  item. `$$` is the whole input value wherever it stands: `{'body': {'value': $$}}`.
 - `$headers` holds the response view's headers under their lowercase names: repeated field
   lines joined with `, `, and `set-cookie`, `connection`, `keep-alive`, `transfer-encoding`,
   `te`, `trailer`, `upgrade`, `content-length`, `content-encoding` and every field

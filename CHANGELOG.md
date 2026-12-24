@@ -2,6 +2,14 @@
 
 ## Working draft
 
+- `$$` in an expression is the whole input value for an empty array too. Building an object
+  from an empty array changed that array, so `{'body': {'value': $$}}` over `[]` sent
+  `[null]`. It now sends `[]`.
+
+- An `output` expression that reads an event can call `$json(text)` for the JSON value the
+  text holds, as in `data != '[DONE]' ? $json(data)`. Text that is not JSON fails with
+  `openbindings.openapi.response`.
+
 - A preflight refuses a binding whose required request body declares several media
   types and that names none at `media`, with the `request-media-unchosen` refusal
   a call that supplies the body gets. It used to answer ready, or ask for a server
