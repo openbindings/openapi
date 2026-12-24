@@ -246,6 +246,9 @@ impl Alternative {
 pub(crate) struct SuppliedFields {
     pub keys: BTreeSet<String>,
     pub json_query: bool,
+    /// Whether a Swagger 2.0 `Authorization` parameter has a value, which supplies the field
+    /// that basic and OAuth 2 credentials take (OA20-038).
+    pub authorization: bool,
 }
 
 impl SuppliedFields {
@@ -613,6 +616,26 @@ pub(crate) fn select<'p>(
                         .iter()
                         .find(|(names, _)| names.is_empty())
                         .ok_or_else(|| offer(MISSING, None))?;
+                    // An `Authorization` parameter that supplies a whole login elects it, and
+                    // adds nothing to the request, which is then the anonymous one's.
+                    let named = |g: &[String], i: usize| {
+                        emitted.authorization
+                            && g.iter().any(|name| {
+                                matches!(
+                                    profile.security[i].schemes.get(name),
+                                    Some(Family::Basic | Family::Bearer)
+                                )
+                            })
+                    };
+                    let whole = alternatives.iter().any(|(names, index)| {
+                        !names.is_empty()
+                            && usable(profile, *index, emitted, destination, options)
+                            && index.is_some_and(|i| {
+                                groups(i).all(|g| supplied_group(g) || named(g, i))
+                            })
+                    });
+                    let in_part = (0..profile.security.len())
+                        .any(|i| !whole && groups(i).any(|g| named(g, i)));
                     // A credential held for any login, a usable one or not, shows that a
                     // login may be meant. Going on without one would hide that (OA31-100).
                     let configured = profile
@@ -624,7 +647,7 @@ pub(crate) fn select<'p>(
                                 || required.contains(name.as_str())
                                 || credential(name).is_some()
                         });
-                    if configured {
+                    if configured || in_part {
                         return Err(offer(INCOMPLETE, None));
                     }
                     anonymous

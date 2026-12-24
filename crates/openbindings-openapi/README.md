@@ -1725,6 +1725,11 @@ no full Swagger 2.0 conformance is claimed.
   defines none of these keys, and the client reads none of them there. The checks of
   the items and of `allowEmptyValue` still apply, a malformed Swagger declaration keeps
   its refusal, and a pull projects the array as it does without those keys.
+- **An `Authorization` header parameter.** A value supplied for it takes the place of a
+  basic or OAuth 2 credential. Where it supplies only a part of a login beside `{}`, the call
+  asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
+  context `security` elects, or where the operation needs one, and never puts a credential in
+  a required one.
 - **Outside this preview.** `formData` parameters, and arrays of arrays outside the body, are
   outside this initial preview. Not every security definition is covered.
 

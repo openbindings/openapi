@@ -926,6 +926,8 @@ pub(crate) fn emitted(
     Ok(crate::security::SuppliedFields {
         keys: fields,
         json_query: occupied.is_some(),
+        authorization: profile.kind == Kind::Swagger20
+            && native.is_some_and(|native| native.gives_header("authorization")),
     })
 }
 

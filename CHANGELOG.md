@@ -92,6 +92,10 @@
   another origin, where a supplied `Accept` parameter is withheld. No `Accept`
   was sent there.
 
+- Ask before a Swagger 2.0 call goes on without an optional login that its
+  `Authorization` header parameter supplies in part. It was sent with that value
+  and without the rest of the login.
+
 - Send a Swagger 2.0 operation's `produces` as `Accept` when no response declares
   a `schema`, and on a HEAD request. It was left out. A `produces` entry with `q` now
   refuses such an operation too. A supplied `Accept` header parameter is the only
