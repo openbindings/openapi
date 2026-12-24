@@ -74,6 +74,9 @@ Building an object from an empty array leaves that array empty, as the kinds dir
 array while it builds the object, and gives `[null]`.
 
 `evaluate_with_json` also gives the expression `$json(text)`, which JSONata does not have.
+A number copied from the text keeps its exact value. A text that holds both an integer
+binary64 cannot hold and a decimal longer than binary64 keeps declines where the expression
+computes with either.
 
 Syntax checks can decline dynamic evaluation, partial applications except on
 inline lambdas and certain regex patterns. These checks include unselected

@@ -566,10 +566,22 @@ fn numbers_in_json_text_keep_their_exact_value() {
             .as_deref(),
         Some("[9007199254740993,9007199254740993]")
     );
+    // Arithmetic never rounds such an integer. Beside another long number in the same text the
+    // evaluator declines instead, since it cannot tell which of the two was used.
     assert!(matches!(
-        event("$json(data).id + 1", text),
+        event("$json(data).id + 1", r#"{"id":9007199254740993,"n":5}"#),
         Err(Error::Failed)
     ));
+    assert!(matches!(
+        event("$json(data).id + 1", text),
+        Err(Error::Declined(_))
+    ));
+    assert_eq!(
+        event("$json(data).n + 1", r#"{"id":9007199254740993,"n":5}"#)
+            .unwrap()
+            .as_deref(),
+        Some("6")
+    );
 }
 
 #[test]

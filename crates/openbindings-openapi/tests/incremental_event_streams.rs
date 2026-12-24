@@ -311,7 +311,10 @@ async fn an_output_reads_the_json_text_of_an_event_where_it_asks() {
         let host = Host::new(200, &[broken], observe);
         assert_eq!(
             call(&host, chat.clone()).await,
-            (texts(&["[1]"]), Err(FAILED.into())),
+            (
+                texts(&["[1]"]),
+                Err(openbindings_openapi::CODE_RESPONSE.into())
+            ),
             "{observe}"
         );
         // An output that asks for the text alone gets it.
