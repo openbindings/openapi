@@ -833,7 +833,11 @@ fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
             );
             result
         };
-        for method in ["post", "put"] {
+        for method in ["post", "put", "delete"] {
+            // A 3.0 DELETE has no body the kind sends.
+            if (kind, method) == (KIND_30, "delete") {
+                continue;
+            }
             let mut api = description(version, method, &["*/*"], false);
             assert_eq!(snapshot(&api, method, None), Some(Format(JSON.into())));
             assert_eq!(snapshot(&api, method, Some(JSON)), None);
@@ -843,7 +847,10 @@ fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
             } else {
                 operation["requestBody"]["content"]["*/*"]["schema"] = json!({"type":"string"});
             }
-            assert_eq!(snapshot(&api, method, None), Some(Open));
+            // Only Swagger 2.0 holds a string back under every method.
+            let held = kind == KIND_20 || method != "delete";
+            let expected = if held { Open } else { Format(JSON.into()) };
+            assert_eq!(snapshot(&api, method, None), Some(expected));
             assert_eq!(snapshot(&api, method, Some(JSON)), None);
             let replacement = description(version, method, &["Application/Vnd.Acme+Json"], true);
             assert_eq!(
@@ -863,7 +870,8 @@ fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
             Some(Format(MERGE.into()))
         );
         let delete = description(version, "delete", &[JSON], true);
-        assert_eq!(snapshot(&delete, "delete", None), None);
+        let sent = (kind != KIND_30).then(|| Format(JSON.into()));
+        assert_eq!(snapshot(&delete, "delete", None), sent);
         if kind == KIND_20 {
             // This edition's non-PATCH preview has no usable profile for this range.
             let unavailable = description(version, "put", &["application/*"], true);

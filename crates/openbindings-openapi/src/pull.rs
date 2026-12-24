@@ -60,11 +60,9 @@ pub(crate) const FORM_DECLARATION: &str = "form-schema-declaration-unusable";
 /// in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).
 pub(crate) const CHARSET_UNSENDABLE: &str = "request-charset-unsendable";
 /// The reasons a target is not offered when its required form body is one a kind rule
-/// makes unusable: an Encoding Object's `contentType` (OA31-078), a required multipart
-/// Encoding header (OA31-083), or a required member whose part declares a content coding
-/// (OA31-084, OA30-019 under the 3.0 kind).
+/// makes unusable: an Encoding Object's `contentType` (OA31-078), or a required member whose
+/// part declares a content coding (OA31-084, OA30-019 under the 3.0 kind).
 pub(crate) const FORM_CONTENT_TYPE: &str = "form-content-type-unusable";
-pub(crate) const FORM_HEADER: &str = "form-header-unusable";
 pub(crate) const FORM_PART: &str = "form-part-unsendable";
 /// The reason of a form body a kind rule makes unusable, by the rule ([`crate::form::defect`]).
 pub(crate) fn form_reason(rule: &str) -> &'static str {
@@ -72,7 +70,6 @@ pub(crate) fn form_reason(rule: &str) -> &'static str {
         "OA31-079" => BODY_DIALECT,
         "OA31-023" => FORM_ENCODING,
         "OA31-078" => FORM_CONTENT_TYPE,
-        "OA31-083" => FORM_HEADER,
         _ => FORM_PART,
     }
 }
@@ -2177,7 +2174,6 @@ impl<'a> Pull<'a> {
                 &data,
                 self.prepared,
                 profile,
-                profile.body.as_ref(),
                 self.options,
                 self.control,
             )
@@ -2396,14 +2392,20 @@ impl<'a> Pull<'a> {
                 Row::new(),
             ));
         }
-        if let Some((cause, remedy)) = profile
+        if let Some(choice) = profile
             .body
             .as_ref()
             .and_then(|body| body.excluded_choice(data.media.as_deref()))
         {
-            // Only another choice is a step. A description that declares no other is not wrong.
-            let remedy = Some(&remedy).filter(|remedy| remedy.kind() == "bindingData");
-            notices.push(notice("code", MEDIA_EXCLUDED, &cause, remedy, Row::new()));
+            // Another choice or implementation is a step. A description that declares no
+            // other media type is not wrong.
+            let code = if choice.unsupported {
+                projection::FORM_UNIMPLEMENTED
+            } else {
+                MEDIA_EXCLUDED
+            };
+            let remedy = Some(&choice.remedy).filter(|remedy| remedy.kind() != "description");
+            notices.push(notice("code", code, &choice.cause, remedy, Row::new()));
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
@@ -2425,7 +2427,7 @@ impl<'a> Pull<'a> {
             Some(Err(reason))
                 if matches!(
                     reason.code,
-                    FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED
+                    FORM_CONTENT_TYPE | FORM_PART | projection::FORM_UNIMPLEMENTED
                 ) && let Some(parts) = data.part_media
                     && let Some(body) = &profile.body =>
             {
@@ -3018,7 +3020,6 @@ impl<'a> Pull<'a> {
                             &data,
                             self.prepared,
                             profile,
-                            profile.body.as_ref(),
                             self.options,
                             self.control,
                         )
@@ -3409,6 +3410,7 @@ impl<'a> Pull<'a> {
             | "form-item-not-sendable"
             | "path-template-shared"
             | "parameter-bound-as-constant"
+            | "part-header-left-out"
             | "part-transfer-encoding" => None,
             code => Some(remedy.clone().unwrap_or_else(|| match code {
                 "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
@@ -4551,7 +4553,6 @@ pub(crate) fn explained(
             BODY_DIALECT
             | FORM_ENCODING
             | FORM_CONTENT_TYPE
-            | FORM_HEADER
             | FORM_PART
             | projection::FORM_UNIMPLEMENTED => body
                 .form_defect(None, None)
@@ -4596,7 +4597,7 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         }
         if matches!(
             reason,
-            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | FORM_ENCODING | BODY_DIALECT
+            FORM_CONTENT_TYPE | FORM_PART | FORM_ENCODING | BODY_DIALECT
         ) && let Some(defect) = body.form_defect(None, None)
         {
             return defect.remedy;

@@ -6,8 +6,10 @@
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 Q32-023 profile querystring-media-unimplemented -- This implementation sends JSON or a form as a whole query, not text.
+Q32-033 profile body-unsendable -- This implementation sends no form whose parts may be a list. This older copy excludes it; the merged text sends it (OA32-042).
 Q32-064 profile document-admission -- Admission rejects userinfo in the document’s identity. The vector uses that identity to find an already supplied document without retrieval.
 Q32-065 profile target-absent -- Lookup interprets the fragment as a location within the document. The vector registers the complete self URI, including its fragment, as the identity of the root Path Item.
+Q32-099 profile body-unsendable -- This implementation sends no form whose parts may be a list. This older copy excludes it; the merged text sends it (OA32-042).
 Q32-219 profile querystring-media-unimplemented -- As Q32-023. The refusal comes before the login is judged.
 Q32-291 profile binding-data-invalid -- This implementation sends no unnamed parts at the top level of a multipart request, so it has no partHeaders.
 Q32-292 profile input-not-native -- This implementation sends no unnamed parts at the top level of a multipart request, so it has no partHeaders.

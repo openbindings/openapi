@@ -796,10 +796,6 @@ pub(crate) struct Profile {
     pub content_type: Option<crate::content_type::Declared>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
-    /// The request body as a call reads it, where that differs from `body`: a 3.0 multipart
-    /// member's own contentType stands in for its type list there
-    /// ([`crate::form_schema::Reader::part_types`]). Read it through [`Self::sent_body`].
-    sent_body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
     pub body_required: bool,
     /// Canonical response media by status, used for binding usability and `Accept`.
@@ -811,11 +807,6 @@ pub(crate) struct Profile {
     pub distinct: Vec<usize>,
 }
 impl Profile {
-    /// The request body a call sends. A pull, a check and a judgment of a binding read
-    /// `body`, which derives no contract from a type 3.0 does not read.
-    pub(crate) fn sent_body(&self) -> Option<&crate::media::RequestMedia> {
-        self.sent_body.as_ref().or(self.body.as_ref())
-    }
     /// Whether a `partMedia` choice fits the body's form. It makes no whole query's
     /// (OA32-014).
     pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
@@ -870,10 +861,6 @@ impl Profile {
                 + oauth2.sum::<usize>()
         });
         body.map_or(0, crate::media::RequestMedia::retained_bytes)
-            + self
-                .sent_body
-                .as_ref()
-                .map_or(0, crate::media::RequestMedia::retained_bytes)
             + self.responses.retained_bytes()
             + security.sum::<usize>()
             + self.security_failure.as_ref().map_or(0, |failure| {
@@ -2134,20 +2121,6 @@ fn profile(
     if matches!(operation.method(), Method::Extension(_)) && kind != Kind::OpenApi32 {
         return Err("unqualified-method".into());
     }
-    // OAS 3.0.4 requires an Operation Object's `responses` (OA30-009): without it the
-    // operation lacks a required field, so its target is unusable.
-    if kind == Kind::OpenApi30 && operation.value().get("responses").is_none() {
-        const ABSENT: &str = "operation-responses-absent";
-        let reference = operation.value().get("$ref");
-        return Err(match reference.as_ref().and_then(Value::as_str) {
-            Some(spelling) => ProfileFailure::said(
-                ABSENT,
-                message!("The Operation Object holds \"$ref\": {:?}, which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009).", crate::needs::display_uri(spelling)),
-            ),
-            None => ABSENT.into(),
-        }
-        .into());
-    }
     let (d, missing_scheme) = match operation.describe_for_security_selection(stop.cancellation) {
         Ok(d) => d,
         Err(diagnostic) => {
@@ -2186,6 +2159,22 @@ fn profile(
                 parameter_defect(document, operation, stop.control).map_err(NoProfile::Stopped)?
             {
                 return Err(defect.into());
+            }
+            // The client reads no operation that holds a `$ref`, whatever it points to.
+            if let Some(reference) = operation.value().get("$ref") {
+                let cause = match reference.as_str() {
+                    Some(spelling) => message!(
+                        "The Operation Object holds \"$ref\": {:?}, which OpenAPI does not define there. This implementation cannot call such an operation.",
+                        crate::needs::display_uri(spelling)
+                    ),
+                    None => "The Operation Object holds a \"$ref\", which OpenAPI does not define there. This implementation cannot call such an operation.".into(),
+                };
+                return Err(ProfileFailure {
+                    class: Some(crate::RefusalClass::NotSupported),
+                    remedy: Some(Box::new(Remedy::description(reference.location().pointer))),
+                    ..ProfileFailure::said("operation-description-unavailable", cause)
+                }
+                .into());
             }
             return Err(match response_defect(document, operation, &diagnostic) {
                 Some(said) => {
@@ -2499,14 +2488,6 @@ fn profile(
                 .ok_or(DECLARATION_UNUSABLE)?;
             let media = resolved(document, &media, ReferenceKind::MediaType)
                 .map_err(|_| DECLARATION_UNUSABLE)?;
-            if media.get("itemSchema").is_some() {
-                return Err(ProfileFailure {
-                    rule: Some("OA32-026"),
-                    remedy: Some(Box::new(Remedy::description(media.location().pointer))),
-                    ..ProfileFailure::said("querystring-media-excluded",
-                        "A whole query with itemSchema has no single input value mapping (OA32-026).".into())
-                }.into());
-            }
             let form = crate::form::WholeQuery {
                 schema: media.get("schema"),
                 encoding: media.get("encoding"),
@@ -2558,18 +2539,6 @@ fn profile(
             }
             whole_query = Some(form);
         } else if let Some(declared) = styling("content") {
-            if json_query {
-                let authored = declared
-                    .members()
-                    .and_then(|mut e| e.next())
-                    .ok_or(DECLARATION_UNUSABLE)?
-                    .1;
-                let media = resolved(document, &authored, ReferenceKind::MediaType)
-                    .map_err(|_| DECLARATION_UNUSABLE)?;
-                if media.get("itemSchema").is_some() {
-                    return Err(ProfileFailure::said("querystring-media-excluded","A whole query with itemSchema has no single input value mapping (OA32-026).".into()).into());
-                }
-            }
             if kind == Kind::OpenApi32
                 && location == "header"
                 && param.name().eq_ignore_ascii_case("link")
@@ -2593,26 +2562,6 @@ fn profile(
                     Remedy::implementation("the declared parameter media"),
                 )
             })?;
-            let representation = if matches!(representation, Ok(Representation::Linkset)) {
-                let authored = declared
-                    .members()
-                    .and_then(|mut entries| entries.next())
-                    .ok_or(DECLARATION_UNUSABLE)?
-                    .1;
-                let media = resolved(document, &authored, ReferenceKind::MediaType)
-                    .map_err(|_| DECLARATION_UNUSABLE)?;
-                if media.get("itemSchema").is_some() {
-                    Err(Unsent {
-                        class: crate::RefusalClass::Excluded,
-                        rule: "OA32-026",
-                        why: "its content declares itemSchema (OA32-026)",
-                    })
-                } else {
-                    representation
-                }
-            } else {
-                representation
-            };
             match representation {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));
@@ -2762,30 +2711,19 @@ fn profile(
     if query && request_body.is_none() {
         return Err(QUERY_BODY_EXCLUDED.into());
     }
-    let mut reader = crate::form_schema::Reader {
+    let reader = crate::form_schema::Reader {
         document,
         limits: stop.limits,
         control: stop.control,
         cancellation: stop.cancellation,
         openapi32: kind == Kind::OpenApi32,
         openapi30: kind == Kind::OpenApi30,
-        part_types: false,
     };
     let body = request_body
         .map(|body| crate::media::RequestMedia::declared(operation, body, query, &reader, budget))
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
-    // A call alone lets a 3.0 multipart member's own contentType stand in for its type list.
-    let sent_body = match (request_body, &body) {
-        (Some(declared), Some(read)) if read.part_typed() => {
-            reader.part_types = true;
-            crate::media::RequestMedia::declared(operation, declared, query, &reader, budget)
-                .map_err(NoProfile::Stopped)?
-                .ok()
-        }
-        _ => None,
-    };
     let responses = crate::media::ResponseMedia::read(&d, document, kind, operation)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
     if responses.missing_swagger_media() {
@@ -2804,7 +2742,6 @@ fn profile(
         security,
         body_required: query || request_body.is_some_and(|b| b.required),
         body,
-        sent_body,
         responses,
         servers,
         missing_swagger_base,

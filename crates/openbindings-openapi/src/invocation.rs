@@ -186,7 +186,7 @@ impl TransportReport {
     /// sequence media type or in `text/event-stream` that the binding accepts. Each record or
     /// dispatched event, as it completes, is then mapped by the binding's `output` and sent as
     /// an output, unless the mapping leaves it undefined.
-    /// `n` is [`crate::Options::diagnostic_content_bytes`].
+    /// `n` is [`crate::Options::diagnostic_content_bytes`], at most `limits.body_bytes`.
     ///
     /// `Some` commits the host to that response: an outcome that then claims no dispatch, no
     /// response or another status fails the call, with no redirect, challenge, refusal or
@@ -225,7 +225,8 @@ impl TransportReport {
     /// read no more: a record could not be read or mapped, the chunk was offered before an
     /// earlier one was acknowledged or under another status, or the report was asked about a
     /// second response. Octets of a response [`Self::retain_prefix`] did not admit are
-    /// ignored and acknowledged at once, as is an empty chunk. Offer one chunk at a time.
+    /// ignored and acknowledged at once. An empty chunk is acknowledged once the call has let go
+    /// of its thread. Offer one chunk at a time.
     ///
     /// The invocation keeps polling the host's future while it waits, so a deadline or
     /// failure of the host's own can end the exchange before the chunk is acknowledged: the
@@ -256,11 +257,24 @@ impl TransportReport {
                 return false;
             }
             if bytes.is_empty() {
-                return true;
+                None
+            } else {
+                relay.inbox = Some(bytes.to_vec());
+                relay.owed = true;
+                Some(relay.invocation.take())
             }
-            relay.inbox = Some(bytes.to_vec());
-            relay.owed = true;
-            relay.invocation.take()
+        };
+        let Some(waker) = waker else {
+            // The call never sees it, so a host with nothing but these would keep the thread.
+            let mut let_go = false;
+            return std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut let_go, true) {
+                    return Poll::Ready(!lock(&self.relay).stopped);
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -376,7 +390,8 @@ fn forward(mut output: ProviderOutput, value: JsonValue) -> Forward {
     })
 }
 
-/// Octets a sequence reads before it yields, when no record completes among them.
+/// Octets a sequence reads before it yields, when no record completes among them, in however
+/// many pieces they come.
 const SCAN: usize = 8192;
 
 /// A response read record by record, or event by event.
@@ -387,6 +402,10 @@ struct Sequence {
     /// Offered octets, read from `at`.
     chunk: Vec<u8>,
     at: usize,
+    /// Octets read in all, held to `limits.stream_bytes`.
+    total: usize,
+    /// Octets read since the call last let go of its thread, never more than `SCAN`.
+    scanned: usize,
     /// The final response, once received: its content follows, and ends the records.
     received: Option<Received>,
     finished: bool,
@@ -408,6 +427,8 @@ impl Sequence {
             headers,
             chunk: Vec::new(),
             at: 0,
+            total: 0,
+            scanned: 0,
             received: None,
             finished: false,
             cut: None,
@@ -605,7 +626,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
             self.transport_report.arm(Armed {
                 selected: plan.response_media.clone(),
                 head: self.head,
-                retain: self.provider.options.diagnostic_content_bytes,
+                // More would be past what the client keeps of a response, and count as cut off.
+                retain: (self.provider.options.diagnostic_content_bytes)
+                    .min(self.provider.options.limits.body_bytes),
             });
         }
         self.execution = Some(Box::pin(self.provider.transport.execute_with_report(
@@ -713,18 +736,24 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let Some(sequence) = self.sequence.as_mut() else {
             return Advance::Idle;
         };
-        let mut scanned = 0;
         let record = loop {
             if let Some(&byte) = sequence.bytes().get(sequence.at) {
-                if scanned == SCAN {
+                if sequence.scanned == SCAN {
+                    sequence.scanned = 0;
                     return Advance::Yield;
                 }
+                // The largest count is no total, also where 32 bits hold it.
+                if sequence.total == limits.stream_bytes && limits.stream_bytes != usize::MAX {
+                    let (name, bound) = ("limits.stream_bytes", limits.stream_bytes);
+                    break Err(response::Unread::Bound(name, bound));
+                }
                 sequence.at += 1;
-                scanned += 1;
+                sequence.total = sequence.total.saturating_add(1);
+                sequence.scanned += 1;
                 match sequence.records.push(byte, limits) {
                     Ok(None) => continue,
                     Ok(Some(record)) => break Ok(record),
-                    Err(unread) => break Err(unread),
+                    Err(unread) => break Err(unread.of_item()),
                 }
             }
             if sequence.received.is_none() {
@@ -749,7 +778,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
             match sequence.records.finish(limits) {
                 Ok(Some(record)) => break Ok(record),
                 Ok(None) => return Advance::Ended,
-                Err(unread) => break Err(unread),
+                Err(unread) => break Err(unread.of_item()),
             }
         };
         let (status, headers) = (sequence.status, &sequence.headers);
@@ -1202,7 +1231,12 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     let execution = this.execution.as_mut().expect("a pending execution");
                     match execution.as_mut().poll(cx) {
                         Poll::Pending if this.offered(cx) => continue,
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            if let Some(sequence) = &mut this.sequence {
+                                sequence.scanned = 0;
+                            }
+                            return Poll::Pending;
+                        }
                         Poll::Ready(outcome) => outcome,
                     }
                 };
@@ -1533,12 +1567,11 @@ impl PreparedSource {
             self.prepared.clone()
         }))
     }
-    /// Inspect a POST, PUT, PATCH, QUERY or additional method's request format before and
-    /// after a source change.
+    /// Inspect the request format of a binding's body before and after a source change.
     /// This looks only at the declaration and kind rules. An optional body can be
     /// omitted, and an elected format does not establish that a call will succeed.
     ///
-    /// Returns `None` for an explicit `media`, another method, no body, an unreadable
+    /// Returns `None` for an explicit `media`, no body, an unreadable
     /// binding, source or target, or a declaration with no comparable election.
     pub fn implicit_request_media(&self, binding: &str) -> Option<RequestMediaElection> {
         self.unnamed_body(binding)?.implicit_election()
@@ -1578,13 +1611,7 @@ impl PreparedSource {
             return None;
         }
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
-        if !matches!(
-            unit.operation.method(),
-            Method::Post | Method::Put | Method::Patch | Method::Query | Method::Extension(_)
-        ) {
-            return None;
-        }
-        unit.profile.as_ref().ok()?.sent_body()
+        unit.profile.as_ref().ok()?.body.as_ref()
     }
 }
 
@@ -1954,7 +1981,8 @@ fn preflight(
         .as_ref()
         .expect("bound checked the profile");
     let unchosen = profile
-        .sent_body()
+        .body
+        .as_ref()
         .filter(|_| profile.body_required && data.media.is_none())
         .and_then(|declared| content_media(declared, None).err())
         .filter(|stop| match stop {
@@ -1983,14 +2011,17 @@ fn predict(
     let profile = unit.profile.as_ref().expect("bound checked the profile");
     // A member map's constants are in every call, so one a call refuses at step 3
     // refuses them all.
-    let (emitted, mut totals) =
-        constant_defects(&data, &p, profile, profile.sent_body(), options, control)?;
+    let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
     // A member map whose body is a constant gives every call the same body, whatever its
     // parameter slots take. A call checks that body for Swagger 2.0 `readOnly` members before
     // it reads context, so a member it refuses refuses every call. A body taking input is
     // checked only in the call.
     if let Some(map) = data.input
-        && profile.sent_body().and_then(|b| b.swagger_body()).is_some()
+        && profile
+            .body
+            .as_ref()
+            .and_then(|b| b.swagger_body())
+            .is_some()
         && let Some(crate::binding::Slot::Const(value)) = map
             .get("body")
             .and_then(|s| crate::binding::Slot::read(s, true))
@@ -2014,7 +2045,8 @@ fn predict(
     // body whose election fails is refused before whatever the client would refuse.
     let first = |stop: Stop| {
         profile
-            .sent_body()
+            .body
+            .as_ref()
             .filter(|_| profile.body_required)
             .and_then(|declared| content_media(declared, data.media.as_deref()).err())
             .unwrap_or(stop)
@@ -2134,8 +2166,7 @@ fn refused_constant(
     let (mut input, _) =
         request::parameter_fields(&native, profile, limits, control, input, Some(data)).ok()?;
     if let Some(body) = native.given_body().ok()? {
-        let declared = profile.sent_body();
-        let (media, sent, _) = content(&body, profile, declared, data, limits, None).ok()?;
+        let (media, sent, _) = content(&body, profile, data, limits, None).ok()?;
         input = with_body(input, media, sent, &body.names, profile, data);
     }
     input = match elected {
@@ -2400,16 +2431,7 @@ fn prepare_request<T>(
         }
         let body = given
             .as_ref()
-            .map(|body| {
-                content(
-                    body,
-                    profile,
-                    profile.sent_body(),
-                    &data,
-                    &options.limits,
-                    Some(request),
-                )
-            })
+            .map(|body| content(body, profile, &data, &options.limits, Some(request)))
             .transpose()?;
         // The client's totals over the call's values, so far as they are known before context:
         // the parameters, the body and the `Accept` line.
@@ -2601,7 +2623,8 @@ fn read_only_member(
     cancellation: &Cancellation,
 ) -> Result<(), Stop> {
     let Some(schema) = profile
-        .sent_body()
+        .body
+        .as_ref()
         .and_then(|declared| declared.swagger_body())
     else {
         return Ok(());
@@ -2646,12 +2669,17 @@ fn content_media<'p>(
     declared: &'p crate::media::RequestMedia,
     media: Option<&'p str>,
 ) -> Result<(&'p str, crate::media::Form<'p>), Stop> {
-    if let Some((cause, remedy)) = declared.excluded_choice(media) {
+    if let Some(choice) = declared.excluded_choice(media) {
+        let class = if choice.unsupported {
+            crate::RefusalClass::NotSupported
+        } else {
+            crate::RefusalClass::Excluded
+        };
         return Err(classified(
             "body-unsendable",
-            cause,
-            crate::RefusalClass::Excluded,
-            remedy,
+            choice.cause,
+            class,
+            choice.remedy,
         ));
     }
     if let Some((cause, remedy)) = declared.unimplemented(media) {
@@ -2698,12 +2726,9 @@ fn content_media<'p>(
 /// text, each multipart field's name and each value it is given, and nothing of octets.
 /// `at` is where the body is in the input value, `None` for a literal of the binding, which
 /// a refusal of content that cannot be sent names with the media type and the reason.
-/// `declared` is the request body as the caller reads it: a call's
-/// ([`analysis::Profile::sent_body`]), or a pull's judgment's.
 fn content<'p>(
     given: &request::GivenBody<'_>,
     profile: &'p analysis::Profile,
-    declared: Option<&'p crate::media::RequestMedia>,
     data: &'p BindingData<'_>,
     limits: &dynamic_openapi_client::Limits,
     invocation: Option<&BindingRequest>,
@@ -2721,7 +2746,7 @@ fn content<'p>(
         Some(_) => "The request gives a body",
         None => "The binding's member map gives a constant body",
     };
-    let declared = declared.ok_or_else(|| request::body_undeclared(what))?;
+    let declared = (profile.body.as_ref()).ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media.as_deref();
     let (sent, mut form) = content_media(declared, media)?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
@@ -3095,12 +3120,10 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
 /// and the client's totals over
 /// the constants and the `Accept` line, which every call holds. The query names the
 /// constants emit, which a credential cannot share, are returned with those totals.
-/// `declared` is the request body as the caller reads it ([`content`]).
 pub(crate) fn constant_defects<'d>(
     data: &BindingData<'d>,
     p: &analysis::Prepared,
     profile: &analysis::Profile,
-    declared: Option<&crate::media::RequestMedia>,
     options: &crate::Options,
     control: &CancellationToken,
 ) -> Result<(security::SuppliedFields, request::Totals), Stop> {
@@ -3109,7 +3132,7 @@ pub(crate) fn constant_defects<'d>(
             let constants = request::mapped(map, None, &options.limits)?;
             let mut totals = request::constants(&constants, profile, &options.limits, control)?;
             if let Some(body) = constants.given_body()? {
-                let sent = content(&body, profile, declared, data, &options.limits, None)?;
+                let sent = content(&body, profile, data, &options.limits, None)?;
                 totals.add(sent.2);
             }
             (
@@ -3701,7 +3724,6 @@ mod tests {
                         names: Default::default(),
                     },
                     profile,
-                    profile.sent_body(),
                     &data,
                     limits,
                     None,
@@ -3805,7 +3827,6 @@ mod tests {
                     names: Default::default(),
                 },
                 profile,
-                profile.sent_body(),
                 &data,
                 &limits,
                 None,

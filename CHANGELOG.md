@@ -2,6 +2,40 @@
 
 ## Working draft
 
+- Let a stream read one record or event at a time go on for as long as the caller wants. The
+  limits of 4 MiB, 500,000 JSON values and, for a JSON sequence, 32 MiB of JSON text now hold for
+  each record or event instead of the whole stream. A host that wants a total sets the new
+  `limits.stream_bytes`. Every other response keeps its limits.
+
+- End a call whose response nests too deep or holds too many JSON values with
+  `openbindings.openapi.response`, as content that cannot be read (OA31-117, OA32-034). It was
+  `ERR_EXECUTION_FAILED`, which stays the end of a response past a size.
+
+- Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
+  nothing about the request. The operation was refused and left out of a pull. An operation of
+  any edition that holds a `$ref`, which OpenAPI does not define there, is still refused, and
+  the refusal names what it points to.
+
+- Send an OpenAPI 3.0 form whose member has a `type` that is not one type name, such as
+  `["string", "null"]`. In `multipart/form-data` a list leaves the member without a default
+  media type, so its `contentType` types the part, and only a value supplied without one is
+  refused. The whole body was refused unless the list was inline beside one concrete
+  `contentType`. A pull offers the form without a member that cannot be sent.
+
+- Send a multipart body whose Encoding Object requires a part header other than
+  `Content-Type`. RFC 7578 allows a form part no such header, so the part goes without it, and a
+  pull says so (`part-header-left-out`). The body was refused, also for a flaw in a header
+  that is never sent or a reference to one.
+
+- Send OpenAPI 3.2 content that is no sequence, such as JSON, whatever its `itemSchema` says, and
+  form data whose schema describes an object also whatever its `prefixEncoding` and
+  `itemEncoding` say. Those fields describe items that such content lacks. The binding was refused as `excluded`, a whole
+  query with an `itemSchema` too, and a pull left such a response type out of `Accept`.
+
+- Use an OpenAPI 3.2 `deepObject` parameter that declares an array beside an object without an
+  `arrayFormat`. That style takes only an object there, so no array is ever sent. The
+  binding was refused.
+
 - Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
   OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
   choice makes the body sendable.
@@ -20,8 +54,9 @@
   could name one operation where a full search names two. The report now says that the search
   stopped.
 
-- Answer `implicit_request_media` for a QUERY body and for a body of a method under
-  `additionalOperations`, so that a refresh can warn when their format comes open.
+- Answer `implicit_request_media` for a body under any method, so that a refresh can warn
+  when its format comes open, such as that of a Swagger 2.0 DELETE. It answered for
+  POST, PUT and PATCH only.
 
 - Give one value for each record or event of a final 2xx in OpenAPI 3.0 and 3.1, as it arrives,
   where the binding sets `responseRecords` to `true`. It applies to JSON Lines, NDJSON, JSON

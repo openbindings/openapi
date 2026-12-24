@@ -547,7 +547,22 @@ struct Key {
     encoding: Option<Value>,
     described: Option<usize>,
     formats: crate::formats::Choices,
-    excluded: Option<&'static str>,
+    excluded: Option<Exclusion>,
+}
+/// Why a body under a declared key is not sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exclusion {
+    /// The kind has no content for it, for this reason.
+    Kind(&'static str),
+    /// A 3.2 form whose parts may be a list, which this implementation does not write.
+    ListForm,
+}
+/// A selection that is not sent: why, what to do, and whether the kind admits it, so that
+/// only this implementation stands in the way.
+pub(crate) struct ExcludedChoice {
+    pub cause: Message,
+    pub remedy: crate::Remedy,
+    pub unsupported: bool,
 }
 /// Whether a body under this declared key may be read as a form: a form media type, or a
 /// range a binding's form `media` can apply.
@@ -831,8 +846,8 @@ impl RequestMedia {
         if media.by_format.is_some() && !media.explicit_swagger_json {
             media.alias = media.json_alias(|key| {
                 let declared = &body.media[key.described?];
-                let schema = declared.schema.as_ref().map(|schema| &schema.value);
-                declared.item_schema.is_none().then_some(schema)
+                let schemas = [&declared.schema, &declared.item_schema];
+                Some(schemas.map(|schema| schema.as_ref().map(|schema| &schema.value)))
             });
             media.hold_election(body.required);
         }
@@ -881,15 +896,10 @@ impl RequestMedia {
                 {
                     media.unusable = true;
                 }
-                key.excluded = if declared.item_schema.is_some() || key.media.sequential() {
-                    Some("sequential content has no single input value mapping (OA32-021)")
-                } else if key.media.kind() == "multipart"
-                    && (declared.prefix_encoding.is_some() || declared.item_encoding.is_some())
-                {
-                    Some("positional form parts have no named input mapping (OA32-021)")
-                } else {
-                    None
-                };
+                // An `itemSchema` describes the items of a sequential type alone (OA32-041).
+                key.excluded = key.media.sequential().then_some(Exclusion::Kind(
+                    "sequential content has no single input value mapping (OA32-021)",
+                ));
             }
             use dynamic_openapi_client::inspect::BodyFields;
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
@@ -921,17 +931,24 @@ impl RequestMedia {
                     }
                 }
             }
-            // A 3.0 multipart member's own contentType can stand in for a type list.
-            let parts = declared
-                .encoding
-                .as_ref()
-                .filter(|_| key.media.is("multipart", "form-data"));
             key.schema = reader.read(
                 declared.schema.as_ref(),
                 form_read(&key.media),
-                parts,
+                key.media.is("multipart", "form-data"),
                 budget,
             )?;
+            // These fields describe the items of an array (OA32-042). A form given as an array
+            // is not sent here, and only an object schema says that the form is none.
+            if edition32
+                && key.media.kind() == "multipart"
+                && (declared.prefix_encoding.is_some()
+                    || declared.item_encoding.is_some()
+                    || declared.item_schema.is_some())
+                && !matches!(&key.schema, Schema::Readable { wire, .. }
+                    if crate::form::describes_object(wire))
+            {
+                key.excluded = key.excluded.or(Some(Exclusion::ListForm));
+            }
         }
         use dynamic_openapi_client::inspect::Method;
         // Swagger 2.0's convention covers every method but PATCH (OA20-048).
@@ -976,7 +993,7 @@ impl RequestMedia {
             && media.keys.iter().enumerate().all(|(index, key)| {
                 key.media.excluded_multipart()
                     || (query
-                        && (key.excluded.is_some()
+                        && (matches!(key.excluded, Some(Exclusion::Kind(_)))
                             || key.media.concrete() && key.media.charset_unsendable()
                             || media.non_object_form_key(index, key)))
             })
@@ -1012,11 +1029,14 @@ impl RequestMedia {
     /// The key such a body is sent under without `media` when the declared keys are
     /// demonstrably one representation: each `application/json` or `text/json`, with the
     /// same parameters but for `charset=utf-8`, which JSON text always is (RFC 8259 section
-    /// 8.1), and the same schema. `schema` gives each key's schema, or `None` when it has
-    /// none to compare. Swagger keys share the body parameter's schema. The
+    /// 8.1), and the same `schema` and `itemSchema`. `schemas` gives each key's, or `None` when it
+    /// has none to compare. Swagger keys share the body parameter's schema. The
     /// `application/json` key is chosen before `text/json`, then the one with fewer
     /// parameters, and never by declaration order.
-    fn json_alias<'v>(&self, schema: impl Fn(&Key) -> Option<Option<&'v Value>>) -> Option<usize> {
+    fn json_alias<'v>(
+        &self,
+        schemas: impl Fn(&Key) -> Option<[Option<&'v Value>; 2]>,
+    ) -> Option<usize> {
         if self.unusable || !self.unreadable_keys.is_empty() || self.keys.len() < 2 {
             return None;
         }
@@ -1027,14 +1047,15 @@ impl RequestMedia {
                 .collect::<Vec<_>>()
         };
         let first = &self.keys[0];
-        let (parameters, shared) = (plain(&first.media), schema(first)?);
+        let (parameters, shared) = (plain(&first.media), schemas(first)?);
         for key in &self.keys {
             if !(key.media.is("application", "json") || key.media.is("text", "json"))
                 || plain(&key.media) != parameters
             {
                 return None;
             }
-            if !self.swagger && !same_schema(schema(key)?, shared) {
+            let own = schemas(key)?;
+            if !self.swagger && !(0..2).all(|at| same_schema(own[at], shared[at])) {
                 return None;
             }
         }
@@ -1172,20 +1193,6 @@ impl RequestMedia {
             binary_format_default: false,
             swagger_body: None,
         })
-    }
-    /// Whether a call's reading ([`crate::form_schema::Reader::part_types`]) can differ from
-    /// this one: a 3.0 `multipart/form-data` key with an Encoding Object whose schema keeps
-    /// the OA30-017 refusal at a type.
-    pub fn part_typed(&self) -> bool {
-        self.openapi30
-            && self.keys.iter().any(|key| {
-                key.media.is("multipart", "form-data")
-                    && key.encoding.is_some()
-                    && matches!(
-                        &key.schema,
-                        Schema::Detailed(issue) if issue.reason == crate::pull::FORM_DECLARATION
-                    )
-            })
     }
     /// Whether the body is a PATCH's.
     pub fn patch(&self) -> bool {
@@ -1424,7 +1431,7 @@ impl RequestMedia {
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
     }
     /// Explain a declared selection the kind excludes, even when an omitted body can dispatch.
-    pub fn excluded_choice(&self, media: Option<&str>) -> Option<(Message, crate::Remedy)> {
+    pub fn excluded_choice(&self, media: Option<&str>) -> Option<ExcludedChoice> {
         let (sent, index) = self.elect_key(media).or_else(|| {
             (media.is_none() && !self.unusable && self.keys.iter().all(|k| k.excluded.is_some()))
                 .then(|| self.keys.first().map(|k| (k.written.as_str(), 0)))
@@ -1432,24 +1439,45 @@ impl RequestMedia {
         })?;
         let parsed = Media::parse(sent)?;
         let reason = self.keys[index].excluded.or_else(|| {
-            parsed
-                .excluded_multipart()
-                .then_some("the kind sends multipart bodies only as multipart/form-data (OA31-073)")
+            parsed.excluded_multipart().then_some(Exclusion::Kind(
+                "the kind sends multipart bodies only as multipart/form-data (OA31-073)",
+            ))
         })?;
-        let cause = message!(
-            "The selected request media {:?} is excluded because {}.",
-            sent,
-            Message::from(reason)
-        );
-        Some(match self.usable_media(None) {
+        let (cause, unsupported) = match reason {
+            Exclusion::Kind(reason) => (
+                message!(
+                    "The selected request media {:?} is excluded because {}.",
+                    sent,
+                    Message::from(reason)
+                ),
+                false,
+            ),
+            Exclusion::ListForm => (
+                message!(
+                    "This implementation does not send a {:?} form whose parts may be a list. It sends one whose schema describes an object (OA32-042).",
+                    sent
+                ),
+                true,
+            ),
+        };
+        let (cause, remedy) = match self.usable_media(None) {
             Some(media) => (
                 message!("{} Set the binding's media to {:?}.", cause, media),
                 crate::Remedy::binding_data("/media").stated(),
+            ),
+            None if unsupported => (
+                cause,
+                crate::Remedy::implementation("multipart forms whose parts are a list"),
             ),
             None => (
                 cause,
                 crate::Remedy::description(format!("{}/content", self.body_pointer)),
             ),
+        };
+        Some(ExcludedChoice {
+            cause,
+            remedy,
+            unsupported,
         })
     }
 
@@ -2337,7 +2365,7 @@ mod tests {
         let patch = |keys: &[&str], comparable: bool| {
             let mut body = media(keys);
             body.by_format = Some(ByFormat::Patch);
-            body.alias = body.json_alias(|_| comparable.then_some(None));
+            body.alias = body.json_alias(|_| comparable.then_some([None; 2]));
             body.hold_election(false);
             body
         };

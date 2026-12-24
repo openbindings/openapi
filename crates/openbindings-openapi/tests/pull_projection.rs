@@ -4986,7 +4986,7 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
         ),
         Some(json!({"required":true,"content":{"multipart/mixed":{}}})),
         Some(json!({"required":true,"content":{"multipart/*+json":{}}})),
-        Some(json!({"content":{"multipart/related":{},"application/json":{"itemSchema":{}}}})),
+        Some(json!({"content":{"multipart/related":{},"application/jsonl":{"itemSchema":{}}}})),
     ] {
         let op = api["paths"]["/q"]["query"].as_object_mut().unwrap();
         if let Some(body) = body {

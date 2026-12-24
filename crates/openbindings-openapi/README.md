@@ -60,11 +60,13 @@ Records and events are delivered as they arrive only when the transport offers t
 content through its `TransportReport` while receiving it. Otherwise they are read from the
 retained content once the response ends. Either way, the configured limits still apply.
 The kinds promise no unbounded streaming, and no streaming on every host. A stream that never
-ends goes on until the caller cancels or a limit is reached. Three limits count the whole
-stream, also what was already delivered: `limits.body_bytes` (4 MiB unless set) every octet,
-`limits.nodes` (500,000 unless set) every JSON value in the records or event objects, and for
-a JSON sequence the SDK's 32 MiB for JSON text, which no option changes, the records' text.
-Raise the first two for a long stream.
+ends goes on until the caller cancels. The limits then hold for what is held, which is one
+record or event at a time: `limits.body_bytes` for the octets of one record, of one line of an
+event stream and of what one event keeps, `limits.nodes` and `limits.depth` for its value, and
+the SDK's 32 MiB for its JSON text. Values already delivered, and any number of comments and
+blank lines, add up to nothing, so a server can keep a call open and send for as long as it
+likes. A host that wants a total sets `limits.stream_bytes`. Content that the host does not
+offer as it arrives is held whole, and stays within `limits.body_bytes` as a whole.
 Without `responseRecords`, a 3.0 or 3.1 binding gives such content as one value once it is
 complete, an event stream as one string.
 
@@ -88,8 +90,8 @@ one source, `prepare_source(source, &cancellation)` reads it once, and the retur
 `PreparedSource` answers `preflight_details` for each binding key.
 
 To compare two source snapshots, call `implicit_request_media(binding_key)`
-on each prepared source. For a POST, PUT, PATCH, QUERY or additional method's body without a
-binding `media`, `RequestMediaElection::Format` carries the canonical type and
+on each prepared source. For a body under any method without a binding `media`,
+`RequestMediaElection::Format` carries the canonical type and
 `Open` means the author needs to choose. `None` means no comparison is
 available, including for an explicit selection or unavailable profile. This
 inspection predicts neither the presence of a body nor successful dispatch.
@@ -314,13 +316,14 @@ not offered, with `openbindings.openapi.*` codes.
 | `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
 | `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text; and a call's values together, as the client takes them: each parameter's name and text, the media type, a JSON body's text or each multipart field's name and value, the `Accept` line, the base URL, and each credential's scheme name, value and origin | `document-limit`; a call is refused (`input-limit`; see below) |
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |
-| `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused |
-| `limits.nodes` | 500,000 | JSON values in a document, in JSON response content, and in a call's values together, as the client takes them | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused (`input-limit`) |
+| `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response cannot become a value (`openbindings.openapi.response`); a call is refused |
+| `limits.nodes` | 500,000 | JSON values in a document, in JSON response content or one record or event of it, and in a call's values together, as the client takes them | the source is refused; a response cannot become a value (`openbindings.openapi.response`); a call is refused (`input-limit`) |
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, separately what authored member maps copy, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
-| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body, or one record or event of a response [read as it arrives](#records-and-events) | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.stream_bytes` | None (`usize::MAX`) | All the octets of a response read one record or event at a time as it arrives, separately as received and after decoding its content codings | the call fails as `ERR_EXECUTION_FAILED` after the values before it |
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
@@ -411,9 +414,9 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
-and the 3.0 delta corpus's 98 vectors give 98 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 130 merged vectors, 32 for 3.1, 8 for 3.0 and 90 for 3.2, and hold 14
+the 3.2 delta corpus's 294 vectors give 284 passes and 10 refusals,
+and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 122 merged vectors, 32 for 3.1, 3 for 3.0 and 87 for 3.2, and hold 3
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1239,9 +1242,11 @@ character, text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
 reads in the form's charset. A non-identity coding sends the supplied encoded string as text with one `Content-Transfer-Encoding` header. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
-`"null"` chooses by its other type. A required Encoding header other than `Content-Type`
-makes the request body unusable, and so, in either form, does a `contentType` that is not
-a media type, even for a member not sent. A member whose media type OAS's defaults take
+`"null"` chooses by its other type. A part goes without any other header its
+Encoding Object declares, also a required one, since RFC 7578 allows a form part none
+(OA31-083), and pull says so for a required one of a member the schema declares
+(`part-header-left-out`), a transfer header that names no coding included. In either form a
+`contentType` that is not a media type makes the request body unusable, even for a member not sent. A member whose media type OAS's defaults take
 from its value, with no property schema or a `type` naming no row of the default table,
 is a part under that value's media type: an object or array `application/json`, any other
 value `text/plain`, an array member one part per item by each item's value. Under OAS's
@@ -1270,8 +1275,10 @@ explicit `contentType`. The adapter frames composed 3.0 multipart bodies from th
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013). The kind refuses supplied request content, and pull omits the payload member.
 In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109).
-A 3.0 operation without `responses` lacks a required field (OA30-009), so its target is unusable
-(`operation-responses-absent`).
+A 3.0 operation without `responses` lacks a required field, but the field says nothing about the
+request, so the call is sent, with no `Accept` (OA30-009). An operation that holds a `$ref`,
+which no edition defines there, is not supported yet: OA31-023 ignores the field, but this
+implementation refuses the operation and names what it points to.
 
 A 3.0 form body follows OAS 3.0.4's form rules (OA30-014 to OA30-020), which differ from
 the above in four places. In `multipart/form-data` an Encoding Object's `style`, `explode`
@@ -1294,22 +1301,16 @@ so a static reference supplies its target’s wire facts. If the reference canno
 a member that needs those facts refuses when supplied. Other members can still be sent. A multipart member whose media type its value decides is a
 part as in 3.1.
 
-An absent 3.0 `type` keeps that fallback, but a `type` holding a list of type names is
-malformed, and it makes the `multipart/form-data` body declaration unusable even when the
-other parts are sound. The one exception is a direct inline property of the body's own
-schema whose `encoding.<member>.contentType` names a single concrete media type the
-adapter can send. For example, if a `meta` property has `"type": ["string", "null"]`
-and the supplied value is the object `{"n":1}`, that object is sent as one
-`application/json` part when `encoding.meta.contentType` is `application/json`. It is
-refused when that Encoding Object is absent. When the Encoding Object names `text/plain`,
-that object is refused, but a supplied string could be sent as `text/plain`. The
-exception covers only that shape in `multipart/form-data` content. It does not apply to
-a property reached by `$ref` or by `allOf`, `oneOf` or `anyOf`; to array `items`; to a
-schema that also declares `format: binary` or `format: byte`, or a malformed `nullable`
-or `format`; to form-urlencoded content; to a transfer coding; or to a list holding an
-invalid or repeated type name. Pull still warns
-about the malformed schema and does not derive an input contract from that list. No
-binding member is added for this case.
+An absent 3.0 `type` keeps that fallback. OAS 3.0 has no list of types, so in
+`multipart/form-data` a `type` holding a list gives its member, or that member's items, no
+default media type, whether the list is in the member's own schema, behind a `$ref` or in
+an `allOf` entry (OA30-017). The member's own `encoding.<member>.contentType` then types its
+part. For example, with `"type": ["string", "null"]` and `contentType` `application/json`,
+the value `{"n":1}` is sent as one `application/json` part. Without a `contentType` a
+supplied value is refused (`body-unsendable`), and a body without the member is sent. Pull
+then offers the form without that member, says so with `form-member-not-sendable`, and
+offers no form that requires it. In form-urlencoded content the value decides, as it does
+for any other `type` that names no 3.0 type.
 
 ### Fields the kinds set
 
@@ -1404,11 +1405,12 @@ most one value.
   maps, including a 3xx that is not followed, which [redirects](#redirects) describe.
   `openbindings.openapi.response` is a complete final response that cannot become a
   value: content in a media or charset the kinds cannot read, malformed JSON, a coding
-  still on the body, or content on a 205. Neither carries data, so no status, header or
+  still on the body, content on a 205, or content that nests deeper than `limits.depth` or
+  holds more values than `limits.nodes`. Neither carries data, so no status, header or
   body reaches the caller; the host may have that response's status, `Retry-After` and
-  content as [diagnostics](#embedding) of its own. Content beyond a bound this
-  implementation keeps, such as `body_bytes`, `depth` or `nodes`, is an exchange failure,
-  since bounds are host policy. They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
+  content as [diagnostics](#embedding) of its own. Content beyond a size this
+  implementation bounds, such as `body_bytes`, was not taken in whole, so it is an exchange
+  failure (OA31-117). They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
 
 How content becomes a value:
 
@@ -1627,7 +1629,7 @@ For mixed content an outer array supplies field occurrences. An inner
 array supplies the positions for one occurrence, so `[[1]]` can send
 one JSON number whereas `[1]` lacks a positional array. Each supplied
 position needs a concrete JSON, plain text or octet-stream media type.
-Further nesting, extra required part headers, top-level positional requests
+Further nesting, top-level positional requests
 and decoding multipart responses are outside this profile.
 
 ## Swagger 2.0 preview
@@ -2151,8 +2153,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   `patternProperties` or `unevaluatedProperties`. The adapter reads the same schemas'
   own `type` and refuses a part whose media type the client would choose otherwise,
   before any challenge, and a pull does not offer a multipart body it refuses whatever
-  the value. A 3.0 list of type names instead makes the whole body unusable, with the
-  one exception [request media](#request-media) gives. The client would need to take the part media type the adapter elects
+  the value. For a 3.0 `type` that is not one type name the adapter writes the body itself
+  ([request media](#request-media)). The client would need to take the part media type the adapter elects
   whenever no `contentType` is declared. It also reads a fact of the body schema for
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
@@ -2165,10 +2167,9 @@ serialization, without the fragment, as the kinds do (OA31-114).
   any but JSON Schema 2020-12, OAS 3.1's two and OAS 3.2's, an `$id` that is not a string
   naming a URI reference with no user information and no fragment, or an `$anchor` or
   `$dynamicAnchor` that is not an anchor name. Under a concrete form key the client's
-  description already refuses such a body schema, so only a range key reaches it. It reads each Encoding Object it applies as
-  an object, and each Encoding header but `Content-Type` as a Header Object, with no `name`
-  or `in`. The adapter refuses each of these before any challenge, an Encoding Object or
-  header for any member, and a pull does not offer a required body holding one and offers
+  description already refuses such a body schema, so only a range key reaches it. It reads each Encoding Object it applies, and its
+  `headers`, as an object. The adapter refuses each of these before any challenge, an Encoding
+  Object for any member, and a pull does not offer a required body holding one and offers
   an optional one without its body; a member the schema does not declare, for which the
   client reads such a schema, is refused when sent, so a schema declaring no member then
   offers no body. The client takes
@@ -2367,7 +2368,7 @@ kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, as `request-body-dialect-unsupported` for an unsupported dialect, or under the form rule that
 makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
-objects, `form-content-type-unusable`, `form-header-unusable`,
+objects, `form-content-type-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
@@ -2563,7 +2564,7 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 `ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
 `cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
 `request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
-`operation-responses-absent` under the 3.0 kind (`OA30-009`), `path-template-unmatched`
+`path-template-unmatched`
 (`OA31-031`), naming the template expression no path parameter corresponds to or the path
 parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
 naming by its JSON Pointer the effective parameter whose reference does not resolve in the
@@ -2574,7 +2575,7 @@ declare `required: true`, `response-declaration-unusable` (OA31-023) for a scala
 response declaration, `request-charset-unsendable` (`OA31-074`) for a required body
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
-`form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
+and `form-part-unsendable` for a member the body
 requires whose transfer coding declarations conflict (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is

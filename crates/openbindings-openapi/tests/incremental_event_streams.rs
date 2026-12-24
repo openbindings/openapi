@@ -204,10 +204,10 @@ fn bound(kind: &str, document: &Value, output: Option<Value>) -> BindingRequest 
     sdk::request(kind, &data, &binding, None)
 }
 
-fn provider(host: &Host, body_bytes: Option<usize>) -> OpenApi<Host> {
+fn provider(host: &Host, stream_bytes: Option<usize>) -> OpenApi<Host> {
     let mut options = Options::default();
-    if let Some(body_bytes) = body_bytes {
-        options.limits.body_bytes = body_bytes;
+    if let Some(stream_bytes) = stream_bytes {
+        options.limits.stream_bytes = stream_bytes;
     }
     OpenApi::new(options).unwrap().with_transport(host.clone())
 }
@@ -513,13 +513,13 @@ async fn content_that_ends_early_delivers_the_same_events_offered_or_retained() 
 
 #[tokio::test]
 async fn a_limit_reached_after_an_event_keeps_it_and_names_the_limit() {
-    // `limits.body_bytes` counts every octet of the stream received so far.
+    // `limits.stream_bytes` counts every octet of the stream received so far.
     let host = Host::new(200, &[b"data: a\n\n", b"data: b\n\n"], true);
     let provider = provider(&host, Some(12));
     let (values, terminal, limit, _) = run(&provider, None).await;
     assert_eq!(values, texts(&[r#"{"data":"a"}"#]));
     assert_eq!(terminal, Err(FAILED.into()));
-    assert_eq!(limit.as_deref(), Some("limits.body_bytes"));
+    assert_eq!(limit.as_deref(), Some("limits.stream_bytes"));
     assert!(host.refused.get());
 }
 
@@ -699,7 +699,10 @@ async fn failure_reads_an_event_stream_as_one_array() {
         let host = Host::new(503, &[b"data: abcdef\n\n"], observe);
         let binding = json!({"path": "/events", "method": "get", "failure": ["503"]});
         let request = sdk::request(KIND_32, &data, &binding, None);
-        let (values, end) = sdk::drive(&provider(&host, Some(4)), request, &["{}"]).await;
+        let mut options = Options::default();
+        options.limits.body_bytes = 4;
+        let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
+        let (values, end) = sdk::drive(&provider, request, &["{}"]).await;
         assert!(values.is_empty() && end.is_err());
     }
 }

@@ -234,18 +234,17 @@ async fn reusable_media_retains_constraints_and_excluded_media_send_nothing() {
         "#/schemas/Filter",
         "{result}"
     );
-    for field in ["itemEncoding", "itemSchema"] {
-        let mut conflict = api.clone();
-        conflict["components"]["mediaTypes"]["Search"][field] = json!({});
-        let source = wire::source(KIND_32, &conflict, None);
+    // Positional encodings beside `encoding` are a conflict. An `itemSchema` describes the
+    // items of a sequential media type alone (OA32-041), so here it changes nothing.
+    for (field, sent) in [("itemEncoding", 0), ("itemSchema", 1)] {
+        let mut changed = api.clone();
+        changed["components"]["mediaTypes"]["Search"][field] = json!({});
+        let source = wire::source(KIND_32, &changed, None);
         let input = r#"{"querystring":{"filter":{"from":"x"}}}"#;
         let data = json!({"path":"/sales","method":"get"});
-        assert!(
-            wire::call_bound(&provider, &source, &data, &[input], None)
-                .await
-                .is_err()
-        );
-        assert!(seen.borrow().is_empty());
+        let result = wire::call_bound(&provider, &source, &data, &[input], None).await;
+        assert_eq!(result.is_ok(), sent == 1, "{field}: {result:?}");
+        assert_eq!(seen.borrow_mut().drain(..).count(), sent, "{field}");
     }
 }
 

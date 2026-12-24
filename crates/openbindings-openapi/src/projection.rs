@@ -2015,10 +2015,7 @@ impl<'a> Projector<'a> {
         else {
             return Unknown("no single representation");
         };
-        if !key.eq_ignore_ascii_case("application/json")
-            || media.get("$ref").is_some()
-            || media.get("itemSchema").is_some()
-        {
+        if !key.eq_ignore_ascii_case("application/json") || media.get("$ref").is_some() {
             return Unknown("unsupported representation");
         }
         let Some(schema) = media.get("schema") else {
@@ -2229,13 +2226,17 @@ impl<'a> Projector<'a> {
             // rule names the reason, as it does for a form chosen alone.
             let parts = binding.and_then(|b| b.part_media);
             if profile.body_required
-                && let Some((message, remedy)) =
+                && let Some(choice) =
                     requested.excluded_choice(binding.and_then(|b| b.media.as_deref()))
             {
                 return Ok(Err(Omission {
-                    code: "request-representation-excluded",
-                    message: Some(message.into()),
-                    remedy,
+                    code: if choice.unsupported {
+                        FORM_UNIMPLEMENTED
+                    } else {
+                        "request-representation-excluded"
+                    },
+                    message: Some(choice.cause.into()),
+                    remedy: choice.remedy,
                 }));
             }
             // An optional body elected by format, a PATCH's among them, is left out under a sole
@@ -2448,6 +2449,33 @@ impl<'a> Projector<'a> {
                             crate::stop::quoted(field)
                         );
                         notes.push(("part-transfer-encoding", message, None));
+                    }
+                    for (field, header, declaration) in &form.headers_left_out {
+                        // One that does not resolve requires nothing.
+                        let Ok(declaration) =
+                            analysis::resolved(&self.document, declaration, ReferenceKind::Header)
+                        else {
+                            continue;
+                        };
+                        if declaration.get("required").and_then(|r| r.as_bool()) != Some(true) {
+                            continue;
+                        }
+                        let why = if !header.eq_ignore_ascii_case("content-transfer-encoding") {
+                            ". RFC 7578 allows a form part no such header"
+                        } else if form.transfer.iter().any(|(coded, _)| coded == field)
+                            || crate::form::may_settle_coding(&declaration)
+                        {
+                            continue;
+                        } else {
+                            " without saying which coding"
+                        };
+                        let message = format!(
+                            "The part of the multipart member {} is sent without the header {}, which its Encoding Object requires{why} (OA31-083).",
+                            crate::stop::quoted(field),
+                            crate::stop::quoted(header)
+                        );
+                        self.charge(message.len())?;
+                        notes.push(("part-header-left-out", message, None));
                     }
                     for name in &form.missing_part_media {
                         let (message, remedy) = crate::form::part_media_required(name);
@@ -3996,7 +4024,7 @@ impl<'a> Projector<'a> {
                 };
                 if self.kind == Kind::OpenApi32
                     && !crate::media::item_sequence(&media)
-                    && (media.sequential() || fields.item_schema.is_some())
+                    && media.sequential()
                 {
                     excluded_success |= response.status != "default";
                     let message = format!(
@@ -4139,20 +4167,22 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
 /// gives as one value unless it asks for each (OA31-137, OA31-143).
 fn one_value_note(media: &Media) -> String {
     let events = crate::media::event_stream(media);
-    let (item, output) = if events {
+    let (item, form, output) = if events {
         (
             "event",
-            "make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead (OA31-137, OA31-143)",
+            ",",
+            "make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead. If the stream ends with [DONE], use \"data = '[DONE]' ? () : $json(data)\" (OA31-137, OA31-143)",
         )
     } else {
         (
             "record",
+            ", in Base64,",
             "make the operation's output describe one record (OA31-137)",
         )
     };
     let media = crate::stop::quoted(&media.canonical());
     format!(
-        "The response content {media} is given as one value, and only once it is complete. To get one value for each {item} as it arrives, set \"responseMedia\" to {media} and \"responseRecords\" to true in the binding's data, and {output}."
+        "The response content {media} is given as one value{form} and only once it is complete. To get one value for each {item} as it arrives, set \"responseMedia\" to {media} and \"responseRecords\" to true in the binding's data, and {output}."
     )
 }
 

@@ -446,22 +446,90 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
         )
     };
     let string = json!({"type": "string"});
-    // A required Encoding header other than Content-Type makes the body unusable (OA31-083).
+    // A part goes without another header its Encoding Object requires (OA31-083), and pull says so.
     let header = form(
         "3.1.2",
         json!({"type": "object", "properties": {"f": string}}),
-        json!({"f": {"headers": {"X-Rate": {"required": true, "schema": string}}}}),
+        json!({"f": {"headers": {
+            "X-Rate": {"required": true, "schema": string},
+            "X-Note": {"schema": string}
+        }}}),
     );
-    let entry = omitted(&report(KIND_31, &header).await, "/paths/~1upload/post");
-    assert_eq!(entry["status"], "excluded");
-    assert_eq!(entry["rule"], "OA31-083");
-    assert!(
-        entry["message"]
-            .as_str()
-            .unwrap()
-            .contains(r#"requires the part header "X-Rate""#),
-        "{entry}"
+    let rows = report(KIND_31, &header).await;
+    let row = added(&rows, "post_upload");
+    let notes = row["lossy"].as_array().unwrap();
+    let left: Vec<_> = notes
+        .iter()
+        .filter(|n| n["reasonCode"] == "openbindings.openapi.part-header-left-out")
+        .collect();
+    assert_eq!(left.len(), 1, "{rows}");
+    assert_eq!(
+        left[0]["message"],
+        r#"The part of the multipart member "f" is sent without the header "X-Rate", which its Encoding Object requires. RFC 7578 allows a form part no such header (OA31-083)."#
     );
+    // A member that cannot be sent is left out, and no note says how it goes (OA30-017).
+    let listed = json!({"type": ["string", "null"], "format": "byte"});
+    let api = form(
+        "3.0.4",
+        json!({"type": "object", "properties": {"f": listed, "g": string}}),
+        json!({}),
+    );
+    let rows = report(KIND_30, &api).await;
+    let notes = added(&rows, "post_upload")["lossy"].to_string();
+    assert!(notes.contains("OA30-017"), "{notes}");
+    assert!(!notes.contains("part-transfer-encoding"), "{notes}");
+    // The note is true and complete: a declared member, a header behind a reference, and a
+    // transfer header that settles no coding.
+    let required = |schema: Value| json!({"required": true, "schema": schema});
+    let transfer = "Content-Transfer-Encoding";
+    let sent_without = |header: &str, why: &str| {
+        Some(format!(
+            r#"The part of the multipart member "f" is sent without the header "{header}", which its Encoding Object requires{why} (OA31-083)."#
+        ))
+    };
+    for (member, name, header, said) in [
+        ("ghost", "X-A", required(string.clone()), None),
+        // What is not sent is not read, so a wrong declaration of it changes nothing (OA31-023).
+        ("f", "X-A", json!(5), None),
+        ("f", "X-A", json!({"$ref": 3}), None),
+        (
+            "f",
+            "X-A",
+            json!({"$ref": "#/components/headers/Need"}),
+            sent_without("X-A", ". RFC 7578 allows a form part no such header"),
+        ),
+        (
+            "f",
+            "X-A",
+            json!({"$ref": "#/components/headers/None"}),
+            None,
+        ),
+        (
+            "f",
+            transfer,
+            required(string.clone()),
+            sent_without(transfer, " without saying which coding"),
+        ),
+        (
+            "f",
+            transfer,
+            required(json!({"type": "string", "enum": ["base64"]})),
+            None,
+        ),
+    ] {
+        let mut api = form(
+            "3.1.2",
+            json!({"type": "object", "properties": {"f": string}}),
+            json!({member: {"headers": {name: header}}}),
+        );
+        api["components"]["headers"] = json!({"Need": required(string.clone())});
+        let rows = report(KIND_31, &api).await;
+        let notes = added(&rows, "post_upload")["lossy"].as_array().cloned();
+        let left = (notes.into_iter().flatten())
+            .find(|n| n["reasonCode"] == "openbindings.openapi.part-header-left-out")
+            .map(|n| n["message"].as_str().unwrap().to_owned());
+        assert_eq!(left, said, "{member} {name}: {rows}");
+    }
     // Required and optional byte members both offer the encoded text and disclose the header.
     for required in [json!(["f"]), json!([])] {
         let mut schema =
@@ -2061,40 +2129,44 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
 }
 
 #[tokio::test]
-async fn a_reference_in_place_of_a_30_operation_names_its_file() {
-    let api = description(
-        "3.0.4",
-        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},"/other":{"get":{}}}),
-        json!({}),
-    );
-    let report = report(KIND_30, &api).await;
-    let row = omitted(&report, "/paths/~1jobs/get");
-    assert_eq!(row["rule"], "OA30-009");
-    let private = omitted(&report, "/paths/~1private/get");
-    let plain = omitted(&report, "/paths/~1other/get");
-    for entry in [&row, &private, &plain] {
-        assert_eq!(
-            entry["reasonCode"],
-            "openbindings.openapi.operation-responses-absent"
+async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let api = description(
+            version,
+            json!({
+                "/jobs":{"get":{"$ref":"jobs.yaml#/list"}},
+                "/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},
+                "/number":{"get":{"$ref":5,"responses":empty()}},
+                "/other":{"get":{"operationId":"other"}}
+            }),
+            json!({}),
         );
-        assert_eq!(entry["rule"], "OA30-009");
+        let report = report(kind, &api).await;
+        for (name, shown) in [
+            ("jobs", r#"holds "$ref": "jobs.yaml#/list""#),
+            (
+                "private",
+                r#"holds "$ref": "https://docs.example.test/a@b.yaml#/list""#,
+            ),
+            ("number", r#"holds a "$ref""#),
+        ] {
+            let row = omitted(&report, &format!("/paths/~1{name}/get"));
+            assert_eq!(row["status"], "implementation-unsupported", "{row}");
+            assert_eq!(row["details"]["class"], "notSupported", "{row}");
+            assert_eq!(
+                row["reasonCode"],
+                "openbindings.openapi.operation-description-unavailable"
+            );
+            assert_eq!(
+                row["message"],
+                format!(
+                    "The Operation Object {shown}, which OpenAPI does not define there. This implementation cannot call such an operation. Correct the description at /paths/~1{name}/get/$ref."
+                ),
+                "{version}"
+            );
+        }
+        added(&report, "other");
     }
-    assert_eq!(
-        private["message"],
-        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009). Correct the description at /paths/~1private/get/responses."#
-    );
-    let message = row["message"].as_str().unwrap();
-    assert!(
-        message
-            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009). Correct the description at /paths/~1jobs/get/responses."#,
-        "{message}"
-    );
-    assert!(
-        !omitted(&report, "/paths/~1other/get")["message"]
-            .as_str()
-            .unwrap()
-            .contains("$ref")
-    );
 }
 
 #[tokio::test]
@@ -2518,98 +2590,62 @@ async fn form_schema_diagnostics_distinguish_invalid_sites_from_unsupported_dial
 }
 
 #[tokio::test]
-async fn a_30_type_list_a_part_content_type_lets_a_call_send_gives_pull_no_contract() {
-    // OA30-017: a 3.0 `type` list names no 3.0 type. A member's own contentType decides how
-    // a call sends its part, but pull derives no input from the list: a required body is
-    // omitted at the type, an optional one is left out with that reason, and a saved
-    // binding is not judged against a contract. A call through that binding still sends.
-    let form = |meta: Value| {
-        json!({"multipart/form-data": {
-            "schema": {"type": "object", "properties": {"meta": meta, "note": {"type": "string"}}},
-            "encoding": {"meta": {"contentType": "application/json"}}
-        }})
+async fn a_pull_offers_a_30_form_whose_member_has_a_type_list() {
+    // OA30-017: a member's own contentType types its part, whatever its `type` holds. Without
+    // one the list leaves no media type, so pull offers the form without that member, says
+    // so, and offers no form that needs it.
+    let form = |encoded: bool, required: Value| {
+        let mut media = json!({"schema": {"type": "object", "required": required, "properties": {
+            "meta": {"$ref": "#/components/schemas/Listed"}, "note": {"type": "string"}}}});
+        if encoded {
+            media["encoding"] = json!({"meta": {"contentType": "application/json"}});
+        }
+        json!({"post": {"responses": empty(),
+            "requestBody": {"required": true, "content": {"multipart/form-data": media}}}})
     };
-    let listed = form(json!({"type": ["string", "null"]}));
     let doc = description(
         "3.0.3",
         json!({
-            "/upload": {"post": {"responses": empty(),
-                "requestBody": {"required": true, "content": listed.clone()}}},
-            "/optional": {"post": {"responses": empty(), "requestBody": {"content": listed}}},
-            "/valid": {"post": {"responses": empty(),
-                "requestBody": {"required": true, "content": form(json!({"type": "string"}))}}}
+            "/typed": form(true, json!(["meta"])),
+            "/bare": form(false, json!(["note"])),
+            "/needed": form(false, json!(["meta"]))
         }),
-        json!({}),
+        json!({"schemas": {"Listed": {"type": ["string", "null"]}}}),
     );
-    let at = |path: &str| {
-        format!(
-            "/paths/~1{path}/post/requestBody/content/multipart~1form-data/schema/properties/meta/type"
-        )
-    };
-    let result = sdk::result_json(
-        &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&doc, None)).await,
-    );
+    let data = sdk::source_data(&doc, None);
+    let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_30, &data).await);
     let rows = &result["report"];
-    let row = omitted(rows, "/paths/~1upload/post");
-    assert_eq!(
-        row["reasonCode"], "openbindings.openapi.form-schema-declaration-unusable",
-        "{row}"
-    );
-    assert_eq!(row["rule"], "OA31-023");
-    assert_eq!(
-        row["details"]["remedy"],
-        remedy("description", &at("upload"))
-    );
-    let message = row["message"].as_str().unwrap();
-    assert!(
-        message.contains(&at("upload")) && message.contains("(OA30-017, OA31-023)"),
-        "{message}"
-    );
     let operations = &result["additions"]["operations"];
-    assert!(operations.get("post_upload").is_none(), "{operations}");
-    // The optional body is left out of the input, and the loss names the type.
-    let entry = added(rows, "post_optional");
-    let loss = entry["lossy"]
+    let members = |name: &str| &operations[name]["input"]["properties"]["payload"]["properties"];
+    added(rows, "post_typed");
+    assert!(members("post_typed").get("meta").is_some(), "{operations}");
+    let bare = added(rows, "post_bare");
+    assert!(members("post_bare").get("meta").is_none(), "{operations}");
+    assert!(members("post_bare").get("note").is_some(), "{operations}");
+    let note = bare["lossy"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|w| w["reasonCode"] == "openbindings.openapi.request-body-not-sendable")
-        .unwrap_or_else(|| panic!("{entry}"));
-    assert!(
-        loss["message"].as_str().unwrap().contains(&at("optional")),
-        "{loss}"
+        .find(|note| note["reasonCode"] == "openbindings.openapi.form-member-not-sendable");
+    let note = note.unwrap_or_else(|| panic!("{bare}"));
+    assert_eq!(
+        note["message"],
+        "The form member \"meta\" was omitted. Its schema gives no default media type, and its Encoding Object no contentType (OA30-017). Correct the description at /components/schemas/Listed."
     );
     assert_eq!(
-        loss["details"]["remedy"],
-        remedy("description", &at("optional"))
+        note["details"]["remedy"],
+        remedy("description", "/components/schemas/Listed")
     );
-    let input = &operations["post_optional"]["input"]["properties"];
-    assert!(input.get("payload").is_none(), "{input}");
+    let needed = omitted(rows, "/paths/~1needed/post");
+    let message = needed["message"].as_str().unwrap();
     assert!(
-        !result["additions"]
-            .to_string()
-            .contains(r#"["string","null"]"#),
-        "{result}"
+        message.contains("meta") && message.contains("(OA30-017)"),
+        "{message}"
     );
-    // A valid member under the same contentType is offered as before.
-    added(rows, "post_valid");
     assert_eq!(
-        operations["post_valid"]["input"]["properties"]["payload"]["properties"]["meta"],
-        json!({"type": "string"})
+        needed["details"]["remedy"],
+        remedy("description", "/components/schemas/Listed")
     );
-    // A saved binding of the omitted target is unassessed for the same reason.
-    let data = json!({"path": "/upload", "method": "post"});
-    let existing = recheck(KIND_30, &doc, &data).await;
-    assert_eq!(existing["status"], "unassessed", "{existing}");
-    assert_eq!(existing["reasonCode"], row["reasonCode"]);
-    assert_eq!(existing["details"]["remedy"], row["details"]["remedy"]);
-    // The manual mapping still dispatches: the member's contentType decides its part.
-    let request = sdk::request(KIND_30, &sdk::source_data(&doc, None), &data, None);
-    let input = sdk::value(&json!({"body": {"meta": {"n": 1}, "note": "y"}}));
-    match OpenApi::default().call_result(&request, Some(&input)).await {
-        Ok(Call::Sent) => {}
-        other => panic!("{other:?}"),
-    }
 }
 
 /// The report of a later pull over a source and one binding, `target`, with `data`.

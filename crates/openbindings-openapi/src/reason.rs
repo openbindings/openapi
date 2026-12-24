@@ -122,8 +122,6 @@ reasons! {
     "additional-operation-unusable" Unusable;
     "trace-unsendable" CannotBeSent "OA31-109":
         "A TRACE request cannot carry the content, credential, cookie or header the operation requires (OA31-109).";
-    "operation-responses-absent" Unusable "OA30-009" @ Description "/responses":
-        "The operation lacks its required responses field (OA30-009).";
     "response-declaration-unusable" Unusable "OA31-023" @ Description "/responses":
         "A response media declaration is malformed (OA31-023).";
     "response-media-key-unusable" Unusable "OA31-105":
@@ -143,8 +141,6 @@ reasons! {
         "A required cookie parameter cannot be sent (OA31-072).";
     "content-parameter-unusable" "OA31-063":
         "A required content parameter's media type cannot be sent (OA31-063, OA31-074).";
-    "querystring-media-excluded" Excluded "OA32-014":
-        "A whole query takes JSON or an application/x-www-form-urlencoded form (OA32-014).";
     "querystring-media-unimplemented" NotSupported @ Implementation "the declared whole-query media":
         "This implementation sends JSON or an application/x-www-form-urlencoded form as a whole query (OA32-014).";
     "deep-object-shape-unusable" "OA31-059":
@@ -183,8 +179,6 @@ reasons! {
         "The encoding of the required form body is malformed (OA31-023).";
     "form-content-type-unusable" "OA31-078":
         "A contentType of the required form body is unusable (OA31-078).";
-    "form-header-unusable" "OA31-083":
-        "The required multipart body needs a part header that nothing supplies (OA31-083).";
     "form-part-unsendable" "OA31-084":
         "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary (OA31-084).";
     // Its servers and security.

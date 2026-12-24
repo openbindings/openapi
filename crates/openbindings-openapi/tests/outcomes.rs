@@ -929,10 +929,8 @@ async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
             .with_transport(host(vec![reply(200, body)], Seen::default()));
         let (result, why) =
             sdk::diagnosed(&provider, sdk::request(KIND_31, &data, &binding, None), &[]).await;
-        assert_eq!(
-            &*result.unwrap_err().to_json().unwrap().bytes(),
-            br#"{"code":"ERR_EXECUTION_FAILED"}"#
-        );
+        // Taken in whole, it cannot be read (OA31-117).
+        assert_eq!(result.unwrap_err().code(), CODE_RESPONSE);
         let why = why.unwrap();
         assert_eq!(sdk::openapi(&why).limit(), Some(limit));
         let description = if limit == "limits.nodes" {

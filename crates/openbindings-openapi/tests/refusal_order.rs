@@ -2514,8 +2514,7 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
     // index, which refuses a node that is not a schema (an object, or in 3.1 a boolean), and
     // in 3.1 one holding `$schema` where no resource begins, an `$id` that is not a string
     // or names a fragment, or an `$anchor` or `$dynamicAnchor` that is not an anchor name.
-    // It reads each Encoding Object it applies, and each Encoding header but `Content-Type`
-    // as a Header Object. Each is refused before any challenge; a pull does not offer a
+    // It reads each Encoding Object it applies and its `headers`. Each is refused before any challenge; a pull does not offer a
     // required body holding one and offers an optional one without it.
     let string = json!({"type": "string"});
     let dialect = "https://json-schema.org/draft/2020-12/schema";
@@ -2600,14 +2599,9 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
             r#"{"body":{"p":["a"]}}"#,
         ),
     ];
-    // Encoding Objects and headers the client cannot read make the body unusable here,
+    // Encoding Objects the client cannot read make the body unusable here,
     // whatever is sent.
-    for encoding in [
-        json!({"p": "text/plain"}),
-        json!({"p": {"headers": {"X-Trace": 5}}}),
-        json!({"p": {"headers": {"X-Trace": {"name": "X-Trace", "schema": string}}}}),
-        json!({"p": {"headers": {"X-Trace": {"in": "header"}}}}),
-    ] {
+    for encoding in [json!({"p": "text/plain"}), json!({"p": {"headers": 5}})] {
         cases.push((
             "3.1.2",
             json!({"p": string, "w": string}),
@@ -2655,23 +2649,7 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
             let omission =
                 if part.get("$schema").is_some() || part["items"].get("$schema").is_some() {
                     "openbindings.openapi.request-body-dialect-unusable"
-                } else if media["encoding"].get("p").is_some_and(|encoding| {
-                    !encoding.is_object()
-                        || encoding.get("headers").is_some_and(|headers| {
-                            !headers.is_object()
-                                || headers.get("X-Trace").is_some_and(|field| {
-                                    !field.is_object()
-                                        || field.get("name").is_some()
-                                        || field.get("in").is_some()
-                                        || field
-                                            .get("$ref")
-                                            .is_some_and(|reference| !reference.is_string())
-                                        || field
-                                            .get("required")
-                                            .is_some_and(|required| !required.is_boolean())
-                                })
-                        })
-                }) {
+                } else if media.get("encoding").is_some() {
                     "openbindings.openapi.form-encoding-declaration-unusable"
                 } else {
                     "openbindings.openapi.form-body-unimplemented"

@@ -355,6 +355,11 @@ fn client_message(cause: &Diagnostic) -> Message {
                 actual,
                 maximum
             ),
+            LimitKind::StreamBytes => message!(
+                "a stream of at least {} bytes exceeds the limit of {} bytes",
+                actual,
+                maximum
+            ),
             LimitKind::Redirects => message!(
                 "at least {} redirects exceed the limit of {}",
                 actual,
@@ -424,6 +429,7 @@ pub(crate) fn client_limit(error: &Diagnostic) -> Option<&'static str> {
         TargetBytes => "limits.target_bytes",
         HeaderCount => "limits.headers",
         BodyBytes => "limits.body_bytes",
+        StreamBytes => "limits.stream_bytes",
         FormParts => "limits.form_parts",
         FormMetadataBytes => "limits.form_metadata_bytes",
         FormWork => "limits.form_work",
@@ -502,9 +508,7 @@ pub(crate) fn preparation_remedy(cause: &Diagnostic) -> Remedy {
                 FormReason::StructuredMultipart => {
                     Remedy::implementation("nested or positional multipart")
                 }
-                FormReason::UnsupportedHeader
-                | FormReason::FramingConflict
-                | FormReason::DuplicateMetadata => {
+                FormReason::FramingConflict | FormReason::DuplicateMetadata => {
                     Remedy::implementation("the declared multipart metadata")
                 }
                 _ => Remedy::implementation("the reported form serialization"),

@@ -380,9 +380,13 @@ pub(crate) enum Unread {
     Unreadable(Message, Remedy),
     Content(ResponseReason, Message, Remedy),
     MalformedJson(Message, Option<JsonParsePosition>),
-    /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
+    /// It exceeds a bound this implementation keeps, a host policy. Past a size, no complete
+    /// response was taken in, an exchange failure. Content taken in whole that nests too deep
+    /// or holds too many values cannot be read (OA31-117, OA32-034).
     Bound(&'static str, usize),
     ValueLimit(usize),
+    /// One record or event of a response read one at a time exceeds such a bound by itself.
+    Item(Box<Unread>),
     /// A final status that the binding does not map.
     Status(Message, Remedy),
     /// A proxy's 407 response.
@@ -398,26 +402,49 @@ impl Unread {
     /// Whether the kinds cannot read the content, rather than this implementation or the
     /// exchange stopping short of it.
     pub(crate) fn is_unreadable(&self) -> bool {
-        matches!(
-            self,
-            Self::Unreadable(..) | Self::Content(..) | Self::MalformedJson(..)
-        )
+        match self {
+            Self::Unreadable(..)
+            | Self::Content(..)
+            | Self::MalformedJson(..)
+            | Self::ValueLimit(_) => true,
+            Self::Bound(limit, _) => !limit.ends_with("bytes"),
+            Self::Item(unread) => unread.is_unreadable(),
+            _ => false,
+        }
+    }
+    /// The same, where a bound is exceeded by the one record or event just read.
+    pub(crate) fn of_item(self) -> Self {
+        match self {
+            Self::Bound(..) | Self::ValueLimit(_) => Self::Item(Box::new(self)),
+            other => other,
+        }
     }
     pub(crate) fn completion(
         self,
         status: u16,
         mut redirect: Option<(&Message, Remedy)>,
     ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
-        let content_reason = match &self {
+        let bounded = if self.is_unreadable() {
+            crate::invocation::unreadable
+        } else {
+            InvocationError::execution_failed
+        };
+        let (this, subject) = match self {
+            Self::Item(unread) => (*unread, "one record or event of the response"),
+            unread => (unread, "the response"),
+        };
+        let subject = Message::from(subject);
+        let content_reason = match &this {
             Self::Content(reason, ..) => Some(*reason),
             Self::MalformedJson(..) => Some(ResponseReason::MalformedJson),
             _ => None,
         };
-        let json_parse_position = match &self {
+        let json_parse_position = match &this {
             Self::MalformedJson(_, position) => *position,
             _ => None,
         };
-        let (error, mut sentence, mut remedy) = match self {
+        let (error, mut sentence, mut remedy) = match this {
+            Self::Item(_) => return (InvocationError::execution_failed(), None),
             Self::MalformedJson(reason, _) => (
                 crate::invocation::unreadable(),
                 message!(
@@ -448,25 +475,29 @@ impl Unread {
             Self::ValueLimit(maximum) => {
                 let mut why = crate::OpenApiDiagnostic::failure(
                     message!(
-                        "The response with status {} holds more than {} JSON values, limits.nodes.",
+                        "Decoding {} with status {} finds more than {} JSON values, limits.nodes.",
+                        subject,
                         status,
                         maximum
                     ),
                     Remedy::implementation_limit("limits.nodes"),
                 );
                 why.limit = Some("limits.nodes");
-                return (InvocationError::execution_failed(), Some(why));
+                return (bounded(), Some(why));
             }
             Self::Bound(limit, maximum) => {
                 let fixed = limit.starts_with("JsonLimits.");
                 let bound = match limit {
-                    "JsonLimits.max_bytes" | "limits.body_bytes" => " bytes of JSON",
+                    "JsonLimits.max_bytes" => " bytes of JSON",
+                    "limits.body_bytes" => " bytes",
+                    "limits.stream_bytes" => " bytes in all",
                     "JsonLimits.max_depth" | "limits.depth" => " nested JSON containers",
                     _ => " JSON tokens",
                 };
                 let mut why = crate::OpenApiDiagnostic::failure(
                     message!(
-                        "Decoding the response with status {} exceeds {} (maximum {}{}).",
+                        "Decoding {} with status {} exceeds {} (maximum {}{}).",
+                        subject,
                         status,
                         Message::from(limit),
                         maximum,
@@ -482,7 +513,7 @@ impl Unread {
                     },
                 );
                 why.limit = Some(limit);
-                return (InvocationError::execution_failed(), Some(why));
+                return (bounded(), Some(why));
             }
             Self::ProxyStatus => (
                 crate::invocation::unmapped(),
