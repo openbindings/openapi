@@ -156,6 +156,8 @@ async fn neither_a_scheme_nor_a_location_asks_for_the_base_url() {
         (Some("api.example"), None),
         (None, None),
         (None, Some(json!(["http", "https"]))),
+        // An empty list declares no scheme (OA20-033).
+        (Some("api.example"), Some(json!([]))),
     ] {
         let api = api(host, schemes);
         let asked = call(KIND_20, &api, None, None).await.unwrap_err();
@@ -165,6 +167,28 @@ async fn neither_a_scheme_nor_a_location_asks_for_the_base_url() {
         assert_eq!(
             call(KIND_20, &api, None, Some(&context)).await.unwrap(),
             "http://other.example/base/items"
+        );
+    }
+}
+
+/// An empty list falls back to nothing, and a location that is no http or https URI gives no
+/// server either, so both ask, whatever else is declared (OA20-033, OA20-034).
+#[tokio::test]
+async fn a_list_or_location_that_gives_no_server_asks_for_the_base_url() {
+    let mut cleared = api(Some("api.example"), Some(json!(["https"])));
+    cleared["paths"]["/items"]["get"]["schemes"] = json!([]);
+    let open = api(Some("api.example"), None);
+    for (api, location) in [
+        (&cleared, None),
+        (&cleared, Some("https://docs.example/api.json")),
+        (&open, Some("file:///srv/api.json")),
+    ] {
+        let asked = call(KIND_20, api, location, None).await.unwrap_err();
+        assert!(sdk::base_url_offered(&asked), "{location:?}: {asked}");
+        let context = json!({"server": {"baseUrl": "https://other.example/base"}});
+        assert_eq!(
+            call(KIND_20, api, location, Some(&context)).await.unwrap(),
+            "https://other.example/base/items"
         );
     }
 }

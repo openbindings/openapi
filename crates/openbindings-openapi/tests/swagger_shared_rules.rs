@@ -127,6 +127,11 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
         (json!({"type": "array"}), "is an array without items"),
         (json!({"type": "file"}), "has the type file"),
         (
+            json!({"type": "array", "items": {"type": "array", "collectionFormat": "multi",
+                "items": {"type": "string"}}}),
+            "has items with collectionFormat",
+        ),
+        (
             array(json!({"collectionFormat": "multi"})),
             "collectionFormat \"multi\"",
         ),
@@ -135,8 +140,11 @@ async fn a_flawed_parameter_is_named_with_its_flaw() {
             "collectionFormat \"json\"",
         ),
     ] {
-        for location in ["query", "header", "path"] {
-            if location == "query" && flaw["collectionFormat"] == "multi" {
+        for location in ["query", "header", "path", "formData"] {
+            let form = location == "formData";
+            if form && (words == untyped || flaw["type"] == "file")
+                || (form || location == "query") && flaw["collectionFormat"] == "multi"
+            {
                 continue;
             }
             for required in [true, false] {

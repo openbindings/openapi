@@ -271,7 +271,7 @@ fn binding_data(kind: Kind) -> Value {
         data["properties"]["method"]["enum"] =
             json!(["get", "put", "post", "delete", "options", "head", "patch"]);
     }
-    if matches!(kind, Kind::OpenApi30 | Kind::OpenApi31) {
+    if kind != Kind::OpenApi32 {
         data["properties"]["responseRecords"] = json!({
             "title": "Response records",
             "description": "Gives one output value for each record or event of a final 2xx, as it arrives. It applies to application/jsonl, application/x-ndjson, application/json-seq, subtypes ending in +json-seq, and text/event-stream. An event is an object with its data, event, id and retry fields. Without it, such content is one value, given when it is complete.",

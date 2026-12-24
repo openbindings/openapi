@@ -58,6 +58,28 @@
   a text part without a name. A pull that adds a binding now says so for each member sent as a file,
   and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
 
+- Read a Swagger 2.0 response one record or event at a time, as it arrives, where the binding sets
+  `responseRecords`. A response declared as a `file` stays one value.
+
+- Call a Swagger 2.0 operation that lacks `responses`, or whose `produces` lists no type for a
+  response that has a schema. A pull leaves the output of the second open and says so
+  (`response-media-unlisted`). Both were refused.
+
+- Ask for a base URL when a Swagger 2.0 description gives no server, because `schemes` is empty or
+  its location is no http or https URI. The operation was refused.
+
+- Compare a Swagger 2.0 binding's `responseMedia` with what `produces` lists, whether or not a
+  response declares a schema. Without one the binding was refused.
+
+- Refuse a Swagger 2.0 array of arrays whose items declare `collectionFormat: multi` as `unusable`.
+  Only a parameter can have that format. It was refused as something this implementation lacks.
+
+- Give a required Swagger 2.0 `Content-Type` parameter the class `notSupported`. The kind admits
+  the call and only this implementation does not make it. The class was `unusable`.
+
+- Say what is wrong with the version of a Swagger 2.0 document at `/swagger`. The rejection named
+  `/openapi`.
+
 - Send Swagger 2.0 forms. The native request takes `formData`, and a member map slots for it. A form
   goes URL-encoded or as `multipart/form-data`, as `consumes` and its files decide. A file is
   Base64 in the input and takes its name from `filename` and its type from `partMedia`. An operation

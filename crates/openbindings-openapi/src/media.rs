@@ -275,11 +275,6 @@ fn swagger_body(code: u16) -> bool {
     (200..600).contains(&code) && !matches!(code, 204 | 205 | 304)
 }
 impl ResponseMedia {
-    pub fn missing_swagger_media(&self) -> bool {
-        self.swagger
-            .as_ref()
-            .is_some_and(|s| !s.statuses.is_empty() && s.ranges.is_empty())
-    }
     // Full inspection repeats the operation list on every response. Retain
     // only media that can actually contribute to a success body. Preserve
     // exact entries for precedence and for header-only mappings.
@@ -517,8 +512,15 @@ impl ResponseMedia {
         .next()
         .is_some()
     }
+    /// Whether a declaration admits the binding's `responseMedia`: a key of a success response,
+    /// or for Swagger 2.0 an effective `produces` entry, whatever a response declares (OA20-041).
     pub fn supports(&self, selected: &Media) -> bool {
-        self.matching_keys(200..300, selected).next().is_some()
+        match &self.swagger {
+            Some(shared) => (shared.ranges.iter())
+                .filter_map(|range| Media::parse(range))
+                .any(|range| range.response_rank(selected).is_some()),
+            None => self.matching_keys(200..300, selected).next().is_some(),
+        }
     }
     pub fn broadens_key(&self, selected: &Media) -> bool {
         self.matching_keys(200..300, selected).any(|key| {
@@ -2143,7 +2145,7 @@ pub(crate) fn event_stream(media: &MediaType) -> bool {
     media.essence() == "text/event-stream"
 }
 /// Whether a final 2xx in this media is read one item at a time under the 3.2 kind, or where
-/// `responseRecords` asks for it under 3.0 and 3.1: a JSON sequence's records or an event
+/// `responseRecords` asks for it under the others: a JSON sequence's records or an event
 /// stream's dispatched events.
 pub(crate) fn item_sequence(media: &MediaType) -> bool {
     sequence_array(media) || event_stream(media)

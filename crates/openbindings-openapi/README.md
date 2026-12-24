@@ -18,7 +18,8 @@ unknown kind ([roles and kinds](#roles-and-kinds)).
 
 A final 2xx JSON sequence is read record by record, and a final 2xx event stream event by
 event, always under `local.openapi-3.2.r4`, and under the 3.0 and 3.1 kinds where the binding
-sets `responseRecords` (OA31-137 to OA31-143):
+sets `responseRecords` (OA31-137 to OA31-143). The Swagger 2.0 kind does the same (OA20-014),
+except for a response whose schema is a `file`, which stays one Base64 value (OA20-042):
 
 ```json
 {"path": "/chat", "method": "post", "responseMedia": "text/event-stream", "responseRecords": true,
@@ -44,7 +45,7 @@ sets `responseRecords` (OA31-137 to OA31-143):
   open, is no record (OA31-138, OA32-021). In `application/jsonl` a blank line is malformed.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
   JSON sequence or event stream is read whole for `failure` mapping and diagnostics: in 3.2 as
-  one array of its records or events, `[]` when there are none, and in 3.0 and 3.1 as the one
+  one array of its records or events, `[]` when there are none, and in the others as the one
   value it gives without `responseRecords`. A 204, a 304, an empty 205 and a response to HEAD
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
@@ -67,7 +68,7 @@ the SDK's 32 MiB for its JSON text. Values already delivered, and any number of 
 blank lines, add up to nothing, so a server can keep a call open and send for as long as it
 likes. A host that wants a total sets `limits.stream_bytes`. Content that the host does not
 offer as it arrives is held whole, and stays within `limits.body_bytes` as a whole.
-Without `responseRecords`, a 3.0 or 3.1 binding gives such content as one value once it is
+Without `responseRecords`, a Swagger 2.0, 3.0 or 3.1 binding gives such content as one value once it is
 complete, an event stream as one string.
 
 ## Embedding
@@ -544,7 +545,7 @@ add the request media, member maps and response keys:
 | `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
-| `responseRecords` | `true`, in 3.0 and 3.1 only | Gives one value for each record or event of a final 2xx, as it arrives ([records and events](#records-and-events), OA31-137) |
+| `responseRecords` | `true`, in every kind but 3.2 | Gives one value for each record or event of a final 2xx, as it arrives ([records and events](#records-and-events), OA31-137) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -1782,8 +1783,12 @@ no full Swagger 2.0 conformance is claimed.
   asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
   context `security` elects, or where the operation needs one, and never puts a credential in
   a required one.
+- **Responses.** An operation without `responses`, or with one that declares nothing, is
+  called all the same, and its reply is read by its `Content-Type` (OA20-010). Where
+  `produces` lists no media type, no `Accept` is sent, and a pull leaves the output open and
+  says so (`response-media-unlisted`).
 - **A `Content-Type` header parameter.** It takes no value, a required one refuses the
-  operation, and the type a body or form is sent with must be one its `enum` lists, so an
+  operation (`notSupported`), and the type a body or form is sent with must be one its `enum` lists, so an
   `enum` of `multipart/form-data` alone refuses such a form.
 - **Outside this preview.** Arrays of arrays outside the body are outside this preview. Not
   every security definition is covered.
@@ -2444,7 +2449,7 @@ plain `items` of a whole-sequence `schema`, constrain. What that
 is left out and reported as `sequence-constraints-not-projected`. An event stream projects
 one output value per dispatched event, which the projected `itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
 so nothing of it, `items` included, is carried into an event, and any constraint it states
-is reported the same way. In 3.0 and 3.1 a new binding gives a JSON sequence or an event stream
+is reported the same way. In the other kinds a new binding gives a JSON sequence or an event stream
 as one value, and `response-given-whole` says how to get each record or event instead. Pull
 keeps an authored `responseRecords` and leaves the operation's output as the author wrote it,
 since the description does not say whether its schema describes one record or the whole

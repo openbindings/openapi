@@ -4101,6 +4101,33 @@ impl<'a> Projector<'a> {
         losses: &mut BTreeSet<&'static str>,
         notes: &mut Vec<(&'static str, String, Option<crate::Remedy>)>,
     ) -> Result<(ResponseChoice, Option<J>), Error> {
+        // A schema without a media type in `produces` leaves the content's type open
+        // (OA20-041), and with it which value the schema describes.
+        let declared: BTreeSet<_> = d.responses.iter().map(|r| r.status.as_str()).collect();
+        let carries = |status: &str| match status {
+            "204" | "205" => false,
+            "default" => (200..300)
+                .any(|n| !matches!(n, 204 | 205) && !declared.contains(n.to_string().as_str())),
+            _ => true,
+        };
+        let unlisted: Vec<_> = (successes(d).into_iter())
+            .filter(|r| self.kind == Kind::Swagger20 && r.media.is_empty() && carries(&r.status))
+            .filter_map(|r| r.declaration.target.get("schema"))
+            .collect();
+        if !unlisted.is_empty() {
+            let mut files = true;
+            for schema in &unlisted {
+                files &= self.file(Some(schema))?;
+            }
+            if files {
+                return Ok((ResponseChoice::Unselected, Some(J::string(true))));
+            }
+            let message = "The response has a schema, and produces lists no media type for it. Its content can be JSON, text or anything else, so pull leaves the output open. To have pull use the schema, list the type in produces.";
+            self.charge(message.len())?;
+            let remedy = crate::Remedy::description("/produces");
+            notes.push(("response-media-unlisted", message.into(), Some(remedy)));
+            return Ok((ResponseChoice::Unselected, Some(J::any())));
+        }
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
         let mut excluded_success = false;
@@ -4147,9 +4174,12 @@ impl<'a> Projector<'a> {
                     notes.push(("response-media-excluded", message, None));
                     continue;
                 }
-                only_files = only_files && self.file(fields.schema.as_ref())?;
+                let file = self.file(fields.schema.as_ref())?;
+                only_files &= file;
                 let key = media.canonical();
-                if matches!(self.kind, Kind::OpenApi30 | Kind::OpenApi31)
+                // A declared file stays one value (OA20-042).
+                if self.kind != Kind::OpenApi32
+                    && !file
                     && crate::media::item_sequence(&media)
                     && !keys.contains_key(&key)
                 {
@@ -4275,8 +4305,8 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
     exact
 }
 
-/// What a pull says of a success response in records or events, which a 3.0 or 3.1 binding
-/// gives as one value unless it asks for each (OA31-137, OA31-143).
+/// What a pull says of a success response in records or events, which a binding of any kind
+/// but 3.2 gives as one value unless it asks for each (OA31-137, OA31-143).
 fn one_value_note(media: &Media) -> String {
     let events = crate::media::event_stream(media);
     let (item, form, output) = if events {

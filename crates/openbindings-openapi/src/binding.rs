@@ -143,7 +143,15 @@ impl BindingData<'_> {
     pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<Message> {
         let selected = self.response_media.as_ref()?;
         (!profile.responses.supports(selected)).then(|| {
-            message!("The binding's responseMedia {:?} matches no content key for a 2xx response (OA31-105).", selected.canonical())
+            message!(
+                "The binding's responseMedia {:?} matches {}.",
+                selected.canonical(),
+                Message::from(match profile.kind {
+                    crate::Kind::Swagger20 =>
+                        "no type that the effective produces lists (OA20-041)",
+                    _ => "no content key for a 2xx response (OA31-105)",
+                })
+            )
         })
     }
     /// [`Self::unusable`], with the refusal's class, `None` for the reason's own, and what it
@@ -512,11 +520,9 @@ impl<'a> BindingData<'a> {
                 FORM_DATA,
             ));
         }
-        if matches!(kind, crate::Kind::Swagger20 | crate::Kind::OpenApi32)
-            && data.get("responseRecords").is_some()
-        {
+        if kind == crate::Kind::OpenApi32 && data.get("responseRecords").is_some() {
             return Err(Unacted::member(
-                "responseRecords is available only under the OpenAPI 3.0 and 3.1 kinds. Under OpenAPI 3.2 each record or event is a value without it",
+                "responseRecords is not available under the OpenAPI 3.2 kind, where each record or event is a value without it",
                 "",
                 "responseRecords",
             ));

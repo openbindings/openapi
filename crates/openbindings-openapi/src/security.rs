@@ -349,6 +349,17 @@ fn usable(
     })
 }
 
+/// Whether a bearer token may be sent to the destination (OA31-102).
+fn bearer_allowed(destination: &Destination, options: &Options) -> bool {
+    destination.canonical.starts_with("https:")
+        || (destination.secure
+            && match &options.direct_loopback {
+                DirectLoopback::None => false,
+                DirectLoopback::Origins(origins) => origins.contains(&destination.canonical),
+                DirectLoopback::Every => true,
+            })
+}
+
 /// Whether the destination and the request leave room for the credentials `alternative` is
 /// known to need.
 fn reachable(
@@ -357,15 +368,8 @@ fn reachable(
     destination: &Destination,
     options: &Options,
 ) -> bool {
-    let bearer_allowed = destination.canonical.starts_with("https:")
-        || (destination.secure
-            && match &options.direct_loopback {
-                DirectLoopback::None => false,
-                DirectLoopback::Origins(origins) => origins.contains(&destination.canonical),
-                DirectLoopback::Every => true,
-            });
     !emitted.excludes(alternative)
-        && (bearer_allowed
+        && (bearer_allowed(destination, options)
             || alternative
                 .schemes
                 .values()
@@ -680,7 +684,17 @@ pub(crate) fn select<'p>(
         for key in keys {
             if let Some(v) = credential(key) {
                 found = true;
-                let val = selected_credential(Family::Key(location), key, Some(v), destination)?;
+                // Only an API key's scheme, or a Swagger 2.0 login's, shares a parameter's field.
+                let family = (profile.security.iter()).find_map(|a| a.schemes.get(key).copied());
+                let family = family.unwrap_or(Family::Key(location));
+                if family == Family::Bearer && !bearer_allowed(destination, options) {
+                    return Err(refused_because(
+                        "security-unusable",
+                        UNUSABLE.into(),
+                        crate::Remedy::description("/security"),
+                    ));
+                }
+                let val = selected_credential(family, key, Some(v), destination)?;
                 extra.push((key.as_str(), val));
             }
         }

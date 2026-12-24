@@ -349,8 +349,8 @@ pub(crate) const UNSENT_OWN_HEADER: Unsent = Unsent {
 /// supplies or satisfies it (openapi-2.0 §4.1, §5).
 pub(crate) const UNSENT_GENERATED_CONTENT_TYPE: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
-    rule: "openapi-2.0 §5",
-    why: "Content-Type is reserved and generated only for a body (openapi-2.0 §5)",
+    rule: "OA20-031",
+    why: "this implementation takes no value for Content-Type, and sends the type that consumes or the binding's media gives a body (OA20-031)",
 };
 pub(crate) const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
@@ -664,6 +664,17 @@ fn swagger_parameter_defect(parameter: &Value, location: &str) -> Option<Message
         }),
         Some("array") if parameter.get("items").is_none() => {
             Some("is an array without items (OA20-018)".into())
+        }
+        // Only items that are arrays themselves have a format that is read (OA20-023).
+        Some("array")
+            if parameter.get("items").is_some_and(|items| {
+                let is = |key, value| {
+                    (items.get(key)).is_some_and(|given| given.as_str() == Some(value))
+                };
+                is("type", "array") && is("collectionFormat", "multi")
+            }) =>
+        {
+            Some("has items with collectionFormat \"multi\", which only a parameter can have (OA20-018)".into())
         }
         Some("array") => match text("collectionFormat").as_deref() {
             None | Some("csv" | "ssv" | "tsv" | "pipes") => None,
@@ -1504,9 +1515,22 @@ pub(crate) fn admit(
             .err()
             .and_then(Diagnostic::reason)
             .is_some_and(|r| matches!(r, DiagnosticReason::Version(VersionReason::Malformed)));
+        // OAS 2.0 names its version `swagger`, and data whose `swagger` is not that of any
+        // edition is no source data of this kind (OA20-007, OA20-009).
+        let root = document.root();
+        let swagger = root
+            .get("swagger")
+            .filter(|_| root.get("openapi").is_none());
+        let misversioned = kind == Kind::Swagger20 && swagger.is_some();
         let cause = match edition.err().as_ref().and_then(Diagnostic::reason) {
             Some(DiagnosticReason::Version(VersionReason::Missing)) => {
-                Message::from("The entry document lacks /openapi")
+                Message::from("The entry document lacks ").fixed(match kind {
+                    Kind::Swagger20 => "/swagger",
+                    _ => "/openapi",
+                })
+            }
+            Some(DiagnosticReason::Version(_)) if misversioned => {
+                Message::from("The entry document's /swagger is not the string \"2.0\"")
             }
             Some(DiagnosticReason::Version(VersionReason::Conflicting)) => {
                 Message::from("The entry document declares both /openapi and /swagger")
@@ -1539,7 +1563,7 @@ pub(crate) fn admit(
         };
         let mut error = Error::new(ErrorKind::InvalidInput, "unqualified-description", remedy)
             .with_message(cause);
-        if malformed && kind == Kind::OpenApi32 {
+        if malformed && kind == Kind::OpenApi32 || misversioned {
             error.refusal_class = Some(crate::RefusalClass::NotValid);
         }
         return Err(entry_error(error));
@@ -2343,18 +2367,24 @@ fn profile(
         .then(|| crate::form::swagger::FormData::read(document, operation))
         .flatten();
     if kind == Kind::Swagger20 {
-        let incomplete = |message: &'static str| {
-            ProfileFailure::said("swagger-profile-unimplemented", message.into())
-        };
-        if d.responses.is_empty() {
-            return Err(incomplete("Swagger 2.0 requires response declarations.").into());
-        }
         // The client refuses a collectionFormat Swagger 2.0 does not define, and multi outside
-        // a query. The kind does not say how an array inside an array is written.
+        // a query. This implementation does not write an array inside an array (OA20-023).
         let fields = form.iter().flat_map(|form| &form.fields);
         let raw = (d.parameters.iter().map(|param| param.resolved().target))
             .chain(fields.map(|field| field.declaration.clone()));
         for raw in raw {
+            let text = |key: &str| {
+                let text = raw.get(key).and_then(|v| v.as_str().map(str::to_owned));
+                text.unwrap_or_default()
+            };
+            let location = text("in");
+            if let Some(cause) = swagger_parameter_defect(&raw, &location) {
+                return Err(ProfileFailure::explained(
+                    DECLARATION_UNUSABLE,
+                    message!("The {} parameter {:?} {}.", location, text("name"), cause),
+                    Remedy::description(raw.location().pointer),
+                ));
+            }
             if raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
                 && !raw
                     .get("items")
@@ -2366,7 +2396,14 @@ fn profile(
                         )
                     })
             {
-                return Err(incomplete("The Swagger preview supports arrays outside the body only with string, number, integer or boolean items.").into());
+                return Err(ProfileFailure::said(
+                    "swagger-profile-unimplemented",
+                    message!(
+                        "The parameter {:?} is an array whose items are not strings, numbers, integers or booleans, such as an array of arrays. This implementation cannot write it, so it cannot call the operation.",
+                        text("name")
+                    ),
+                )
+                .into());
             }
         }
     }
@@ -2517,14 +2554,14 @@ fn profile(
                     },
                 ));
             }
-            // Swagger 2.0's `Content-Type` is the adapter's to generate: a required one is
-            // never satisfied, and an optional one only constrains the generated field.
+            // Swagger 2.0's `Content-Type` is the adapter's to generate. A required one is not
+            // realized, and an optional one only constrains the generated field.
             let generated = kind == Kind::Swagger20 && lower == "content-type";
             if generated && required {
                 return Err(ProfileFailure::unsent(
                     "header-parameter-unusable",
                     UNSENT_GENERATED_CONTENT_TYPE,
-                    crate::RefusalClass::Unusable,
+                    crate::RefusalClass::NotSupported,
                     message!(
                         "The required header parameter {:?} cannot be sent: ",
                         param.name()
@@ -2784,16 +2821,6 @@ fn profile(
                 swagger_arrays.insert(slot.clone(), format);
             }
             Some("string" | "number" | "integer" | "boolean" | "file") => {}
-            _ if field.required => {
-                return Err(ProfileFailure::explained(
-                    DECLARATION_UNUSABLE,
-                    message!(
-                        "The required formData parameter {:?} declares no type that Swagger 2.0 defines (OA20-018).",
-                        &field.name
-                    ),
-                    Remedy::description(field.declaration.location().pointer),
-                ));
-            }
             _ => {
                 unsendable.insert(slot.clone(), UNSENT_FORM_TYPE);
             }
@@ -2880,13 +2907,6 @@ fn profile(
         .transpose()?;
     let responses = crate::media::ResponseMedia::read(&d, document, kind, operation)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
-    if responses.missing_swagger_media() {
-        return Err(ProfileFailure::said(
-            "swagger-profile-unimplemented",
-            "This preview needs explicit produces media for a Swagger response schema.".into(),
-        )
-        .into());
-    }
     let distinct = crate::security::distinct(&security);
     Ok(Profile {
         kind,
@@ -2993,6 +3013,8 @@ pub(crate) enum Defect {
     Undefined(String),
     /// A scheme whose reference leads to a document that was not supplied (OA31-014).
     Unavailable(String),
+    /// An API key in a place Swagger 2.0 does not define for one: the scheme and the place.
+    KeyPlace(String, String),
     /// An API key whose name is not a token.
     KeyName(String),
     /// A header API key with a name that is not a token: the scheme and its name.
@@ -3027,6 +3049,11 @@ impl Defect {
             Self::Unavailable(name) => message!(
                 "{:?} names a security scheme in a document that is not supplied (OA31-014)",
                 name
+            ),
+            Self::KeyPlace(scheme, place) => message!(
+                "the API key {:?} is in {:?}, and Swagger 2.0 defines only query and header (OA20-037)",
+                scheme,
+                place
             ),
             Self::KeyName(scheme) => {
                 message!(
@@ -3085,6 +3112,7 @@ fn alternatives(
         .version()
         .as_deref()
         .is_some_and(|v| v.starts_with("3.2."));
+    let swagger = document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
     // The description lists the names of schemes in unsupplied documents with the names no
     // scheme answers to. OpenAPI 3.2 reads an undeclared name as a reference, so there each
     // listed name leads to such a document. Elsewhere only a declared name does.
@@ -3208,10 +3236,12 @@ fn alternatives(
                         .get("name")
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_default();
-                    let header = target
-                        .get("in")
-                        .is_some_and(|v| v.as_str() == Some("header"));
-                    defects.push(if header && token(&name) {
+                    let place = target.get("in");
+                    let place = place.as_ref().and_then(Value::as_str).unwrap_or_default();
+                    let header = place == "header";
+                    defects.push(if swagger && !header && place != "query" {
+                        Defect::KeyPlace(r.name.clone(), place.to_owned())
+                    } else if header && token(&name) {
                         Defect::KeyHeader(r.name.clone(), name)
                     } else if header {
                         Defect::KeyHeaderName(r.name.clone(), name)
@@ -3390,6 +3420,7 @@ fn unusable_security(
                     Defect::Excluded(name, _)
                     | Defect::Certificate(name)
                     | Defect::Undefined30(name)
+                    | Defect::KeyPlace(name, _)
                     | Defect::KeyName(name)
                     | Defect::KeyHeader(name, _) => name,
                     Defect::KeyHeaderName(scheme, _) => {

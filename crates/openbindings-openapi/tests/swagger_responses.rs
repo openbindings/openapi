@@ -260,3 +260,76 @@ async fn a_pull_projects_a_file_as_base64_and_names_no_media() {
         assert!(sdk::satisfies(&sdk::value(output), r#""eyJhIjoxfQ==""#));
     }
 }
+
+/// An operation is called whatever its `responses` leaves out, and the reply is read by its
+/// `Content-Type` (OA20-010).
+#[tokio::test]
+async fn an_operation_without_responses_is_called_and_pulled() {
+    let mut api = api(json!([JSON]), Value::Null);
+    api["paths"]["/items"]["get"] = json!({"operationId": "items"});
+    let read = Ok(vec![r#"{"a":1}"#.to_owned()]);
+    let body = br#"{"a":1}"#;
+    assert_eq!(reply(&api, json!({}), 200, Some(JSON), body).await, read);
+    let gone = reply(&api, json!({}), 404, Some(JSON), body).await;
+    assert_eq!(gone, Err("openbindings.openapi.status".into()));
+    let data = sdk::source_data(&api, None);
+    let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &data).await;
+    let pulled = pulled.unwrap_or_else(|_| panic!("the pull completes"));
+    assert!(sdk::binding_for(&pulled.result, "/items", "get").is_some());
+}
+
+/// `produces` may list no type for a response that has a schema. The call sends no `Accept`
+/// (OA20-041), and a pull leaves the output open and says why. A file is one value whatever
+/// its type.
+#[tokio::test]
+async fn a_schema_without_produces_is_called_and_leaves_the_output_open() {
+    const UNLISTED: &str = "openbindings.openapi.response-media-unlisted";
+    for (schema, output, noted) in [
+        (json!({"type": "object"}), json!({}), true),
+        (
+            json!({"type": "file"}),
+            json!({"type": "string", "contentEncoding": "base64"}),
+            false,
+        ),
+    ] {
+        let api = api(json!([]), json!({"200": with(schema)}));
+        let data = sdk::source_data(&api, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let binding = json!({"path": "/items", "method": "get"});
+        let request = sdk::request(KIND_20, &data, &binding, None);
+        assert!(sdk::drive(&provider, request, &["{}"]).await.1.is_ok());
+        assert!(seen.borrow()[0].header("accept").is_none());
+
+        let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &data).await;
+        let pulled = pulled.unwrap_or_else(|_| panic!("the pull completes"));
+        let result = sdk::result_json(&pulled.result);
+        let operation = &result["additions"]["operations"]["items"];
+        assert_eq!(operation["output"], output, "{result}");
+        let row = &result["report"]["added"][0];
+        assert_eq!(row.to_string().contains(UNLISTED), noted, "{row}");
+    }
+}
+
+/// `responseMedia` is compared with `produces`, whatever the response declares, and an empty
+/// reply without a schema leaves it nothing to check (OA20-041, OA20-043).
+#[tokio::test]
+async fn response_media_needs_only_a_type_that_produces_lists() {
+    let api = api(json!([JSON]), json!({"200": {"description": "items"}}));
+    let selected = json!({"responseMedia": JSON});
+    let empty = reply(&api, selected.clone(), 200, Some("text/html"), b"").await;
+    assert_eq!(empty, Ok(vec![]));
+    let read = reply(&api, selected.clone(), 200, Some(JSON), b"1").await;
+    assert_eq!(read, Ok(vec!["1".to_owned()]));
+    let other = reply(&api, selected, 200, Some("text/html"), b"1").await;
+    assert_eq!(other, Err(CODE_RESPONSE.into()));
+    let binding = json!({"path": "/items", "method": "get", "responseMedia": "text/csv"});
+    sdk::assert_refused(
+        KIND_20,
+        &api,
+        &binding,
+        &json!({}),
+        "response-media-unmatched",
+    )
+    .await;
+}

@@ -5996,7 +5996,7 @@ fn swagger_responses(method: &str, responses: Value) -> Value {
 }
 
 #[tokio::test]
-async fn swagger_no_content_keeps_the_operation_but_cannot_supply_an_explicit_selector() {
+async fn swagger_no_content_keeps_the_operation_and_a_selector_needs_only_produces() {
     use openbindings_openapi::{KIND_20, Preflight};
     let body = json!({"description":"declared","schema":{"type":"integer"}});
     for (method, status, responses) in [
@@ -6049,21 +6049,26 @@ async fn swagger_no_content_keeps_the_operation_but_cannot_supply_an_explicit_se
                 ],
             );
             let request = BindingRequest::new(held.clone(), "ping.api");
-            let Preflight::Refused(refusal) =
-                sdk::checked_preflight(&OpenApi::default(), &request).unwrap()
-            else {
-                panic!("expected rejection of a selector with no success content")
-            };
-            assert_eq!(refusal.code(), "response-media-unmatched");
+            let checked = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
             let (refresh, prospective) = report(held).await;
             let row = entry(&refresh, "ping.api");
             assert_eq!(row["status"], "stale");
             assert_eq!(row["change"], "breaking");
-            assert_eq!(
-                row["notices"][0]["code"],
-                "openbindings.openapi.response-media-unmatched"
-            );
-            assert!(row["proposal"]["data"].get("responseMedia").is_none());
+            // The selector is compared with what `produces` lists alone (OA20-041).
+            if with_media {
+                assert!(matches!(checked, Preflight::Ready), "{checked:?}");
+                assert!(!row.to_string().contains("response-media-unmatched"));
+            } else {
+                let Preflight::Refused(refusal) = checked else {
+                    panic!("expected rejection of a selector produces does not list")
+                };
+                assert_eq!(refusal.code(), "response-media-unmatched");
+                assert_eq!(
+                    row["notices"][0]["code"],
+                    "openbindings.openapi.response-media-unmatched"
+                );
+                assert!(row["proposal"]["data"].get("responseMedia").is_none());
+            }
             assert_eq!(row["proposal"]["remove"], json!(["output"]));
             // A proposal is not permission to change the authored contract.
             assert!(!satisfies(&prospective.document, "ping", true, "1"));
@@ -6088,8 +6093,11 @@ async fn swagger_success_content_follows_status_precedence_and_preserves_failure
         (shadowed, false),
     ] {
         let mut api = swagger_responses("get", responses);
-        let missing = pulled(KIND_20, &api.to_string()).await;
-        assert!(missing.document.operation("ping").is_none());
+        // Without `produces` the operation is offered too, and what a success gives stays open.
+        let unlisted = pulled(KIND_20, &api.to_string()).await;
+        assert!(unlisted.document.operation("ping").is_some());
+        let said = sdk::result_json(&unlisted.result)["report"].to_string();
+        assert_eq!(said.contains("response-media-unlisted"), success);
         api["produces"] = json!(["application/json"]);
         let pull = pulled(KIND_20, &api.to_string()).await;
         let offer = Offer::new(&pull);

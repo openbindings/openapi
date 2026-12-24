@@ -165,6 +165,7 @@ struct Relay {
 /// What decides, from a header section alone, that a response is read record by record.
 struct Armed {
     selected: Option<crate::media::Media>,
+    files: Vec<u16>,
     head: bool,
     retain: usize,
 }
@@ -197,7 +198,8 @@ impl TransportReport {
     pub fn retain_prefix(&mut self, status: u16, headers: &[Header]) -> Option<usize> {
         let mut relay = lock(&self.relay);
         let armed = relay.armed.as_ref()?;
-        let media = response::incremental(status, armed.head, headers, armed.selected.as_ref());
+        let selected = armed.selected.as_ref();
+        let media = response::incremental(status, armed.head, headers, selected, &armed.files);
         let retain = armed.retain;
         if std::mem::replace(&mut relay.asked, true) {
             // One response per report: a second answer could mix two bodies.
@@ -515,6 +517,9 @@ struct Plan {
     response_media: Option<crate::media::Media>,
     /// The binding's `responseRecords`.
     response_records: bool,
+    /// The success statuses for which Swagger 2.0 declares a file, which stays one value
+    /// under `responseRecords` (OA20-042). Empty without that member.
+    files: Vec<u16>,
     /// The binding's output member map, which shapes a complete final 2xx.
     output: Option<response::Output>,
     /// The binding's `output` and `failure`, where each is an expression.
@@ -549,7 +554,7 @@ impl Plan {
     }
     /// Whether a 2xx JSON sequence or event stream is read record by record, and each
     /// record's output sent as it completes: always under OpenAPI 3.2 (OA32-034, OA32-039),
-    /// and where the binding asks for it under the earlier 3.x kinds (OA31-137).
+    /// and where the binding asks for it under the earlier kinds (OA31-137, OA20-014).
     fn incremental(&self) -> bool {
         self.prepared.kind == Kind::OpenApi32 || self.response_records
     }
@@ -628,6 +633,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         if let Some(plan) = self.plan.as_ref().filter(|plan| plan.incremental()) {
             self.transport_report.arm(Armed {
                 selected: plan.response_media.clone(),
+                files: plan.files.clone(),
                 head: self.head,
                 // More would be past what the client keeps of a response, and count as cut off.
                 retain: (self.provider.options.diagnostic_content_bytes)
@@ -854,7 +860,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
         });
         let (consumed, owed) = self.transport_report.delivery();
         let headers = outcome.headers().unwrap_or_default();
-        let media = response::incremental(status, self.head, headers, plan.response_media.as_ref());
+        let selected = plan.response_media.as_ref();
+        let media = response::incremental(status, self.head, headers, selected, &plan.files);
         let invalid = self.transport_report.has_invalid_content_coding();
         let received = |whole| Received {
             sent: sent.clone(),
@@ -941,7 +948,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let status = response::complete(outcome).ok()?;
         let headers = outcome.headers()?;
         let selected = plan.response_media.as_ref();
-        let media = response::incremental(status, self.head, headers, selected)?;
+        let media = response::incremental(status, self.head, headers, selected, &plan.files)?;
         let invalid = self.transport_report.has_invalid_content_coding();
         response::decoded(headers, outcome.provenance(), invalid).ok()?;
         let kind = plan.prepared.kind;
@@ -987,15 +994,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
         let reading = || {
-            let mut reading = response::Reading::from(plan.prepared.kind);
-            if reading.kind == Kind::Swagger20
-                && let Some((_, response)) = sent.response_declaration(status)
-            {
-                let document = &plan.prepared.document;
-                reading.declared = response::Declared::of(document, &response, &self.cancellation)
-                    .map_err(|_| InvocationError::execution_failed())?;
-            }
-            Ok::<_, InvocationError>(reading)
+            let kind = plan.prepared.kind;
+            let declared = declared(&plan.prepared, sent, status, &self.cancellation)?;
+            Ok::<_, InvocationError>(response::Reading { kind, declared })
         };
         let content = || {
             response::content(
@@ -1107,6 +1108,21 @@ impl<T: Transport> InvocationFuture<'_, T> {
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
+
+/// What Swagger 2.0 declares of how the response of `status` to `sent` is read.
+fn declared(
+    p: &analysis::Prepared,
+    sent: &PreparedRequest,
+    status: u16,
+    cancellation: &Cancellation,
+) -> Result<response::Declared, InvocationError> {
+    let native = p.kind == Kind::Swagger20;
+    match sent.response_declaration(status).filter(|_| native) {
+        Some((_, response)) => response::Declared::of(&p.document, &response, cancellation)
+            .map_err(|_| InvocationError::execution_failed()),
+        None => Ok(response::Declared::Other),
+    }
+}
 
 /// Whether a redirect's `target` lacks an API key that a literal pair of the Paths key writes.
 /// The description publishes that key, so the client lists it as no credential of the call.
@@ -2659,10 +2675,19 @@ fn prepare_request<T>(
     let generated_accept = withheld
         .then(|| prepare(true).ok().map(|(request, _, _)| request))
         .flatten();
+    let mut files = Vec::new();
+    if data.response_records && p.kind == Kind::Swagger20 {
+        for status in 200..300 {
+            if declared(&p, &prepared, status, cancellation)? == response::Declared::File {
+                files.push(status);
+            }
+        }
+    }
     Ok((
         prepared,
         Plan {
             prepared: p,
+            files,
             unit: unit_index,
             failure: data.failure,
             response_media: data.response_media,

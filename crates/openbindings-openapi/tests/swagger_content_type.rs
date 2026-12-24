@@ -923,7 +923,7 @@ const UNSENDABLE: &str = "parameter-unsendable";
 /// The refusal, and pull omission, of a target whose `Content-Type` parameter is required.
 const REQUIRED: &str = "header-parameter-unusable";
 /// The rule the adapter cites for both.
-const RULE: &str = "openapi-2.0 §5";
+const RULE: &str = "OA20-031";
 
 /// Native input giving the header `name` the value `value`, beside [`PAYLOAD`] when `body`.
 fn supplying(name: &str, value: Value, body: bool) -> String {
@@ -953,7 +953,7 @@ fn present_values() -> [Value; 7] {
 /// Whether a refusal for the reserved parameter says why in the words the adapter uses.
 fn reserved(why: &Refusal) -> bool {
     why.to_string()
-        .contains("Content-Type is reserved and generated only for a body")
+        .contains("sends the type that consumes or the binding's media gives a body")
 }
 
 /// Any present value for the `Content-Type` header parameter is refused before any request,

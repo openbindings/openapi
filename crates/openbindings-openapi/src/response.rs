@@ -720,14 +720,19 @@ pub(crate) fn decoded(
 /// from its header section alone: content the status and method allow, one `Content-Type`
 /// naming a JSON sequence or `text/event-stream`, and one the binding's `responseMedia`
 /// accepts when it names one. `None` leaves the response to [`content`], which reads it
-/// whole.
+/// whole, as it does a status in `files`, for which Swagger 2.0 declares a file (OA20-042).
 pub(crate) fn incremental(
     status: u16,
     head: bool,
     headers: &[Header],
     selected: Option<&crate::media::Media>,
+    files: &[u16],
 ) -> Option<MediaType> {
-    if !(200..300).contains(&status) || status == 205 || !carries_content(status, head) {
+    if !(200..300).contains(&status)
+        || status == 205
+        || !carries_content(status, head)
+        || files.contains(&status)
+    {
         return None;
     }
     let mut fields = headers
@@ -777,7 +782,7 @@ pub(crate) fn sequence_mismatch(
             return None;
         }
     } else {
-        incremental(status, head, headers, None)?;
+        incremental(status, head, headers, None, &[])?;
     }
     let reading = crate::Kind::OpenApi32.into();
     match value(reading, headers, &[], Some(selected), limits, mismatch) {
