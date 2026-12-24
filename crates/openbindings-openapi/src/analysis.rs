@@ -2472,14 +2472,6 @@ fn profile(
                 .ok_or(DECLARATION_UNUSABLE)?;
             let media = resolved(document, &media, ReferenceKind::MediaType)
                 .map_err(|_| DECLARATION_UNUSABLE)?;
-            if media.get("itemSchema").is_some() {
-                return Err(ProfileFailure {
-                    rule: Some("OA32-026"),
-                    remedy: Some(Box::new(Remedy::description(media.location().pointer))),
-                    ..ProfileFailure::said("querystring-media-excluded",
-                        "A whole query with itemSchema has no single input value mapping (OA32-026).".into())
-                }.into());
-            }
             let form = crate::form::WholeQuery {
                 schema: media.get("schema"),
                 encoding: media.get("encoding"),
@@ -2531,18 +2523,6 @@ fn profile(
             }
             whole_query = Some(form);
         } else if let Some(declared) = styling("content") {
-            if json_query {
-                let authored = declared
-                    .members()
-                    .and_then(|mut e| e.next())
-                    .ok_or(DECLARATION_UNUSABLE)?
-                    .1;
-                let media = resolved(document, &authored, ReferenceKind::MediaType)
-                    .map_err(|_| DECLARATION_UNUSABLE)?;
-                if media.get("itemSchema").is_some() {
-                    return Err(ProfileFailure::said("querystring-media-excluded","A whole query with itemSchema has no single input value mapping (OA32-026).".into()).into());
-                }
-            }
             if kind == Kind::OpenApi32
                 && location == "header"
                 && param.name().eq_ignore_ascii_case("link")
@@ -2566,26 +2546,6 @@ fn profile(
                     Remedy::implementation("the declared parameter media"),
                 )
             })?;
-            let representation = if matches!(representation, Ok(Representation::Linkset)) {
-                let authored = declared
-                    .members()
-                    .and_then(|mut entries| entries.next())
-                    .ok_or(DECLARATION_UNUSABLE)?
-                    .1;
-                let media = resolved(document, &authored, ReferenceKind::MediaType)
-                    .map_err(|_| DECLARATION_UNUSABLE)?;
-                if media.get("itemSchema").is_some() {
-                    Err(Unsent {
-                        class: crate::RefusalClass::Excluded,
-                        rule: "OA32-026",
-                        why: "its content declares itemSchema (OA32-026)",
-                    })
-                } else {
-                    representation
-                }
-            } else {
-                representation
-            };
             match representation {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));

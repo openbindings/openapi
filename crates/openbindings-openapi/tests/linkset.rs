@@ -54,17 +54,17 @@ async fn body_and_header_take_the_model_and_send_rfc9264() {
         assert_eq!(input["properties"][name]["type"], "object", "{input}");
     }
 
-    let mut sequential = api;
-    sequential["components"]["mediaTypes"]["Links"]["itemSchema"] = json!({});
-    sequential["paths"]["/items"]["post"]["requestBody"]["content"] =
-        json!({"application/linkset":{}});
-    let source = wire::source(KIND_32, &sequential, None);
-    assert!(
-        wire::call_bound(&provider, &source, &data, &[&input.to_string()], None)
-            .await
-            .is_err()
-    );
-    assert!(seen.borrow().is_empty());
+    // An `itemSchema` describes the items of a sequential media type alone (OA32-041).
+    let mut items = api;
+    items["components"]["mediaTypes"]["Links"]["itemSchema"] = json!({});
+    let source = wire::source(KIND_32, &items, None);
+    let input = json!({"header":{"Link":model},"body":model});
+    wire::call_bound(&provider, &source, &data, &[&input.to_string()], None)
+        .await
+        .unwrap();
+    let sent = seen.borrow_mut().pop().unwrap();
+    assert_eq!(sent.header("link"), Some(expected));
+    assert_eq!(sent.body.as_deref(), Some(expected));
 }
 
 #[tokio::test]

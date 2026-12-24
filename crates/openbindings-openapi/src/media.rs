@@ -831,8 +831,8 @@ impl RequestMedia {
         if media.by_format.is_some() && !media.explicit_swagger_json {
             media.alias = media.json_alias(|key| {
                 let declared = &body.media[key.described?];
-                let schema = declared.schema.as_ref().map(|schema| &schema.value);
-                declared.item_schema.is_none().then_some(schema)
+                let schemas = [&declared.schema, &declared.item_schema];
+                Some(schemas.map(|schema| schema.as_ref().map(|schema| &schema.value)))
             });
             media.hold_election(body.required);
         }
@@ -881,15 +881,11 @@ impl RequestMedia {
                 {
                     media.unusable = true;
                 }
-                key.excluded = if declared.item_schema.is_some() || key.media.sequential() {
-                    Some("sequential content has no single input value mapping (OA32-021)")
-                } else if key.media.kind() == "multipart"
-                    && (declared.prefix_encoding.is_some() || declared.item_encoding.is_some())
-                {
-                    Some("positional form parts have no named input mapping (OA32-021)")
-                } else {
-                    None
-                };
+                // An `itemSchema` describes the items of a sequential type alone (OA32-041).
+                key.excluded = key
+                    .media
+                    .sequential()
+                    .then_some("sequential content has no single input value mapping (OA32-021)");
             }
             use dynamic_openapi_client::inspect::BodyFields;
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
@@ -927,6 +923,20 @@ impl RequestMedia {
                 key.media.is("multipart", "form-data"),
                 budget,
             )?;
+            // These fields describe the items of an array (OA32-042). A form given as an array
+            // is not sent here, and only an object schema says that the form is none.
+            if edition32
+                && key.media.kind() == "multipart"
+                && (declared.prefix_encoding.is_some()
+                    || declared.item_encoding.is_some()
+                    || declared.item_schema.is_some())
+                && !matches!(&key.schema, Schema::Readable { wire, .. }
+                    if crate::form::describes_object(wire))
+            {
+                key.excluded = key.excluded.or(Some(
+                    "its parts may be a list, unless its schema describes an object (OA32-042)",
+                ));
+            }
         }
         use dynamic_openapi_client::inspect::Method;
         // Swagger 2.0's convention covers every method but PATCH (OA20-048).
@@ -1007,11 +1017,14 @@ impl RequestMedia {
     /// The key such a body is sent under without `media` when the declared keys are
     /// demonstrably one representation: each `application/json` or `text/json`, with the
     /// same parameters but for `charset=utf-8`, which JSON text always is (RFC 8259 section
-    /// 8.1), and the same schema. `schema` gives each key's schema, or `None` when it has
-    /// none to compare. Swagger keys share the body parameter's schema. The
+    /// 8.1), and the same `schema` and `itemSchema`. `schemas` gives each key's, or `None` when it
+    /// has none to compare. Swagger keys share the body parameter's schema. The
     /// `application/json` key is chosen before `text/json`, then the one with fewer
     /// parameters, and never by declaration order.
-    fn json_alias<'v>(&self, schema: impl Fn(&Key) -> Option<Option<&'v Value>>) -> Option<usize> {
+    fn json_alias<'v>(
+        &self,
+        schemas: impl Fn(&Key) -> Option<[Option<&'v Value>; 2]>,
+    ) -> Option<usize> {
         if self.unusable || !self.unreadable_keys.is_empty() || self.keys.len() < 2 {
             return None;
         }
@@ -1022,14 +1035,15 @@ impl RequestMedia {
                 .collect::<Vec<_>>()
         };
         let first = &self.keys[0];
-        let (parameters, shared) = (plain(&first.media), schema(first)?);
+        let (parameters, shared) = (plain(&first.media), schemas(first)?);
         for key in &self.keys {
             if !(key.media.is("application", "json") || key.media.is("text", "json"))
                 || plain(&key.media) != parameters
             {
                 return None;
             }
-            if !self.swagger && !same_schema(schema(key)?, shared) {
+            let own = schemas(key)?;
+            if !self.swagger && !(0..2).all(|at| same_schema(own[at], shared[at])) {
                 return None;
             }
         }
@@ -2318,7 +2332,7 @@ mod tests {
         let patch = |keys: &[&str], comparable: bool| {
             let mut body = media(keys);
             body.by_format = Some(ByFormat::Patch);
-            body.alias = body.json_alias(|_| comparable.then_some(None));
+            body.alias = body.json_alias(|_| comparable.then_some([None; 2]));
             body.hold_election(false);
             body
         };

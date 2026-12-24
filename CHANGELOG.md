@@ -18,6 +18,11 @@
   pull says so (`part-header-left-out`). The body was refused, also for a flaw in a header
   that is never sent or a reference to one.
 
+- Send OpenAPI 3.2 content that is no sequence, such as JSON, whatever its `itemSchema` says, and
+  form data whose schema describes an object also whatever its `prefixEncoding` and
+  `itemEncoding` say. Those fields describe items that such content lacks. The binding was refused as `excluded`, a whole
+  query with an `itemSchema` too, and a pull left such a response type out of `Accept`.
+
 - Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
   OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
   choice makes the body sendable.

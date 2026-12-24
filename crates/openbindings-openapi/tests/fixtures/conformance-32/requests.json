@@ -4642,10 +4642,9 @@
   },
   {
     "id": "Q32-048",
-    "case": "An explicit item schema in a request needs a sequential value mapping",
+    "case": "itemSchema gives no framing for a media type the kind does not frame, whose body is Base64",
     "rules": [
-      "OA32-021",
-      "OA32-026",
+      "OA32-041",
       "OA31-033",
       "OA31-073"
     ],
@@ -4712,13 +4711,35 @@
     ],
     "context": {},
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "excluded",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "application/vnd.example.events"
+            ],
+            [
+              "Content-Length",
+              "2"
+            ]
+          ],
+          "bodyHex": "0102"
+        }
+      ]
     }
   },
   {
@@ -6666,10 +6687,10 @@
   },
   {
     "id": "Q32-069",
-    "case": "Automatic JSON matches the excluded concrete key over the wildcard",
+    "case": "Automatic JSON matches the concrete key over the wildcard, and its itemSchema changes nothing",
     "rules": [
       "OA32-021",
-      "OA32-026",
+      "OA32-041",
       "OA31-023",
       "OA31-033"
     ],
@@ -6737,21 +6758,43 @@
     ],
     "context": {},
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "excluded",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "application/json"
+            ],
+            [
+              "Content-Length",
+              "1"
+            ]
+          ],
+          "bodyHex": "31"
+        }
+      ]
     }
   },
   {
     "id": "Q32-070",
-    "case": "Explicit JSON matches the excluded concrete key over the wildcard",
+    "case": "Explicit JSON matches the concrete key over the wildcard, and its itemSchema changes nothing",
     "rules": [
       "OA32-021",
-      "OA32-026",
+      "OA32-041",
       "OA31-023",
       "OA31-033"
     ],
@@ -6820,13 +6863,35 @@
     ],
     "context": {},
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "excluded",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "application/json"
+            ],
+            [
+              "Content-Length",
+              "1"
+            ]
+          ],
+          "bodyHex": "31"
+        }
+      ]
     }
   },
   {
@@ -11751,12 +11816,11 @@
   },
   {
     "id": "Q32-121",
-    "case": "An excluded suffix key wins for vendor JSON even when a broader type wildcard is usable",
+    "case": "A suffix key with itemSchema is the most specific key for vendor JSON, beside a broader type wildcard",
     "rules": [
       "OA32-021",
-      "OA32-026",
-      "OA31-033",
-      "OA31-135"
+      "OA32-041",
+      "OA31-033"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -11828,13 +11892,35 @@
     ],
     "context": {},
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "excluded",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "application/vnd.corpus+json"
+            ],
+            [
+              "Content-Length",
+              "7"
+            ]
+          ],
+          "bodyHex": "7b2261223a317d"
+        }
+      ]
     }
   },
   {
@@ -19762,6 +19848,107 @@
         "headers": [],
         "bodyHex": ""
       }
+    }
+  },
+  {
+    "id": "Q32-208",
+    "case": "Text whose format the kind does not frame is a string that already holds its framing",
+    "rules": [
+      "OA32-041",
+      "OA31-073"
+    ],
+    "obi": {
+      "openbindings": "0.2.0",
+      "operations": {
+        "call": {
+          "input": true,
+          "output": true
+        }
+      },
+      "sources": {
+        "api": {
+          "kind": "openbindings.openapi-3.2@1",
+          "data": {
+            "document": {
+              "openapi": "3.2.1",
+              "info": {
+                "title": "Items",
+                "version": "1"
+              },
+              "servers": [
+                {
+                  "url": "https://api.example"
+                }
+              ],
+              "paths": {
+                "/items": {
+                  "post": {
+                    "requestBody": {
+                      "content": {
+                        "text/csv": {
+                          "itemSchema": {
+                            "type": "array"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "bindings": {
+        "call.api": {
+          "operation": "call",
+          "source": "api",
+          "data": {
+            "path": "/items",
+            "method": "post"
+          }
+        }
+      }
+    },
+    "inputEvents": [
+      {
+        "valueJson": "{\"body\":\"a,b\\n1,2\\n\"}"
+      },
+      {
+        "close": true
+      }
+    ],
+    "context": {},
+    "expected": {
+      "operationRequests": [
+        {
+          "method": "POST",
+          "targetUri": "https://api.example/items",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ],
+            [
+              "Content-Type",
+              "text/csv"
+            ],
+            [
+              "Content-Length",
+              "8"
+            ]
+          ],
+          "bodyHex": "612c620a312c320a"
+        }
+      ]
     }
   },
   {

@@ -1989,6 +1989,21 @@ pub(crate) enum Projected {
     },
 }
 
+/// Whether the resolved body schema admits an object and no array, by its `type` or, without
+/// one, by its `properties`.
+pub(crate) fn describes_object(schema: &Value) -> bool {
+    let Some(ty) = schema.get("type") else {
+        return schema.get("properties").is_some();
+    };
+    let names = |name: &str| {
+        ty.as_str().as_deref() == Some(name)
+            || ty
+                .elements()
+                .is_some_and(|mut types| types.any(|t| t.as_str().as_deref() == Some(name)))
+    };
+    names("object") && !names("array")
+}
+
 /// Whether the resolved body schema rules out the object OA31-073 needs.
 pub(crate) fn excludes_object(form: Form<'_>) -> bool {
     let Some(schema) = form.schema else {

@@ -2785,3 +2785,63 @@ async fn openapi32_deep_object_takes_only_an_object() {
     let wire = send(&earlier, form.0, "post", None, &form.1).await.unwrap();
     assert_eq!(wire.body.as_deref(), Some("q=1"));
 }
+
+#[tokio::test]
+async fn equal_item_schemas_leave_two_json_keys_one_representation() {
+    // OA32-021: the keys agree when their `itemSchema` values are equal JSON or all absent.
+    for (other, sent) in [
+        (json!({"itemSchema": {"type": "number"}}), true),
+        (json!({"itemSchema": {"type": "string"}}), false),
+        (json!({}), false),
+    ] {
+        let mut api = document("3.2.0");
+        api["paths"] = json!({"/x": {"patch": {
+            "requestBody": {"content": {
+                "application/json": {"itemSchema": {"type": "number"}},
+                "text/json": other
+            }},
+            "responses": {"204": {"description": "empty"}}
+        }}});
+        let src = source(KIND_32, &api, None);
+        let result = send(&src, "/x", "patch", None, r#"{"body":1}"#).await;
+        assert_eq!(result.is_ok(), sent, "{other}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn fields_for_items_leave_a_form_described_as_an_object() {
+    // OA32-042: an object ignores them. A form given as an array is not sent here.
+    for fields in [
+        json!({"prefixEncoding": [{"contentType": "application/json"}]}),
+        json!({"itemEncoding": {"contentType": "application/json"}}),
+        json!({"itemSchema": {"type": "object"}}),
+    ] {
+        for (schema, sent) in [
+            (Some(json!({"type": "object"})), true),
+            (Some(json!({"properties": {"a": {"type": "string"}}})), true),
+            (Some(json!({"type": "array"})), false),
+            (Some(json!({"type": ["object", "array"]})), false),
+            (None, false),
+        ] {
+            let mut media = fields.clone();
+            if let Some(schema) = &schema {
+                media["schema"] = schema.clone();
+            }
+            let mut api = document("3.2.0");
+            api["paths"] = json!({"/x": {"post": {
+                "requestBody": {"content": {"multipart/form-data": media}},
+                "responses": {"204": {"description": "empty"}}
+            }}});
+            let src = source(KIND_32, &api, None);
+            let result = send(&src, "/x", "post", None, r#"{"body":{"a":"b"}}"#).await;
+            assert_eq!(result.is_ok(), sent, "{fields} {schema:?}: {result:?}");
+            if let Ok(wire) = result {
+                let body = wire.body.unwrap();
+                assert!(
+                    body.contains("Content-Type: text/plain\r\n\r\nb\r\n"),
+                    "{body}"
+                );
+            }
+        }
+    }
+}

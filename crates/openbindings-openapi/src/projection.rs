@@ -2015,10 +2015,7 @@ impl<'a> Projector<'a> {
         else {
             return Unknown("no single representation");
         };
-        if !key.eq_ignore_ascii_case("application/json")
-            || media.get("$ref").is_some()
-            || media.get("itemSchema").is_some()
-        {
+        if !key.eq_ignore_ascii_case("application/json") || media.get("$ref").is_some() {
             return Unknown("unsupported representation");
         }
         let Some(schema) = media.get("schema") else {
@@ -4017,7 +4014,7 @@ impl<'a> Projector<'a> {
                 };
                 if self.kind == Kind::OpenApi32
                     && !crate::media::item_sequence(&media)
-                    && (media.sequential() || fields.item_schema.is_some())
+                    && media.sequential()
                 {
                     excluded_success |= response.status != "default";
                     let message = format!(
