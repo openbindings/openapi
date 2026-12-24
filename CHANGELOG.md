@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
+  OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
+  choice makes the body sendable.
+
 - Name the files of a `multipart/form-data` body in OpenAPI 3.x. The native request takes `filename`,
   keyed by form member, and a member map takes slots for it, as in
   `{"filename": {"file": "name"}, "body": "*"}`. Every binary part went as `filename="blob"`, and

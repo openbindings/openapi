@@ -939,7 +939,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
         assert!(omitted["details"].get("partMediaRequired").is_none());
-        let range_message = "The form member \"photo\" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132).";
+        let range_message = "The form member \"photo\" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078).";
         assert_eq!(omitted["message"], range_message);
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
@@ -1046,7 +1046,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             assert_eq!(row["status"], "unassessed", "{row}");
             assert_eq!(
                 row["message"],
-                "The form member \"cover\" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132)."
+                "The form member \"cover\" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078)."
             );
             obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
             let row = refresh(obi).await;
@@ -2782,7 +2782,7 @@ async fn a_cyclic_path_item_reference_says_that_it_is_cyclic() {
 
 #[tokio::test]
 async fn a_member_whose_content_type_is_a_range_asks_for_part_media_in_one_sentence() {
-    let cause = r#"The form member "pic" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132)."#;
+    let cause = r#"The form member "pic" cannot be sent: its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078)."#;
     for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
         let doc = description(
             "3.1.2",

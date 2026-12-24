@@ -1463,16 +1463,16 @@ const PART_TYPE: FormProblem = FormProblem::new(
     "the client cannot choose a media type from the type of its part's schema",
 );
 const CONTENT_TYPE_LIST: FormProblem = FormProblem::new(
-    RefusalClass::Excluded,
-    "its Encoding Object declares a contentType list or range (OA31-078, OA31-132)",
+    RefusalClass::CannotBeSent,
+    "its Encoding Object declares a contentType list or range (OA31-078)",
 );
 const NESTED_FORM: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
     "the writer does not support nested form content (OA31-078, OA31-135)",
 );
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
-    RefusalClass::Excluded,
-    "its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078, OA31-132)",
+    RefusalClass::CannotBeSent,
+    "its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078)",
 );
 const CLIENT_MEDIA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
@@ -3047,7 +3047,7 @@ fn part_media_remedy(name: &str) -> crate::Remedy {
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,
 /// `multipart` for `multipart/form-data`: an Encoding Object's `contentType` that is not a
 /// media type or holds CR or LF, which makes the request body unusable, or that is a list or
-/// a range, which the kinds exclude for the member it names (OA31-078); in multipart, a
+/// a range, so that the member it names cannot be sent without a choice (OA31-078); in multipart, a
 /// required Encoding header other than `Content-Type`, which makes the body unusable
 /// (OA31-083), and a member whose property schema, or for an array its `items`, declares a
 /// excluded content coding, whose part cannot be sent (OA31-084; OA30-019 under the 3.0 kind). A
@@ -3801,7 +3801,7 @@ mod tests {
             (
                 r#"{"contentType":"text/*"}"#,
                 r#""ok""#,
-                Excluded,
+                CannotBeSent,
                 "list or range",
             ),
             (

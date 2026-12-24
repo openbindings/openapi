@@ -411,9 +411,9 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
-and the 3.0 delta corpus's 98 vectors give 98 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 130 merged vectors, 32 for 3.1, 8 for 3.0 and 90 for 3.2, and hold 18
+the 3.2 delta corpus's 292 vectors give 284 passes and 8 refusals,
+and the 3.0 delta corpus's 99 vectors give 99 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 128 merged vectors, 32 for 3.1, 7 for 3.0 and 89 for 3.2, and hold 14
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1260,8 +1260,8 @@ alternative must match including its parameters. A range can match a choice with
 parameters, using OA31-033 to OA31-035 for comparisons. When a request carries content, all
 entries must match the selected Media Type Object, including entries for omitted members.
 An unmatched entry makes the binding `unusable`. When a supplied member needs a choice,
-omitting that choice is `excluded`. A bodyless request skips the declaration check. Malformed `partMedia` is
-`notValid` regardless of whether the request has content (OA31-024, OA31-078, OA31-132).
+omitting that choice is `cannotBeSent`. A bodyless request skips the declaration check. Malformed `partMedia` is
+`notValid` regardless of whether the request has content (OA31-024, OA31-078).
 
 For 3.0, OA30-017 reads a form property or item’s type and format through `allOf` and
 Reference Objects. Conflicts that give no default refuse a supplied member without an
@@ -1612,7 +1612,7 @@ parameter leaves a query API key available.
 
 A `querystring` form sends each member under its one declared or default type. A member whose
 `contentType` is a range, or a list of different kinds of type, is refused with class
-`excluded`, since `partMedia` makes a body's choices only (OA32-014). Pull withholds
+`cannotBeSent`, since `partMedia` makes a body's choices only (OA32-014). Pull withholds
 an operation that must send such a member and otherwise says that the member cannot be sent.
 
 For a Link header or body declared with `application/linkset`, supply

@@ -3289,7 +3289,7 @@ fn unbuildable_where(
         }
         (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PartMediaRequired))) => {
             let (message, remedy) = crate::form::part_media_required(name);
-            classified("body-unsendable", message, Excluded, remedy)
+            classified("body-unsendable", message, CannotBeSent, remedy)
         }
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {
             classified(
@@ -3553,9 +3553,8 @@ fn unbuildable_class(
     use dynamic_openapi_client::form::FormReason;
     match (code, reason) {
         (_, Some(Why::Limit { .. })) => Some(NotSupported),
-        (_, Some(Why::UnsupportedStyleCombination | Why::Form(FormReason::PartMediaRequired))) => {
-            Some(Excluded)
-        }
+        (_, Some(Why::UnsupportedStyleCombination)) => Some(Excluded),
+        (_, Some(Why::Form(FormReason::PartMediaRequired))) => Some(CannotBeSent),
         (Code::InvalidDeclaration, Some(Why::Form(FormReason::UnsupportedCoding))) => {
             Some(Unusable)
         }
@@ -3884,7 +3883,7 @@ mod tests {
             (DiagnosticReason::UnsupportedStyleCombination, Excluded),
             (
                 DiagnosticReason::Form(FormReason::PartMediaRequired),
-                Excluded,
+                CannotBeSent,
             ),
             (
                 DiagnosticReason::Form(FormReason::PartMediaMismatch),
