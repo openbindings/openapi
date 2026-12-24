@@ -1852,3 +1852,34 @@ async fn a_required_parameter_takes_only_the_chosen_logins_key() {
         }
     }
 }
+
+/// A pull makes a required parameter that a login supplies optional, and says where a call must
+/// give it after all: under an alternative that does not need the key.
+#[tokio::test]
+async fn a_pull_says_when_the_input_must_give_a_required_key_parameter() {
+    const MUST: &str = "so a call under any other security alternative needs it in the input.";
+    for (kind, version) in [(KIND_32, "3.2.0"), KINDS[0], KINDS[1]] {
+        for (security, required, said) in [
+            (json!([{"Key": []}, {"Token": []}]), true, true),
+            (json!([{"Key": []}, {}]), true, true),
+            (json!([{"Key": []}, {"Token": []}]), false, false),
+            (json!([{"Key": []}]), true, false),
+            (json!([{"Key": []}, {"Key": [], "Second": []}]), true, false),
+        ] {
+            let mut document = document(version);
+            document["paths"] = json!({"/items": {"get": {"security": security,
+                "parameters": [{"name": "X-Key", "in": "header", "required": required,
+                    "schema": {"type": "string"}}],
+                "responses": {"204": {"description": "empty"}}}}});
+            let src = source(kind, &document, None);
+            let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+            let report = sdk::result_json(&result)["report"].to_string();
+            assert!(report.contains("because a credential of the chosen login can supply it"));
+            assert_eq!(
+                report.contains(MUST),
+                said,
+                "{version} {security} {required}"
+            );
+        }
+    }
+}

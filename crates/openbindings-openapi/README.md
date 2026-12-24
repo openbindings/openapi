@@ -1018,7 +1018,9 @@ rule names is not offered by a pull, which reports it `excluded` under `OA31-098
 (`security-alternative-unusable`). Schemes that use the same credential field form one group. A credential under any
 name in the group supplies it. Conflicting values refuse. A parameter of the API
 key's own name can supply it as ordinary input. Pull makes that member optional
-and explains that a held credential supplies it when absent. An exploded object
+and explains that a credential of the chosen login supplies it when absent. Where the
+description requires it and another alternative does not need the key, pull also says that a call
+under that alternative needs it in the input. An exploded object
 that emits the same query name keeps its pair alongside the key. When the Paths
 key places the parameter under a different name, the request uses that place once.
 A first-response 401 can ask again while a credential can still change.

@@ -425,7 +425,13 @@ pub(crate) struct InputNote {
 }
 
 impl InputNote {
-    fn credential(location: &'static str, parameter: &str, member: Option<&str>) -> Self {
+    /// `left` says that some security alternative supplies no value for a required parameter.
+    fn credential(
+        location: &'static str,
+        parameter: &str,
+        member: Option<&str>,
+        left: bool,
+    ) -> Self {
         let subject = member.map_or_else(
             || format!("{location} parameter"),
             |_| "query form member".into(),
@@ -433,8 +439,13 @@ impl InputNote {
         Self {
             code: "parameter-credential",
             message: format!(
-                "The {subject} {} is optional in the operation's input, because a credential can supply it (OA31-098).",
-                crate::stop::quoted(member.unwrap_or(parameter))
+                "The {subject} {} is optional in the operation's input, because a credential of the chosen login can supply it (OA31-098).{}",
+                crate::stop::quoted(member.unwrap_or(parameter)),
+                if left {
+                    " The description requires it, so a call under any other security alternative needs it in the input."
+                } else {
+                    ""
+                }
             ),
             location,
             name: parameter.into(),
@@ -3298,13 +3309,19 @@ impl<'a> Projector<'a> {
                 continue;
             }
             if !param.api_keys.is_empty() {
-                notes.push(InputNote::credential(location, param.name(), None));
+                let left = param.required()
+                    && (profile.security.iter()).any(|alternative| {
+                        !alternative.defective
+                            && !(param.api_keys.iter())
+                                .any(|name| alternative.schemes.contains_key(name))
+                    });
+                notes.push(InputNote::credential(location, param.name(), None, left));
             }
             notes.extend(
                 param
                     .form_keys
                     .keys()
-                    .map(|name| InputNote::credential(location, param.name(), Some(name))),
+                    .map(|name| InputNote::credential(location, param.name(), Some(name), false)),
             );
             let description = param.schema_description();
             let deep = declaration
