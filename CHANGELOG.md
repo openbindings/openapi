@@ -31,6 +31,10 @@
 - Ignore an empty line in an OpenAPI 3.2 `application/x-ndjson` response, before, between or after
   its records. The call used to fail at the first one with `openbindings.openapi.response`.
 
+- Give a `failure` rule the events of an OpenAPI 3.2 event stream that answers with an error status,
+  as one array. The content could not be read before, so an array `failure` ended the call
+  with `openbindings.openapi.response` and an expression saw no `$`.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and

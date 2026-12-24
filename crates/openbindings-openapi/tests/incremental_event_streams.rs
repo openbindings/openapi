@@ -639,6 +639,40 @@ async fn accept_names_an_event_stream_under_any_status() {
     }
 }
 
+/// A `failure` reads an error's event stream whole, as one array of its events (OA32-039).
+#[tokio::test]
+async fn failure_reads_an_event_stream_as_one_array() {
+    let data = json!({"document": described("3.2.1", None).to_string()}).to_string();
+    let end = |values: &[&str]| -> (Vec<String>, Result<(), String>) { (texts(values), Ok(())) };
+    for observe in [false, true] {
+        for (chunks, array, count) in [
+            (
+                &[
+                    &b": wait\n\nevent: error\ndata: {\"n\":1}\n\nda"[..],
+                    b"ta: b\n\ndata: cut",
+                ][..],
+                r#"[{"data":"{\"n\":1}","event":"error"},{"data":"b"}]"#,
+                "2",
+            ),
+            (&[b": wait\n\n"], "[]", "0"),
+        ] {
+            for (failure, value) in [(json!(["503"]), array), (json!("$count($)"), count)] {
+                let host = Host::new(503, chunks, observe);
+                let binding = json!({"path": "/events", "method": "get", "failure": failure});
+                let request = sdk::request(KIND_32, &data, &binding, None);
+                assert_eq!(call_with(&host, request).await, end(&[value]), "{failure}");
+                assert_eq!(host.offers.get(), 0, "read whole");
+            }
+        }
+        // An event the limits do not admit leaves the content unread.
+        let host = Host::new(503, &[b"data: abcdef\n\n"], observe);
+        let binding = json!({"path": "/events", "method": "get", "failure": ["503"]});
+        let request = sdk::request(KIND_32, &data, &binding, None);
+        let (values, end) = sdk::drive(&provider(&host, Some(4)), request, &["{}"]).await;
+        assert!(values.is_empty() && end.is_err());
+    }
+}
+
 /// With `responseMedia`, `Accept` adds the ranges of the statuses an array `failure` lists
 /// (OA31-105), an event stream among them.
 #[tokio::test]

@@ -37,8 +37,8 @@ final 2xx event stream event by event:
   An empty line in `application/x-ndjson`, which a server can send to keep a quiet connection
   open, is no record (OA32-021). In `application/jsonl` a blank line is malformed.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
-  JSON sequence is read whole, as one array, for `failure` mapping and diagnostics. A
-  non-2xx event stream cannot be read. A 204, a 304, an empty 205 and a response to HEAD
+  JSON sequence or event stream is read whole, as one array of its records or events, for
+  `failure` mapping and diagnostics; it is `[]` when there are none. A 204, a 304, an empty 205 and a response to HEAD
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
@@ -397,12 +397,10 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 622 vectors give 609 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 283 vectors give 275 passes and 8 refusals,
+the 3.2 delta corpus's 285 vectors give 277 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 197 merged vectors, 88 for 3.1, 11 for 3.0 and 98 for 3.2, and hold 20
-in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
-S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
-[3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
+whole merged corpus: the copies lack 195 merged vectors, 88 for 3.1, 11 for 3.0 and 96 for 3.2, and hold 18
+in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what

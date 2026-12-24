@@ -972,6 +972,9 @@ fn value(
         if crate::media::sequence_array(&media) {
             return sequence::read(&media, content, limits);
         }
+        if crate::media::event_stream(&media) {
+            return events::read(content, limits);
+        }
         return Err(Unread::Unreadable(
             "this sequential representation cannot be read (OA32-021)".into(),
             Remedy::service("the response Content-Type and content"),

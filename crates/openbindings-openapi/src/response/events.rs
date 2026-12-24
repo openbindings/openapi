@@ -2,7 +2,7 @@
 //! content (WHATWG HTML, "Server-sent events"; OAS 3.2, "Special Considerations for
 //! Server-Sent Events"). `Events` delivers each dispatched event as its own value, an event
 //! object, as soon as the blank line that dispatches it is received, and keeps only the
-//! event being received.
+//! event being received. `read` gives the content of a non-2xx as one array of its events.
 //!
 //! - The stream is UTF-8, each invalid sequence replaced by U+FFFD, and one leading byte
 //!   order mark is not part of it. `Content-Type` parameters change nothing.
@@ -74,6 +74,34 @@ enum State {
     Finished,
     /// The error that ended the stream, as `again` returns it.
     Failed(Unread),
+}
+
+/// Read complete content whole, as the array of every event it dispatches: what `failure`
+/// sees of a non-2xx (OA32-039). The limits are those of [`Events`], and the array's length
+/// stays within `JsonLimits::max_bytes`.
+pub(super) fn read(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
+    let mut events = Events::new();
+    let mut array = String::from("[");
+    for &byte in content {
+        let Some(event) = events.push(byte, limits)? else {
+            continue;
+        };
+        if array.len() > 1 {
+            array.push(',');
+        }
+        array.push_str(&event.text());
+        if array.len() >= events.max {
+            return Err(Unread::Bound("JsonLimits.max_bytes", events.max));
+        }
+    }
+    events.finish(limits)?;
+    array.push(']');
+    // `Events` counted the received octets; escapes can make the array longer than they are.
+    let own = Limits {
+        body_bytes: usize::MAX,
+        ..limits.clone()
+    };
+    super::checked_json(array.as_bytes(), &own, |_, _| Ok(()))
 }
 
 pub(crate) struct Events {
