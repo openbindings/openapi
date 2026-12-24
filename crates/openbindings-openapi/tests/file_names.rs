@@ -149,6 +149,13 @@ async fn a_name_that_cannot_be_sent_refuses_the_call_and_says_why() {
             (json!({"file":"a\r\nX-Injected: 1"}), "control character"),
         ] {
             let input = json!({"body":body,"filename":filename});
+            // OAS 3.0 ignores `style` in a multipart body, so that part takes a name (OA30-015).
+            if version == "3.0.4" && said == "sets style" {
+                let sent = parts(kind, &form, None, &input).await;
+                let named = |part: &String| part.contains(r#"name="styled"; filename="a.txt""#);
+                assert!(sent.iter().any(named), "{sent:?}");
+                continue;
+            }
             sdk::assert_refused(kind, &form, &native, &input, "file-name-unsendable").await;
             let seen = wire::Seen::default();
             let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
@@ -289,8 +296,8 @@ async fn a_refresh_keeps_the_names_while_the_form_can_carry_them() {
 async fn swagger_and_url_encoded_forms_take_no_name() {
     let swagger = json!({"swagger":"2.0","info":{"title":"Files","version":"1"},
         "host":"files.example.test","schemes":["https"],"paths":{"/files":{"post":{
-            "operationId":"upload","consumes":[FORM],
-            "parameters":[{"in":"formData","name":"file","type":"file"}],
+            "operationId":"upload","consumes":["application/json"],
+            "parameters":[{"in":"body","name":"body","schema":{"type":"object"}}],
             "responses":{"204":{"description":"Done"}}}}}});
     let native = json!({"path":"/files","method":"post"});
     let slot = json!({"path":"/files","method":"post",

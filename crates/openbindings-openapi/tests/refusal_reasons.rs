@@ -165,7 +165,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"querry":{"q":"secret-5"}}"#),
-            "The input member /querry is none of path, query, header, cookie and body (OA31-053).",
+            "The input member /querry is none of path, query, header, cookie, body and filename (OA31-053).",
             "secret-5",
         ),
         (
