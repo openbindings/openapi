@@ -403,8 +403,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at the revision recorded in the [3.0](tests/fixtures/conformance-30/PROVENANCE.md),
+The local 2.0, 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
+conformance corpora at the revision recorded in the [2.0](tests/fixtures/conformance-20/PROVENANCE.md),
+[3.0](tests/fixtures/conformance-30/PROVENANCE.md),
 [3.1](tests/fixtures/conformance/PROVENANCE.md) and
 [3.2](tests/fixtures/conformance-32/PROVENANCE.md) fixture inventories.
 The coverage files below record the implementation's edition-specific results.
@@ -415,16 +416,17 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
+SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 294 vectors give 283 passes and 11 refusals,
-and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 122 merged vectors, 32 for 3.1, 3 for 3.0 and 87 for 3.2, and hold 3
-in an older form. Every vector of a copy that does not pass is listed with its reason in
-`tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
-`tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
+the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
+the 3.2 delta corpus's 392 vectors give 311 passes and 62 refusals, with 19 known differences,
+the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
+and the 2.0 delta corpus's 318 vectors give 301 passes and 12 refusals, with 5 known differences.
+Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
+does not pass is listed with its reason in
+`tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
+and `conformance-32/` folders beside it for the other editions.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
 destination the answer names, carrying the credentials it supplies. The replay reads each refusal diagnostic from the call that
@@ -1651,8 +1653,8 @@ and decoding multipart responses are outside this profile.
 `local.openapi-2.0.r3` (`KIND_20`) is an experimental private preview for Swagger 2.0
 descriptions, and a partial implementation. The 3.x kinds are unchanged by it, and so are
 their [servers](#servers) and [security](#security-selection) rules. It follows no
-published binding standard, and the conformance totals above count the 3.x kinds only:
-no full Swagger 2.0 conformance is claimed.
+published binding standard. The conformance totals above state how much of the 2.0 kind's
+corpus it passes: no full Swagger 2.0 conformance is claimed.
 
 - **Documents.** The entry document carries the original `swagger` marker, the string
   `"2.0"`. A document that also carries an `openapi` marker is not read under this kind.

@@ -1,14 +1,15 @@
 //! The OpenAPI kinds' conformance corpora, run against this adapter: the OpenAPI 3.1 kind's
-//! corpus and the OpenAPI 3.0 and 3.2 kinds' delta corpora.
+//! corpus and the OpenAPI 2.0, 3.0 and 3.2 kinds' delta corpora.
 //!
 //! Each corpus is copied into its folder under `tests/fixtures/`
-//! (`conformance/` for 3.1, `conformance-30/` for 3.0, `conformance-32/` for 3.2), whose
-//! `PROVENANCE.md` names the specification commit it comes from. Every request and response
-//! vector is invoked through the SDK's checked binding invoker, with a scripted transport that
+//! (`conformance/` for 3.1, `conformance-20/` for 2.0, `conformance-30/` for 3.0,
+//! `conformance-32/` for 3.2), whose `PROVENANCE.md` names the specification commit it comes
+//! from. Every request and response vector is invoked through the SDK's checked binding invoker, with a scripted transport that
 //! records each request the adapter sends and plays the vector's responses in order. Each
 //! candidate identifier a vector's OBI names as a source kind selects this adapter's private
 //! kind for the same OpenAPI line: `openbindings.openapi-3.2@1` the 3.2 kind,
-//! `openbindings.openapi-3.1@1` the 3.1 kind and `openbindings.openapi-3.0@1` the 3.0 kind.
+//! `openbindings.openapi-3.1@1` the 3.1 kind, `openbindings.openapi-3.0@1` the 3.0 kind and
+//! `openbindings.openapi-2.0@1` the 2.0 kind.
 //!
 //! Each vector ends in one of three classes:
 //!
@@ -56,8 +57,8 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    DirectLoopback, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
-    ResourceInput, ResourceLayout,
+    DirectLoopback, KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, OpenApiDiagnostic, Options,
+    RefusalClass, ResourceInput, ResourceLayout,
 };
 use std::{
     borrow::Cow,
@@ -168,6 +169,19 @@ const CORPUS_31: Corpus = Corpus {
     label: "the 3.1 corpus's",
     format: None,
 };
+/// The OpenAPI 2.0 kind's delta corpus.
+const CORPUS_20: Corpus = Corpus {
+    name: "OpenAPI 2.0",
+    requests: include_str!("fixtures/conformance-20/requests.json"),
+    responses: include_str!("fixtures/conformance-20/responses.json"),
+    coverage: include_str!("fixtures/conformance-20/COVERAGE.txt"),
+    coverage_path: concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/conformance-20/COVERAGE.txt"
+    ),
+    label: "the 2.0 delta corpus's",
+    format: None,
+};
 /// The OpenAPI 3.0 kind's delta corpus.
 const CORPUS_30: Corpus = Corpus {
     name: "OpenAPI 3.0",
@@ -196,10 +210,11 @@ const CORPUS_32: Corpus = Corpus {
 };
 /// Each candidate identifier, as a JSON string, with this adapter's kind for the same
 /// OpenAPI line.
-const CANDIDATES: [(&str, &str); 3] = [
+const CANDIDATES: [(&str, &str); 4] = [
     ("\"openbindings.openapi-3.2@1\"", KIND_32),
     ("\"openbindings.openapi-3.1@1\"", KIND_31),
     ("\"openbindings.openapi-3.0@1\"", KIND_30),
+    ("\"openbindings.openapi-2.0@1\"", KIND_20),
 ];
 /// The vector's OBI with each candidate identifier replaced by this adapter's kind for its
 /// OpenAPI line, or why it cannot be: a candidate identifier anywhere but a source's kind.
@@ -502,6 +517,9 @@ fn options_with(vector: JsonRef<'_>, layouts: &[(&str, ResourceLayout)]) -> Opti
         if let Some(limit) = fixtures.get("maxDescriptionBytes") {
             options.source_bytes = limit.text().parse().unwrap();
         }
+        if let Some(limit) = fixtures.get("maxResponseBytes") {
+            options.limits.body_bytes = limit.text().parse().unwrap();
+        }
     }
     let proxied: BTreeSet<_> = vector
         .get("host")
@@ -798,7 +816,7 @@ async fn invoke_with(
         // Each refusal in the pinned corpus has a determined cause.
         let class = why
             .class()
-            .ok_or_else(|| format!("missing OA31-135 class for {refusal}"))?;
+            .ok_or_else(|| format!("missing OA31-135 class for {}", refusal.code()))?;
         refusal_class = Some(class);
         if let Some(expected) = vector
             .get("expected")
@@ -2074,6 +2092,11 @@ fn each_login_choice_is_compared_by_itself() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_31_conformance_corpus() {
     run(&CORPUS_31).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_openapi_20_delta_corpus() {
+    run(&CORPUS_20).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

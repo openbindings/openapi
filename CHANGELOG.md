@@ -451,8 +451,9 @@
   its exact value, and an integer binary64 cannot hold exactly fails the expression where
   it computes with, compares or writes it as text. Such a number is never rounded. The
   evaluator's README describes the limits and which expressions can be declined.
-- The conformance corpora are taken from specification commit
-  `0a4a37e387b86b12966c1470b4345da2065ca414`.
+- The conformance corpora of all four editions are those of specification commit
+  `deec00c7dc979fab0eb4c91822dd60ea37df2978`, copied whole. Swagger 2.0 had none here, and the others
+  lacked 122 vectors. Each vector that does not pass is listed with its reason.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. At that revision an output mismatch was marked
