@@ -547,7 +547,7 @@ async fn cancelling_while_events_arrive_ends_the_call() {
 }
 
 #[tokio::test]
-async fn accept_names_an_event_stream_only_where_a_2xx_can_read_it() {
+async fn accept_names_an_event_stream_under_any_status() {
     let stream = |description: &str| json!({"description": description, "content": {(SSE): {}}});
     let problem = json!({"description": "missing", "content": {"application/problem+json": {}}});
     let items = json!({"description": "items", "content": {"application/json": {}}});
@@ -590,16 +590,16 @@ async fn accept_names_an_event_stream_only_where_a_2xx_can_read_it() {
             "3.2.1",
             json!({"404": problem.clone(), "500": stream("down")}),
             500,
-            Some("application/problem+json"),
+            Some("application/problem+json, text/event-stream"),
             unmapped(),
         ),
-        // A 204 carries no content, so no event stream is read under it (S32-010).
+        // A 204 carries no content, but its key is a media range all the same (OA31-105).
         (
             KIND_32,
             "3.2.1",
             json!({"204": stream("none"), "404": problem.clone()}),
             204,
-            Some("application/problem+json"),
+            Some("application/problem+json, text/event-stream"),
             (vec![], Ok(())),
         ),
         // Beside `2XX`, `default` describes no 2xx.
@@ -608,10 +608,19 @@ async fn accept_names_an_event_stream_only_where_a_2xx_can_read_it() {
             "3.2.1",
             json!({"2XX": items.clone(), "default": stream("down")}),
             500,
-            Some("application/json"),
+            Some("application/json, text/event-stream"),
             unmapped(),
         ),
-        // The 3.1 kind reads every event stream as text, so names it under any status.
+        // With 2xx keys and no media range among them, `Accept` is omitted (OA31-105).
+        (
+            KIND_32,
+            "3.2.1",
+            json!({"200": {"description": "odd", "content": {"json": {}}}, "500": stream("down")}),
+            500,
+            None,
+            unmapped(),
+        ),
+        // The 3.1 kind reads every event stream as text, so names it under any status too.
         (
             KIND_31,
             "3.1.1",
@@ -627,6 +636,74 @@ async fn accept_names_an_event_stream_only_where_a_2xx_can_read_it() {
         assert_eq!(call_with(&host, request).await, terminal, "{label}");
         assert_eq!(host.requests.get(), 1, "{label}");
         assert_eq!(host.accept.borrow().as_deref(), accept, "{label}");
+    }
+}
+
+/// A `failure` reads an error's event stream whole, as one array of its events (OA32-039).
+#[tokio::test]
+async fn failure_reads_an_event_stream_as_one_array() {
+    let data = json!({"document": described("3.2.1", None).to_string()}).to_string();
+    let end = |values: &[&str]| -> (Vec<String>, Result<(), String>) { (texts(values), Ok(())) };
+    for observe in [false, true] {
+        for (chunks, array, count) in [
+            (
+                &[
+                    &b": wait\n\nevent: error\ndata: {\"n\":1}\n\nda"[..],
+                    b"ta: b\n\ndata: cut",
+                ][..],
+                r#"[{"data":"{\"n\":1}","event":"error"},{"data":"b"}]"#,
+                "2",
+            ),
+            (&[b": wait\n\n"], "[]", "0"),
+        ] {
+            for (failure, value) in [(json!(["503"]), array), (json!("$count($)"), count)] {
+                let host = Host::new(503, chunks, observe);
+                let binding = json!({"path": "/events", "method": "get", "failure": failure});
+                let request = sdk::request(KIND_32, &data, &binding, None);
+                assert_eq!(call_with(&host, request).await, end(&[value]), "{failure}");
+                assert_eq!(host.offers.get(), 0, "read whole");
+            }
+        }
+        // An event the limits do not admit leaves the content unread.
+        let host = Host::new(503, &[b"data: abcdef\n\n"], observe);
+        let binding = json!({"path": "/events", "method": "get", "failure": ["503"]});
+        let request = sdk::request(KIND_32, &data, &binding, None);
+        let (values, end) = sdk::drive(&provider(&host, Some(4)), request, &["{}"]).await;
+        assert!(values.is_empty() && end.is_err());
+    }
+}
+
+/// With `responseMedia`, `Accept` adds the ranges of the statuses an array `failure` lists
+/// (OA31-105), an event stream among them.
+#[tokio::test]
+async fn accept_names_the_event_stream_a_listed_failure_declares() {
+    let stream = json!({"description": "down", "content": {(SSE): {}, "text/plain": {}}});
+    let responses = json!({"200": {"description": "items", "content": {"application/json": {}}},
+        "404": {"description": "missing", "content": {"application/problem+json": {}}},
+        "5XX": stream});
+    for (failure, accept) in [
+        (
+            Some(json!(["503"])),
+            "application/json, text/event-stream, text/plain",
+        ),
+        (
+            Some(json!(["404"])),
+            "application/json, application/problem+json",
+        ),
+        (Some(json!("$status")), "application/json"),
+        (None, "application/json"),
+    ] {
+        let host = Host::new(200, &[], false);
+        let mut binding =
+            json!({"path": "/events", "method": "get", "responseMedia": "application/json"});
+        if let Some(failure) = &failure {
+            binding["failure"] = failure.clone();
+        }
+        let document = described("3.2.1", Some(responses.clone()));
+        let data = json!({"document": document.to_string()}).to_string();
+        let request = sdk::request(KIND_32, &data, &binding, None);
+        let _ = call_with(&host, request).await;
+        assert_eq!(host.accept.borrow().as_deref(), Some(accept), "{failure:?}");
     }
 }
 

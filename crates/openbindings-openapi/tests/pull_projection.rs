@@ -3229,6 +3229,52 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
     }
 }
 
+/// In 3.2 a declared shape without an object takes no `arrayFormat` entry and is left out of
+/// the input, since a call could not send it (OA32-031).
+#[tokio::test]
+async fn openapi32_leaves_out_a_deep_object_that_admits_no_object() {
+    let deep =
+        |schema: Value| json!({"in":"query","style":"deepObject","explode":true,"schema":schema});
+    let named = |name: &str, schema: Value| {
+        let mut parameter = deep(schema);
+        parameter["name"] = json!(name);
+        parameter
+    };
+    let array = json!({"type":"array","items":{"type":"string"}});
+    let api = json!({"openapi":"3.2.1","info":{"title":"Charges","version":"1"},"paths":{"/charges":{"post":{
+        "operationId":"charge","parameters":[named("expand", array.clone()), named("size", json!({"type":"integer"})),
+            named("filter", json!({"type":["object","string"]}))],
+        "requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{
+            "tags":array,"count":{"type":"integer"},"sort":{"type":"object"},
+            "rows":{"type":"array","items":{"type":"object"}}}},
+            "encoding":{"tags":deep(json!({})),"count":deep(json!({})),"sort":deep(json!({})),"rows":deep(json!({}))}}}},
+        "responses":{"204":{"description":"empty"}}}}}});
+    let mut api = api;
+    for (_, entry) in api["paths"]["/charges"]["post"]["requestBody"]["content"]
+        ["application/x-www-form-urlencoded"]["encoding"]
+        .as_object_mut()
+        .unwrap()
+    {
+        entry.as_object_mut().unwrap().remove("in");
+        entry.as_object_mut().unwrap().remove("schema");
+    }
+    let offer = Offer::new(&pulled(KIND_32, &api.to_string()).await);
+    let data = offer.data("charge");
+    assert_eq!(data["input"]["query"], json!({"filter":"filter"}));
+    assert_eq!(
+        data["arrayFormat"]["query"],
+        json!({"filter":"brackets"}),
+        "{data}"
+    );
+    let body = &offer.operation("charge")["input"]["properties"]["payload"]["properties"];
+    assert_eq!(body.get("tags"), None);
+    assert_eq!(body.get("count"), None);
+    assert!(
+        body.get("sort").is_some() && body.get("rows").is_some(),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn an_untyped_form_body_takes_only_objects_and_keeps_its_properties() {
     for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
@@ -4995,6 +5041,11 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
     api["paths"]["/q"]["query"]["requestBody"] = json!({"required":false,
         "content":{"text/event-stream":{},"text/plain":{}}});
     api["servers"] = json!([{"url":"https://example.test"}]);
+    // The excluded key counts, since a QUERY's type is part of what it asks (OA32-021).
+    let fresh = pulled(KIND_32, &api.to_string()).await;
+    assert!(Offer::new(&fresh).data("find").is_null());
+    api["paths"]["/q"]["query"]["requestBody"] =
+        json!({"required":false,"content":{"text/plain":{}}});
     let fresh = pulled(KIND_32, &api.to_string()).await;
     let offer = Offer::new(&fresh);
     assert_eq!(
@@ -7770,7 +7821,7 @@ async fn openapi_patch_aliases_of_one_schema_send_application_json_without_media
                 assert_current(&fresh.document).await;
             }
         }
-        // Other methods keep the election OA31-033 makes.
+        // A patch document type is as open under another method (OA31-033).
         let mut post = openapi_patch(version, json!({(JSON_PATCH): {}, "text/plain": {}}), true);
         let item = post["paths"]["/items"].as_object_mut().unwrap();
         let operation = item.remove("patch").unwrap();
@@ -7778,12 +7829,7 @@ async fn openapi_patch_aliases_of_one_schema_send_application_json_without_media
         let binding = json!({"method":"post","path":"/items","input":{"body":"payload"}});
         let request = sdk::request(kind, &sdk::source_data(&post, None), &binding, None);
         let (ok, why, sent) = outcome(request, &input).await;
-        assert!(ok && sent.len() == 1, "{version} POST: {why} {sent:?}");
-        assert_eq!(
-            sent[0].header("content-type"),
-            Some(JSON_PATCH),
-            "{version} POST"
-        );
+        assert!(!ok && sent.is_empty(), "{version} POST: {why} {sent:?}");
     }
 }
 

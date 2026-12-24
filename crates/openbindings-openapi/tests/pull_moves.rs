@@ -1143,6 +1143,54 @@ async fn rename_candidates_with_authored_maps_fit_the_pull_budget() {
     }
 }
 
+/// Each level refers twice to the next, so the paths double at every level.
+#[tokio::test]
+async fn rename_candidates_compare_a_shared_schema_once() {
+    const LEVELS: usize = 12;
+    const COUNT: usize = 6;
+    let returning = |id: String, member: String| {
+        json!({"get":{"operationId":id,"responses":{"200":{"description":"ok","content":{
+            "application/json":{"schema":{"type":"object",
+                "properties":{member:{"$ref":"#/components/schemas/L0"}}}}
+        }}}}})
+    };
+    let paths = |prefix: &str| {
+        let path = |i: usize| {
+            let target = returning(format!("{prefix}{i}"), format!("member{i}"));
+            (format!("/{prefix}/r{i}"), target)
+        };
+        Value::Object((0..COUNT).map(path).collect())
+    };
+    let mut schemas = serde_json_compat::Map::new();
+    for level in 0..LEVELS {
+        let next = if level + 1 < LEVELS {
+            json!({"$ref": format!("#/components/schemas/L{}", level + 1)})
+        } else {
+            json!({"type":"string"})
+        };
+        schemas.insert(
+            format!("L{level}"),
+            json!({"type":"object","properties":{"a":next.clone(),"b":next}}),
+        );
+    }
+    for (kind, version) in KINDS {
+        let mut api = document(kind, version, paths("old"));
+        api["sources"]["api"]["data"]["document"]["components"]["schemas"] =
+            Value::Object(schemas.clone());
+        let (_, mut doc, _) = pull(&api, None).await;
+        replace_paths(&mut doc, paths("new"));
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(complete);
+        for i in 0..COUNT {
+            let row = existing(&result, &format!("old{i}.api"));
+            assert_eq!(
+                row["details"]["renameCandidates"],
+                json!([format!("bindings/new{i}.api")])
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_annotation_only_rename_keeps_its_candidate_even_if_the_target_is_omitted() {
     let returning = |id: &str, schema: Value| {
@@ -1217,7 +1265,14 @@ async fn a_refresh_keeps_the_request_media_of_an_additional_method() {
         "application/json":{"schema":schema},"application/vnd.example+json":{"schema":schema}
     }},"responses":{"204":{"description":"Empty"}}});
     let paths = |op: &Value| json!({"/items":{"additionalOperations":{"COPY":op}}});
-    let (_, pulled, _) = pull(&document(KIND_32, "3.2.0", paths(&op)), None).await;
+    // Pull offers no such body while its type is open, so it starts from the one type.
+    let mut sole = op.clone();
+    sole["requestBody"]["content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("application/json");
+    let (_, mut pulled, _) = pull(&document(KIND_32, "3.2.0", paths(&sole)), None).await;
+    replace_paths(&mut pulled, paths(&op));
     op["parameters"] =
         json!([{"name":"to","in":"query","required":true,"schema":{"type":"string"}}]);
     for member in ["payload", "item"] {

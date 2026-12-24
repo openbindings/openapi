@@ -34,9 +34,11 @@ final 2xx event stream event by event:
   `data` dispatches nothing, and nothing is implied: no `message` type, no last event ID
   carried over, no reconnection. The binding's `output` applies to each event once.
 - An empty sequence, or a stream that dispatches no event, delivers no output values.
+  An empty line in `application/x-ndjson`, which a server can send to keep a quiet connection
+  open, is no record (OA32-021). In `application/jsonl` a blank line is malformed.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
-  JSON sequence is read whole, as one array, for `failure` mapping and diagnostics. A
-  non-2xx event stream cannot be read. A 204, a 304, an empty 205 and a response to HEAD
+  JSON sequence or event stream is read whole, as one array of its records or events, for
+  `failure` mapping and diagnostics; it is `[]` when there are none. A 204, a 304, an empty 205 and a response to HEAD
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
@@ -394,13 +396,11 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 619 vectors give 606 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 272 vectors give 264 passes and 8 refusals,
+the 3.1 corpus's 626 vectors give 613 passes and 9 refusals, with 4 known differences,
+the 3.2 delta corpus's 290 vectors give 282 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 211 merged vectors, 91 for 3.1, 11 for 3.0 and 109 for 3.2, and hold 23
-in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
-S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
-[3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
+whole merged corpus: the copies lack 186 merged vectors, 84 for 3.1, 11 for 3.0 and 91 for 3.2, and hold 18
+in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -520,7 +520,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
-| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded form member whose declared list or range needs a choice (OA31-024, OA31-078) |
+| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
@@ -698,6 +698,8 @@ What the request carries:
   is sent as one `name=value` pair, and an object is sent as `name[member]=value` pairs
   whether `explode` is true, false or absent. An array under `deepObject`, and an array or
   object under exploded `spaceDelimited` or `pipeDelimited`, needs the binding's `arrayFormat`.
+  OAS 3.2 admits only an object under `deepObject`, so there a primitive or an array, or such
+  an item of a form member's array, cannot be sent (OA32-031).
   `deepObject` under a parameter name holding `[` or `]` serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
   refuses. A pull reports a
@@ -1037,6 +1039,17 @@ an offered optional body realizes a body the operation's input lacks. With the d
 otherwise unchanged, refresh reports the binding `stale` and proposes only the input with
 that body member, leaving the binding data as written.
 
+The same rule holds for a body under any other method when one of its several keys is a patch
+document type (`application/json-patch+json`, `application/json-patch-query+json`,
+`application/merge-patch+json`, `application/senml-etch+json`, `application/xml-patch+xml`,
+`application/yang-patch+json` or `application/yang-patch+xml`): `application/json` beside
+JSON Patch can mean a new resource or a list of changes. A POST declaring JSON Patch alone
+still sends it. In 3.2 the rule also holds for every QUERY body and for a body of a method
+under `additionalOperations`, whose type decides what the request asks, so a sole `*/*`
+there needs `media` too. A 3.2 key this implementation cannot write, such as
+`application/jsonl`, counts among the declared keys. It is never passed over to send
+another type.
+
 With `media`, a concrete media type, the applicable declared key is the most specific one
 matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
 the UTF-8 label some text types take (below). A key
@@ -1262,7 +1275,8 @@ binding member is added for this case.
   precedence over a range and then `default`. At least one effective 2xx content key
   must cover the selected type and subtype. Parameters named by both must agree. The binding
   may omit a declared parameter or supply an additional one. A final 2xx with content must match its type, subtype and
-  selected parameters or the call ends with `openbindings.openapi.response`. A missing
+  selected parameters or the call ends with `openbindings.openapi.response`. A `charset` on a
+  JSON type is not compared, since JSON is UTF-8 whatever the label says (OA31-117). A missing
   Content-Type means `application/octet-stream`. A mismatch confined to parameters names the
   shorter `responseMedia` that accepts the received type.
 - Without a selection, **`Accept`** lists the distinct media ranges of the target's Response Objects, every
@@ -1273,11 +1287,8 @@ binding member is added for this case.
   without weights, so declaration order never changes the field. It is omitted when none
   is declared. A malformed response media key is ignored. A key carrying `q` makes
   the target unusable (`openbindings.openapi.response-media-key-unusable`). In 3.2,
-  `multipart/mixed`, and `text/event-stream` under a key no final 2xx with content
-  dispatches to, are left out, since the kind cannot read them there (OA32-021). A 2xx goes
-  to its exact code, else `2XX`, else `default`, and a 204 or 205 carries no content, so an
-  event stream declared only under a non-2xx status, a 204 or 205, or a `default` beside
-  `2XX` is not named.
+  `multipart/mixed` is left out, since the kind cannot read it (OA32-021).
+  `text/event-stream` is named under any status, an error's included.
 - **Header names an API key cannot use:** connection-specific fields (`Connection`,
   `Keep-Alive`, `Proxy-Connection`), `Host`, `Transfer-Encoding`, `TE`, `Trailer`,
   `Upgrade`, `Expect` and every name beginning `Proxy-`; the fields the kinds
@@ -1431,9 +1442,9 @@ client derives the next request. It also applies the invocation's credential his
   `Content-Encoding` on another origin too.
 - **Target.** `Location` resolves against the request's target as a URI reference, and
   its fragment is dropped. A followed hop uses that target as given. The client refuses
-  to follow a `Location` carrying an applied query API key beyond its origin grant.
-  The adapter also stops a hop that would carry such a key after leaving the destination
-  origin, even on a return (OA31-115). In either case the 3xx is the final response.
+  to follow a `Location` that repeats an applied query API key at an origin other than the
+  destination origin, and the 3xx is the final response (OA31-113). One back at the
+  destination origin that repeats the key is followed as written.
 - **Credentials.** A credential goes only on requests to the destination origin. On the
   same origin (scheme, host and effective port, compared lowercase) the request keeps its
   header and cookie credentials. The client drops them on the first hop to another
@@ -1554,6 +1565,11 @@ a query API key are unavailable for that invocation, including after a
 401. An explicit election of such an alternative requires reselection
 if another is usable. Otherwise the call is refused. Omitting an optional
 parameter leaves a query API key available.
+
+A `querystring` form sends each member under its one declared or default type. A member whose
+`contentType` is a range, or a list of different kinds of type, is refused with class
+`excluded`, since `partMedia` makes a body's choices only (OA32-014). Pull withholds
+an operation that must send such a member and otherwise says that the member cannot be sent.
 
 For a Link header or body declared with `application/linkset`, supply
 the modeled link set. For example,
@@ -2458,7 +2474,7 @@ it: a required request body declaring only `multipart/*` types other than
 alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), and every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
-`OA31-093` (`server-scheme-excluded`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
+`OA31-093` (`server-scheme-excluded`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`, but neither in 3.2, where pull leaves out a shape that admits no object. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
 parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
 a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 (`OA31-091`), `path-dot-segment-unusable` (`OA31-027`),
@@ -2571,7 +2587,8 @@ Each entry is a binding label, such as `bindings/inventoryCount.api`, for a newl
 added operation whose input and output compare equal under the same rules as reuse.
 Adding the candidate's operation key to the existing operation's aliases lets the
 next pull reuse it. An operation with no input members and no output gives no rename
-evidence. Pull omits the detail when there are no candidates.
+evidence. Pull omits the detail when there are no candidates. These comparisons share one
+bound for the whole pull, a count of steps, and past it pull names no further candidate.
 
 Pull judges the matched binding side by side. The input side is pull's when its
 member map is one pull writes: the `body` slot names `payload`, and each parameter slot its

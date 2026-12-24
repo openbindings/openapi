@@ -1,7 +1,7 @@
 The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invokes bindings through the OpenBindings SDK. It uses [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`31ed9fed1fcfdfab761f01da6520a06fc789cef8` and the independent client at
+`aa7bffa25ac9e4bf04134110f615536666403b97` and the independent client at
 `6dbfbefa816c5db663c002e3f34b4215fc3e3f58`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
@@ -57,14 +57,11 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 619 vectors give 606 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 272 vectors give 264 passes and 8 refusals,
+the 3.1 corpus's 626 vectors give 613 passes and 9 refusals, with 4 known differences,
+the 3.2 delta corpus's 290 vectors give 282 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals.
 Each count is of the copy in this repository, not of the whole merged corpus: the copies lack
-211 merged vectors, 91 for 3.1, 11 for 3.0 and 109 for 3.2, and hold 23 in an older form. Seven
-vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066, S32-068, S32-071 and
-S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
-[3.2 inventory](crates/openbindings-openapi/tests/fixtures/conformance-32/PROVENANCE.md) says why.
+186 merged vectors, 84 for 3.1, 11 for 3.0 and 91 for 3.2, and hold 18 in an older form.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,

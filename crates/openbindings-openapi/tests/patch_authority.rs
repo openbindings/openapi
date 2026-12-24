@@ -599,8 +599,14 @@ async fn other_methods(kind: &str, version: &str) {
         for (declared, chosen) in [
             (vec!["*/*"], Some(JSON)),
             (vec!["application/*"], Some(JSON)),
-            (vec![JSON_PATCH, TEXT], Some(JSON_PATCH)),
-            (vec![TEXT, JSON_PATCH], Some(JSON_PATCH)),
+            (vec![JSON_PATCH], Some(JSON_PATCH)),
+            (
+                vec!["application/vnd.notes+json", TEXT],
+                Some("application/vnd.notes+json"),
+            ),
+            // A patch document type beside another leaves open what the body does.
+            (vec![JSON_PATCH, TEXT], None),
+            (vec![TEXT, JSON_PATCH], None),
             (vec![JSON_PATCH, MERGE], None),
         ] {
             let case = format!("{version} {method} {declared:?}");
@@ -617,18 +623,17 @@ async fn other_methods(kind: &str, version: &str) {
         let declared = [JSON_PATCH, MERGE];
         let case = format!("{version} {method} pull");
         let pulled = pull(kind, &description(version, method, &declared, true)).await;
-        let Some(key) = sdk::binding_for(&pulled.result, "/items", method) else {
-            panic!("{case}: no binding is offered");
-        };
+        assert!(sdk::binding_for(&pulled.result, "/items", method).is_none());
         let result = sdk::result_json(&pulled.result);
-        let media = &result["additions"]["bindings"][key.as_str()]["data"]["media"];
-        let media = media.as_str().expect("the binding names its media");
-        assert!(declared.contains(&media), "{case}: {media}");
-        let (text, body) = payload(media);
-        let request = BindingRequest::new(pulled.document.clone(), key);
-        call_request(request, &input(text))
-            .await
-            .sent(&case, method, Some(media), Some(body));
+        let omitted = &result["report"]["omitted"][0];
+        assert_eq!(omitted["reasonCode"], UNCHOSEN_REASON, "{case}: {omitted}");
+        for media in declared {
+            let api = description(version, method, &declared, true);
+            let (text, body) = payload(media);
+            call(kind, &api, &binding(method, Some(media)), &input(text))
+                .await
+                .sent(&case, method, Some(media), Some(body));
+        }
     }
 }
 

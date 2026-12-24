@@ -2145,11 +2145,7 @@ fn form_body(
         fields,
         |name| {
             let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
-            (profile.whole_query.is_none()
-                || profile
-                    .sent_body()?
-                    .matches_part_media(data.media.as_deref(), name, choice))
-            .then_some(&**choice)
+            Some(&**choice)
         },
         data.array_format,
         profile.kind == Kind::OpenApi32,
@@ -2176,7 +2172,7 @@ fn acceptance(
             .filter(|&status| data.failure.iter().any(|f| f.matches(status)))
             .collect()
     };
-    operation
+    let line = operation
         .accept(selected.as_deref(), &failures)
         .map_err(|e| {
             unbuildable_refusal(
@@ -2187,7 +2183,11 @@ fn acceptance(
                     Remedy::implementation_limit,
                 ),
             )
-        })
+        })?;
+    Ok(selected
+        .and_then(|selected| profile.responses.accept_with_failures(&selected, &failures))
+        .map(|line| Header::new("accept", line))
+        .or(line))
 }
 
 fn at_destination(
@@ -2641,12 +2641,7 @@ fn content<'p>(
         ));
     }
     if let Some(parts) = data.part_media {
-        crate::form::check_choices(form, multipart, parts, |name, choice| {
-            profile
-                .whole_query
-                .as_ref()
-                .is_some_and(|q| q.matches(name, choice))
-        })?;
+        crate::form::check_choices(form, multipart, parts)?;
         form.part_media = Some(parts);
         // When the fallback writer is needed, it must frame the selected spelling.
         form.adapter_framed |= parts.members().is_some_and(|mut parts| {

@@ -49,8 +49,8 @@ const MIXED: &[&[&str]] = &[
     SEQUENTIAL_BESIDE,
     &["application/octet-stream", "text/plain; charset=iso-8859-1"],
 ];
-/// Binary beside `multipart/mixed`, which 3.2 excludes as sequential content (OA32-021)
-/// when it reads the description, before any election, leaving the binary key elected.
+/// Binary beside `multipart/mixed`, which this implementation does not write. The binary key
+/// is not elected for that: every declared key counts (OA32-021, OA32-042).
 const SEQUENTIAL_BESIDE: &[&str] = &["application/octet-stream", "multipart/mixed"];
 /// Two forms, given a schema that admits no object by [`non_object_forms`].
 const FORMS: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data"];
@@ -385,14 +385,11 @@ async fn a_required_open_format_is_refused_in_preflight_as_every_call_is() {
 /// A legitimate format beside a malformed key, or beside one the client cannot read or send,
 /// leaves the call's election undecided, and `content` classes that `CannotBeSent`. The
 /// preflight predicts that refusal in 3.0, 3.1 and 3.2, equal to the call's. It is the call's first obstruction; it does not say the other key
-/// could be sent if named. [`SEQUENTIAL_BESIDE`] under 3.2 is no choice and is pinned apart.
+/// could be sent if named.
 #[tokio::test]
 async fn mixed_keys_the_call_refuses_as_a_choice_are_refused_in_preflight() {
     for &(kind, version) in &EDITIONS[1..] {
         for &keys in MIXED {
-            if version == "3.2.0" && keys == SEQUENTIAL_BESIDE {
-                continue;
-            }
             for mapped in [false, true] {
                 for &ask in asks(version) {
                     let case = format!("{version} {keys:?} mapped={mapped} {ask:?}");
@@ -401,34 +398,6 @@ async fn mixed_keys_the_call_refuses_as_a_choice_are_refused_in_preflight() {
                     predicts_the_call(&case, &target, ask, &json!({"a": 1})).await;
                 }
             }
-        }
-    }
-}
-
-/// Under 3.2, [`SEQUENTIAL_BESIDE`] leaves no choice: the earlier exclusion of
-/// `multipart/mixed` (OA32-021) leaves `application/octet-stream` elected, so the guard does
-/// not apply. A supplied object is refused `body-unsendable`, `CannotBeSent`, under that
-/// media, not `request-media-unchosen`, and nothing is sent. The preflight keeps its prior
-/// prediction, Ready or a challenge, and Ready once answered. Pinned as unchanged.
-#[tokio::test]
-async fn a_sequential_key_excluded_in_32_leaves_the_other_elected() {
-    let (kind, version) = EDITIONS[3];
-    for mapped in [false, true] {
-        for &ask in asks(version) {
-            let case = format!("{version} {SEQUENTIAL_BESIDE:?} mapped={mapped} {ask:?}");
-            let api = description(version, "post", SEQUENTIAL_BESIDE, true, ask);
-            let target = bind(kind, api, "post", mapped, None);
-            let input = target.supplying(&json!({"a": 1}));
-            let why = refused(&case, target.request(None), Some(input.as_str())).await;
-            assert_eq!(why.0, UNSENDABLE, "{case}");
-            assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{case}");
-            let message = why.4.as_deref().unwrap_or_default();
-            assert!(
-                message.contains("as application/octet-stream"),
-                "{case}: {message}"
-            );
-            let (answered, expected) = (answer(ask), prediction(ask));
-            keeps(&case, &target, &expected, answered.as_ref()).await;
         }
     }
 }

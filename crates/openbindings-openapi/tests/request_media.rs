@@ -100,6 +100,69 @@ async fn the_declared_media_decide_when_they_can() {
     }
 }
 
+/// JSON Patch beside a resource's own type leaves open whether a body replaces the resource or
+/// changes it, under a POST as under a PATCH (OA31-033). A pull writes no `media` either.
+#[tokio::test]
+async fn a_patch_document_type_beside_another_key_needs_media_under_any_method() {
+    let input = r#"{"body":[{"op":"remove","path":"/a"}]}"#;
+    let post = |keys: &[&str]| {
+        let content: serde_json_compat::Map<String, Value> = keys
+            .iter()
+            .map(|key| (key.to_string(), json!({})))
+            .collect();
+        json!({"requestBody":{"required":true,"content":content},
+            "responses":{"204":{"description":"empty"}}})
+    };
+    for (kind, version) in KINDS {
+        let api = json!({"openapi":version,"info":{"title":"Patch","version":"1"},
+        "servers":[{"url":"https://media.example.test"}],"paths":{
+            "/text":{"post":post(&["application/json-patch+json", "text/plain"])},
+            "/xml":{"post":post(&["application/json", "application/xml-patch+xml"])},
+            "/alone":{"post":post(&["application/json-patch+json"])},
+            "/vendor":{"post":post(&["application/strategic-merge-patch+json", "text/plain"])}
+        }});
+        let src = source(kind, &api, None);
+        for (path, media) in [
+            ("/text", "application/json-patch+json"),
+            ("/xml", "application/json"),
+        ] {
+            let error = send(&src, path, "post", None, input).await.unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED", "{version} {path}");
+            let request =
+                sdk::request(kind, &src.data, &json!({"path":path,"method":"post"}), None);
+            let provider = OpenApi::default().with_transport(host(Seen::default()));
+            let (_, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(refusal.code(), "request-media-unchosen");
+            assert_eq!(
+                refusal.class(),
+                Some(openbindings_openapi::RefusalClass::CannotBeSent)
+            );
+            let sent = send(&src, path, "post", Some(media), input).await.unwrap();
+            assert_eq!(sent.header("content-type"), Some(media));
+        }
+        for (path, media) in [
+            ("/alone", "application/json-patch+json"),
+            ("/vendor", "application/strategic-merge-patch+json"),
+        ] {
+            let sent = send(&src, path, "post", None, input).await.unwrap();
+            assert_eq!(sent.header("content-type"), Some(media), "{version} {path}");
+        }
+        let pulled = sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &src.data).await);
+        let report = pulled["report"].to_string();
+        assert_eq!(
+            report
+                .matches("openbindings.openapi.request-media-unchosen")
+                .count(),
+            2,
+            "{report}"
+        );
+        let bindings = pulled["additions"]["bindings"].as_object().unwrap();
+        assert_eq!(bindings.len(), 2, "{pulled}");
+    }
+}
+
 #[tokio::test]
 async fn a_supplied_multipart_body_must_produce_a_part() {
     for (kind, version) in KINDS {
@@ -2817,6 +2880,8 @@ async fn wildcard_ambiguity_uses_the_applicable_key_and_its_body_schema() {
                     other: {"schema":{"type":"object"}},
                     "*/*":{"schema":shape}
                 });
+                // A sequence key this implementation cannot write is still a second key.
+                let hold = hold || other != "bad";
                 let src = source(kind, &api, None);
                 let call = send(&src, "/any", "post", None, r#"{"body":{}}"#).await;
                 assert_eq!(call.is_err(), hold, "{version} {other} {shape}: {call:?}");
@@ -2833,4 +2898,74 @@ async fn wildcard_ambiguity_uses_the_applicable_key_and_its_body_schema() {
             }
         }
     }
+}
+
+/// OAS 3.2 gives `deepObject` a row for an object alone, so a primitive or an array cannot be
+/// sent, in a parameter, a form or a whole query (OA32-031). 3.1 leaves it undefined and
+/// OA31-059 sends a primitive as `name=value`.
+#[tokio::test]
+async fn openapi32_deep_object_takes_only_an_object() {
+    use openbindings_openapi::KIND_32;
+    let deep = json!({"q":{"style":"deepObject","explode":true}});
+    let open = json!({"type":["integer","string","object"]});
+    let form = json!({"application/x-www-form-urlencoded":{"schema":{"type":"object",
+        "properties":{"q":open}},"encoding":deep}});
+    let api = |version: &str| {
+        let mut api = json!({"openapi":version,"info":{"title":"Deep","version":"1"},
+            "servers":[{"url":"https://media.example.test"}],"paths":{
+                "/query":{"post":{"parameters":[{"name":"q","in":"query","style":"deepObject",
+                    "explode":true,"schema":open}],"responses":{"204":{"description":"empty"}}}},
+                "/form":{"post":{"requestBody":{"content":form},"responses":{"204":{"description":"empty"}}}}
+        }});
+        if version.starts_with("3.2") {
+            api["paths"]["/whole"] = json!({"post":{"parameters":[
+                {"name":"all","in":"querystring","content":form}],"responses":{"204":{"description":"empty"}}}});
+        }
+        api
+    };
+    let held = source(KIND_32, &api("3.2.1"), None);
+    let inputs = |value: &str| {
+        [
+            ("/query", format!(r#"{{"query":{{"q":{value}}}}}"#)),
+            ("/form", format!(r#"{{"body":{{"q":{value}}}}}"#)),
+            (
+                "/whole",
+                format!(r#"{{"querystring":{{"all":{{"q":{value}}}}}}}"#),
+            ),
+        ]
+    };
+    for value in ["1", r#""a""#, "false", "[1]", r#"[{"a":1},2]"#] {
+        for (path, input) in inputs(value) {
+            let provider = OpenApi::default().with_transport(host(Seen::default()));
+            let data = json!({"path":path,"method":"post"});
+            let request = sdk::request(KIND_32, &held.data, &data, None);
+            let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+            let why = why.unwrap().to_string();
+            assert!(why.contains("OA32-031"), "{path} {value}: {why}");
+        }
+    }
+    for (path, input) in inputs(r#"{"a":"1"}"#) {
+        let provider = OpenApi::default().with_transport(host(Seen::default()));
+        let data = json!({"path":path,"method":"post"});
+        let request = sdk::request(KIND_32, &held.data, &data, None);
+        let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+        assert!(why.is_none(), "{path}: {}", why.unwrap());
+        let wire = send(&held, path, "post", None, &input).await.unwrap();
+        let sent = format!("{} {}", wire.target, wire.body.unwrap_or_default());
+        assert!(sent.contains("q%5Ba%5D=1"), "{path} {sent}");
+    }
+    // Undefined values are left out before the value's type is read (OA32-030).
+    for value in ["null", "[]", "{}"] {
+        for (path, input) in inputs(value) {
+            send(&held, path, "post", None, &input).await.unwrap();
+        }
+    }
+    let earlier = source(KIND_31, &api("3.1.2"), None);
+    let [query, form, _] = inputs("1");
+    let wire = send(&earlier, query.0, "post", None, &query.1)
+        .await
+        .unwrap();
+    assert_eq!(wire.target, "https://media.example.test/query?q=1");
+    let wire = send(&earlier, form.0, "post", None, &form.1).await.unwrap();
+    assert_eq!(wire.body.as_deref(), Some("q=1"));
 }

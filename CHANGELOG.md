@@ -2,6 +2,51 @@
 
 ## Working draft
 
+- Ask for `media` where a patch document type, such as `application/json-patch+json` or
+  `application/xml-patch+xml`, stands beside another declared type, under any method. A
+  POST declaring JSON Patch and `text/plain` was sent as JSON Patch. In OpenAPI 3.2 a QUERY
+  body and a body of a method under `additionalOperations` follow the PATCH rule too, so a
+  sole `*/*` there no longer goes as `application/json`. A 3.2 type this adapter does
+  not write, such as `application/jsonl` or `multipart/mixed`, counts among the declared
+  types, and the adapter no longer sends another type because of it. A pull offers no
+  binding for a required body that needs `media`.
+
+- Refuse an OpenAPI 3.2 whole-query member whose `contentType` is a list of different kinds of
+  type or a range. The binding's `partMedia` chose its type, and it makes a body's
+  choices only. The adapter reads no choice for a whole query yet, so such a member
+  cannot be sent. Leave it out where it is optional.
+
+- Refuse a primitive or an array under `deepObject` in OpenAPI 3.2, whose style table admits an
+  object alone, in a query parameter, a form and a whole query. It was sent as `name=value`,
+  as OpenAPI 3.0 and 3.1 still send a primitive. A pull leaves out a 3.2 parameter or form
+  member whose schema admits no object.
+
+- Name `text/event-stream` in `Accept` in OpenAPI 3.2 wherever a response declares it. One declared
+  only under an error status, a 204 or a `default` beside `2XX` was left out.
+
+- Take a JSON response whose `Content-Type` leaves out the `charset` that `responseMedia` names, or
+  names another. `responseMedia` of `application/json; charset=utf-8` refused a plain
+  `application/json` answer. JSON is read as UTF-8 either way.
+
+- Ignore an empty line in an OpenAPI 3.2 `application/x-ndjson` response, before, between or after
+  its records. The call used to fail at the first one with `openbindings.openapi.response`.
+
+- Give a `failure` rule the events of an OpenAPI 3.2 event stream that answers with an error status,
+  as one array. The content could not be read before, so an array `failure` ended the call
+  with `openbindings.openapi.response` and an expression saw no `$`.
+
+- Follow a redirect that returns to the destination origin with the caller's query API key in its
+  `Location`. The 3xx was the final response. The adapter still places no credential itself once
+  a request has gone to another origin.
+
+- Compare a renamed operation's schemas without writing out every path to a shared one, and hold all
+  such comparisons of a pull to one total. A description whose schemas each refer twice to the
+  next could keep a pull busy for minutes.
+
+- Use the SDK at `aa7bffa2`, whose schema comparison reads two shared schemas once, however many
+  paths lead to them. A pull that compared a description of a few dozen schemas, each naming the
+  next one twice, could run for minutes or give no verdict. Answers are unchanged.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and
