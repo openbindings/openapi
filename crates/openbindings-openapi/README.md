@@ -299,7 +299,6 @@ The table lists the refusal codes and the facts each message explains.
 | `server-unusable` | The server context names and why it cannot be used |
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, the first one's reason (OA31-089) |
-| `swagger-profile-unimplemented` | The declared Swagger 2.0 feature that the experimental profile of this implementation cannot realize |
 | `target-absent` | The binding's path and its method or additional method, or the Path Item reference that does not lead to one |
 | `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |

@@ -38,7 +38,7 @@ jobs:
       - run: python tools/attribution.py --check
       - run: python tools/verify-product-labels.py --self-test
       - run: cargo build --locked --offline
-      - run: cargo test --locked --offline
+      - run: cargo test --locked --offline --no-fail-fast
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --offline --workspace --lib --tests -- -D warnings
       - run: python tools/verify-openapi-authoring.py
