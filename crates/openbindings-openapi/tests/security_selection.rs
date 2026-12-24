@@ -1909,7 +1909,9 @@ async fn the_only_login_that_gives_the_value_is_offered_and_not_elected() {
             plain
         };
         document["paths"]["/logins"] = get(json!([{"Key": []}, {"Second": []}]), plain.clone());
-        document["paths"]["/or-none"] = get(json!([{"Key": []}, {}]), plain);
+        document["paths"]["/or-none"] = get(json!([{"Key": []}, {}]), plain.clone());
+        let logins = json!([{"Key": []}, {"Second": []}, {}]);
+        document["paths"]["/logins-or-none"] = get(logins, plain);
         let content = json!({"content": {"application/json": {"schema": {}}}});
         document["paths"]["/content"] = get(json!([{"Key": []}, {}]), content);
         let src = source(kind, &document, None);
@@ -1929,6 +1931,8 @@ async fn the_only_login_that_gives_the_value_is_offered_and_not_elected() {
                 ("/logins", &["Second"]),
                 ("/logins", &["Key", "Second"]),
                 ("/or-none", &[]),
+                ("/logins-or-none", &[]),
+                ("/logins-or-none", &["Second"]),
             ] {
                 let case = format!("{version} {path} {input} {held:?}");
                 let (result, sent) = run(path, input, held).await;
@@ -1943,26 +1947,19 @@ async fn the_only_login_that_gives_the_value_is_offered_and_not_elected() {
                     ),
                     "{case}: {message}"
                 );
+                // `Second` is satisfied. It only leaves the parameter without a value.
+                assert!(!message.contains("satisfy no"), "{case}: {message}");
             }
             // Beside anonymous access alone, the one login is used when it is held.
             let (result, sent) = run("/or-none", input, &["Key"]).await;
             assert!(result.is_ok(), "{version} {input}");
             assert_eq!(sent, [format!("{ORIGIN}/or-none?k=fixture-Key")]);
         }
-        // Under `content` the value `null` is written as JSON.
+        // Under `content` the value `null` is written as JSON, and the login whose field it
+        // fills is the one the request goes under (OA31-100).
         let (result, sent) = run("/content", r#"{"query":{"k":null}}"#, &[]).await;
-        assert!(
-            result.is_err() || sent == [format!("{ORIGIN}/content?k=null")],
-            "{version}"
-        );
-        if let Err(error) = result {
-            // A key that the input gives leaves the choice of the login or none (OA31-100).
-            assert_eq!(
-                offered(&error),
-                [vec!["Key".to_owned()], vec![]],
-                "{version}"
-            );
-        }
+        assert!(result.is_ok(), "{version}: {result:?}");
+        assert_eq!(sent, [format!("{ORIGIN}/content?k=null")], "{version}");
     }
 }
 

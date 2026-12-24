@@ -1093,12 +1093,19 @@ fn held(vector: JsonRef<'_>, origin: &str) -> BTreeSet<String> {
         .filter_map(|m| m.name.as_str().map(Cow::into_owned))
         .collect()
 }
-/// Whether the vector's input fills the parameter that is also the API key `scheme`
-/// (OA31-098).
+/// Whether the vector's input fills the parameter that shares the field of `scheme`: an API
+/// key's (OA31-098), or `Authorization` for a Swagger 2.0 `basic` or `oauth2` login (OA20-038).
 fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
     let place = || {
-        let schemes = vector.at("/obi/sources/api/data/document/components/securitySchemes")?;
-        let key = schemes.get(scheme)?;
+        let document = vector.at("/obi/sources/api/data/document")?;
+        if let Some(schemes) = document.get("securityDefinitions") {
+            let login = schemes.get(scheme)?;
+            if string(login, "type")? != "apiKey" {
+                return Some(("header".into(), "Authorization".into()));
+            }
+            return Some((string(login, "in")?, string(login, "name")?));
+        }
+        let key = document.at("/components/securitySchemes")?.get(scheme)?;
         Some((string(key, "in")?, string(key, "name")?))
     };
     let Some((location, name)) = place() else {

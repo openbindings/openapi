@@ -402,7 +402,7 @@ const HELD: &str = "The credentials satisfy one of several security alternatives
 const UNAVAILABLE: &str =
     "The document of one security scheme is not supplied. Choose a security alternative for ";
 const INCOMPLETE: &str =
-    "The credentials held satisfy no usable security alternative. Choose one for ";
+    "The credentials held do not settle the security alternative. Choose one for ";
 const REJECTED: &str =
     "The request was not authorized. Supply the credentials of one security alternative for ";
 

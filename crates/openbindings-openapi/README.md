@@ -419,10 +419,10 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
+the 3.1 corpus's 741 vectors give 726 passes and 10 refusals, with 5 known differences,
 the 3.2 delta corpus's 392 vectors give 311 passes and 62 refusals, with 19 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 301 passes and 12 refusals, with 5 known differences.
+and the 2.0 delta corpus's 318 vectors give 303 passes and 12 refusals, with 3 known differences.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
