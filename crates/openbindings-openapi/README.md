@@ -603,9 +603,12 @@ A name is sent as given, in UTF-8. A quotation mark or a backslash in it must al
 backslash before it, and a control character cannot be sent. A name the form has no part for
 refuses the call before any request, and so does one for a member serialized by `style`.
 
-A pull says which members it sends as files, and gives the slot and the input member that would
-name each (`file-name-not-given`). It adds neither, since the description has no field for a
-file's name.
+A pull that adds a binding says which members it sends as files, and gives the slot and the input
+member that would name each (`file-name-not-given`). It adds neither, since the description has
+no field for a file's name. A refresh of a binding you already have says nothing about names.
+
+Swagger 2.0 has the same member for its `file` parameters (OA20-029), which this adapter does
+not support yet.
 
 #### JSONata expressions
 

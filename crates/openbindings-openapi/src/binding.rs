@@ -475,7 +475,7 @@ impl<'a> BindingData<'a> {
             }
             if data.get("input").and_then(|m| m.get(FILE_NAMES)).is_some() {
                 return Err(Unacted::member(
-                    "filename is available only under the OpenAPI 3 kinds",
+                    "this adapter does not support filename for Swagger 2.0 yet (OA20-019)",
                     "/input",
                     FILE_NAMES,
                 ));

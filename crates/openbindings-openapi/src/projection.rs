@@ -2541,8 +2541,8 @@ impl<'a> Projector<'a> {
             }
             properties.push((PAYLOAD_MEMBER.into(), schema.clone()));
         }
-        // Swagger 2.0 has no such slot. A required body can still be left out above, but its
-        // members are then in no input.
+        // Swagger 2.0 has this slot too (OA20-019), which is not supported here yet. A required
+        // body can still be left out above, but its members are then in no input.
         if body.is_some() && self.kind != Kind::Swagger20 {
             let mut taken = properties.iter().map(|(name, _)| name.clone()).collect();
             for file in &files {

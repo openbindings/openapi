@@ -362,7 +362,8 @@ async fn a_refresh_keeps_the_names_while_the_form_can_carry_them() {
     }
 }
 
-/// Swagger 2.0 has no such member, so neither its calls nor its pulls know one.
+/// Swagger 2.0 has the member too (OA20-019, OA20-029), which the adapter does not support yet.
+/// This body is JSON, which takes no name in any edition.
 #[tokio::test]
 async fn swagger_and_url_encoded_forms_take_no_name() {
     let swagger = json!({"swagger":"2.0","info":{"title":"Files","version":"1"},
@@ -376,6 +377,15 @@ async fn swagger_and_url_encoded_forms_take_no_name() {
     let input = json!({"body":{"file":"QUI="},"filename":{"file":"a"}});
     sdk::assert_refused(KIND_20, &swagger, &native, &input, "input-not-native").await;
     sdk::assert_refused(KIND_20, &swagger, &slot, &input, "binding-data-invalid").await;
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let request = sdk::request(KIND_20, &sdk::source_data(&swagger, None), &slot, None);
+    let (_, why) = sdk::diagnosed(&provider, request, &[&input.to_string()]).await;
+    let message = sdk::openapi(&why.expect("a reason")).to_string();
+    assert!(
+        message.contains("does not support filename for Swagger 2.0 yet"),
+        "{message}"
+    );
     assert!(first_pull(KIND_20, &swagger).await.1.is_empty());
     for (kind, version) in EDITIONS {
         let form = api(version, "application/x-www-form-urlencoded");
