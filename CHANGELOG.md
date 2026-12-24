@@ -43,6 +43,10 @@
   such comparisons of a pull to one total. A description whose schemas each refer twice to the
   next could keep a pull busy for minutes.
 
+- Use the SDK at `aa7bffa2`, whose schema comparison reads two shared schemas once, however many
+  paths lead to them. A pull that compared a description of a few dozen schemas, each naming the
+  next one twice, could run for minutes or give no verdict. Answers are unchanged.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and
