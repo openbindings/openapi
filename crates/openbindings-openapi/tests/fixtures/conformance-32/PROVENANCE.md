@@ -23,20 +23,22 @@ With what commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` changes for these ru
 - `Accept` names an event stream under any status (OA31-105, OA32-021): Q32-279;
 - an empty NDJSON line is no record (OA32-021): S32-065, S32-066 and S32-068;
 - `failure` reads an error's event stream as one array of its events (OA32-039): S32-057,
-  S32-058, S32-071 and S32-072.
+  S32-058, S32-071 and S32-072;
+- an expression sees an empty list as it is, and can call `$json` (OA31-047, OA31-052):
+  Q32-295 and S32-082 to S32-085.
 
 The counts in `README.md` are those of the earlier commit.
 Each vector is counted once, in the file `format.json` names for it. `README.md` is the
 specification's own account of that corpus. Its relative references refer to the
 specification's source repository, not to this folder.
 
-The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 96
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 91
 of them and holds Q32-032, Q32-033, Q32-048, Q32-069, Q32-070, Q32-099 and Q32-121 in an older form, so a count of passes is one of this copy.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |
-| `format.json` | `5d6e027975d49d52f3aa69a97eae5723b9f7bf97ffe5fe932ba8743a96d9f10b` |
-| `requests.json` | `2ea67e2d04a58b3b8b0c73e750fcd7ae9731d9098562748e4a198bc55d638bee` |
-| `responses.json` | `14110243e92c66ef9e3906b0b5b99eea967ec16a55e4fb0772ac2a5acb1201e8` |
+| `format.json` | `4272f85dd95a0ca17abb06ad7769e51c5d116d857fbb1c4ad90e953ddf693a65` |
+| `requests.json` | `356d3b9b96e1f13c4dd371c328cfeacd4965409dda34638de08fed021427fb4f` |
+| `responses.json` | `34929d033da3d64161a575d3d5cc465daec6db5064419fad9c7eb26341014975` |
 | `sequence-values.md` | `eb378872a74c5d1419082ab3113cecad98a34f54e92f07e47af2045afd68042e` |
