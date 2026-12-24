@@ -562,8 +562,10 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     );
 
     let document = &pulled.document;
+    // The document offers two logins, so each context elects the one it holds.
     let regional = |region: &str, credentials: Value| {
         json!({
+            "security": credentials.as_object().unwrap().keys().collect::<Vec<_>>(),
             "server": {"url": "https://{region}.exports.example.test/{basePath}", "variables": {"region": region}},
             "credentials": {format!("https://{region}.exports.example.test"): credentials}
         })
@@ -595,6 +597,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     assert_eq!(values, [export]);
     let global = json!({
         "server": {"url": "https://exports.example.test/v3"},
+        "security": ["bearer"],
         "credentials": {"https://exports.example.test": {"bearer": "fixture-token"}}
     });
     let (wire, values) = run(

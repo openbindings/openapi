@@ -2140,7 +2140,7 @@ impl<'a> Pull<'a> {
         }
         if let Some(row) = expression_unjudged(binding, &data.expressions) {
             // A call refuses what no input can repair, so no expression is worth keeping there.
-            if let Some((code, said, remedy)) = data.unusable_because(profile) {
+            if let Some((code, _, said, remedy)) = data.unusable_because(profile) {
                 return Ok(Err(unassessed(code, &said, &remedy)));
             }
             return Ok(Err(row));
@@ -5212,7 +5212,7 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
             ));
         }
     };
-    if let Some((_, cause, remedy)) = data.unusable_because(profile) {
+    if let Some((_, _, cause, remedy)) = data.unusable_because(profile) {
         return Err((cause, remedy));
     }
     Ok(value)

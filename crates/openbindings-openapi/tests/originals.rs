@@ -347,7 +347,7 @@ async fn frankfurter_31() {
 }
 
 /// The server is relative, so the retrieval location decides the origin. The GET accepts
-/// OAuth or a header key and is given the key; the POST accepts OAuth alone. The body is
+/// OAuth or a header key, and its context elects the key; the POST accepts OAuth alone. The body is
 /// declared as JSON and XML, of which JSON is the one JSON type (OA31-033).
 #[tokio::test]
 async fn petstore_31() {
@@ -364,7 +364,10 @@ async fn petstore_31() {
             path: "/pet/{petId}",
             method: "get",
             input: json!({"petId": 7}),
-            context: credential("api_key"),
+            context: credential("api_key").map(|mut context| {
+                context["security"] = json!(["api_key"]);
+                context
+            }),
             target: "https://petstore31.swagger.io/api/v31/pet/7",
             headers: &[
                 ("accept", "application/json"),

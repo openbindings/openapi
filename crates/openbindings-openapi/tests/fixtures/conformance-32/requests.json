@@ -2208,10 +2208,11 @@
   },
   {
     "id": "Q32-023",
-    "case": "Whole-query text format is outside the admitted subset",
+    "case": "Whole-query text is the parameter's string, percent-encoded once",
     "rules": [
       "OA32-014",
-      "OA32-026"
+      "OA31-063",
+      "OA31-064"
     ],
     "obi": {
       "openbindings": "0.2.0",
@@ -2277,13 +2278,27 @@
     ],
     "context": {},
     "expected": {
-      "operationRequests": [],
-      "terminal": {
-        "outcome": "refused",
-        "code": "ERR_REFUSED",
-        "refusal": "excluded",
-        "valuesJson": []
-      }
+      "operationRequests": [
+        {
+          "method": "GET",
+          "targetUri": "https://api.example/items?a%3Db",
+          "headers": [
+            [
+              "Host",
+              "api.example"
+            ],
+            [
+              "User-Agent",
+              "Corpus/1"
+            ],
+            [
+              "Accept-Encoding",
+              "identity"
+            ]
+          ],
+          "bodyHex": ""
+        }
+      ]
     }
   },
   {

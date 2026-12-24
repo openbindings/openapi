@@ -365,12 +365,14 @@ async fn keeps_a_mapped_or_expressed_output() {
 
 #[tokio::test]
 async fn proposes_a_narrower_record_output() {
-    // An authored output of any number admits every record, so narrowing it weakens nothing.
+    // An authored output of a number or a string admits every record, so narrowing it weakens
+    // nothing.
     let api = api(json!({"application/jsonl":{
         "itemSchema":{"$ref":"#/components/schemas/Number"}
     }}));
     let first = pulled(&api).await.document;
-    let (result, _) = repulled(authoring(&first, &json!({"type":"number"}))).await;
+    let wider = json!({"anyOf":[{"$ref":"#/schemas/Number"},{"type":"string"}]});
+    let (result, _) = repulled(authoring(&first, &wider)).await;
     let items = entry(&result, "items.api");
     assert_eq!(items["status"], "stale", "{result}");
     assert_eq!(

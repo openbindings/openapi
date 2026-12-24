@@ -662,6 +662,25 @@ pub(crate) fn incremental(
     Some(media)
 }
 
+/// Why a 2xx that [`incremental`] would deliver one record at a time does not have the media
+/// the binding's `responseMedia` names, `None` when it has. The header section decides this
+/// before any content, so it holds for content that is then cut off (OA32-034).
+pub(crate) fn sequence_mismatch(
+    status: u16,
+    head: bool,
+    headers: &[Header],
+    selected: &crate::media::Media,
+    limits: &Limits,
+    mismatch: impl FnOnce(&crate::media::Media, &[u8]) -> (ResponseReason, Message, Remedy),
+) -> Option<Unread> {
+    incremental(status, head, headers, None)?;
+    if incremental(status, head, headers, Some(selected)).is_some() {
+        return None;
+    }
+    let kind = crate::Kind::OpenApi32;
+    value(kind, headers, &[], Some(selected), limits, mismatch).err()
+}
+
 /// An output member map, owned: the member holding the value content becomes, or `None`
 /// for its members, and each header field's lowercase name with the member holding it.
 pub(crate) struct Output {

@@ -523,9 +523,9 @@ fn parameter_defect(
             })
         {
             return Ok(Some(ProfileFailure::with(
-                "querystring-media-excluded",
+                "querystring-media-unimplemented",
                 message!(
-                    "The querystring parameter {:?} declares {:?}, where the kind sends JSON or application/x-www-form-urlencoded (OA32-014).",
+                    "The querystring parameter {:?} declares {:?}, where this implementation sends JSON or application/x-www-form-urlencoded (OA32-014).",
                     name,
                     key
                 ),

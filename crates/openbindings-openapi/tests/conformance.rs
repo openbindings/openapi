@@ -1213,10 +1213,29 @@ fn requirement_differs(
         }
     }
     if let Some(schemes) = requires.get("credentialSchemes") {
+        // The entries every context that proceeds holds, whichever alternative it elects.
+        // Beyond them an alternative asks only for the credentials of its own schemes.
         let want: BTreeSet<String> = names(schemes).into_iter().collect();
-        let have: BTreeSet<String> = alternatives.iter().flat_map(sdk::credentials).collect();
+        let asked: Vec<BTreeSet<String>> = alternatives
+            .iter()
+            .map(|a| sdk::credentials(a).into_iter().collect())
+            .collect();
+        let have = asked
+            .iter()
+            .cloned()
+            .reduce(|all, one| &all & &one)
+            .unwrap_or_default();
         if want != have {
             return Some(format!("credentials {have:?} where {want:?} are expected"));
+        }
+        for (alternative, asked) in alternatives.iter().zip(&asked) {
+            let own: BTreeSet<String> = sdk::selected(alternative).into_iter().collect();
+            let extra = &(asked - &want) - &own;
+            if !extra.is_empty() {
+                return Some(format!(
+                    "an alternative asks for {extra:?}, credentials it does not name"
+                ));
+            }
         }
     }
     if let Some(retained) = requires.get("retainSecurity") {
@@ -2287,7 +2306,7 @@ async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
     const RETRY: &str = "9007199254740993";
     // The binary64 value nearest the retry, 2^53.
     const ROUNDED: &str = "9007199254740992";
-    const CAPABLE: &str = r#"{"outcome":"success","code":null,"valuesJson":["[{\"data\":\"a\"}]","[{\"retry\":9007199254740993,\"data\":\"b\"}]"]}"#;
+    const CAPABLE: &str = r#"{"outcome":"success","code":null,"valuesJson":["{\"data\":\"a\"}","{\"retry\":9007199254740993,\"data\":\"b\"}"]}"#;
     let corpus = JsonValue::parse(CORPUS_32.responses).unwrap();
     let limited: Vec<Cow<'_, str>> = corpus
         .view()

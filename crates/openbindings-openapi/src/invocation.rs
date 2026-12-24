@@ -892,6 +892,26 @@ impl<T: Transport> InvocationFuture<'_, T> {
         Some(sequence)
     }
 
+    /// Under [`crate::KIND_32`], the status of a final 2xx sequence whose exchange failed
+    /// after its complete header section, and why its media is not the one the binding's
+    /// `responseMedia` names, which decides the outcome ahead of the failure (OA32-034).
+    fn cut_mismatch(&self, outcome: &Outcome) -> Option<(u16, response::Unread)> {
+        let plan = self.plan.as_ref().filter(|plan| plan.incremental())?;
+        if self.sequence.is_some() || outcome.dispatch() != DispatchEvidence::Dispatched {
+            return None;
+        }
+        let status = response::complete(outcome).ok()?;
+        let unread = response::sequence_mismatch(
+            status,
+            self.head,
+            outcome.headers()?,
+            plan.response_media.as_ref()?,
+            &self.provider.options.limits,
+            |selected, received| self.media_mismatch(plan, status, selected, received),
+        )?;
+        Some((status, unread))
+    }
+
     /// The outcome of a complete final response of `status`.
     fn conclude(
         &self,
@@ -1227,6 +1247,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                     Err(redirect::End::Failed(cause)) => {
+                        if let Some((status, unread)) = this.cut_mismatch(&outcome) {
+                            break Poll::Ready(Err(this.fail(unread, status, &sent, &outcome)));
+                        }
                         let mut why =
                             OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched);
                         // A retained sequence that was cut off first delivers the records or
@@ -1779,8 +1802,8 @@ fn bound<'d>(
         return Err(unprofiled(&p, unit, failure, control));
     }
     // Check the static slots and any media match already required by the declaration.
-    if let Some((reason, said, remedy)) = data.unusable_because(profile) {
-        return Err(refused_because(reason, said, remedy));
+    if let Some((reason, class, said, remedy)) = data.unusable_because(profile) {
+        return Err(classified(reason, said, class, remedy));
     }
     Ok((data, p, unit_index))
 }

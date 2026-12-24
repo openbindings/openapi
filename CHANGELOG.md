@@ -106,6 +106,18 @@
   `input-member-unplaced` is gone. An input that is no object still refuses a
   member map, now as `input-not-object`.
 
+- A member map without a slot for a required parameter or body is still refused as
+  `member-map-unusable`, now with class `cannotBeSent`: the binding data is valid, and
+  the request it makes cannot be sent.
+
+- Under OpenAPI 3.2, a final 2xx sequence of other media than the binding's
+  `responseMedia` ends with `openbindings.openapi.response` also when its content is
+  then cut off. It ended as a failed exchange.
+
+- Under OpenAPI 3.2, whole-query text is refused as `querystring-media-unimplemented`,
+  class `notSupported`. The kind now allows it, and this adapter does not send it yet.
+  It was `querystring-media-excluded`, class `excluded`.
+
 - When a Swagger 2.0 `basePath` is not a plain path, as in an unrendered
   template, pull and invocation name it as the cause (`base-path-unusable`).
   Its operations are omitted as `invalid`, with one shared message. They used to
