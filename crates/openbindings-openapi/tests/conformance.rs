@@ -1954,6 +1954,15 @@ async fn run(corpus: &Corpus) {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
             let id = string(vector, "id").unwrap().into_owned();
+            // A member left unread would let its vector pass without being tested.
+            let mut unapplied = Vec::new();
+            for at in unread_members(vector, requests) {
+                let name = at.rsplit('/').next().unwrap_or_default();
+                match NOT_APPLIED.iter().find(|(member, ..)| *member == name) {
+                    Some(row) => unapplied.push(row),
+                    None => required.push(format!("{id}: the runner does not read {at}")),
+                }
+            }
             if !requests && corpus.format.is_some() {
                 let differences = response_differences(vector).await;
                 if differences.is_empty() {
@@ -1970,6 +1979,14 @@ async fn run(corpus: &Corpus) {
                 continue;
             }
             let class = classify(vector, requests, &mut classes, &options).await;
+            for (member, passing, _) in unapplied {
+                if matches!(class, Class::Passed) != passing.contains(&id.as_str()) {
+                    required.push(format!(
+                        "{id}: the runner cannot apply {member}, and NOT_APPLIED is wrong on \
+                         whether the vector passes all the same"
+                    ));
+                }
+            }
             let old = recorded.get(&id);
             let line = match &class {
                 Class::Passed => {
@@ -2192,6 +2209,54 @@ fn each_login_choice_is_compared_by_itself() {
     }
 }
 
+/// A member the runner does not know is named wherever a vector may hold it, so no vector can
+/// pass on a condition that the runner leaves out.
+#[test]
+fn a_member_the_runner_does_not_know_is_named() {
+    let request = r#"{"id":"Q","NEW0":1,"host":{"NEW1":1},"inputEvents":[{"close":true,"NEW2":1}],
+        "responses":[{"status":200,"NEW3":1}],"resources":{"https://a.example/x":{"NEW4":1}},
+        "expectedRequestsSent":1,"expected":{"NEW5":1,"operationRequests":[{"method":"GET","NEW6":1}],
+        "terminal":{"NEW7":1,"requires":{"NEW8":1,"server":{"NEW9":1}}}}}"#;
+    let response = r#"{"id":"S","NEW0":1,"fieldAssertions":{},"host":{"NEW1":1},
+        "inputEvents":[{"close":true},{"close":true}],"responses":[{"status":200},{"NEW2":1}],
+        "expected":{"outcome":"success","NEW3":1,"requires":{"NEW4":1,"server":{"NEW5":1}}}}"#;
+    let unread = |text: &str, requests| {
+        let vector = JsonValue::parse(text).unwrap();
+        let mut unread = unread_members(vector.view(), requests);
+        unread.sort();
+        unread
+    };
+    assert_eq!(
+        unread(request, true),
+        [
+            "/NEW0",
+            "/expected/NEW5",
+            "/expected/operationRequests/0/NEW6",
+            "/expected/terminal/NEW7",
+            "/expected/terminal/requires/NEW8",
+            "/expected/terminal/requires/server/NEW9",
+            "/expectedRequestsSent",
+            "/host/NEW1",
+            "/inputEvents/0/NEW2",
+            "/resources/https://a.example/x/NEW4",
+            "/responses/0/NEW3",
+        ]
+    );
+    assert_eq!(
+        unread(response, false),
+        [
+            "/NEW0",
+            "/expected/NEW3",
+            "/expected/requires/NEW4",
+            "/expected/requires/server/NEW5",
+            "/fieldAssertions",
+            "/host/NEW1",
+            "/inputEvents, which closes before its last event",
+            "/responses/1/NEW2",
+        ]
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn the_openapi_31_conformance_corpus() {
     run(&CORPUS_31).await;
@@ -2250,12 +2315,65 @@ fn format_differs(corpus: &Corpus, format: &str) -> Vec<String> {
     problems
 }
 
-/// The members of a response vector this runner does not read, each as a pointer. `case`
-/// and `rules` only describe the vector. `resourceReads` traces retrievals, and this host
-/// never retrieves: it holds the copies the vector supplies, so there is no trace to
-/// compare. `host.exactNumberUnavailable` names numbers a host cannot hold, which this host
-/// can: [`exact_numbers_differ`] reads it.
-fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
+/// The members that this runner cannot apply to this implementation: each with why, and the
+/// vectors that pass all the same. Any other vector that passes with one fails the run, since
+/// its pass may show nothing.
+const NOT_APPLIED: &[(&str, &[&str], &str)] = &[
+    (
+        "clientCertificateOrigins",
+        &["Q30-041", "Q30-042", "Q224", "Q270"],
+        "This implementation holds no client certificate. In these vectors no usable or elected \
+         login takes one.",
+    ),
+    (
+        "expectedClientCertificateOrigins",
+        &["Q224"],
+        "This implementation presents no certificate, and the vector expects none.",
+    ),
+    (
+        "cookieJar",
+        &["Q223"],
+        "This host keeps no cookies. The adapter's own request holds none.",
+    ),
+    (
+        "unsupportedSchemaDialects",
+        &["Q264", "Q463", "Q32-157", "Q32-159"],
+        "The implementation's own dialects are fixed, and it does not know these either.",
+    ),
+    (
+        "binary64StringCast",
+        &["Q327"],
+        "The implementation's own evaluator casts through binary64.",
+    ),
+    (
+        "boundedEvaluationFails",
+        &[],
+        "The evaluator's limits are fixed.",
+    ),
+    (
+        "maxResponseDepth",
+        &["S122"],
+        "One depth limit holds for the description and the response, so none is set. This \
+         vector's constant gives the same value when the content is read.",
+    ),
+    (
+        "trailers",
+        &["S038"],
+        "The client's response has no place for trailers, so none can reach a value.",
+    ),
+    (
+        "sourceRepresentation",
+        &["Q184"],
+        "The vector's document already writes the keys in another order than `Accept`.",
+    ),
+];
+
+/// The members of a vector of `requests.json` or `responses.json` that this runner does not
+/// read, each as a pointer. `case` and `rules` only describe the vector. `resourceReads` traces
+/// retrievals, and this host never retrieves: it holds the copies the vector supplies, so there
+/// is no trace to compare. `host.exactNumberUnavailable` names numbers a host cannot hold, which
+/// this host can: [`exact_numbers_differ`] and [`response_class`] read it.
+fn unread_members(vector: JsonRef<'_>, requests: bool) -> Vec<String> {
     const VECTOR: &[&str] = &[
         "id",
         "case",
@@ -2270,16 +2388,40 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
         "expectedRequestsSent",
         "host",
     ];
+    const REQUEST_VECTOR: &[&str] = &[
+        "id",
+        "case",
+        "rules",
+        "obi",
+        "inputEvents",
+        "context",
+        "responses",
+        "resources",
+        "resourceReads",
+        "expected",
+        "fieldAssertions",
+        "host",
+    ];
     const HOST: &[&str] = &[
         "mayResendUnreported",
         "deniedResolvedUrls",
         "contentDecoders",
         "redirectLimit",
         "maxDescriptionBytes",
+        "maxResponseBytes",
         "proxiedOrigins",
         "exactNumberUnavailable",
     ];
     const EXPECTED: &[&str] = &["outcome", "code", "valuesJson", "requires"];
+    const TERMINAL: &[&str] = &["outcome", "code", "valuesJson", "requires", "refusal"];
+    const TRACE: &[&str] = &["operationRequests", "terminal"];
+    const SENT: &[&str] = &["method", "targetUri", "headers", "bodyHex"];
+    const SERVER: &[&str] = &[
+        "requireBaseUrl",
+        "allowBaseUrl",
+        "declaredUrls",
+        "requireVariables",
+    ];
     const REQUIRES: &[&str] = &[
         "server",
         "credentialOrigin",
@@ -2300,15 +2442,37 @@ fn unread_response_members(vector: JsonRef<'_>) -> Vec<String> {
     ];
     const EVENT: &[&str] = &["valueJson", "close"];
     let mut objects = vec![
-        (String::new(), Some(vector), VECTOR),
-        ("/host".to_owned(), vector.get("host"), HOST),
-        ("/expected".to_owned(), vector.get("expected"), EXPECTED),
         (
-            "/expected/requires".to_owned(),
-            vector.at("/expected/requires"),
-            REQUIRES,
+            String::new(),
+            Some(vector),
+            if requests { REQUEST_VECTOR } else { VECTOR },
+        ),
+        ("/host".to_owned(), vector.get("host"), HOST),
+        (
+            "/expected".to_owned(),
+            vector.get("expected"),
+            if requests { TRACE } else { EXPECTED },
         ),
     ];
+    let end = if requests {
+        "/expected/terminal"
+    } else {
+        "/expected"
+    };
+    if requests {
+        objects.push((end.to_owned(), vector.at(end), TERMINAL));
+        let sent = vector.at("/expected/operationRequests");
+        let sent = sent.and_then(|s| s.elements()).into_iter().flatten();
+        for (index, request) in sent.enumerate() {
+            let at = format!("/expected/operationRequests/{index}");
+            objects.push((at, Some(request), SENT));
+        }
+    }
+    for (at, read) in [("requires", REQUIRES), ("requires/server", SERVER)] {
+        let at = format!("{end}/{at}");
+        let object = vector.at(&at);
+        objects.push((at, object, read));
+    }
     let responses = vector.get("responses").and_then(|r| r.elements());
     for (index, reply) in responses.into_iter().flatten().enumerate() {
         objects.push((format!("/responses/{index}"), Some(reply), REPLY));
@@ -2406,7 +2570,7 @@ fn expectation_unreadable(expected: JsonRef<'_>) -> Option<String> {
 /// reads, and an expectation it can compare exactly. A vector whose host cannot hold a
 /// number exactly is compared under [`exact_numbers_differ`] instead.
 async fn response_differences(vector: JsonRef<'_>) -> Vec<String> {
-    let mut differences: Vec<String> = unread_response_members(vector)
+    let mut differences: Vec<String> = unread_members(vector, false)
         .into_iter()
         .map(|at| format!("the runner does not read {at}"))
         .collect();
