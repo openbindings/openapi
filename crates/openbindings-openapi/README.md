@@ -394,10 +394,10 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 620 vectors give 607 passes and 9 refusals, with 4 known differences,
+the 3.1 corpus's 622 vectors give 609 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 280 vectors give 272 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 202 merged vectors, 90 for 3.1, 11 for 3.0 and 101 for 3.2, and hold 20
+whole merged corpus: the copies lack 200 merged vectors, 88 for 3.1, 11 for 3.0 and 101 for 3.2, and hold 20
 in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
 S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
 [3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
@@ -1275,7 +1275,8 @@ binding member is added for this case.
   precedence over a range and then `default`. At least one effective 2xx content key
   must cover the selected type and subtype. Parameters named by both must agree. The binding
   may omit a declared parameter or supply an additional one. A final 2xx with content must match its type, subtype and
-  selected parameters or the call ends with `openbindings.openapi.response`. A missing
+  selected parameters or the call ends with `openbindings.openapi.response`. A `charset` on a
+  JSON type is not compared, since JSON is UTF-8 whatever the label says (OA31-117). A missing
   Content-Type means `application/octet-stream`. A mismatch confined to parameters names the
   shorter `responseMedia` that accepts the received type.
 - Without a selection, **`Accept`** lists the distinct media ranges of the target's Response Objects, every

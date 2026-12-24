@@ -1012,16 +1012,18 @@ pub(crate) fn accepting(
 fn octets(value: &[u8]) -> String {
     value.iter().map(|&octet| char::from(octet)).collect()
 }
-/// A received `Content-Type` and whether it carries a parameter, compared octet by octet.
-/// `None` when the field value is not one media type.
+/// A received `Content-Type` and whether it carries a parameter, compared octet by octet. A
+/// JSON type carries every `charset`, which says nothing there: its content is UTF-8
+/// (OA31-117, OA31-121). `None` when the field value is not one media type.
 fn received_media(value: &[u8]) -> Option<(MediaType, impl Fn(&str, &str) -> bool)> {
     let media = MediaType::parse(&octets(value))?;
     let carried: BTreeSet<_> = media
         .parameters()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
+    let json = media.is_json();
     Some((media, move |name: &str, value: &str| {
-        carried.contains(&(name.to_owned(), octets(value.as_bytes())))
+        json && name == "charset" || carried.contains(&(name.to_owned(), octets(value.as_bytes())))
     }))
 }
 /// Why text of this type is not read: a decision to decode more charsets starts here.
@@ -1699,6 +1701,40 @@ mod tests {
             b"application/json; label=\"\xef\xbf\xbd\"; extra=\"\xff\""
         ));
         assert!(!accepts(b"application/json; label=\"\xff\""));
+    }
+
+    #[test]
+    fn a_json_type_needs_no_charset_the_binding_names() {
+        let read = |selected: &str, received: &str| {
+            super::value(
+                crate::Kind::OpenApi31,
+                &[Header::new("content-type", received)],
+                "\"\u{e9}\"".as_bytes(),
+                Some(&crate::media::Media::parse(selected).unwrap()),
+                &Limits::default(),
+                |_, _| {
+                    let reason = super::ResponseReason::ResponseMediaMismatch;
+                    (reason, Message::default(), Remedy::binding_data(""))
+                },
+            )
+            .ok()
+            .map(|value| value.text().into_owned())
+        };
+        for media in ["application/json", "text/json", "application/problem+json"] {
+            let selected = format!("{media}; charset=utf-8");
+            for received in ["", "; charset=utf-8", "; charset=iso-8859-1"] {
+                let received = format!("{media}{received}");
+                assert_eq!(read(&selected, &received).as_deref(), Some("\"\u{e9}\""));
+            }
+            let profile = format!("{media}; charset=utf-8; profile=a");
+            assert_eq!(read(&profile, media), None);
+        }
+        // A charset still tells one text from another.
+        assert_eq!(read("text/plain; charset=utf-8", "text/plain"), None);
+        assert_eq!(
+            read("application/xml; charset=utf-8", "application/xml"),
+            None
+        );
     }
 
     // This implementation refuses HEAD operations before any request, so a response to

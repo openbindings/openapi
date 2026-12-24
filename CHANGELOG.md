@@ -24,6 +24,10 @@
 - Name `text/event-stream` in `Accept` in OpenAPI 3.2 wherever a response declares it. One declared
   only under an error status, a 204 or a `default` beside `2XX` was left out.
 
+- Take a JSON response whose `Content-Type` leaves out the `charset` that `responseMedia` names, or
+  names another. `responseMedia` of `application/json; charset=utf-8` refused a plain
+  `application/json` answer. JSON is read as UTF-8 either way.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and
