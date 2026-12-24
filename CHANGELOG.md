@@ -66,6 +66,10 @@
   could name one operation where a full search names two. The report now says that the search
   stopped.
 
+- Add `PreparedSource::request_line`, which gives the method and path of one binding's request
+  without input, context or network. A host can compare two versions and show that a `GET /orders`
+  became a `DELETE /orders`.
+
 - Answer `implicit_request_media` for a body under any method, so that a refresh can warn
   when its format comes open, such as that of a Swagger 2.0 DELETE. It answered for
   POST, PUT and PATCH only.

@@ -1543,6 +1543,18 @@ impl<T> OpenApi<T> {
     }
 }
 
+/// The method and path a binding's data names in its source's description. See
+/// [`PreparedSource::request_line`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestLine {
+    /// The method as a call sends it, such as `DELETE`. A method under
+    /// `additionalOperations` keeps the description's own spelling.
+    pub method: String,
+    /// The path as the description writes it, such as `/orders/{id}`, without the server.
+    pub path: String,
+}
+
 /// One source of one document, read by [`OpenApi::prepare_source`]. It answers only for
 /// that document's bindings of that source.
 pub struct PreparedSource {
@@ -1573,6 +1585,23 @@ impl PreparedSource {
         predicted(preflight(&self.options, &request, control, |_, _| {
             self.prepared.clone()
         }))
+    }
+    /// The method and path of the request one of the bindings makes, so that a host can
+    /// compare them before and after a change. It needs no input or context, and does not
+    /// establish that a call would be sent: [`Self::preflight_details`] says more. The
+    /// server, the query and the values a call puts into the path are not part of it.
+    ///
+    /// `None` when this cannot be told: the binding or source cannot be read, or the source
+    /// has no such operation.
+    ///
+    /// Both texts are the description's own, at any length the source's limits allow and with
+    /// any character. Whoever shows them needs to cut and escape them.
+    pub fn request_line(&self, binding: &str) -> Option<RequestLine> {
+        let (_, unit) = self.target(binding)?;
+        Some(RequestLine {
+            method: unit.operation.method().as_str().into(),
+            path: unit.operation.path().into(),
+        })
     }
     /// Inspect the request format of a binding's body before and after a source change.
     /// This looks only at the declaration and kind rules. An optional body can be
@@ -1607,6 +1636,14 @@ impl PreparedSource {
     }
     /// The request body on the invocation path when the binding names no `media`.
     fn unnamed_body(&self, binding: &str) -> Option<&crate::media::RequestMedia> {
+        let (media_named, unit) = self.target(binding)?;
+        if media_named {
+            return None;
+        }
+        unit.profile.as_ref().ok()?.body.as_ref()
+    }
+    /// The operation one of the bindings names, and whether its data names a `media`.
+    fn target(&self, binding: &str) -> Option<(bool, &analysis::Unit)> {
         let document = self.source.document();
         let binding = document
             .binding(binding)
@@ -1614,11 +1651,8 @@ impl PreparedSource {
         let p = self.prepared.as_ref().ok()?;
         let data = binding.value().get("data")?;
         let data = BindingData::for_kind(data, p.graph.kind).ok()?;
-        if data.media.is_some() {
-            return None;
-        }
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
-        unit.profile.as_ref().ok()?.body.as_ref()
+        Some((data.media.is_some(), unit))
     }
 }
 

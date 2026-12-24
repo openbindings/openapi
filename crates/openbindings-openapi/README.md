@@ -95,6 +95,9 @@ on each prepared source. For a body under any method without a binding `media`,
 `Open` means the author needs to choose. `None` means no comparison is
 available, including for an explicit selection or unavailable profile. This
 inspection predicts neither the presence of a body nor successful dispatch.
+`request_line(binding_key)` gives the method and path, such as `DELETE` and `/orders`, so
+that a host can say when a new version sends another request. `None` means it cannot be
+told. The path is text from the description: cut and escape it before showing it.
 
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. So is each
