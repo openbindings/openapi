@@ -871,3 +871,41 @@ fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
         }
     }
 }
+
+/// A QUERY body and one under `additionalOperations` follow the PATCH rule (OA32-021), so a
+/// refresh can tell when their format came open too.
+#[test]
+fn a_query_or_additional_method_exposes_its_implicit_request_media() {
+    use openbindings_invocation::CancellationToken;
+    use openbindings_openapi::RequestMediaElection::{Format, Open};
+    let provider = OpenApi::default();
+    let snapshot = |additional: bool, media: &[&str], chosen: Option<&str>| {
+        let mut api = description("3.2.0", "query", media, false);
+        let mut data = binding("query", chosen);
+        if additional {
+            let item = &mut api["paths"]["/items"];
+            *item = json!({"additionalOperations": {"PURGE": item["query"].take()}});
+            data.as_object_mut().unwrap().remove("method");
+            data["additionalMethod"] = json!("PURGE");
+        }
+        let document = sdk::document(
+            KIND_32,
+            Some(&sdk::source_data(&api, None)),
+            Some(&data.to_string()),
+        );
+        let source = document.source(sdk::SOURCE).unwrap();
+        let prepared = provider.prepare_source(source, &CancellationToken::new());
+        assert!(!prepared.patch_media_open(sdk::BINDING));
+        assert_eq!(prepared.elected_patch_media(sdk::BINDING), None);
+        prepared.implicit_request_media(sdk::BINDING)
+    };
+    for additional in [false, true] {
+        assert_eq!(
+            snapshot(additional, &[JSON], None),
+            Some(Format(JSON.into()))
+        );
+        assert_eq!(snapshot(additional, &[JSON, TEXT], None), Some(Open));
+        assert_eq!(snapshot(additional, &["*/*"], None), Some(Open));
+        assert_eq!(snapshot(additional, &[JSON, TEXT], Some(JSON)), None);
+    }
+}

@@ -6,6 +6,9 @@
   could name one operation where a full search names two. The report now says that the search
   stopped.
 
+- Answer `implicit_request_media` for a QUERY body and for a body of a method under
+  `additionalOperations`, so that a refresh can warn when their format comes open.
+
 - Ask for `media` where a patch document type, such as `application/json-patch+json` or
   `application/xml-patch+xml`, stands beside another declared type, under any method. A
   POST declaring JSON Patch and `text/plain` was sent as JSON Patch. In OpenAPI 3.2 a QUERY

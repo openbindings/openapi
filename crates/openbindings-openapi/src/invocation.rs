@@ -1504,7 +1504,8 @@ impl PreparedSource {
             self.prepared.clone()
         }))
     }
-    /// Inspect a POST, PUT or PATCH request format before and after a source change.
+    /// Inspect a POST, PUT, PATCH, QUERY or additional method's request format before and
+    /// after a source change.
     /// This looks only at the declaration and kind rules. An optional body can be
     /// omitted, and an elected format does not establish that a call will succeed.
     ///
@@ -1550,7 +1551,7 @@ impl PreparedSource {
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
         if !matches!(
             unit.operation.method(),
-            Method::Post | Method::Put | Method::Patch
+            Method::Post | Method::Put | Method::Patch | Method::Query | Method::Extension(_)
         ) {
             return None;
         }
