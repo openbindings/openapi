@@ -1604,8 +1604,35 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
 
     // An author renamed the members. Pull keeps the map, repaired where a request now
     // needs it: no slot for `milestone`, a slot for `state`. It proposes the input that
-    // map gives the target now, whose members are the author's names. The output side is
-    // still pull's.
+    // map gives the target now under the author's names, beside the members of the
+    // operation that the map does not take. The output side is still pull's.
+    let list_input: Value = serde_json_compat::from_str(
+        &document
+            .operation("issues_list-for-repo")
+            .unwrap()
+            .input()
+            .unwrap()
+            .json()
+            .text(),
+    )
+    .unwrap();
+    let renamed = |dropped: &[&str]| {
+        let mut input = list_input.clone();
+        let members = input["properties"].as_object_mut().unwrap();
+        for (old, new) in [
+            ("owner", "account"),
+            ("repo", "repository"),
+            ("labels", "tags"),
+        ] {
+            let schema = members.remove(old).unwrap();
+            members.insert(new.into(), schema);
+        }
+        for name in dropped {
+            members.remove(*name).unwrap();
+        }
+        input["required"] = json!(["account", "repository"]);
+        input
+    };
     let authored = edit(
         &generated,
         &[
@@ -1636,13 +1663,14 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
             "x-note": "authored", "responseMedia":"application/json"
         }, "output": {"type": "array", "items": {"type": "string"}}})
     );
-    let members: Vec<_> = input["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    assert_eq!(members, ["account", "repository", "state", "tags"]);
+    assert_eq!(
+        input["properties"],
+        renamed(&["milestone"])["properties"],
+        "{input}"
+    );
+    for name in ["since", "page", "per_page", "query_owner"] {
+        assert!(input["properties"].get(name).is_some(), "{name}: {input}");
+    }
     assert_eq!(input["required"], json!(["account", "repository", "state"]));
     assert_eq!(input["additionalProperties"], json!(false));
 
@@ -1662,14 +1690,21 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
     let list = entry(&result, binding);
     assert_eq!(list["status"], "stale", "{result}");
     assert_eq!(list["change"], "breaking");
-    assert_eq!(
-        list["proposal"],
-        json!({"input": {"type": "object", "properties": {
-            "account": {"type": "string", "description": "The account owner."},
-            "repository": {"type": "string"},
-            "tags": {"type": "array", "items": {"type": "string"}}
-        }, "required": ["account", "repository"], "additionalProperties": false}})
-    );
+    assert_eq!(list["proposal"], json!({"input": renamed(&[])}));
+    let members = &list["proposal"]["input"]["properties"];
+    for (name, schema) in [
+        (
+            "account",
+            json!({"type": "string", "description": "The account owner."}),
+        ),
+        ("repository", json!({"type": "string"})),
+        (
+            "tags",
+            json!({"type": "array", "items": {"type": "string"}}),
+        ),
+    ] {
+        assert_eq!(members[name], schema);
+    }
     // Once the author takes that input, the binding is current, and the pull complete.
     let taken = edit(
         &settled,

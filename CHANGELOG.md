@@ -106,6 +106,12 @@
   `input-member-unplaced` is gone. An input that is no object still refuses a
   member map, now as `input-not-object`.
 
+- **Changed:** pull no longer calls a binding `stale` because its member map takes only a
+  part of the input the operation declares. It compares the members the map takes, keeps the
+  others in any proposal, and names them in an `input-members-not-taken` notice, which asks
+  for nothing. A map is stale when it takes a member that the operation or the API no longer
+  has, or lacks something the API requires.
+
 - A member map without a slot for a required parameter or body is still refused as
   `member-map-unusable`, now with class `cannotBeSent`: the binding data is valid, and
   the request it makes cannot be sent.

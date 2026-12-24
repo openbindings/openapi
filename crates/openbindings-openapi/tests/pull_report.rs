@@ -620,7 +620,12 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
 
     let mut obi = facets();
     let current_input = obi["operations"]["getFacets"]["input"].clone();
+    // A member the map does not take changes nothing.
     obi["operations"]["getFacets"]["input"]["properties"]["filter"] = json!({"type": "string"});
+    let (entry, _) = facets_report(obi.clone()).await;
+    assert_eq!(entry["status"], "unassessed", "{entry}");
+    assert!(entry.get("proposal").is_none(), "{entry}");
+    obi["operations"]["getFacets"]["input"] = json!({"type": "array"});
     let (entry, _) = facets_report(obi).await;
     assert_eq!(entry["status"], "stale");
     assert_eq!(entry["proposal"], json!({"input": current_input}));

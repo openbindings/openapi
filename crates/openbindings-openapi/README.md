@@ -396,7 +396,11 @@ beside it. A profile refusal is one before any request where the kinds send one 
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 619 vectors give 606 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 272 vectors give 264 passes and 8 refusals,
-and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Every vector that does not pass is listed with its reason in
+and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 211 merged vectors, 91 for 3.1, 11 for 3.0 and 109 for 3.2, and hold 23
+in an older form. Seven vectors of the merged 3.2 corpus are known to fail. S32-065, S32-066,
+S32-068, S32-071 and S32-072 are not in the copy; S32-057 and S32-058 pass here only in an older form. The
+[3.2 inventory](tests/fixtures/conformance-32/PROVENANCE.md) says why. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -2583,7 +2587,8 @@ the proposed input loses its member. Pull adds no optional slot whose member nam
 or the operation's input already has. The `parameters-not-mapped` notice names that parameter
 or body, with a free member name for it. A path slot named as pull qualifies one, such as
 `path_key` for `key`, counts as pull's own, so a refresh can rename it. A saved binding
-cannot say that an omission was deliberate, so a host that wants to keep one records that.
+says that an omission was deliberate only when the operation declares the member left out. A host
+that wants to keep any other records that.
 
 An author's member map is also judged through itself: the input it gives the target now is
 the input pull would write for that binding, compared with the operation's input as a
@@ -2598,6 +2603,14 @@ under `allOf` with an object of the other members; beside other members, the bod
 must provably admit them and declare none of them. So a map renaming a member, or fixing
 an optional parameter with a constant, is `current` until the description changes what it
 gives.
+
+A member map may take a part of the input the operation declares (OA31-044), whoever wrote it.
+Pull compares only the members the map takes, so the rest make no binding stale. A map that
+leaves out a declared member pull's own map would take is the author's. The `input-members-not-taken` notice names the
+declared members a map leaves alone and asks for nothing. A proposal made for another reason
+keeps them, except the old name of a member the map renamed. This holds for an input that is an object schema, given in place or by a plain
+reference. Pull cannot tell the members of one that uses `allOf` or another combining keyword
+apart, and compares that whole.
 
 An output member map is judged through itself the same way. It gives a closed object: its
 body member holds the value pull projects the content as, and is required when every
@@ -2679,8 +2692,8 @@ The author decides whether to mark an existing operation or binding deprecated
 | An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or that lacks a `media` the declarations now need | `stale`, proposing that change to the data and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
 | A binding whose `media` matches no key the target's request body declares, or several alike | `unassessed`, `media-unmatched`, with no proposal ([request media](#request-media)) |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
-| An author's member map giving the operation's input | `current` |
-| An author's member map giving another input | `stale`, proposing that input |
+| A member map giving the operation's input, or a part of it | `current`, with an `input-members-not-taken` notice when declared members are left |
+| An author's member map giving another input for a member it takes, or taking one the operation does not declare | `stale`, proposing that input beside the operation's other members |
 | An author's member map with `"*"` beside members the body's schema may not admit, or gathering a body pull has no schema for | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
@@ -2704,6 +2717,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |
+| A member map that does not take every input member the operation declares | `notices` includes one `openbindings.openapi.input-members-not-taken` notice with the names in `details.members` and no remedy |
 | An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name. An optional one whose own member name is taken has a free name in `member`, and an optional body in `details.body.member` |
 | A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 

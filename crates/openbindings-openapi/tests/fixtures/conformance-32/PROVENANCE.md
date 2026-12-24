@@ -19,6 +19,19 @@ Each vector is counted once, in the file `format.json` names for it. `README.md`
 specification's own account of that corpus. Its relative references refer to the
 specification's source repository, not to this folder.
 
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 109
+of them and holds Q32-031 to Q32-033, Q32-048,
+Q32-069, Q32-070, Q32-086, Q32-099, Q32-121, S32-057 and S32-058 in an older form, so a count of passes is one of this copy.
+
+Seven vectors of the merged corpus are known to fail with this adapter:
+
+- S32-065, S32-066 and S32-068, which are not in this copy: an empty line in an NDJSON response
+  gives no value and ends nothing (OA32-034). The adapter calls it malformed.
+- S32-057, S32-058, S32-071 and S32-072: a `failure` rule reads a non-2xx event stream as one
+  array of its events (OA32-039). The adapter does not read it that way. S32-071 and S32-072
+  are not in this copy. S32-057 and S32-058 pass here only in their older form, which the
+  merged text contradicts.
+
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |

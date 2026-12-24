@@ -689,6 +689,15 @@ enum Why {
 
 const ONLY_UNJUDGED_MEMBERS: &str = "only-unjudged-members";
 
+/// The input an operation declares, where a binding's member map takes a part of it.
+struct Part {
+    /// What the map takes of it, which is what pull judges.
+    judged: SchemaInput,
+    /// All of it, with the members the map ignores.
+    held: JsonValue,
+    ignored: BTreeSet<String>,
+}
+
 /// What pull would write for one held binding, before it is compared with the operation.
 struct Written {
     /// Each side, `None` where there is nothing to compare, or why it stays unjudged.
@@ -872,6 +881,11 @@ struct Round {
     named_proofs: RefCell<BTreeMap<renames::Pair, Verdict>>,
     /// The whole sides we could project through each binding's maps.
     expected: BTreeMap<String, [Option<JsonValue>; 2]>,
+    /// The input members each binding with a member map takes, or took before a repair. The
+    /// operation can declare others, which are no concern of the binding's.
+    taken: BTreeMap<String, BTreeSet<String>>,
+    /// Those it declares and the binding's map does not take, for the binding's notice.
+    ignored: BTreeMap<String, BTreeSet<String>>,
     edits_slots: bool,
     /// The document and the offers without the annotations a rename can change.
     unannotated: OnceCell<(ComparisonContext, ComparisonContext)>,
@@ -1471,6 +1485,9 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
+                        if let Some(ignored) = self.round.ignored.remove(binding.key()) {
+                            notices.push(self.ignored_members(&ignored)?);
+                        }
                         for parameter in &projection.dropped {
                             notices.push(parameter_notice("code", unit, parameter, false));
                         }
@@ -1680,6 +1697,181 @@ impl<'a> Pull<'a> {
             &Remedy::binding_data("/input"),
             details,
         )))
+    }
+
+    /// The input members the map of `binding` takes: those it names now, which a repair can
+    /// drop, and those of `side`, what pull would write for it. `None` without a map, or when
+    /// a rest slot takes every member.
+    fn taken_by(
+        &self,
+        binding: &openbindings::Binding,
+        side: &through::Side,
+    ) -> Option<BTreeSet<String>> {
+        let data = binding.data()?;
+        let map = data.get("input").filter(|m| m.kind() == JsonKind::Object)?;
+        let named = crate::binding::mapped_members(map);
+        let given = side.value.get("properties").and_then(|p| p.members());
+        (!named.rest).then(|| {
+            (given.into_iter().flatten())
+                .filter_map(|member| member.name.as_str())
+                .chain(named.names)
+                .map(Cow::into_owned)
+                .collect()
+        })
+    }
+
+    /// The input `operation` declares, itself or through plain references to the document's
+    /// schemas, where a map taking only the members `taken` ignores some of it. `None` when
+    /// it ignores nothing, or when the members cannot be told apart. What it copies is
+    /// charged to `budget`.
+    fn part_taken(
+        &self,
+        operation: &openbindings::Operation,
+        taken: &BTreeSet<String>,
+        budget: &Cell<usize>,
+    ) -> Result<Option<Part>, Error> {
+        let Some(input) = operation.input().map(|input| input.json()) else {
+            return Ok(None);
+        };
+        let schemas = self.original.document().get("schemas");
+        let mut held = input.view();
+        for _ in 0..32 {
+            let plain = held.members().into_iter().flatten().all(|m| {
+                (m.name.as_str()).is_some_and(|name| name == "$ref" || through::annotation(&name))
+            });
+            let Some(reference) = held.get("$ref").filter(|_| plain) else {
+                break;
+            };
+            let target = reference.as_str().and_then(|reference| {
+                let key = renames::key(&reference)?;
+                schemas?.get(key.as_ref())
+            });
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            held = target;
+        }
+        let Some((text, ignored)) = through::only(held, taken) else {
+            return Ok(None);
+        };
+        through::charge(budget, text.len())?;
+        Ok(Some(Part {
+            judged: self.original.schema(through::parsed(text)?),
+            held: held.to_owned(),
+            ignored,
+        }))
+    }
+
+    /// Take from the members `part` ignores each one that is the old name of a slot `map`
+    /// renamed: the member pull's own map gives the slot, declared as the slot's schema,
+    /// where the operation does not declare the name `map` gives it. The proposed input has
+    /// the new name in its place.
+    fn leave_renamed(
+        &self,
+        part: &mut Part,
+        map: Option<JsonRef<'_>>,
+        side: &through::Side,
+        projection: &Projection,
+    ) {
+        let own = projection.data.get("input");
+        let mut slots = Vec::new();
+        for place in map.and_then(|m| m.members()).into_iter().flatten() {
+            let Some(location) = place.name.as_str() else {
+                continue;
+            };
+            if location == "body" {
+                slots.push((own.and_then(|own| own.get("body")), place.value));
+                continue;
+            }
+            for slot in place.value.members().into_iter().flatten() {
+                if let Some(name) = slot.name.as_str() {
+                    slots.push((projected_slot(own, &location, &name), slot.value));
+                }
+            }
+        }
+        let held = part.held.get("properties");
+        let given = side.value.get("properties");
+        for (old, new) in slots {
+            let (Some(old), Some(new)) = (old.and_then(|o| o.as_str()), new.as_str()) else {
+                continue;
+            };
+            let schemas = (
+                given.and_then(|given| given.get(&new)),
+                held.and_then(|held| held.get(&old)),
+            );
+            if part.ignored.contains(&*old)
+                && held.is_none_or(|held| held.get(&new).is_none())
+                && let (Some(given), Some(held)) = schemas
+                && self
+                    .compare(
+                        Some(&self.offered_context.schema(given.to_owned())),
+                        Some(&self.original.schema(held.to_owned())),
+                    )
+                    .0
+                    == Verdict::Same
+            {
+                part.ignored.remove(&*old);
+            }
+        }
+    }
+
+    /// The notice of declared input members the binding's map does not take, which changes
+    /// nothing and asks for nothing.
+    fn ignored_members(&self, ignored: &BTreeSet<String>) -> Result<Row, Error> {
+        self.room(ignored.iter().map(|name| name.len() + 3).sum())?;
+        let names: Vec<_> = ignored.iter().cloned().collect();
+        let message = match names.as_slice() {
+            [name] => format!(
+                "The binding's member map does not take the input member {}. A call ignores its value (OA31-044).",
+                crate::stop::quoted(name)
+            ),
+            _ => format!(
+                "The binding's member map does not take the input members {}. A call ignores their values (OA31-044).",
+                listed(&names)
+            ),
+        };
+        let members = names.into_iter().map(J::Str).collect();
+        let details = Row::from([("members", J::Arr(members))]);
+        Ok(notice(
+            "code",
+            "input-members-not-taken",
+            &message,
+            None,
+            details,
+        ))
+    }
+
+    /// Whether the operation declares an input member that pull's own map gives an optional
+    /// slot and the binding's map does not take: the author left it out, so the map is not one
+    /// pull would complete.
+    fn leaves_out(
+        &self,
+        operation: &openbindings::Operation,
+        data: &BindingData<'_>,
+        projection: &Projection,
+        profile: &analysis::Profile,
+    ) -> Result<bool, Error> {
+        let (Some(map), Some(written)) = (data.input, projection.data.get("input")) else {
+            return Ok(false);
+        };
+        let taken = crate::binding::mapped_members(map);
+        if taken.rest {
+            return Ok(false);
+        }
+        let names = taken.names.into_iter().map(Cow::into_owned).collect();
+        let scratch = Cell::new(self.options.result_bytes);
+        let part = self.part_taken(operation, &names, &scratch)?;
+        let left = |member: JsonRef<'_>| {
+            let name = member.as_str();
+            name.is_some_and(|name| (part.as_ref()).is_some_and(|p| p.ignored.contains(&*name)))
+        };
+        Ok(LOCATIONS.into_iter().any(|location| {
+            let slots = written.get(location).and_then(|slots| slots.members());
+            slots.into_iter().flatten().any(|slot| {
+                left(slot.value)
+                    && (slot.name.as_str()).is_some_and(|name| !requires(profile, location, &name))
+            })
+        }) || !profile.body_required && written.get("body").is_some_and(left))
     }
 
     /// The input member names an added slot of `map` cannot take: those `map` names, and
@@ -1981,6 +2173,7 @@ impl<'a> Pull<'a> {
         {
             return Ok(None);
         }
+        let leaves_out = self.leaves_out(&operation, &data, projection, profile)?;
         for output in [false, true] {
             let mapped = if output {
                 data.output
@@ -1988,7 +2181,7 @@ impl<'a> Pull<'a> {
                     .map(|map| through::output(map, projection, &self.offered, index, scratch))
             } else {
                 data.input
-                    .filter(|map| !generated_map(*map, projection, profile))
+                    .filter(|map| leaves_out || !generated_map(*map, projection, profile))
                     .map(|map| {
                         through::input(
                             map,
@@ -2007,7 +2200,18 @@ impl<'a> Pull<'a> {
                 Some(_) => return Ok(None),
                 None => self.offered_slot(index, output).map(|s| s.schema().clone()),
             };
-            let held = self.existing_slot(&operation, output);
+            let mut held = self.existing_slot(&operation, output);
+            if !output && let Some(map) = data.input {
+                let named = [original.input, Some(map)].into_iter().flatten();
+                let named: Vec<_> = named.map(crate::binding::mapped_members).collect();
+                if !named.iter().any(|members| members.rest) {
+                    let names = named.into_iter().flat_map(|members| members.names);
+                    let taken = names.map(Cow::into_owned).collect();
+                    held = (self.part_taken(&operation, &taken, scratch)?)
+                        .map(|part| part.judged)
+                        .or(held);
+                }
+            }
             // A renamed offer spells the document's names and resolves in the original.
             let mut projected = false;
             let side = if let Some(schema) = offered {
@@ -2401,10 +2605,12 @@ impl<'a> Pull<'a> {
         } else {
             None
         };
-        // The input side is pull's when its member map is one pull writes.
+        // The input side is pull's when its member map is one pull writes, and the author
+        // left none of the members it would take to the operation alone.
+        let leaves_out = self.leaves_out(&operation, &data, projection, profile)?;
         let generated = data
             .input
-            .filter(|map| generated_map(*map, projection, profile))
+            .filter(|map| !leaves_out && generated_map(*map, projection, profile))
             .or_else(|| {
                 if !projection.authored_body || data.input.is_some() {
                     return None;
@@ -2477,8 +2683,10 @@ impl<'a> Pull<'a> {
                     };
                     // A repair can remove the last authored slot, or introduce
                     // a required slot under its generated name. Do not propose
-                    // a subset that the next pull would silently expand.
+                    // a subset that the next pull would silently expand. It expands none
+                    // whose missing member the operation declares.
                     if repaired.is_some()
+                        && !leaves_out
                         && let Some(map) = map
                         && generated_map(map, projection, profile)
                         && projection.data.get("input").is_none_or(|written| {
@@ -2602,7 +2810,26 @@ impl<'a> Pull<'a> {
         let operation = binding.operation();
         match input {
             Ok(Some(side)) => {
-                self.judge_side(&operation, false, &side, &mut proposal, projection)?
+                let mut part = match self.taken_by(binding, &side) {
+                    Some(taken) => {
+                        let part = self.part_taken(&operation, &taken, &self.round.sides)?;
+                        self.round.taken.insert(binding.key().to_owned(), taken);
+                        part
+                    }
+                    None => None,
+                };
+                let map = proposal.data.as_ref().and_then(|data| data.get("input"));
+                let held = binding.data();
+                let map = map.or_else(|| held.as_ref()?.get("input"));
+                if let Some(part) = &mut part {
+                    self.leave_renamed(part, map, &side, projection);
+                }
+                if let Some(part) = part.as_ref().filter(|part| !part.ignored.is_empty()) {
+                    let ignored = part.ignored.clone();
+                    self.round.ignored.insert(binding.key().to_owned(), ignored);
+                }
+                let part = part.as_ref();
+                self.judge_side(&operation, false, &side, part, &mut proposal, projection)?
             }
             Ok(None) => {}
             Err(why) => proposal.unassessed(why),
@@ -2652,7 +2879,7 @@ impl<'a> Pull<'a> {
                 } else if projection.records {
                     self.judge_records(&operation, &side, &mut proposal, projection, notices)?;
                 } else {
-                    self.judge_side(&operation, true, &side, &mut proposal, projection)?;
+                    self.judge_side(&operation, true, &side, None, &mut proposal, projection)?;
                 }
             }
         }
@@ -2812,13 +3039,23 @@ impl<'a> Pull<'a> {
         operation: &openbindings::Operation,
         output: bool,
         side: &through::Side,
+        part: Option<&Part>,
         proposal: &mut Proposal,
         projection: &Projection,
     ) -> Result<(), Error> {
         let needs = [&projection.input_needs, &projection.output_needs][usize::from(output)];
         let partial = !side.unjudged.is_empty();
-        let held = self.existing_slot(operation, output);
-        let judged = self.judge_slot(operation, output, Some(side));
+        let (held, judged) = match part {
+            Some(part) => {
+                let offered = self.offered_context.schema(side.value.clone());
+                let judged = self.compare(Some(&offered), Some(&part.judged));
+                (Some(part.judged.clone()), judged)
+            }
+            None => (
+                self.existing_slot(operation, output),
+                self.judge_slot(operation, output, Some(side)),
+            ),
+        };
         let mut relied = judged.1.clone();
         let mut compared = match &held {
             Some(held) if !side.whole && !partial => {
@@ -2934,7 +3171,8 @@ impl<'a> Pull<'a> {
                 || self.changed_omits(projection.output_refs.iter().cloned()));
         proposal.change(match &parts {
             Some((offered, held)) => {
-                let members = side.unjudged.keys().cloned().collect();
+                let ignored = part.into_iter().flat_map(|part| &part.ignored);
+                let members = side.unjudged.keys().chain(ignored).cloned().collect();
                 let key = (slot_key(operation, output, Some(side)), members);
                 once(&self.round.classified, key, || {
                     let offered = self.offered_context.schema(offered.clone());
@@ -2963,6 +3201,11 @@ impl<'a> Pull<'a> {
             through::charge(&self.round.sides, text.len())?;
             let kept = members.iter().filter(|member| own(member).is_none());
             refs.extend(self.refs(kept.filter_map(|member| projected(member)))?);
+            value = through::parsed(text)?;
+        }
+        if let Some(part) = part {
+            let text = through::beside(value.view(), part.held.view(), &part.ignored);
+            through::charge(&self.round.sides, text.len())?;
             value = through::parsed(text)?;
         }
         // A proposed side relies on every schema it reaches.
@@ -3012,7 +3255,7 @@ impl<'a> Pull<'a> {
         notices: &mut Vec<Row>,
     ) -> Result<(), Error> {
         let (change, reached) = (proposal.change, proposal.reached.clone());
-        self.judge_side(operation, true, side, proposal, projection)?;
+        self.judge_side(operation, true, side, None, proposal, projection)?;
         if proposal.sides[1].is_none() || operation.output().is_none() {
             return Ok(());
         }

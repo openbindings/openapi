@@ -430,6 +430,79 @@ pub(super) fn rewrite(
     Some(out)
 }
 
+/// `schema`, the input an operation declares, without the members that a map taking `taken`
+/// ignores (OA31-044), and their names. `None` when the map ignores none, or when the schema
+/// is not an object whose members can be told apart: one holding none of [`APPLICATORS`].
+pub(super) fn only(
+    schema: JsonRef<'_>,
+    taken: &BTreeSet<String>,
+) -> Option<(String, BTreeSet<String>)> {
+    let mut fields = schema.members()?;
+    if schema.get("type").and_then(|t| t.as_str()).as_deref() != Some("object")
+        || fields.any(|m| m.name.as_str().is_some_and(|n| APPLICATORS.contains(&&*n)))
+    {
+        return None;
+    }
+    let declared = schema.get("properties").and_then(|p| p.members());
+    let required = schema.get("required").and_then(|r| r.elements());
+    let ignored: BTreeSet<String> = (declared.into_iter().flatten())
+        .filter_map(|property| property.name.as_str())
+        .chain((required.into_iter().flatten()).filter_map(|name| name.as_str()))
+        .filter(|name| !taken.contains(&**name))
+        .map(|name| name.into_owned())
+        .collect();
+    if ignored.is_empty() {
+        return None;
+    }
+    let own = members_where(schema, |name| !ignored.contains(name));
+    Some((with_members(schema, own), ignored))
+}
+
+/// `value`, an input pull proposes for what [`only`] left of `held`, with the members of
+/// `held` that the map ignores: a proposal takes none of them from the operation.
+pub(super) fn beside(value: JsonRef<'_>, held: JsonRef<'_>, ignored: &BTreeSet<String>) -> String {
+    let mut own = members_where(value, |_| true);
+    let kept = members_where(held, |name| ignored.contains(name));
+    own.0.extend(kept.0);
+    own.1.extend(kept.1);
+    with_members(value, own)
+}
+
+/// The declared and the required members of an object schema.
+type Declared = (Vec<(String, J)>, Vec<J>);
+
+/// Those of `schema` whose names `keep` keeps.
+fn members_where(schema: JsonRef<'_>, keep: impl Fn(&str) -> bool) -> Declared {
+    let properties = schema.get("properties").and_then(|p| p.members());
+    let required = schema.get("required").and_then(|r| r.elements());
+    (
+        (properties.into_iter().flatten())
+            .filter_map(|property| Some((property.name.as_str()?, property.value)))
+            .filter(|(name, _)| keep(name))
+            .map(|(name, value)| (name.into_owned(), J::Raw(value.text().into_owned())))
+            .collect(),
+        (required.into_iter().flatten())
+            .filter_map(|name| name.as_str())
+            .filter(|name| keep(name))
+            .map(|name| J::Str(name.into_owned()))
+            .collect(),
+    )
+}
+
+/// The object schema `schema` with these members in place of its own.
+fn with_members(schema: JsonRef<'_>, (properties, required): Declared) -> String {
+    let mut out: Vec<(String, J)> = (schema.members().into_iter().flatten())
+        .filter_map(|field| Some((field.name.as_str()?, field.value)))
+        .filter(|(name, _)| !matches!(&**name, "properties" | "required"))
+        .map(|(name, value)| (name.into_owned(), J::Raw(value.text().into_owned())))
+        .collect();
+    out.push(("properties".into(), J::Obj(properties)));
+    if !required.is_empty() {
+        out.push(("required".into(), J::Arr(required)));
+    }
+    J::Obj(out).text()
+}
+
 /// Keywords that describe a schema without constraining a value.
 const ANNOTATIONS: [&str; 9] = [
     "title",

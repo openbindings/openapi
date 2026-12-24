@@ -1066,6 +1066,39 @@ fn expected_code(expected: JsonRef<'_>) -> Option<String> {
     }
 }
 
+/// The credential names the vector's context holds under `origin`.
+fn held(vector: JsonRef<'_>, origin: &str) -> BTreeSet<String> {
+    let credentials = vector.get("context").and_then(|c| c.get("credentials"));
+    (credentials.and_then(|c| c.get(origin)?.members()))
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.name.as_str().map(Cow::into_owned))
+        .collect()
+}
+/// Whether the vector's input fills the parameter that is also the API key `scheme`
+/// (OA31-098).
+fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
+    let place = || {
+        let schemes = vector.at("/obi/sources/api/data/document/components/securitySchemes")?;
+        let key = schemes.get(scheme)?;
+        Some((string(key, "in")?, string(key, "name")?))
+    };
+    let Some((location, name)) = place() else {
+        return false;
+    };
+    let events = vector.get("inputEvents").and_then(|e| e.elements());
+    (events.into_iter().flatten())
+        .filter_map(|event| JsonValue::parse(&*string(event, "valueJson")?).ok())
+        .any(|input| {
+            let fields = input.view().get(&location).and_then(|part| part.members());
+            fields.into_iter().flatten().any(|field| {
+                field.name.as_str().is_some_and(|field| {
+                    field == name || location == "header" && field.eq_ignore_ascii_case(&name)
+                })
+            })
+        })
+}
+
 /// Why a challenge does not describe what `requires` says will proceed, or `None`.
 fn requirement_differs(
     requires: Option<JsonRef<'_>>,
@@ -1212,23 +1245,43 @@ fn requirement_differs(
             ));
         }
     }
+    // Each choice by itself: it asks for one credential of every group of its own that the
+    // context does not hold and the input does not supply. What all choices ask for, below,
+    // would not show that one of them forgot its own.
+    for alternative in &alternatives {
+        let asked: BTreeSet<String> = sdk::credentials(alternative).into_iter().collect();
+        for scheme in sdk::selected(alternative) {
+            let group = (requires.get("credentialGroups").and_then(|g| g.elements()))
+                .into_iter()
+                .flatten()
+                .map(names)
+                .find(|group| group.contains(&scheme))
+                .unwrap_or_else(|| vec![scheme.clone()]);
+            let origin = string(requires, "credentialOrigin")
+                .map(Cow::into_owned)
+                .or_else(|| sdk::credential_origin(alternative));
+            if !group.iter().any(|name| {
+                asked.contains(name)
+                    || origin
+                        .as_deref()
+                        .is_some_and(|at| held(vector, at).contains(name))
+                    || supplied(vector, name)
+            }) {
+                return Some(format!(
+                    "a choice of {:?} does not ask for {scheme:?}",
+                    sdk::selected(alternative)
+                ));
+            }
+        }
+    }
     if let Some(schemes) = requires.get("credentialSchemes") {
         // The entries every context that proceeds holds, whichever alternative it elects.
         // Beyond them an alternative asks only for the credentials of its own schemes. A
         // challenge describes the whole context of the next attempt, so it can also ask for
         // what the supplied context already holds there, which the vector need not list.
-        let held: BTreeSet<String> = (string(requires, "credentialOrigin").as_deref())
-            .and_then(|origin| {
-                vector
-                    .get("context")?
-                    .get("credentials")?
-                    .get(origin)?
-                    .members()
-            })
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.name.as_str().map(|name| name.into_owned()))
-            .collect();
+        let held = (string(requires, "credentialOrigin").as_deref())
+            .map(|origin| held(vector, origin))
+            .unwrap_or_default();
         let want: BTreeSet<String> = names(schemes).into_iter().collect();
         let asked: Vec<BTreeSet<String>> = alternatives
             .iter()
@@ -1981,6 +2034,41 @@ async fn run(corpus: &Corpus) {
         problems.join("\n")
     );
     assert_eq!(failed, 0);
+}
+
+/// A choice that forgets a credential of its own differs, although the other choice asks for
+/// none, so nothing that all choices ask for is missing.
+#[test]
+fn each_login_choice_is_compared_by_itself() {
+    let origin = "https://api.example";
+    let vector = |credentials: &str| {
+        JsonValue::parse(format!(
+            r#"{{"context":{{"credentials":{{"{origin}":{credentials}}}}},"inputEvents":[{{"close":true}}]}}"#
+        ))
+        .unwrap()
+    };
+    let requires = JsonValue::parse(format!(
+        r#"{{"credentialOrigin":"{origin}","securityChoices":[["a","b"],[]]}}"#
+    ))
+    .unwrap();
+    let challenge = |asked: &[&str]| {
+        let schema = serde_json_compat::json!({"oneOf":[
+            {"properties":{"security":{"items":{"enum":["a","b"]}},
+                "credentials":{"properties":{(origin):{"required":asked}}}},
+             "required":["security","credentials"]},
+            {"properties":{"security":{"const":[]}},"required":["security"]}
+        ]});
+        let data = serde_json_compat::json!({"message":"Which login?","schema":schema}).to_string();
+        InvocationError::new("CONTEXT_REQUIRED", JsonValue::parse(data).ok()).unwrap()
+    };
+    let differs = |asked: &[&str], credentials: &str| {
+        let vector = vector(credentials);
+        requirement_differs(Some(requires.view()), &challenge(asked), vector.view())
+    };
+    assert_eq!(differs(&["a", "b"], "{}"), None);
+    assert_eq!(differs(&["b"], r#"{"a":"held"}"#), None);
+    let why = differs(&["b"], "{}").expect("the first choice forgot its key");
+    assert!(why.contains("does not ask for \"a\""), "{why}");
 }
 
 #[tokio::test(flavor = "current_thread")]
