@@ -11,6 +11,10 @@
   `openbindings.openapi.response`, as content that cannot be read (OA31-117, OA32-034). It was
   `ERR_EXECUTION_FAILED`, which stays the end of a response past a size.
 
+- Let a response past `limits.body_bytes` whose content the call does not read end the call as its
+  status says (OA31-117). An error keeps `openbindings.openapi.status`, a first 401 asks for
+  credentials and a redirect is followed. Each was `ERR_EXECUTION_FAILED`.
+
 - Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
   nothing about the request. The operation was refused and left out of a pull.
 

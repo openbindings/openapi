@@ -356,17 +356,24 @@ async fn a_record_past_a_bound_that_is_no_size_cannot_be_read() {
 
 /// Every response that is not read one value at a time keeps `limits.body_bytes` as its total:
 /// ordinary JSON, an error's content, a stream given as one value, and one its host holds whole.
+/// Past it the exchange fails, but an error's content that `failure` does not ask for is not
+/// read, so that error keeps its status (OA31-117).
 #[tokio::test]
 async fn a_response_that_is_held_whole_ends_at_its_size() {
     let events = "data: 1\n\n".repeat(8);
     let json = format!("[1{}]", ",1".repeat(40));
-    for (status, media, body, records, asks) in [
-        (200, "application/json", &json, true, true),
-        (200, "application/json", &json, false, true),
-        (500, "application/json", &json, true, true),
-        (500, SSE, &events, true, true),
-        (200, SSE, &events, false, true),
-        (200, SSE, &events, true, false),
+    let (none, listed, text) = (json!(null), json!(["500"]), json!("$"));
+    for (status, media, body, records, asks, failure) in [
+        (200, "application/json", &json, true, true, &none),
+        (200, "application/json", &json, false, true, &none),
+        (500, "application/json", &json, true, true, &none),
+        (500, "application/json", &json, false, true, &none),
+        (500, "application/json", &json, true, true, &listed),
+        (500, "application/json", &json, true, true, &text),
+        (500, SSE, &events, true, true, &none),
+        (500, SSE, &events, true, true, &listed),
+        (200, SSE, &events, false, true, &none),
+        (200, SSE, &events, true, false, &none),
     ] {
         for (kind, version) in EDITIONS {
             let content = json!({"application/json":{},SSE:{}});
@@ -374,6 +381,9 @@ async fn a_response_that_is_held_whole_ends_at_its_size() {
             let mut binding = json!({"path":"/feed","method":"get"});
             if records {
                 binding["responseRecords"] = json!(true);
+            }
+            if !failure.is_null() {
+                binding["failure"] = failure.clone();
             }
             let request = sdk::request(kind, &data, &binding, None);
             let host = Whole {
@@ -386,14 +396,18 @@ async fn a_response_that_is_held_whole_ends_at_its_size() {
             let mut options = Options::default();
             options.limits.body_bytes = 64;
             let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
-            let label = format!("{version} {status} {media} {records} {asks}");
+            let label = format!("{version} {status} {media} {records} {asks} {failure}");
             let (values, end, limit) = read(&provider, request, usize::MAX).await;
             assert!(!host.offered.get(), "{label}");
             // A stream asked for gives the events within the limit, also from held content.
             let within = if records && !asks { 7 } else { 0 };
-            let failed = Err("ERR_EXECUTION_FAILED".into());
-            assert_eq!((values, end), (within, failed), "{label}");
-            assert_eq!(limit.as_deref(), Some("limits.body_bytes"), "{label}");
+            let (code, bound) = if status == 500 && failure.is_null() {
+                (openbindings_openapi::CODE_STATUS, None)
+            } else {
+                ("ERR_EXECUTION_FAILED", Some("limits.body_bytes"))
+            };
+            assert_eq!((values, end), (within, Err(code.into())), "{label}");
+            assert_eq!(limit.as_deref(), bound, "{label}");
         }
     }
 }

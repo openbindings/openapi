@@ -1,8 +1,8 @@
 //! Security with an unavailable scheme resource: only an explicit `security` set naming a
 //! usable alternative is used, and only for the call that names it. Without one the call
 //! asks, and offers the alternatives that can be used (OA31-100, OA32-033). No held
-//! credential, earlier call or cached reading elects one. Under OpenAPI 3.2 no other
-//! alternative's credential then fills a shared parameter.
+//! credential, earlier call or cached reading elects one. No other alternative's
+//! credential then fills a shared parameter.
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
@@ -442,18 +442,35 @@ async fn every_kind_asks_and_refuses_when_nothing_is_left() {
     }
 }
 
-/// Before OpenAPI 3.2, `b` fills the required parameter it shares with the elected `a`, with
-/// a document missing as without (OA31-098).
+/// The earlier kinds keep the same rule: the elected `a` is asked for and nothing is sent while
+/// only `b`, which shares its required parameter, is held (OA31-098). With `a` held, its own key
+/// fills the parameter in the one request.
 #[tokio::test]
-async fn earlier_kinds_still_take_another_schemes_key_for_a_shared_parameter() {
-    let mut document = shared_parameter_document();
-    document["openapi"] = json!("3.1.2");
-    let src = source(KIND_31, &document, None);
-    let seen = Seen::default();
-    let provider = OpenApi::default().with_transport(host(seen.clone()));
-    let context = elected(&["a"], &["b"]);
-    call(&provider, &src, "/items", "get", &["{}"], Some(&context))
-        .await
-        .unwrap();
-    assert_eq!(seen.borrow()[0].target, format!("{ORIGIN}/items?k=held-b"));
+async fn earlier_kinds_take_no_other_schemes_key_for_a_shared_parameter() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut document = shared_parameter_document();
+        document["openapi"] = json!(version);
+        let src = source(kind, &document, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        for names in [&["b"][..], &["b", "c"]] {
+            let context = elected(&["a"], names);
+            let error = call(&provider, &src, "/items", "get", &["{}"], Some(&context))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version} {names:?}");
+            let offered = alternatives(&challenge(&error));
+            assert_eq!(offered.len(), 1, "{version} {names:?}");
+            assert_eq!(selected(&offered[0]), ["a"]);
+            assert_eq!(sdk::credentials(&offered[0]), ["a"]);
+            assert!(seen.borrow().is_empty(), "{version} {names:?}");
+        }
+        let context = elected(&["a"], &["a", "b"]);
+        call(&provider, &src, "/items", "get", &["{}"], Some(&context))
+            .await
+            .unwrap();
+        let sent = seen.borrow();
+        assert_eq!(sent.len(), 1, "{version}");
+        assert_eq!(sent[0].target, format!("{ORIGIN}/items?k=held-a"));
+    }
 }

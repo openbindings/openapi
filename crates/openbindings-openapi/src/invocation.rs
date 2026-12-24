@@ -984,7 +984,34 @@ impl<T: Transport> InvocationFuture<'_, T> {
         Some((status, unread))
     }
 
-    /// The outcome of a complete final response of `status`.
+    /// The credentials a 401 asks for: it answers the invocation's only transmission, and the
+    /// destination can use some there. Only transmission means no redirect followed, and either
+    /// a safe method, which requested no effect whatever a host resent, or a host that declared
+    /// it resends nothing: a host that manages its own resending may have sent the request twice.
+    fn asks_again(&self, outcome: &Outcome, status: u16) -> Option<&Reauthentication> {
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        plan.reauthentication.as_ref().filter(|_| {
+            status == 401
+                && self.hops == 0
+                && (self.safe
+                    || outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared))
+        })
+    }
+
+    /// Whether the content of the final response `outcome` decides how the call ends: a 2xx's,
+    /// and that of a status the binding's `failure` applies to (OA31-117).
+    fn reads(&self, outcome: &Outcome) -> bool {
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        outcome.status().is_some_and(|status| {
+            (200..300).contains(&status)
+                || status != 407
+                    && self.asks_again(outcome, status).is_none()
+                    && (plan.maps(status) || plan.failure_expression.is_some())
+        })
+    }
+
+    /// The outcome of a final response of `status` that is complete, or whose content is not
+    /// read ([`Self::reads`]).
     fn conclude(
         &self,
         sent: &PreparedRequest,
@@ -1022,16 +1049,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 .ok_or_else(InvocationError::execution_failed)?;
             return output(plan, &self.work, status, headers, value, false);
         }
-        // A 401 that answers the invocation's only transmission asks for credentials for the
-        // destination when the target can use some there; it never reaches `failure`. Only
-        // transmission means no redirect followed, and either a safe method, which requested
-        // no effect whatever a host resent, or a host that declared it resends nothing: a
-        // host that manages its own resending may have sent the request twice.
-        if status == 401
-            && self.hops == 0
-            && (self.safe || outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared))
-            && let Some(again) = &plan.reauthentication
-        {
+        // Such a 401 never reaches `failure`.
+        if let Some(again) = self.asks_again(outcome, status) {
             let unit = &plan.prepared.units[plan.unit];
             let profile = unit
                 .profile
@@ -1313,7 +1332,16 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         diagnostic_content_bytes,
                     )
                 };
-                let redirect_stop = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let step = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                    // A bound cut off content that the outcome depends on (OA31-117).
+                    Err(redirect::End::Final | redirect::End::Stopped { .. })
+                        if response::past_bound(&outcome) && this.reads(&outcome) =>
+                    {
+                        Err(redirect::End::Failed(None))
+                    }
+                    step => step,
+                };
+                let redirect_stop = match step {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -2774,9 +2802,13 @@ fn content_media<'p>(
         ));
     }
     declared.elect(media).ok_or_else(|| {
-        // An invalid declaration or a mismatched binding selector is unusable.
-        // Without a selector, a supplied body can require a choice (OA31-033).
-        let class = if declared.unusable() || media.is_some() {
+        // An invalid declaration or a mismatched binding selector is unusable, as is a binding
+        // that leaves the type to a sole malformed key. Without a selector, a supplied body can
+        // require a choice, also for a PATCH under such a key (OA31-033).
+        let class = if declared.unusable()
+            || media.is_some()
+            || declared.sole_malformed && !declared.patch()
+        {
             crate::RefusalClass::Unusable
         } else if declared.all_media_unreadable() {
             crate::RefusalClass::NotSupported

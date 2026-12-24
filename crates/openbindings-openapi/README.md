@@ -326,7 +326,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
-| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body, or one record or event of a response [read as it arrives](#records-and-events) | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body, or one record or event of a response [read as it arrives](#records-and-events) | a request is refused before any challenge; a response whose content is read fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
 | `limits.stream_bytes` | None (`usize::MAX`) | All the octets of a response read one record or event at a time as it arrives, separately as received and after decoding its content codings | the call fails as `ERR_EXECUTION_FAILED` after the values before it |
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
@@ -1425,7 +1425,8 @@ most one value.
   body reaches the caller; the host may have that response's status, `Retry-After` and
   content as [diagnostics](#embedding) of its own. Content beyond a size this
   implementation bounds, such as `body_bytes`, was not taken in whole, so it is an exchange
-  failure (OA31-117). They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
+  failure where the call reads it. An unmapped status, a first 401 and a redirect that is
+  followed read no content, and end or go on as usual (OA31-117). They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
 
 How content becomes a value:
 
