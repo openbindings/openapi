@@ -260,7 +260,7 @@ The table lists the refusal codes and the facts each message explains.
 | `credential-absent` | The security scheme context holds no credential for |
 | `credential-collision` | Conflicting values for credentials that supply one field (OA31-098) |
 | `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
-| `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
+| `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101), with the Swagger 2.0 query parameter that an empty key cannot supply (OA20-024) |
 | `credentials-origin-invalid` | Which entry of context `credentials` has a key that is not a canonical origin (OA31-129), without the key |
 | `description-limit` | The Swagger 2.0 body schema whose reading needs more work than `limits.schema_fact_work`, before any request |
 | `expression-declined` | The binding member whose expression the evaluator declines, and why (OA31-052) |

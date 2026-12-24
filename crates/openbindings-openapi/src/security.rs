@@ -739,7 +739,29 @@ pub(crate) fn select<'p>(
         if emitted.keys.contains(name) || credential(name).is_none() {
             continue;
         }
-        let value = selected_credential(*family, name, credential(name), destination)?;
+        // Before a preflight knows the input, a value there can still take the credential's place,
+        // so one that cannot be sent refuses nothing yet.
+        let open = emitted.open.contains(name);
+        let value = match selected_credential(*family, name, credential(name), destination) {
+            Err(_) if open => continue,
+            value => value?,
+        };
+        if !open
+            && credential(name).is_some_and(|key| key.as_str().is_some_and(|key| key.is_empty()))
+            && let Some((_, parameter)) = (profile.empty_refused.iter()).find(|slot| {
+                (profile.shared_keys.get(slot)).is_some_and(|schemes| schemes.contains(name))
+            })
+        {
+            return Err(refused_because(
+                "credential-unsendable",
+                message!(
+                    "The credential for the security scheme {:?} is an empty string, and the query parameter {:?} that it supplies admits one only with allowEmptyValue: true (Swagger 2.0 §6.4.9, OA20-024).",
+                    name,
+                    parameter
+                ),
+                crate::Remedy::context(credential_pointer(&destination.canonical, name)),
+            ));
+        }
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)

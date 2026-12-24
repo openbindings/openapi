@@ -1014,3 +1014,65 @@ async fn each_offered_login_is_described_by_its_own_scheme() {
         }
     }
 }
+
+/// A stored key that is empty cannot supply a declared query parameter that admits no empty value
+/// (OA20-024). The refusal names the scheme and the parameter and points to the credential, since
+/// the input is not at fault. The input's own value takes the key's place.
+#[tokio::test]
+async fn an_empty_stored_key_is_refused_at_the_credential() {
+    for (required, permitted) in [(true, false), (false, false), (true, true)] {
+        let mut api = description(Some(&json!([{"Query": []}, {"Key": []}])));
+        let mut parameter =
+            json!({"name": "api_key", "in": "query", "type": "string", "required": required});
+        if permitted {
+            parameter["allowEmptyValue"] = json!(true);
+        }
+        api["paths"]["/things"]["get"]["parameters"] = json!([parameter]);
+        let context = json!({"security": ["Query"], "credentials": {ORIGIN: {"Query": ""}}});
+        let request = sdk::request(
+            KIND_20,
+            &sdk::source_data(&api, None),
+            &json!({"path": "/things", "method": "get"}),
+            Some(&context),
+        );
+        let case = format!("required {required}, permitted {permitted}");
+        let run = async |input: &str| {
+            let seen = Rc::default();
+            let provider = OpenApi::default().with_transport(host(&seen, Reply::Status(204)));
+            let (result, why) = sdk::diagnosed(&provider, request.clone(), &[input]).await;
+            let sent = seen.borrow().clone();
+            (result.map(drop), sent, why)
+        };
+        // Only a call knows whether the input gives the value.
+        let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
+        assert!(
+            matches!(preflight, Preflight::Ready),
+            "{case}: {preflight:?}"
+        );
+        let (result, sent, why) = run("{}").await;
+        if permitted {
+            assert!(result.is_ok(), "{case}: {result:?}");
+            assert_eq!(sent, [get(&format!("{PLAIN}?api_key="), &[])], "{case}");
+        } else {
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+            assert_eq!(sent, [], "{case}");
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(refusal.code(), "credential-unsendable", "{case}");
+            assert_eq!(
+                (refusal.remedy().kind(), refusal.remedy().target()),
+                ("context", "/credentials/https:~1~1api.example.test/Query"),
+                "{case}"
+            );
+            let said = refusal.message().unwrap_or_default();
+            assert!(
+                said.contains(r#"security scheme "Query""#)
+                    && said.contains(r#"query parameter "api_key""#),
+                "{case}: {said}"
+            );
+        }
+        let (result, sent, _) = run(r#"{"query":{"api_key":"own"}}"#).await;
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert_eq!(sent, [get(&format!("{PLAIN}?api_key=own"), &[])], "{case}");
+    }
+}
