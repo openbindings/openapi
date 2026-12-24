@@ -83,6 +83,12 @@
   those operations as gone from a complete read. The operations it can read are
   offered as before.
 
+- **Changed:** a member map may take a part of the operation's input, as a JSONata
+  expression may. A member that no slot takes is ignored, whatever its value, and
+  refuses neither the binding nor the call. It is never forwarded. The code
+  `input-member-unplaced` is gone. An input that is no object still refuses a
+  member map, now as `input-not-object`.
+
 - When a Swagger 2.0 `basePath` is not a plain path, as in an unrendered
   template, pull and invocation name it as the cause (`base-path-unusable`).
   Its operations are omitted as `invalid`, with one shared message. They used to

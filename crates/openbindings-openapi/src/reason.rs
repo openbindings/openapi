@@ -219,7 +219,7 @@ reasons! {
     "second-input" CannotBeSent;
     "input-not-native" CannotBeSent;
     "input-duplicate-name" CannotBeSent;
-    "input-member-unplaced" CannotBeSent;
+    "input-not-object" CannotBeSent;
     "parameter-undeclared" CannotBeSent;
     "parameter-required-absent" CannotBeSent;
     "parameter-unsendable" CannotBeSent;

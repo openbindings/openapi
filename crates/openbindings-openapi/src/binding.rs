@@ -231,7 +231,9 @@ impl BindingData<'_> {
     }
 }
 
-/// The top-level operation input members placed by this binding (OA31-044).
+/// The top-level operation input members this binding takes (OA31-044). A map may take a
+/// part of the input, so a member missing here is no fault. A tool can use it to show an
+/// author what a binding leaves out.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InputMembers<'a> {
     /// Exact names taken by slots. A constant consumes no input member.

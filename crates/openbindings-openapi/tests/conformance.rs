@@ -224,8 +224,6 @@ fn translated(vector: JsonRef<'_>) -> Result<String, String> {
 }
 /// The binding every vector invokes.
 const BINDING: &str = "call.api";
-#[path = "support/member_coverage.rs"]
-mod member_coverage;
 
 /// The octets a host with the vector's `contentDecoders` delivers after removing the codings,
 /// with the coded octets they come from. Computed once with zlib from each vector's
@@ -632,21 +630,6 @@ async fn invoke_with(
         .map_err(|_| "the OBI does not validate".to_owned())?
         .conformant()
         .ok_or_else(|| "the OBI is not conformant".to_owned())?;
-    if document
-        .binding(BINDING)
-        .as_ref()
-        .and_then(member_coverage::unplaced)
-        .is_some()
-    {
-        return Ok(Run {
-            sent: vec![],
-            values: vec![],
-            terminal: Err(InvocationError::refused()),
-            refusal_class: Some(RefusalClass::Unusable),
-            call_refusal: None,
-            profile_refusal: None,
-        });
-    }
     let context = match answer {
         Some(answer) => answer.clone(),
         None => vector.get("context").unwrap().to_owned(),

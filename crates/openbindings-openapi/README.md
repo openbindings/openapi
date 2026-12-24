@@ -245,9 +245,9 @@ The table lists the refusal codes and the facts each message explains.
 | `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
 | `array-format-required` | The missing choice and the binding entry that supplies it (OA31-059) |
 | `array-format-unusable` | The binding field whose array format cannot carry its declared shape |
-| `input-member-unplaced` | The supplied input member for which the map has no slot (OA31-044) |
 | `input-duplicate-name` | That an object of the input repeats a member name |
 | `input-limit` | The client's `limits.document_bytes` and `limits.nodes` |
+| `input-not-object` | That the binding's member map takes an object, and the input is not one (OA31-044) |
 | `input-not-native` | The input member, by JSON Pointer, that is not the native request's shape (OA31-053) |
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
@@ -393,7 +393,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 591 vectors give 580 passes and 9 refusals, with 2 known differences,
+the 3.1 corpus's 600 vectors give 589 passes and 9 refusals, with 2 known differences,
 the 3.2 delta corpus's 250 vectors give 248 passes and 2 refusals,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
@@ -556,12 +556,17 @@ each value, the name of the top-level input member that supplies it:
 ```
 
 - A slot whose member is absent from the input is omitted; a member present as `null`
-  supplies `null`. One member may supply several slots. A supplied member without a slot refuses before dispatch.
+  supplies `null`. One member may supply several slots.
+- A map may take a part of the input. A member that no slot takes is ignored, whatever its
+  value, as a JSONata expression that does not read it ignores it. It is never forwarded.
 - `{"const": <value>}` supplies a literal, sent as if it were supplied.
 - A `body` slot of `"*"` supplies the object of the input's members that no parameter slot names,
   `{}` included, whenever the input is an object.
 - A member map refuses a supplied non-object. With no input value it takes only constants.
-- Hosts can call `input_members(binding_data)` to get the set of names and the `rest` flag. Compare the operation input's top-level `properties` and `required` through local references and every `allOf`, `anyOf` and `oneOf` branch. A native input or string expression gives no report.
+- `input_members(binding_data)` gives the set of names a map takes and the `rest` flag, so a
+  tool can show an author which declared members a binding leaves out. That is advice:
+  leaving one out makes neither the binding nor a call unusable. A native input or string
+  expression gives no report.
 - A slot naming a parameter the target does not declare in that location, a `body` slot
   for a target without a request body, two `header` slots equal ignoring ASCII case, a map
   with no slot for a required parameter, or one with no `body` slot for a required request

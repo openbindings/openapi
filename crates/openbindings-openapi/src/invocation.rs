@@ -2255,30 +2255,7 @@ fn prepare_request<T>(
             ));
         }
         let native = match data.input {
-            Some(map) => {
-                if !profile.unavailable.is_empty() {
-                    let taken = crate::binding::mapped_members(map);
-                    if !taken.rest {
-                        for member in value.and_then(|v| v.view().members()).into_iter().flatten() {
-                            if let Some(name) = member.name.as_str()
-                                && !taken.names.contains(&*name)
-                                && let Some(reason) = profile.unavailable("header", &name)
-                            {
-                                return Err(refused_because(
-                                    "input-member-unplaced",
-                                    message!(
-                                        "The binding has no place for {:?} because {}.",
-                                        &*name,
-                                        Message::from(reason)
-                                    ),
-                                    Remedy::input(format!("/{}", request::pointer_token(&name))),
-                                ));
-                            }
-                        }
-                    }
-                }
-                request::mapped(map, value, &options.limits)?
-            }
+            Some(map) => request::mapped(map, value, &options.limits)?,
             None => request::identity(value, &options.limits, profile.kind)?,
         };
         let input = unit.operation.request().cancellation(cancellation.clone());

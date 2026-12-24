@@ -634,9 +634,10 @@ pub(crate) fn pointer_token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
 
-/// What a member map takes from an object input. Each supplied member needs a named
-/// slot or a rest slot. Literals are supplied independently of those members. A
-/// repeated member name anywhere in the value refuses, which the kinds allow.
+/// What a member map takes from an object input. A member no slot names is ignored,
+/// whatever its value, as an expression that does not read it ignores it (OA31-044).
+/// Literals are supplied independently of the input. A repeated member name anywhere in
+/// the value refuses, which the kinds allow.
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,
     value: Option<&'a JsonValue>,
@@ -651,30 +652,12 @@ pub(crate) fn mapped<'a>(
     let input = value.map(JsonValue::view);
     if input.is_some_and(|v| v.kind() != JsonKind::Object) {
         return Err(refused_because(
-            "input-member-unplaced",
+            "input-not-object",
             "The binding's member map takes an object, and the input is not one (OA31-044).".into(),
             Remedy::input(""),
         ));
     }
     let taken = crate::binding::mapped_members(map);
-    if !taken.rest {
-        for member in input.and_then(|v| v.members()).into_iter().flatten() {
-            let name = member
-                .name
-                .as_str()
-                .ok_or_else(|| not_native("An input member's name holds an unpaired surrogate"))?;
-            if !taken.names.contains(&*name) {
-                return Err(refused_because(
-                    "input-member-unplaced",
-                    message!(
-                        "The binding's member map has no slot for the input member {:?} (OA31-044).",
-                        &*name
-                    ),
-                    Remedy::input(format!("/{}", pointer_token(&name))),
-                ));
-            }
-        }
-    }
     let member = |name: &str| input.and_then(|i| i.get(name));
     let mut native = Native {
         input_map: Some(map),
