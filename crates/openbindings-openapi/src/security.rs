@@ -613,10 +613,16 @@ pub(crate) fn select<'p>(
                 if !emitted.open.is_empty() {
                     return Ok(undecided(chosen.1));
                 }
+                let named = if chosen.0.is_empty() {
+                    "the anonymous security alternative".into()
+                } else {
+                    message!("the security alternative {}", Message::list(&chosen.0))
+                };
                 let mut message = message!(
-                    "The {} parameter {:?} is required and has no value. No credential of the security alternative that context names can supply it, and a credential of another one never does (OA31-055, OA31-098). Give it a value",
+                    "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098). Give it a value",
                     Message::from(absent.location),
-                    &absent.name
+                    &absent.name,
+                    named
                 );
                 message.push_str(if alternatives.iter().any(|(_, index)| serves(*index)) {
                     ", or name an alternative that can supply it."
