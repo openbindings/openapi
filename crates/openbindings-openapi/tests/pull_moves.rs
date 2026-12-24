@@ -1217,7 +1217,14 @@ async fn a_refresh_keeps_the_request_media_of_an_additional_method() {
         "application/json":{"schema":schema},"application/vnd.example+json":{"schema":schema}
     }},"responses":{"204":{"description":"Empty"}}});
     let paths = |op: &Value| json!({"/items":{"additionalOperations":{"COPY":op}}});
-    let (_, pulled, _) = pull(&document(KIND_32, "3.2.0", paths(&op)), None).await;
+    // Pull offers no such body while its type is open, so it starts from the one type.
+    let mut sole = op.clone();
+    sole["requestBody"]["content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("application/json");
+    let (_, mut pulled, _) = pull(&document(KIND_32, "3.2.0", paths(&sole)), None).await;
+    replace_paths(&mut pulled, paths(&op));
     op["parameters"] =
         json!([{"name":"to","in":"query","required":true,"schema":{"type":"string"}}]);
     for member in ["payload", "item"] {

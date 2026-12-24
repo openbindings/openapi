@@ -2,6 +2,15 @@
 
 ## Working draft
 
+- Ask for `media` where a patch document type, such as `application/json-patch+json` or
+  `application/xml-patch+xml`, stands beside another declared type, under any method. A
+  POST declaring JSON Patch and `text/plain` was sent as JSON Patch. In OpenAPI 3.2 a QUERY
+  body and a body of a method under `additionalOperations` follow the PATCH rule too, so a
+  sole `*/*` there no longer goes as `application/json`. A 3.2 type this adapter does
+  not write, such as `application/jsonl` or `multipart/mixed`, counts among the declared
+  types, and the adapter no longer sends another type because of it. A pull offers no
+  binding for a required body that needs `media`.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and

@@ -2254,7 +2254,7 @@ impl<'a> Pull<'a> {
         // A missing or withdrawn election is not authority to choose a replacement.
         let post_or_put = matches!(data.method.as_ref(), "post" | "put");
         if (profile.body.as_ref().is_some_and(|body| {
-            body.explicit_swagger_json || body.patch() || body.wildcard_unelected()
+            body.explicit_swagger_json || body.by_format() || body.wildcard_unelected()
         }) || post_or_put && data.media.is_some()
             || profile.kind == crate::Kind::Swagger20 && data.method == "patch")
             && let Some((code, said, remedy)) = data.request_media_problem(profile)

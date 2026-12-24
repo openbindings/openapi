@@ -4995,6 +4995,11 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
     api["paths"]["/q"]["query"]["requestBody"] = json!({"required":false,
         "content":{"text/event-stream":{},"text/plain":{}}});
     api["servers"] = json!([{"url":"https://example.test"}]);
+    // The excluded key counts, since a QUERY's type is part of what it asks (OA32-021).
+    let fresh = pulled(KIND_32, &api.to_string()).await;
+    assert!(Offer::new(&fresh).data("find").is_null());
+    api["paths"]["/q"]["query"]["requestBody"] =
+        json!({"required":false,"content":{"text/plain":{}}});
     let fresh = pulled(KIND_32, &api.to_string()).await;
     let offer = Offer::new(&fresh);
     assert_eq!(
@@ -7770,7 +7775,7 @@ async fn openapi_patch_aliases_of_one_schema_send_application_json_without_media
                 assert_current(&fresh.document).await;
             }
         }
-        // Other methods keep the election OA31-033 makes.
+        // A patch document type is as open under another method (OA31-033).
         let mut post = openapi_patch(version, json!({(JSON_PATCH): {}, "text/plain": {}}), true);
         let item = post["paths"]["/items"].as_object_mut().unwrap();
         let operation = item.remove("patch").unwrap();
@@ -7778,12 +7783,7 @@ async fn openapi_patch_aliases_of_one_schema_send_application_json_without_media
         let binding = json!({"method":"post","path":"/items","input":{"body":"payload"}});
         let request = sdk::request(kind, &sdk::source_data(&post, None), &binding, None);
         let (ok, why, sent) = outcome(request, &input).await;
-        assert!(ok && sent.len() == 1, "{version} POST: {why} {sent:?}");
-        assert_eq!(
-            sent[0].header("content-type"),
-            Some(JSON_PATCH),
-            "{version} POST"
-        );
+        assert!(!ok && sent.is_empty(), "{version} POST: {why} {sent:?}");
     }
 }
 

@@ -2217,10 +2217,10 @@ impl<'a> Projector<'a> {
                     remedy,
                 }));
             }
-            // An optional PATCH body under a sole malformed key is left out, as for any other
-            // PATCH format left open.
+            // An optional body elected by format, a PATCH's among them, is left out under a sole
+            // malformed key, as for any other format left open.
             if requested.sole_malformed
-                && (profile.body_required || !requested.patch())
+                && (profile.body_required || !requested.by_format())
                 && binding.and_then(|b| b.media.as_deref()).is_none()
             {
                 return Ok(Err(Omission {
@@ -2234,6 +2234,7 @@ impl<'a> Projector<'a> {
             } else if let Some(binding) = binding {
                 requested
                     .selection(binding.media.as_deref())
+                    .filter(|&(index, _)| binding.media.is_some() || !requested.excluded(index))
                     .map(|(index, row)| (binding.media.as_deref().map(str::to_owned), index, row))
             } else {
                 requested.choose(self.control, &BTreeSet::new())?
