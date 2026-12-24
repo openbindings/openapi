@@ -27,18 +27,21 @@ With what commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` changes for these ru
 - an expression sees an empty list as it is, and can call `$json` (OA31-047, OA31-052):
   Q32-295 and S32-082 to S32-085.
 
+With what commit `f43ba8945510b22f8d8763b1099cefa2fb2a1741` changes, `filename` names the files
+of a form (OA31-136): Q32-283.
+
 The counts in `README.md` are those of the earlier commit.
 Each vector is counted once, in the file `format.json` names for it. `README.md` is the
 specification's own account of that corpus. Its relative references refer to the
 specification's source repository, not to this folder.
 
-The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 91
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 381 vectors. This copy lacks 90
 of them and holds Q32-032, Q32-033, Q32-048, Q32-069, Q32-070, Q32-099 and Q32-121 in an older form, so a count of passes is one of this copy.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `f0e5277fcad8c3c2d4211cc028c4b319fd5a88358326ee28794ca7ec6b0dcce6` |
-| `format.json` | `4272f85dd95a0ca17abb06ad7769e51c5d116d857fbb1c4ad90e953ddf693a65` |
-| `requests.json` | `356d3b9b96e1f13c4dd371c328cfeacd4965409dda34638de08fed021427fb4f` |
+| `format.json` | `1b96ff4afdef3a4c8fea0296ab6045790f4ba501e592451ff500c6d1b6a27fe6` |
+| `requests.json` | `143c247400cb17836c588bcb01ec0e6416340f4ace79e9337cf35fcf6b26a656` |
 | `responses.json` | `34929d033da3d64161a575d3d5cc465daec6db5064419fad9c7eb26341014975` |
 | `sequence-values.md` | `eb378872a74c5d1419082ab3113cecad98a34f54e92f07e47af2045afd68042e` |
