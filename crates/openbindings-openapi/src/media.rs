@@ -134,12 +134,12 @@ impl Media {
     }
     /// Whether a parameter names the same thing twice, or names the boundary, which the
     /// kinds choose themselves.
-    fn defective(&self) -> bool {
+    pub(crate) fn defective(&self) -> bool {
         self.repeats_a_parameter() || self.parameter("boundary").is_some()
     }
     /// An order of keys under which two keys are equal exactly when OA31-035's comparisons
     /// make them equal.
-    fn identity(&self, other: &Self) -> std::cmp::Ordering {
+    pub(crate) fn identity(&self, other: &Self) -> std::cmp::Ordering {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
         self.essence()

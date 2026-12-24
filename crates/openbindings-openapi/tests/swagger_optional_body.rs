@@ -325,10 +325,10 @@ async fn a_required_body_keeps_its_refusals() {
     }
 }
 
-/// Form fields are another feature, and an operation declaring them stays refused. So does
-/// one whose `consumes` holds text that is no media type, which the client does not describe.
+/// An operation whose `consumes` holds text that is no media type, which the client does not
+/// describe, stays refused.
 #[tokio::test]
-async fn form_fields_and_malformed_consumes_stay_refused() {
+async fn malformed_consumes_stays_refused() {
     let malformed = api("post", Some(&[JSON, "not a type"]), false);
     let pulled = pull(&sdk::source_data(&malformed, None)).await;
     assert!(sdk::added(&pulled.result).is_empty());
@@ -336,15 +336,6 @@ async fn form_fields_and_malformed_consumes_stay_refused() {
         let result = call(&malformed, &data("post", Some(JSON)), input).await;
         assert!(!result.completed && result.sent.is_empty(), "{result:?}");
     }
-    let mut api = api("post", Some(&[FORM]), false);
-    api["paths"]["/items"]["post"]["parameters"][1] =
-        json!({"name": "f", "in": "formData", "type": "string"});
-    let pulled = pull(&sdk::source_data(&api, None)).await;
-    assert!(sdk::added(&pulled.result).is_empty());
-    let data = json!({"path": "/items", "method": "post"});
-    call(&api, &data, "{}")
-        .await
-        .refused("optional formData", UNIMPLEMENTED);
 }
 
 /// The nine operations of the unmodified Moby v1.47 description whose optional body once

@@ -255,9 +255,18 @@ fn binding_data(kind: Kind) -> Value {
     let formats = json!({"type":"object","additionalProperties":{"enum":["brackets","indices","repeat","comma"]}});
     let mut places = json!({"query":formats, "body":formats});
     if kind == Kind::Swagger20 {
-        (data["properties"]["input"]["oneOf"][0]["properties"].as_object_mut())
-            .expect("a member map's properties")
-            .remove("filename");
+        let map = &mut data["properties"]["input"]["oneOf"][0]["properties"];
+        map["formData"] = json!({
+            "title": "Form",
+            "description": "The formData parameters by name, as in {\"formData\": {\"title\": \"title\"}}, or \"*\" for the input members no other slot names. A file is the Base64 text of its octets.",
+            "oneOf": [{"const": "*"}, slots]
+        });
+        map["filename"]["description"] = json!(
+            "The file names of a multipart/form-data form, keyed by the name of a formData parameter of type file: the part's filename in Content-Disposition, as in {\"formData\": {\"photo\": \"photo\"}, \"filename\": {\"photo\": \"photoName\"}}. The value is a string. It is sent as given, so a quotation mark or backslash in it is written \\\" or \\\\. A file without one is sent as blob."
+        );
+        data["properties"]["partMedia"]["description"] = json!(
+            "Concrete media types keyed by the name of a formData parameter of type file: the Content-Type of its part in a multipart/form-data form. A file without one is sent as application/octet-stream."
+        );
         data["properties"]["failure"]["oneOf"][0]["items"]["pattern"] = json!("^[345][0-9]{2}$");
         data["properties"]["method"]["enum"] =
             json!(["get", "put", "post", "delete", "options", "head", "patch"]);

@@ -89,8 +89,8 @@ beside the unchanged 3.x kinds. It reads documents carrying the original `swagge
 `location` source data, and binding data of `path` and a lowercase `method`: `get`, `put`,
 `post`, `delete`, `options`, `head` or `patch`. Destinations come from the effective
 `host`, `basePath` and `schemes`, and no origin is invented when retrieval information is
-missing. Its basic body path sends a `body` parameter as JSON under declared media.
-`formData` parameters and most non-body arrays are outside it. It claims no full Swagger 2.0
+missing. Its basic body path sends a `body` parameter as JSON under declared media, and it sends `formData` parameters as
+forms, files included. Arrays of arrays outside the body are outside it. It claims no full Swagger 2.0
 conformance, and the totals above count the 3.x kinds only. See the guide's
 [Swagger 2.0 preview](crates/openbindings-openapi/README.md#swagger-20-preview).
 

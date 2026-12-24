@@ -58,6 +58,11 @@
   a text part without a name. A pull that adds a binding now says so for each member sent as a file,
   and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
 
+- Send Swagger 2.0 forms. The native request takes `formData`, and a member map slots for it. A form
+  goes URL-encoded or as `multipart/form-data`, as `consumes` and its files decide. A file is
+  Base64 in the input and takes its name from `filename` and its type from `partMedia`. An operation
+  with a `formData` parameter was refused.
+
 - Offer only the Swagger 2.0 servers that context `server.url` can name when the URL it gives is none
   of them. With none left, the call asks for a base URL.
 

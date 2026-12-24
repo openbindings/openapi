@@ -209,8 +209,9 @@ credential challenge a call would meet, `None` when the call needs neither, or
 A call may still refuse its input before any challenge, and only the call meets a 401.
 
 A preflight also has the client prepare a member map's constants, in every slot, with the
-server and credentials the context settles. That includes a form body in the 3.x kinds; a
-Swagger 2.0 form is refused as a whole. It refuses a constant the client cannot write,
+server and credentials the context settles. That includes a form body in the 3.x kinds. The
+client does not write a Swagger 2.0 form, whose constants are checked as those of other
+parameters are. It refuses a constant the client cannot write,
 as every call does, even while a server or a credential is still to be chosen. A required
 parameter that the input gives has a stand-in, which is never sent and never refused.
 
@@ -607,7 +608,7 @@ each value, the name of the top-level input member that supplies it:
 
 #### File names
 
-In OpenAPI 3.x, `filename` in the native request names the files of a `multipart/form-data` body
+`filename` in the native request names the files of a `multipart/form-data` body
 (OA31-136). It is keyed by form member, so a member map takes a name from the input like this:
 
 ```json
@@ -617,7 +618,8 @@ In OpenAPI 3.x, `filename` in the native request names the files of a `multipart
 The input `{"file": "AAE=", "name": "usage.csv"}` then sends the part `file` with
 `filename="usage.csv"`. A name is a string, or for an array member an array of one string or
 `null` per item. Without a name, or with `null`, a binary part goes with `filename="blob"` and
-any other part with none.
+any other part with none. A Swagger 2.0 form takes the same slot for its `type: file`
+parameters, beside `formData` in place of `body` (OA20-029).
 
 A name is sent as given, in UTF-8. A quotation mark or a backslash in it must already have a
 backslash before it, and a control character cannot be sent. A name the form has no part for
@@ -626,9 +628,6 @@ refuses the call before any request, and so does one for a member serialized by 
 A pull that adds a binding says which members it sends as files, and gives the slot and the input
 member that would name each (`file-name-not-given`). It adds neither, since the description has
 no field for a file's name. A refresh of a binding you already have says nothing about names.
-
-Swagger 2.0 has the same member for its `file` parameters (OA20-029), which this adapter does
-not support yet.
 
 #### JSONata expressions
 
@@ -1677,7 +1676,18 @@ no full Swagger 2.0 conformance is claimed.
   needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
   octets already are XML, and they are sent as they are. No JSON object is converted to
-  XML. Not every media type is covered.
+  XML.
+- **Forms.** `formData` in the native request holds the values of the `formData`
+  parameters by name, and in a member map their slots, or `*` for every other member. A
+  form goes as the form type `consumes` lists. Where it lists both, a call that gives a file
+  goes as `multipart/form-data`, and any other needs the binding's `media`. Where it lists
+  nothing, the type is `multipart/form-data` if a parameter is a file, else URL-encoded
+  (OA20-029). Fields go in the order they are declared, each array under its
+  `collectionFormat`. A file is a Base64 string, sent as the part's octets with the name
+  its `filename` slot gives, else `blob`, and with the type its `partMedia` entry names, else
+  `application/octet-stream`. A line break in a URL-encoded value goes as CR LF. An optional form
+  given no field at all goes without content, and `{}` as an empty URL-encoded one. A
+  `multipart/form-data` entry with a charset other than UTF-8 is not sent.
 - **`Accept`.** The field lists the effective `produces` whether or not a response declares
   a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
@@ -1779,8 +1789,11 @@ no full Swagger 2.0 conformance is claimed.
   asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
   context `security` elects, or where the operation needs one, and never puts a credential in
   a required one.
-- **Outside this preview.** `formData` parameters, and arrays of arrays outside the body, are
-  outside this initial preview. Not every security definition is covered.
+- **A `Content-Type` header parameter.** It takes no value, a required one refuses the
+  operation, and the type a body or form is sent with must be one its `enum` lists, so an
+  `enum` of `multipart/form-data` alone refuses such a form.
+- **Outside this preview.** Arrays of arrays outside the body are outside this preview. Not
+  every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
 `properties`, schema-valued `additionalProperties`, `items`, `allOf` and references. Where

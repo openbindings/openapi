@@ -355,7 +355,14 @@ impl Dropped {
 }
 
 /// The native request's parameter locations, in its order.
-pub(crate) const LOCATIONS: [&str; 5] = ["path", "query", "header", "cookie", "querystring"];
+pub(crate) const LOCATIONS: [&str; 6] = [
+    "path",
+    "query",
+    "header",
+    "cookie",
+    "querystring",
+    crate::binding::FORM_DATA,
+];
 /// A parameter's `in`, as the description and the native request write it.
 pub(crate) fn place(location: ParameterLocation) -> &'static str {
     match location {
@@ -2579,13 +2586,20 @@ impl<'a> Projector<'a> {
             }
             properties.push((PAYLOAD_MEMBER.into(), schema.clone()));
         }
-        // Swagger 2.0 has this slot too (OA20-019), which is not supported here yet. A required
-        // body can still be left out above, but its members are then in no input.
-        if body.is_some() && self.kind != Kind::Swagger20 {
+        if let Some(form) = &profile.form {
+            media = (binding
+                .and_then(|b| b.media.clone())
+                .map(std::borrow::Cow::into_owned))
+            .or_else(|| form.proposed().map(str::to_owned));
+            files = form.sent_files(media.as_deref());
+        }
+        // A required body can still be left out above, but its members are then in no input.
+        if body.is_some() || profile.form.is_some() {
             let mut taken = properties.iter().map(|(name, _)| name.clone()).collect();
             for file in &files {
                 let member = qualified(crate::binding::FILE_NAMES, &file.name, &mut taken);
-                let message = file.message(&member);
+                let beside = profile.form.as_ref().map(|_| crate::binding::FORM_DATA);
+                let message = file.message(&member, beside.unwrap_or("body"));
                 self.charge(message.len())?;
                 let slot = format!(
                     "/input/{}/{}",
@@ -2607,7 +2621,7 @@ impl<'a> Projector<'a> {
         let input = J::obj(input);
         // The member map, location by location in the native request's order. Each slot
         // moves into it once; a constant's text is shared, not copied.
-        let mut locations: [Vec<(String, J)>; 5] = Default::default();
+        let mut locations: [Vec<(String, J)>; LOCATIONS.len()] = Default::default();
         for (location, name, value) in slots {
             if let J::Obj(fields) = &value
                 && let Some((_, J::Shared(constant))) =
@@ -3139,6 +3153,37 @@ impl<'a> Projector<'a> {
         Ok(excludes)
     }
 
+    /// The member schema of a Swagger 2.0 parameter other than a file, from the constraints its
+    /// declaration holds inline.
+    fn swagger_parameter(
+        &mut self,
+        declaration: &Value,
+        (location, name): (&'static str, &str),
+        profile: &Profile,
+        own: &mut Emit,
+    ) -> Result<J, Error> {
+        let id = declaration.source_context().id;
+        let resource = self
+            .resources
+            .iter()
+            .position(|r| r.root().source_context().id == id)
+            .ok_or_else(|| Error::over_results("pull-result-limit"))?;
+        let mut schema = self.emit(declaration, resource, Side::Request, own, 0, false)?;
+        if matches!(location, "query" | crate::binding::FORM_DATA) {
+            let slot = (location, name.to_owned());
+            let array = profile.swagger_arrays.get(&slot).copied();
+            if profile.empty_refused.contains(&slot) {
+                nonempty(&mut schema, array);
+            } else if array.is_some_and(|array| array.delimiter.is_none())
+                && let J::Obj(members) = &mut schema
+            {
+                // An empty `multi` array is never sent (OA20-024).
+                at_least_one(members, "minItems");
+            }
+        }
+        Ok(schema)
+    }
+
     /// The input members of a target's effective parameters, and the member map's slots in
     /// effective order: each slot's location, as its position in [`LOCATIONS`], its
     /// parameter's declared name, and the member that supplies it or its constant.
@@ -3415,35 +3460,8 @@ impl<'a> Projector<'a> {
                         // Swagger non-body parameters carry constraints inline.
                         // They are parameter positions, without schema handles.
                         Some(description) if self.kind == Kind::Swagger20 => {
-                            let id = description.value.source_context().id;
-                            let resource = self
-                                .resources
-                                .iter()
-                                .position(|r| r.root().source_context().id == id)
-                                .ok_or_else(|| Error::over_results("pull-result-limit"))?;
-                            let mut schema = self.emit(
-                                &description.value,
-                                resource,
-                                Side::Request,
-                                &mut own,
-                                0,
-                                false,
-                            )?;
-                            if location == "query" {
-                                let array = profile
-                                    .swagger_arrays
-                                    .get(&(location, param.name().to_owned()))
-                                    .copied();
-                                if profile.empty_refused.contains(param.name()) {
-                                    nonempty(&mut schema, array);
-                                } else if array.is_some_and(|array| array.delimiter.is_none())
-                                    && let J::Obj(members) = &mut schema
-                                {
-                                    // An empty `multi` array is never sent (OA20-024).
-                                    at_least_one(members, "minItems");
-                                }
-                            }
-                            schema
+                            let place = (location, param.name());
+                            self.swagger_parameter(&description.value, place, profile, &mut own)?
                         }
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
@@ -3502,6 +3520,67 @@ impl<'a> Projector<'a> {
                 location: index,
                 name: param.name().to_owned(),
                 required,
+                schema,
+                refused,
+                own: emit.fold(own),
+            });
+        }
+        for field in profile.form.iter().flat_map(|form| &form.fields) {
+            let location = crate::binding::FORM_DATA;
+            let slot = (location, field.name.clone());
+            if let Some(unsent) = profile.unsendable.get(&slot) {
+                dropped.push(Dropped {
+                    location,
+                    name: field.name.clone(),
+                    rule: Some(unsent.rule),
+                    why: unsent.why.to_owned(),
+                });
+                continue;
+            }
+            let declaration = &field.declaration;
+            let sole = declaration.get("enum").filter(|_| field.required);
+            let sole = sole
+                .as_ref()
+                .and_then(Value::elements)
+                .and_then(|mut items| {
+                    let only = items.next()?;
+                    items.next().is_none().then_some(only)
+                });
+            let constant = match sole {
+                Some(only) => {
+                    self.charge(only.raw().len())?;
+                    Some(J::Shared(Rc::from(J::copy(&only).text())))
+                }
+                None => None,
+            };
+            let (name, mut refused) = (&field.name, None);
+            let constant = constant.and_then(|value| {
+                match self.refused_constant(location, name, name, &value, profile) {
+                    Some(reason) => {
+                        refused = Some((value, reason));
+                        None
+                    }
+                    None => Some(value),
+                }
+            });
+            let mut own = Emit::default();
+            let schema = match constant {
+                Some(constant) => Err(constant),
+                None => {
+                    let mut schema = if field.file {
+                        J::string(true)
+                    } else {
+                        self.swagger_parameter(declaration, (location, name), profile, &mut own)?
+                    };
+                    annotate(&mut schema, declaration);
+                    Ok(schema)
+                }
+            };
+            let index = LOCATIONS.iter().position(|at| *at == location);
+            parameters.push(Parameter {
+                location: index.expect("a parameter location"),
+                name: name.clone(),
+                required: field.required,
                 schema,
                 refused,
                 own: emit.fold(own),
@@ -4387,7 +4466,7 @@ fn binary_schema(nullable: bool) -> J {
     ])
 }
 
-/// A Swagger 2.0 query member's schema that rules out the empty string, as a call does
+/// A Swagger 2.0 query or form member's schema that rules out the empty string, as a call does
 /// without `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A schema admitting strings gains
 /// `minLength: 1` unless a greater `minLength` is already there. An `array` gains
 /// `minItems: 1` the same way, since an empty array sends no value, and so do its items

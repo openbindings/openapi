@@ -2478,13 +2478,26 @@ fn prepare_request<T>(
         // The body becomes content under the media type chosen, by the content table's first
         // row that matches.
         let given = native.given_body()?;
-        if given.is_none() {
+        let form = profile.form.as_ref().filter(|_| native.form);
+        if given.is_none() && form.is_none() {
             (native.file_names()?).none("the request gives no body")?;
         }
-        let body = given
-            .as_ref()
-            .map(|body| content(body, profile, &data, &options.limits, Some(request)))
-            .transpose()?;
+        let body = match (&given, form) {
+            (Some(body), _) => Some(content(
+                body,
+                profile,
+                &data,
+                &options.limits,
+                Some(request),
+            )?),
+            (None, Some(form)) => {
+                let (media, octets) = form.content(&native, profile, &data, &options.limits)?;
+                let mut totals = request::Totals::default();
+                totals.text(media.len());
+                Some((Cow::Owned(media), Sent::Written(octets), totals))
+            }
+            (None, None) => None,
+        };
         // The client's totals over the call's values, so far as they are known before context:
         // the parameters, the body and the `Accept` line.
         if let Some((_, _, taken)) = &body {
@@ -2543,8 +2556,9 @@ fn prepare_request<T>(
                 native.parameter_remedy("querystring", None),
             ));
         }
-        if let (Some((media, sent, _)), Some(given)) = (body, &given) {
-            input = with_body(input, media, sent, &given.names, profile, &data);
+        if let Some((media, sent, _)) = body {
+            let names = given.map(|given| given.names).unwrap_or_default();
+            input = with_body(input, media, sent, &names, profile, &data);
         }
         if let Some(accept) = accept {
             input = input.header(accept);

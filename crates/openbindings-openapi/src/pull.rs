@@ -19,7 +19,7 @@ mod through;
 
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
-    binding::{BindingData, FILE_NAMES, Slot},
+    binding::{BindingData, FILE_NAMES, FORM_DATA, Slot, rest_form},
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
 };
@@ -1675,8 +1675,11 @@ impl<'a> Pull<'a> {
         let mut bytes = 0usize;
         for (location, declared) in &profile.parameters {
             check(self.control)?;
-            let slots: BTreeSet<_> = map
-                .get(location)
+            let given = map.get(location);
+            if *location == FORM_DATA && given.is_some_and(rest_form) {
+                continue;
+            }
+            let slots: BTreeSet<_> = given
                 .and_then(|v| v.members())
                 .into_iter()
                 .flatten()
@@ -2339,6 +2342,11 @@ impl<'a> Pull<'a> {
                 &Remedy::binding_data("/media"),
             )));
         }
+        if let (Some(form), Some(media)) = (&profile.form, data.media.as_deref())
+            && let Err((code, _, said, remedy)) = form.elect(Some(media), false)
+        {
+            return Ok(Err(unassessed(code, &said, &remedy)));
+        }
         // An optional body pull no longer projects is still the author's to place, never
         // a slot for a repair to remove or a call to send under a guessed algorithm.
         if data.media.is_none()
@@ -2507,10 +2515,13 @@ impl<'a> Pull<'a> {
         }
         let chosen = projection.data.get("media").and_then(|m| m.as_str());
         let keeps_media = |data: &BindingData<'_>| {
-            data.media
-                .as_deref()
-                .zip(profile.body.as_ref())
-                .is_some_and(|(media, body)| body.applies_chosen(media, chosen.as_deref()))
+            // A form's `media` that names no form type is refused above.
+            profile.form.is_some() && data.media.is_some()
+                || data
+                    .media
+                    .as_deref()
+                    .zip(profile.body.as_ref())
+                    .is_some_and(|(media, body)| body.applies_chosen(media, chosen.as_deref()))
         };
         let remove_selector = projection.shared_response
             && data
@@ -4745,7 +4756,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
     let mut added = Vec::new();
     let mut dropped = Vec::new();
     let mut changed = Vec::new();
-    for location in ["path", "query", "header", "cookie", FILE_NAMES] {
+    for location in ["path", "query", "header", "cookie", FORM_DATA, FILE_NAMES] {
         let slots = |map: Option<JsonRef<'_>>| -> Vec<(String, JsonValue)> {
             map.and_then(|m| m.get(location))
                 .and_then(|l| l.members())
@@ -5354,8 +5365,12 @@ fn wire(
                 }
                 continue;
             }
-            if location == FILE_NAMES {
-                locations.push((location, J::Raw(member.value.text().into_owned())));
+            if location == FILE_NAMES || location == FORM_DATA && rest_form(member.value) {
+                if location == FILE_NAMES || profile.form.is_some() {
+                    locations.push((location, J::Raw(member.value.text().into_owned())));
+                } else {
+                    changed = true;
+                }
                 continue;
             }
             let mut slots = Vec::new();
@@ -5409,15 +5424,28 @@ fn wire(
         }
         map_written = Some(J::Obj(locations));
     }
-    // Content may be sent when the target declares a body and the binding can supply one.
-    let content = profile.body.is_some()
-        && data
-            .input
-            .is_none_or(|map| map.get("body").is_some() || adds_body);
+    // Content may be sent when the target declares a body or form and the binding can supply
+    // one.
+    let content = if profile.form.is_some() {
+        match &map_written {
+            Some(J::Obj(locations)) => locations.iter().any(|(at, _)| at == FORM_DATA),
+            _ => true,
+        }
+    } else {
+        profile.body.is_some()
+            && data
+                .input
+                .is_none_or(|map| map.get("body").is_some() || adds_body)
+    };
     let projected_media = projection.data.get("media").and_then(|m| m.as_str());
     // A `media` no declared key matches makes the binding unusable, so it goes, with the
     // request body or alone; where content can still be sent, pull's own choice replaces it.
     let media = match (data.media.as_deref(), &profile.body) {
+        (None, None) if profile.form.is_some() && content && projected_media.is_some() => {
+            changed = true;
+            projected_media.as_deref()
+        }
+        (media, None) if profile.form.is_some() => media,
         (Some(_), None) => {
             changed = true;
             None
@@ -5433,8 +5461,17 @@ fn wire(
         (media, _) => media,
     };
     // The names of files go with the form that carries them.
+    let unnamed = match (
+        &profile.form,
+        data.input.and_then(|map| map.get(FILE_NAMES)),
+    ) {
+        (Some(form), Some(names)) => (names.members().into_iter().flatten()).any(|slot| {
+            (slot.name.as_str()).is_some_and(|name| form.misplaced_name(&name, media).is_some())
+        }),
+        _ => crate::binding::file_name_media(profile, media).is_err(),
+    };
     if let Some(J::Obj(locations)) = &mut map_written
-        && crate::binding::file_name_media(profile, media).is_err()
+        && unnamed
     {
         let kept = locations.len();
         locations.retain(|(location, _)| location != FILE_NAMES);

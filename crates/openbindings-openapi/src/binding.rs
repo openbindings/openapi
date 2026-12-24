@@ -14,15 +14,18 @@ pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 /// The native request's members, which a member map mirrors.
-pub(crate) const NATIVE: [&str; 7] = [
+pub(crate) const NATIVE: [&str; 8] = [
     "path",
     "query",
     "header",
     "cookie",
     "body",
     "querystring",
+    FORM_DATA,
     FILE_NAMES,
 ];
+/// The member that gives a Swagger 2.0 form's parameters (OA20-019).
+pub(crate) const FORM_DATA: &str = "formData";
 /// The member that names the files of a `multipart/form-data` body, by form member (OA31-136).
 pub(crate) const FILE_NAMES: &str = "filename";
 
@@ -197,6 +200,14 @@ impl BindingData<'_> {
             ));
         }
         let media = self.media.as_deref()?;
+        // A form's `media` is judged when content is sent (OA20-020), as each call that must
+        // send a form does.
+        if let Some(form) = &profile.form {
+            return (form.fields.iter().any(|f| f.required))
+                .then(|| form.elect(Some(media), false).err())
+                .flatten()
+                .map(|(reason, _, said, remedy)| (reason, said, remedy));
+        }
         match &profile.body {
             None => Some((
                 "media-unmatched",
@@ -221,6 +232,18 @@ impl BindingData<'_> {
 
     /// A `filename` slot where no `multipart/form-data` body can be sent (OA31-054).
     fn misplaced_file_name(&self, profile: &crate::analysis::Profile) -> Option<(Message, Remedy)> {
+        if profile.kind == crate::Kind::Swagger20 {
+            let slots = self.input?.get(FILE_NAMES)?;
+            return slots.members()?.find_map(|slot| {
+                let member = slot.name.as_str()?;
+                let at = format!("/input/filename/{}", pointer_token(&member));
+                let why = match &profile.form {
+                    Some(form) => form.misplaced_name(&member, self.media.as_deref())?,
+                    None => "The operation declares no formData parameter for the member map's file name slot (OA20-020). Remove the slot.".into(),
+                };
+                Some((why, Remedy::binding_data(at)))
+            });
+        }
         let slot = self.input?.get(FILE_NAMES)?.members()?.next()?;
         let member = slot.name.as_str()?;
         let remedy = Remedy::binding_data(format!("/input/filename/{}", pointer_token(&member)));
@@ -297,7 +320,7 @@ pub(crate) fn file_name_media<'p>(
 pub struct InputMembers<'a> {
     /// Exact names taken by slots. A constant consumes no input member.
     pub names: BTreeSet<Cow<'a, str>>,
-    /// Whether the body slot takes all remaining members.
+    /// Whether the body slot, or a Swagger 2.0 form's, takes all remaining members.
     pub rest: bool,
 }
 
@@ -323,6 +346,8 @@ pub(crate) fn mapped_members(map: JsonRef<'_>) -> InputMembers<'_> {
                 Some(Slot::Rest) => taken.rest = true,
                 _ => {}
             }
+        } else if part.name.as_str().as_deref() == Some(FORM_DATA) && rest_form(part.value) {
+            taken.rest = true;
         } else {
             for slot in part.value.members().into_iter().flatten() {
                 if let Some(name) = slot.value.as_str() {
@@ -477,13 +502,12 @@ impl<'a> BindingData<'a> {
                     "failure",
                 ));
             }
-            if data.get("input").and_then(|m| m.get(FILE_NAMES)).is_some() {
-                return Err(Unacted::member(
-                    "this adapter does not support filename for Swagger 2.0 yet (OA20-019)",
-                    "/input",
-                    FILE_NAMES,
-                ));
-            }
+        } else if data.get("input").and_then(|m| m.get(FORM_DATA)).is_some() {
+            return Err(Unacted::member(
+                "formData is available only under the Swagger 2.0 kind",
+                "/input",
+                FORM_DATA,
+            ));
         }
         if matches!(kind, crate::Kind::Swagger20 | crate::Kind::OpenApi32)
             && data.get("responseRecords").is_some()
@@ -725,11 +749,19 @@ impl<'a> Slot<'a> {
     }
 }
 
+/// Whether a Swagger 2.0 `formData` slot is `"*"`, which gives the form every input member no
+/// other slot names (OA20-019).
+pub(crate) fn rest_form(slot: JsonRef<'_>) -> bool {
+    slot.as_str().as_deref() == Some("*")
+}
+
 /// Check a member map's shape: the native request's members only, each parameter location
 /// an object of slots, `body` one slot. Two `header` slots equal ignoring ASCII case make
 /// the binding unusable; whether each slot names a declared parameter is the target's.
 fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
     let mut names = BTreeSet::new();
+    // Whether a slot already takes the input's remaining members.
+    let mut rest = false;
     for member in map.members().ok_or(INPUT)? {
         let name = member.name.as_str().ok_or_else(|| {
             Unacted::invalid("an input location has an unpaired surrogate", "/input")
@@ -742,11 +774,24 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
             return Err(invalid("the input location is repeated"));
         }
         if name == "body" {
-            Slot::read(member.value, true).ok_or_else(|| {
+            let slot = Slot::read(member.value, true).ok_or_else(|| {
                 invalid(
                     "the body slot must name an input member, be \"*\" or hold one const member",
                 )
             })?;
+            if matches!(slot, Slot::Rest) {
+                if rest {
+                    return Err(invalid("a member map takes the remaining members once"));
+                }
+                rest = true;
+            }
+            continue;
+        }
+        if name == FORM_DATA && rest_form(member.value) {
+            if rest {
+                return Err(invalid("a member map takes the remaining members once"));
+            }
+            rest = true;
             continue;
         }
         let mut slots = BTreeSet::new();

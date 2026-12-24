@@ -25,7 +25,7 @@ use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
     Error,
     analysis::Profile,
-    binding::{FILE_NAMES, OutputMap, Slot},
+    binding::{FILE_NAMES, FORM_DATA, OutputMap, Slot, rest_form},
 };
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{
@@ -61,6 +61,7 @@ const PART_MEDIA: &str = "Pull leaves the operation's input unjudged, because th
 const BODY: &str = "Pull leaves the operation's input unjudged, because it cannot send the body that the binding's body slot gathers.";
 const SPREAD: &str = "Pull leaves the operation's output unjudged, because it cannot tell how the content's schema treats the header members of the binding's output.";
 const UNCERTAIN: &str = "Pull leaves the operation's output unjudged, because the binding's output spreads the content and not every success response declares any.";
+const FORM_REST: &str = "Pull leaves the operation's input unjudged, because the binding's formData slot \"*\" gives the form every member no other slot names.";
 const REST: &str = "Pull leaves the operation's input unjudged, because it cannot tell how the body's schema treats the members that other slots name.";
 
 /// Charge `bytes` copied into a side to what remains of the budget for sides,
@@ -257,6 +258,9 @@ pub(super) fn input(
                 (_, None) => return Ok(Err(BODY)),
             }
             continue;
+        }
+        if location == FORM_DATA && rest_form(entry.value) {
+            return Ok(Err(FORM_REST));
         }
         for slot in entry.value.members().into_iter().flatten() {
             let (Some(name), Some(Slot::Member(member))) =

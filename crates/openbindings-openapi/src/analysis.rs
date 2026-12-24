@@ -1,5 +1,5 @@
 use crate::Message;
-use crate::{Error, ErrorKind, Kind, Options, Remedy, check, json};
+use crate::{Error, ErrorKind, Kind, Options, Remedy, binding::FORM_DATA, check, json};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::{Code, DiagnosticReason},
@@ -328,6 +328,11 @@ pub(crate) const UNSENT_MISSING_DESCRIPTION: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-023",
     why: "it declares neither schema nor content (OA31-023)",
+};
+const UNSENT_FORM_TYPE: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
+    rule: "OA20-018",
+    why: "it declares no type that Swagger 2.0 defines (OA20-018)",
 };
 const UNSENT_HEADER_FIELD: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
@@ -786,14 +791,17 @@ pub(crate) struct Profile {
     pub query_styles: BTreeMap<String, QueryStyle>,
     /// Swagger 2.0 array parameters outside the body, by location and compared name.
     pub swagger_arrays: BTreeMap<(&'static str, String), SwaggerArray>,
-    /// Swagger 2.0 query parameters whose effective declaration does not set
+    /// Swagger 2.0 query and form parameters, by location, whose effective declaration does not set
     /// `allowEmptyValue: true`, so a value writing a pair with an empty value refuses
     /// (Swagger 2.0 §6.4.9).
-    pub empty_refused: BTreeSet<String>,
+    pub empty_refused: BTreeSet<(&'static str, String)>,
     /// A Swagger 2.0 target's effective optional `Content-Type` header parameter, whose
     /// constraints a field generated for a body must respect when it is omitted. `None`
     /// under 3.x, which ignores such a parameter (OA31-032).
     pub content_type: Option<crate::content_type::Declared>,
+    /// A Swagger 2.0 target's form, when it declares `formData` parameters. They are also in
+    /// `parameters`, under that location. Such a target has no `body`.
+    pub form: Option<crate::form::swagger::FormData>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
@@ -807,10 +815,17 @@ pub(crate) struct Profile {
     pub distinct: Vec<usize>,
 }
 impl Profile {
-    /// Whether a `partMedia` choice fits the body's form. It makes no whole query's
+    /// Whether a `partMedia` choice fits the body's form, or names a file of a Swagger 2.0
+    /// form sent as `multipart/form-data` (OA20-029). It makes no whole query's
     /// (OA32-014).
     pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
-        (self.body.as_ref()).is_some_and(|b| b.matches_part_media(media, name, choice))
+        match &self.form {
+            Some(form) => {
+                form.file(name) && form.elect(media, true).is_ok_and(|sent| sent.multipart)
+            }
+            None => (self.body.as_ref())
+                .is_some_and(|body| body.matches_part_media(media, name, choice)),
+        }
     }
 
     /// Whether the target declares a parameter of this name in `location`.
@@ -861,6 +876,7 @@ impl Profile {
                 + oauth2.sum::<usize>()
         });
         body.map_or(0, crate::media::RequestMedia::retained_bytes)
+            + (self.form.as_ref()).map_or(0, crate::form::swagger::FormData::retained_bytes)
             + self.responses.retained_bytes()
             + security.sum::<usize>()
             + self.security_failure.as_ref().map_or(0, |failure| {
@@ -872,7 +888,7 @@ impl Profile {
             + kept(self.parameter_repairs.keys().map(|(_, name)| name), 64)
             + kept(self.parameter_repairs.values(), 0)
             + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
-            + kept(&self.empty_refused, 64)
+            + kept(self.empty_refused.iter().map(|(_, name)| name), 64)
             + kept(self.swagger_arrays.keys().map(|(_, name)| name), 64)
             + self
                 .content_type
@@ -2217,6 +2233,9 @@ fn profile(
         ..ProfileFailure::said("operation-description-unavailable",
             "A security scheme needs an unavailable resource. Supply the missing security declaration.".into())
     });
+    let form = (kind == Kind::Swagger20)
+        .then(|| crate::form::swagger::FormData::read(document, operation))
+        .flatten();
     if kind == Kind::Swagger20 {
         let incomplete = |message: &'static str| {
             ProfileFailure::said("swagger-profile-unimplemented", message.into())
@@ -2226,26 +2245,22 @@ fn profile(
         }
         // A PATCH body without consumes is read as a sole `*/*`, and any other optional one
         // is only left out ([`crate::media`]).
-        if let Some(body) = &d.request_body
-            && (body
-                .declaration
-                .target
-                .get("in")
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .as_deref()
-                != Some("body")
-                || body.media.is_empty()
-                    && body.required
-                    && !(body.media_unrestricted
-                        && operation.method() == Method::Patch
-                        && body.declaration.target.get("content").is_none()))
+        if form.is_none()
+            && let Some(body) = &d.request_body
+            && body.media.is_empty()
+            && body.required
+            && !(body.media_unrestricted
+                && operation.method() == Method::Patch
+                && body.declaration.target.get("content").is_none())
         {
-            return Err(incomplete("The Swagger preview supports JSON body parameters. Other payloads and formData remain available for inspection.").into());
+            return Err(incomplete("The Swagger preview supports JSON body parameters. Other payloads remain available for inspection.").into());
         }
         // The client refuses a collectionFormat Swagger 2.0 does not define, and multi outside
         // a query. The kind does not say how an array inside an array is written.
-        for param in d.parameters.iter() {
-            let raw = param.resolved().target;
+        let fields = form.iter().flat_map(|form| &form.fields);
+        let raw = (d.parameters.iter().map(|param| param.resolved().target))
+            .chain(fields.map(|field| field.declaration.clone()));
+        for raw in raw {
             if raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
                 && !raw
                     .get("items")
@@ -2358,7 +2373,7 @@ fn profile(
                 .get("allowEmptyValue")
                 .is_some_and(|v| v.as_bool() == Some(true))
             {
-                empty_refused.insert(param.name().to_owned());
+                empty_refused.insert((location, param.name().to_owned()));
             }
         }
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
@@ -2670,6 +2685,34 @@ fn profile(
         let declared = parameters.entry(location).or_default();
         declared.insert(name, required);
     }
+    for field in form.iter().flat_map(|form| &form.fields) {
+        let slot = (FORM_DATA, field.name.clone());
+        let declared = field.declaration.get("type");
+        match declared.as_ref().and_then(Value::as_str) {
+            Some("array") => {
+                let format = SwaggerArray::read(&field.declaration).ok_or(DECLARATION_UNUSABLE)?;
+                swagger_arrays.insert(slot.clone(), format);
+            }
+            Some("string" | "number" | "integer" | "boolean" | "file") => {}
+            _ if field.required => {
+                return Err(ProfileFailure::explained(
+                    DECLARATION_UNUSABLE,
+                    message!(
+                        "The required formData parameter {:?} declares no type that Swagger 2.0 defines (OA20-018).",
+                        &field.name
+                    ),
+                    Remedy::description(field.declaration.location().pointer),
+                ));
+            }
+            _ => {
+                unsendable.insert(slot.clone(), UNSENT_FORM_TYPE);
+            }
+        }
+        if (field.declaration.get("allowEmptyValue")).and_then(|v| v.as_bool()) != Some(true) {
+            empty_refused.insert(slot);
+        }
+        (parameters.entry(FORM_DATA).or_default()).insert(field.name.clone(), field.required);
+    }
     if let Some(code) = unusable(&security) {
         if let Some(failure) = security_failure {
             return Err(failure.into());
@@ -2696,13 +2739,17 @@ fn profile(
     // OAS 3.0.4 makes consumers ignore the request body where HTTP leaves request content
     // vague, and RFC 9110 gives OPTIONS and TRACE content no use (OA30-013): such a target
     // has no Request Body Object, whatever its Operation Object declares.
-    let request_body = d.request_body.as_ref().filter(|_| {
-        kind != Kind::OpenApi30
-            || !matches!(
-                operation.method(),
-                Method::Get | Method::Head | Method::Delete | Method::Options | Method::Trace
-            )
-    });
+    let request_body = d
+        .request_body
+        .as_ref()
+        .filter(|_| form.is_none())
+        .filter(|_| {
+            kind != Kind::OpenApi30
+                || !matches!(
+                    operation.method(),
+                    Method::Get | Method::Head | Method::Delete | Method::Options | Method::Trace
+                )
+        });
     if trace {
         if let Some(body) = request_body.filter(|body| body.required) {
             return Err(ProfileFailure::explained(
@@ -2772,6 +2819,7 @@ fn profile(
         query_styles,
         swagger_arrays,
         empty_refused,
+        form,
         content_type,
         unavailable,
         shared_keys,

@@ -5621,8 +5621,8 @@ async fn swagger20_pull_wire_and_change() {
         r#"{"id":"seven"}"#
     ));
     assert_eq!(result.targets(), 3);
-    assert_eq!(sdk::added(&result.result).len(), 2);
-    assert_eq!(sdk::omissions(&result.result).len(), 1);
+    assert_eq!(sdk::added(&result.result).len(), 3);
+    assert_eq!(sdk::omissions(&result.result).len(), 0);
     let doc = result.document;
     assert!(satisfies(&doc, "read", false, r#"{"id":7,"q":"hi"}"#));
     assert!(!satisfies(&doc, "read", false, "{}"));
