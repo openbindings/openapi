@@ -1052,13 +1052,33 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 Remedy::service(target).stated(),
             ));
         }
-        let profile = plan.prepared.units[plan.unit].profile.as_ref().ok();
+        let unit = &plan.prepared.units[plan.unit];
+        if status == 401 && self.hops != 0 && lost_fixed_key(&unit.operation, sent.target()) {
+            return Err(response::Unread::Status(
+                "The redirect left out the API key written in the binding's path, and a redirect does not add it again (OA31-115). Use a binding for the redirect's destination.".into(),
+                Remedy::service("the redirect that dropped the API key").stated(),
+            ));
+        }
+        let profile = unit.profile.as_ref().ok();
         Err(response::status_guidance(
             outcome, status, self.head, sent, profile,
         ))
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
+
+/// Whether a redirect's `target` lacks an API key that a literal pair of the Paths key writes.
+/// The description publishes that key, so the client lists it as no credential of the call.
+fn lost_fixed_key(operation: &dynamic_openapi_client::Operation, target: &str) -> bool {
+    let (Ok(target), Ok(parameters)) = (url::Url::parse(target), operation.parameters()) else {
+        return false;
+    };
+    parameters.iter().any(|p| {
+        p.supplied_by_key()
+            && !p.api_keys.is_empty()
+            && !target.query_pairs().any(|(name, _)| name == p.name())
+    })
+}
 impl<T: Transport> Drop for InvocationFuture<'_, T> {
     fn drop(&mut self) {
         self.cancellation.cancel();

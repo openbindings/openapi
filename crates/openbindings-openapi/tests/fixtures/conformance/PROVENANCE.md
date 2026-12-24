@@ -15,12 +15,9 @@ They hold these as commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has them:
   and Q486;
 - a `charset` on a JSON type is not compared with `responseMedia` (OA31-117): S143 and S144;
 - a redirect back at the destination origin that repeats the key is followed (OA31-113): Q479;
+- a key that the Paths key writes is no caller's credential (OA31-113): Q480;
 - `filename` names the files of a form (OA31-054, OA31-082, OA31-136): Q488 to Q502;
 - an expression sees an empty list as it is (OA31-047, OA31-052): Q530, Q538 and S156.
-
-Q480, which this copy lacks, is known to fail: a key that a literal pair of the Paths key writes is
-no caller's credential, so the redirect that repeats it to another origin is followed. The
-client counts it as an applied credential and stops there.
 
 `format.json` has the text on `credentialSchemes` of commit
 `833649e5e2aaa91ce619e25287154ac7b8e8533f`.
@@ -28,12 +25,12 @@ client counts it as an applied credential and stops there.
 A case whose title or rule list alone changed for these rules has the later one. The counts
 in `README.md` are those of the earlier commit.
 
-The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 710 vectors. This copy lacks 69
+The merged corpus of commit `833649e5e2aaa91ce619e25287154ac7b8e8533f` has 710 vectors. This copy lacks 68
 of them and holds Q078, Q283, Q350, Q387 and Q410 in an older form, so a count of passes is one of this copy.
 
 | File | SHA-256 |
 | --- | --- |
 | `README.md` | `bd64cce0042e53bfc3f543d9339fe584334922f435384aedf262a96ea5f43f31` |
-| `format.json` | `9aee711524f55733f69bbb73d2af23d7b3a657ff792c60a8efe70f3872a7927a` |
-| `requests.json` | `559e70897a1808c327f531fef61579f84d370a261d6336637f345531b5be93ab` |
+| `format.json` | `34ab3cd03d5bad6202455c26052473c2e1924284182eaef244060ad768ff8af2` |
+| `requests.json` | `567a8fe02fa2021dcda88ec1e83a994eff4a0966f2d6e2630cf5fc9c0602ffc2` |
 | `responses.json` | `12280547b2ee46f82545efe18ec823d23f100a9b653f3c397155f7582c095fe3` |

@@ -713,6 +713,50 @@ async fn a_redirect_that_repeats_a_query_credential_is_followed_only_at_its_own_
 }
 
 #[tokio::test]
+async fn a_key_the_path_writes_follows_a_redirect_that_repeats_it() {
+    for (kind, version) in KINDS {
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Published key", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": {
+                "Query": {"type": "apiKey", "in": "query", "name": "k"}
+            }},
+            "paths": {"/items?k=public": {"get": {
+                "parameters": [{"name": "k", "in": "query", "schema": {"type": "string"}}],
+                "security": [{"Query": []}],
+                "responses": {"200": {"description": "ok"}}
+            }}}
+        });
+        let src = Source {
+            kind,
+            data: json!({"document": document.to_string()}).to_string(),
+        };
+        let go = |to: &str, last| {
+            let replies = vec![Reply::to(307, to), last];
+            run(&src, "/items?k=public", "get", "{}", None, replies)
+        };
+        let other = "https://other.example.test/landing?k=public";
+        let (result, log) = go(other, Reply::ok()).await;
+        assert_eq!(result.unwrap().as_deref(), Some(OK), "{version}");
+        assert_eq!(log.dispatched()[1].target, other, "{version}");
+        // A 401 after a redirect names the dropped key only when the redirect dropped it.
+        for (to, dropped) in [
+            ("/landing", true),
+            ("https://other.example.test/landing", true),
+            ("/landing?%6B=public", false),
+        ] {
+            let (result, log) = go(to, Reply::status(401)).await;
+            unmapped(result);
+            let reported = log.diagnostic.borrow();
+            let why = reported.as_ref().unwrap().to_string();
+            let said = why.contains("left out the API key written in the binding's path");
+            assert_eq!(said, dropped, "{version} {to}: {why}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_https_to_http_redirect_is_the_final_response() {
     for (kind, version) in KINDS {
         let src = source(kind, version);

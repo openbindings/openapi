@@ -8,6 +8,10 @@
   a text part without a name. A pull now says so for each member sent as a file, and gives the slot
   that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
 
+- Follow a redirect that repeats at another origin an API key written in the binding's path. The
+  description publishes that key, so it is no caller's credential. The 3xx was the final response.
+  A 401 after a redirect that left the key out says so.
+
 - Name no possible rename in a pull that stopped looking for them. Past the limit on comparisons it
   could name one operation where a full search names two. The report now says that the search
   stopped.

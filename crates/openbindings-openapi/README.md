@@ -397,10 +397,10 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 641 vectors give 628 passes and 9 refusals, with 4 known differences,
+the 3.1 corpus's 642 vectors give 629 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 292 vectors give 284 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 169 merged vectors, 69 for 3.1, 11 for 3.0 and 89 for 3.2, and hold 18
+whole merged corpus: the copies lack 168 merged vectors, 68 for 3.1, 11 for 3.0 and 89 for 3.2, and hold 18
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1470,7 +1470,8 @@ client derives the next request. It also applies the invocation's credential his
   its fragment is dropped. A followed hop uses that target as given. The client refuses
   to follow a `Location` that repeats an applied query API key at an origin other than the
   destination origin, and the 3xx is the final response (OA31-113). One back at the
-  destination origin that repeats the key is followed as written.
+  destination origin that repeats the key is followed as written. A key that the Paths key writes is
+  published in the description, so a `Location` that repeats it is followed to any origin.
 - **Credentials.** A credential goes only on requests to the destination origin. On the
   same origin (scheme, host and effective port, compared lowercase) the request keeps its
   header and cookie credentials. The client drops them on the first hop to another
