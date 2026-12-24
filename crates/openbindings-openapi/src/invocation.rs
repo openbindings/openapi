@@ -2670,7 +2670,7 @@ fn content_media<'p>(
     media: Option<&'p str>,
 ) -> Result<(&'p str, crate::media::Form<'p>), Stop> {
     if let Some(choice) = declared.excluded_choice(media) {
-        let class = if choice.unsupported {
+        let class = if choice.unsupported.is_some() {
             crate::RefusalClass::NotSupported
         } else {
             crate::RefusalClass::Excluded

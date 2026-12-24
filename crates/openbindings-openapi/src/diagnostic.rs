@@ -318,7 +318,9 @@ fn transport_remedy(cause: &Diagnostic, dispatched: bool) -> Remedy {
         Code::InvalidDestination => Remedy::context("/server"),
         Code::IncompleteBody => Remedy::service("the response body delivery"),
         Code::TransportFailure if dispatched => Remedy::service("whether the request took effect"),
-        Code::TransportFailure => Remedy::service("the connection to the destination"),
+        Code::TransportFailure | Code::NotSent => {
+            Remedy::service("the connection to the destination")
+        }
         Code::Limit => {
             Remedy::implementation("transport diagnostics that identify the exhausted resource")
         }
@@ -390,6 +392,7 @@ fn client_message(cause: &Diagnostic) -> Message {
         Code::IncompleteHeaders => "the response headers are incomplete",
         Code::OpaqueRedirect => "the HTTP host returned an uninspectable redirect",
         Code::TransportFailure => "the HTTP transport failed",
+        Code::NotSent => "the HTTP transport failed before it sent any of the request",
         Code::CredentialOrigin => "the credential is not authorized for this destination origin",
         Code::InvalidDestination => "the request target is not an admitted HTTP(S) destination",
         Code::Limit => {
@@ -612,6 +615,13 @@ mod tests {
                 true,
                 "service",
                 "whether the request took effect",
+            ),
+            // The callback ran, but nothing left the host, so nothing can have taken effect.
+            (
+                Code::NotSent,
+                true,
+                "service",
+                "the connection to the destination",
             ),
             (
                 Code::Limit,

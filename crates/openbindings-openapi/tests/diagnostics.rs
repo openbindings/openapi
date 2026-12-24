@@ -60,9 +60,20 @@ fn input(text: &str) -> JsonValue {
 }
 
 async fn assert_connect_diagnostic(detail: &'static str, sentence: &str) {
+    use openbindings_openapi::transport::UploadState;
+    for upload in [UploadState::Unknown, UploadState::NotStarted] {
+        assert_failure_diagnostic(detail, upload, sentence).await;
+    }
+}
+
+async fn assert_failure_diagnostic(
+    detail: &'static str,
+    upload: openbindings_openapi::transport::UploadState,
+    sentence: &str,
+) {
     use openbindings_openapi::{
         Cancellation,
-        transport::{HostCapabilities, PreparedRequest, TransportResult, UploadState},
+        transport::{HostCapabilities, PreparedRequest, TransportResult},
     };
     let provider = OpenApi::default().with_transport(
         move |request: PreparedRequest, cancellation: Cancellation| async move {
@@ -72,7 +83,7 @@ async fn assert_connect_diagnostic(detail: &'static str, sentence: &str) {
                     &HostCapabilities::programmable(),
                     |_, _| async move {
                         TransportResult {
-                            upload: UploadState::Unknown,
+                            upload,
                             response: None,
                             error_detail: Some(detail.into()),
                         }
@@ -88,6 +99,16 @@ async fn assert_connect_diagnostic(detail: &'static str, sentence: &str) {
     assert!(diagnostic.to_string().starts_with(sentence), "{diagnostic}");
     assert_eq!(sdk::openapi(&diagnostic).remedy().kind(), "service");
     assert!(sdk::openapi(&diagnostic).response().is_none());
+}
+
+#[tokio::test]
+async fn a_request_no_host_sent_says_so_in_any_words_of_the_host() {
+    assert_failure_diagnostic(
+        "a host's own words",
+        openbindings_openapi::transport::UploadState::NotStarted,
+        "The HTTP exchange failed. The client reports the HTTP transport failed before it sent any of the request. Check the connection to the destination",
+    )
+    .await;
 }
 
 #[tokio::test]

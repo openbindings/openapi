@@ -5,7 +5,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi, Refusal};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Refusal};
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
@@ -2130,29 +2130,48 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
 
 #[tokio::test]
 async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
-    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
-        let api = description(
+    // OA31-023 ignores the field. OA31-006 allows a refusal where nothing else describes the call.
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let mut api = description(
             version,
             json!({
-                "/jobs":{"get":{"$ref":"jobs.yaml#/list"}},
+                "/jobs/{id}":{"get":{"$ref":"jobs.yaml#/list","summary":"Lists jobs"}},
                 "/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},
-                "/number":{"get":{"$ref":5,"responses":empty()}},
-                "/other":{"get":{"operationId":"other"}}
+                "/number":{"get":{"$ref":5}},
+                "/beside":{"get":{"operationId":"beside","$ref":"jobs.yaml#/list","responses":empty()}},
+                "/numbered":{"get":{"operationId":"numbered","$ref":5,"parameters":[],"responses":empty()}},
+                "/other":{"get":{"operationId":"other","responses":empty()}}
             }),
             json!({}),
         );
+        if kind == KIND_20 {
+            let api = api.as_object_mut().unwrap();
+            for key in ["openapi", "servers", "components"] {
+                api.remove(key);
+            }
+            api.insert("swagger".into(), json!(version));
+            api.insert("host".into(), json!("disclosures.example.test"));
+            api.insert("schemes".into(), json!(["https"]));
+        }
         let report = report(kind, &api).await;
-        for (name, shown) in [
-            ("jobs", r#"holds "$ref": "jobs.yaml#/list""#),
+        for (path, shown) in [
+            ("/jobs/{id}", r#"holds "$ref": "jobs.yaml#/list""#),
             (
-                "private",
+                "/private",
                 r#"holds "$ref": "https://docs.example.test/a@b.yaml#/list""#,
             ),
-            ("number", r#"holds a "$ref""#),
+            ("/number", r#"holds a "$ref""#),
         ] {
-            let row = omitted(&report, &format!("/paths/~1{name}/get"));
+            let target = format!("/paths/{}/get", path.replace('/', "~1"));
+            let row = omitted(&report, &target);
             assert_eq!(row["status"], "implementation-unsupported", "{row}");
             assert_eq!(row["details"]["class"], "notSupported", "{row}");
+            assert_eq!(row["details"]["declaration"], format!("{target}/$ref"));
             assert_eq!(
                 row["reasonCode"],
                 "openbindings.openapi.operation-description-unavailable"
@@ -2160,12 +2179,48 @@ async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
             assert_eq!(
                 row["message"],
                 format!(
-                    "The Operation Object {shown}, which OpenAPI does not define there. This implementation cannot call such an operation. Correct the description at /paths/~1{name}/get/$ref."
+                    "The Operation Object {shown}, which OpenAPI does not define there. It declares no parameters, request body or responses beside it, so this implementation does not call it (OA31-006). Correct the description at {target}/$ref."
                 ),
                 "{version}"
             );
+            let request = sdk::request(
+                kind,
+                &sdk::source_data(&api, None),
+                &json!({"path": path, "method": "get"}),
+                None,
+            );
+            let Call::Refused(refusal) = OpenApi::default()
+                .call_result(&request, None)
+                .await
+                .unwrap()
+            else {
+                panic!("{version} {path} was called");
+            };
+            assert_eq!(refusal.code(), "operation-description-unavailable");
+            assert_eq!(
+                refusal.class(),
+                Some(openbindings_openapi::RefusalClass::NotSupported)
+            );
         }
-        added(&report, "other");
+        for (name, shown) in [
+            ("beside", r#"holds "$ref": "jobs.yaml#/list""#),
+            ("numbered", r#"holds a "$ref""#),
+        ] {
+            let row = added(&report, name);
+            let notes = row["lossy"].as_array().unwrap();
+            let note = notes
+                .iter()
+                .find(|n| n["reasonCode"] == "openbindings.openapi.operation-reference-ignored")
+                .unwrap_or_else(|| panic!("{version} {name} has no note: {row}"));
+            assert_eq!(
+                note["message"],
+                format!(
+                    "The Operation Object {shown}, which OpenAPI does not define there. A call ignores it and what it points to (OA31-023). Correct the description at /paths/~1{name}/get/$ref."
+                )
+            );
+        }
+        let other = added(&report, "other").to_string();
+        assert!(!other.contains("operation-reference-ignored"), "{other}");
     }
 }
 

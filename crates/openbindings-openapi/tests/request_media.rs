@@ -2895,3 +2895,45 @@ async fn fields_for_items_leave_a_form_described_as_an_object() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_sequence_body_is_admitted_and_not_sent_here() {
+    // OA32-041 admits these in a request, so only this implementation stands in the way.
+    for media in [
+        "application/jsonl",
+        "application/x-ndjson",
+        "application/json-seq",
+        "text/event-stream",
+    ] {
+        let mut api = document("3.2.0");
+        api["paths"] = json!({"/x": {"post": {
+            "operationId": "add",
+            "requestBody": {"required": true, "content": {media: {"itemSchema": {}}}},
+            "responses": {"204": {"description": "empty"}}
+        }}});
+        let src = source(KIND_32, &api, None);
+        let provider = OpenApi::default().with_transport(host(Seen::default()));
+        let data = json!({"path": "/x", "method": "post"});
+        let request = sdk::request(KIND_32, &src.data, &data, None);
+        let (_, why) = sdk::diagnosed(&provider, request, &[r#"{"body":[1]}"#]).await;
+        let why = why.unwrap();
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(
+            refusal.class(),
+            Some(openbindings_openapi::RefusalClass::NotSupported)
+        );
+        assert_eq!(refusal.remedy().kind(), "implementation");
+        let said = format!(
+            "This implementation does not send {media:?}, whose content is a sequence of items (OA32-041)."
+        );
+        assert!(why.to_string().starts_with(&said), "{why}");
+        let report = sdk::result_json(&sdk::pulled(&provider, KIND_32, &src.data).await);
+        let row = &report["report"]["omitted"][0];
+        assert_eq!(row["status"], "implementation-unsupported", "{report}");
+        assert_eq!(
+            row["reasonCode"],
+            "openbindings.openapi.request-media-unimplemented"
+        );
+        assert!(row["message"].as_str().unwrap().starts_with(&said), "{row}");
+    }
+}

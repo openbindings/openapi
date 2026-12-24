@@ -5000,6 +5000,27 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
         let omitted = offer.result["report"]["omitted"].as_array().unwrap();
         assert_eq!(omitted.len(), 1);
         let row = &omitted[0];
+        // OA32-041 admits a sequence, which only this implementation does not write.
+        let declared = api["paths"]["/q"]["query"]["requestBody"].to_string();
+        if ["event-stream", "json-seq", "jsonl"]
+            .iter()
+            .any(|sequence| declared.contains(sequence))
+        {
+            let key = "request-media-unimplemented";
+            assert_eq!(row["status"], "implementation-unsupported", "{row}");
+            assert_eq!(row["reasonCode"], format!("openbindings.openapi.{key}"));
+            assert_eq!(row["details"]["class"], "notSupported");
+            assert_eq!(row["details"]["remedy"]["kind"], "implementation");
+            let binding = json!({"path":"/q","method":"query"});
+            let request = sdk::request(KIND_32, &sdk::source_data(&api, None), &binding, None);
+            let Preflight::Refused(refusal) = sdk::checked_preflight(&provider, &request).unwrap()
+            else {
+                panic!("a QUERY with only a sequence reached context");
+            };
+            assert_eq!(refusal.code(), key);
+            assert_eq!(refusal.class(), Some(RefusalClass::NotSupported));
+            continue;
+        }
         assert_eq!(row["status"], "excluded");
         assert_eq!(row["rule"], "OA32-012");
         assert_eq!(row["reasonCode"], format!("openbindings.openapi.{key}"));

@@ -901,7 +901,9 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
             assert_eq!(result.unwrap_err().code(), CODE_STATUS);
             assert_eq!(
                 diagnostic.unwrap().to_string(),
-                format!("The final status 503 is not a 2xx (OA31-117). {detail}")
+                format!(
+                    "The server answered with status 503, so the call did not succeed (OA31-117). {detail}"
+                )
             );
         }
     }

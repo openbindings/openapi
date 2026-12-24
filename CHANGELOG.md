@@ -12,9 +12,17 @@
   `ERR_EXECUTION_FAILED`, which stays the end of a response past a size.
 
 - Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
-  nothing about the request. The operation was refused and left out of a pull. An operation of
-  any edition that holds a `$ref`, which OpenAPI does not define there, is still refused, and
-  the refusal names what it points to.
+  nothing about the request. The operation was refused and left out of a pull.
+
+- Call an operation that holds a `$ref`, which no edition defines there. The call ignores it, and
+  a pull says so (`operation-reference-ignored`). An operation that declares no parameters, request
+  body or responses beside it is still refused, and the refusal names what the `$ref` points to.
+
+- Say "The server answered with status 404, so the call did not succeed" of a response outside the
+  2xx range, where the message was "The final status 404 is not a 2xx".
+
+- Give a request body in a sequence format, such as `application/jsonl`, the class `notSupported`.
+  OpenAPI 3.2 admits it and only this implementation does not send it. The class was `excluded`.
 
 - Send an OpenAPI 3.0 form whose member has a `type` that is not one type name, such as
   `["string", "null"]`. In `multipart/form-data` a list leaves the member without a default

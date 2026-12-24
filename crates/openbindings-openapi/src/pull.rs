@@ -2399,11 +2399,7 @@ impl<'a> Pull<'a> {
         {
             // Another choice or implementation is a step. A description that declares no
             // other media type is not wrong.
-            let code = if choice.unsupported {
-                projection::FORM_UNIMPLEMENTED
-            } else {
-                MEDIA_EXCLUDED
-            };
+            let code = choice.unsupported.unwrap_or(MEDIA_EXCLUDED);
             let remedy = Some(&choice.remedy).filter(|remedy| remedy.kind() != "description");
             notices.push(notice("code", code, &choice.cause, remedy, Row::new()));
         }
@@ -3887,10 +3883,14 @@ impl<'a> Pull<'a> {
             "operation-description-unavailable"
                 | "response-declaration-unusable"
                 | analysis::DECLARATION_UNUSABLE
-        ) && let Err(cause) = unit.operation.describe()
-            && let Some(at) = cause.location()
-        {
-            details.insert("declaration", J::str(&at.pointer));
+        ) {
+            let at = match unit.operation.describe() {
+                Err(cause) => cause.location().map(|at| at.pointer.clone()),
+                Ok(_) => (unit.operation.value().get("$ref")).map(|r| r.location().pointer),
+            };
+            if let Some(at) = at {
+                details.insert("declaration", J::Str(at));
+            }
         }
         details.insert("target", J::str(&unit.source_ref));
         let class = unit

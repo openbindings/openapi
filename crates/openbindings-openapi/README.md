@@ -414,7 +414,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 294 vectors give 284 passes and 10 refusals,
+the 3.2 delta corpus's 294 vectors give 283 passes and 11 refusals,
 and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals. Each count is of the copy in this repository, not of the
 whole merged corpus: the copies lack 122 merged vectors, 32 for 3.1, 3 for 3.0 and 87 for 3.2, and hold 3
 in an older form. Every vector of a copy that does not pass is listed with its reason in
@@ -1276,9 +1276,10 @@ In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no mea
 (OA30-013). The kind refuses supplied request content, and pull omits the payload member.
 In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109).
 A 3.0 operation without `responses` lacks a required field, but the field says nothing about the
-request, so the call is sent, with no `Accept` (OA30-009). An operation that holds a `$ref`,
-which no edition defines there, is not supported yet: OA31-023 ignores the field, but this
-implementation refuses the operation and names what it points to.
+request, so the call is sent, with no `Accept` (OA30-009). No edition defines a `$ref` in an
+operation, so a call ignores one and a pull says what it points to (OA31-023). An operation
+that declares no parameters, request body or responses beside its `$ref` is refused, since a
+call would leave out what its author keeps elsewhere (OA31-006).
 
 A 3.0 form body follows OAS 3.0.4's form rules (OA30-014 to OA30-020), which differ from
 the above in four places. In `multipart/form-data` an Encoding Object's `style`, `explode`

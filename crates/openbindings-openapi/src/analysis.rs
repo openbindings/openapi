@@ -2035,6 +2035,19 @@ impl<T: Into<ProfileFailure>> From<T> for NoProfile {
         Self::Unsupported(reason.into())
     }
 }
+/// What a `$ref` in an Operation Object is, by the reference it holds.
+pub(crate) fn operation_reference(reference: &Value) -> Message {
+    match reference.as_str() {
+        Some(spelling) => message!(
+            "The Operation Object holds \"$ref\": {:?}, which OpenAPI does not define there.",
+            crate::needs::display_uri(spelling)
+        ),
+        None => {
+            "The Operation Object holds a \"$ref\", which OpenAPI does not define there.".into()
+        }
+    }
+}
+
 fn profile(
     kind: Kind,
     document: &Document,
@@ -2160,22 +2173,6 @@ fn profile(
             {
                 return Err(defect.into());
             }
-            // The client reads no operation that holds a `$ref`, whatever it points to.
-            if let Some(reference) = operation.value().get("$ref") {
-                let cause = match reference.as_str() {
-                    Some(spelling) => message!(
-                        "The Operation Object holds \"$ref\": {:?}, which OpenAPI does not define there. This implementation cannot call such an operation.",
-                        crate::needs::display_uri(spelling)
-                    ),
-                    None => "The Operation Object holds a \"$ref\", which OpenAPI does not define there. This implementation cannot call such an operation.".into(),
-                };
-                return Err(ProfileFailure {
-                    class: Some(crate::RefusalClass::NotSupported),
-                    remedy: Some(Box::new(Remedy::description(reference.location().pointer))),
-                    ..ProfileFailure::said("operation-description-unavailable", cause)
-                }
-                .into());
-            }
             return Err(match response_defect(document, operation, &diagnostic) {
                 Some(said) => {
                     ProfileFailure::said("response-declaration-unusable", said.into()).into()
@@ -2188,6 +2185,26 @@ fn profile(
             });
         }
     };
+    // The kinds ignore the field (OA31-023). Where nothing else describes the call, its author
+    // meant what the reference points to, and a request without that is not the one described.
+    // A refusal before sending is always allowed (OA31-006).
+    if let Some(reference) = operation.value().get("$ref")
+        && (["parameters", "requestBody", "responses"].iter())
+            .all(|field| operation.value().get(field).is_none())
+    {
+        return Err(ProfileFailure {
+            class: Some(crate::RefusalClass::NotSupported),
+            remedy: Some(Box::new(Remedy::description(reference.location().pointer))),
+            ..ProfileFailure::said(
+                "operation-description-unavailable",
+                message!(
+                    "{} It declares no parameters, request body or responses beside it, so this implementation does not call it (OA31-006).",
+                    operation_reference(&reference)
+                ),
+            )
+        }
+        .into());
+    }
     // A template expression no path parameter corresponds to makes the target unusable
     // (OA31-031); the client describes such a target, and refuses every request built for it.
     if let Some(said) = unmatched_template(operation.path(), &d.parameters) {
