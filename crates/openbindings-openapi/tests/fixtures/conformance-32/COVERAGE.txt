@@ -5,6 +5,8 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+# Q32-157 passes without unsupportedSchemaDialects. The implementation's own dialects are fixed, and it does not know these either.
+# Q32-159 passes without unsupportedSchemaDialects. The implementation's own dialects are fixed, and it does not know these either.
 Q32-023 profile querystring-media-unimplemented -- This implementation sends JSON or a form as a whole query, not text.
 Q32-032 profile body-unsendable -- This implementation sends no sequence of items as a request body.
 Q32-033 profile body-unsendable -- This implementation sends no form whose parts may be a list.

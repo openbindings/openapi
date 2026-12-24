@@ -1944,6 +1944,7 @@ async fn run(corpus: &Corpus) {
     let mut lines = Vec::new();
     let mut problems = Vec::new();
     let mut classes = BTreeSet::new();
+    let mut unproven = Vec::new();
     let (mut passed, mut profile, mut known, mut failed) = (0, 0, 0, 0);
     // Differences that no coverage line or blessing accounts for.
     let mut required = corpus
@@ -1979,7 +1980,10 @@ async fn run(corpus: &Corpus) {
                 continue;
             }
             let class = classify(vector, requests, &mut classes, &options).await;
-            for (member, passing, _) in unapplied {
+            for (member, passing, why) in unapplied {
+                if matches!(class, Class::Passed) {
+                    unproven.push((id.clone(), *member, *why));
+                }
                 if matches!(class, Class::Passed) != passing.contains(&id.as_str()) {
                     required.push(format!(
                         "{id}: the runner cannot apply {member}, and NOT_APPLIED is wrong on \
@@ -2093,6 +2097,16 @@ async fn run(corpus: &Corpus) {
         problems.len(),
         problems.join("\n")
     );
+    let notes = pass_notes(&unproven);
+    let stated: Vec<&str> = (corpus.coverage.lines())
+        .filter(|line| line.starts_with("# ") && line.contains(" passes without "))
+        .collect();
+    if stated != notes {
+        problems.push(format!(
+            "the notes on vectors that pass without a member are not\n{}",
+            notes.join("\n")
+        ));
+    }
     // The READMEs state these totals, so they never go stale.
     problems.extend(check_totals(corpus.label, passed, profile, known, failed));
     if std::env::var_os("CONFORMANCE_BLESS").is_some() {
@@ -2105,6 +2119,10 @@ async fn run(corpus: &Corpus) {
              # records the exact difference for an adapter gap.\n\
              # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.\n",
         );
+        for note in &notes {
+            text.push_str(note);
+            text.push('\n');
+        }
         for line in &lines {
             text.push_str(&line.render());
             text.push('\n');
@@ -2353,8 +2371,8 @@ const NOT_APPLIED: &[(&str, &[&str], &str)] = &[
     (
         "maxResponseDepth",
         &["S122"],
-        "One depth limit holds for the description and the response, so none is set. This \
-         vector's constant gives the same value when the content is read.",
+        "One depth limit holds for the description and the response, so the runner sets none. \
+         The pass shows little: the content is read, and the vector's constant gives the same value.",
     ),
     (
         "trailers",
@@ -2367,6 +2385,14 @@ const NOT_APPLIED: &[(&str, &[&str], &str)] = &[
         "The vector's document already writes the keys in another order than `Accept`.",
     ),
 ];
+
+/// The coverage file's lines on the vectors of `rows` that pass although the runner leaves a
+/// member of theirs out, in the corpus's order.
+fn pass_notes(rows: &[(String, &str, &str)]) -> Vec<String> {
+    rows.iter()
+        .map(|(id, member, why)| format!("# {id} passes without {member}. {why}"))
+        .collect()
+}
 
 /// The members of a vector of `requests.json` or `responses.json` that this runner does not
 /// read, each as a pointer. `case` and `rules` only describe the vector. `resourceReads` traces

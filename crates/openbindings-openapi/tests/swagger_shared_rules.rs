@@ -1,11 +1,12 @@
 //! Rules a Swagger 2.0 call shares with the 3.x kinds: a patch document type beside another
 //! type is never chosen for the author (OA20-048, OA31-033), and a query API key goes no
-//! further than its own origin, where a redirect may bring it back (OA31-113, OA31-115).
+//! further than its own origin, where a redirect may bring it back (OA31-113, OA31-115). A size
+//! limit changes nothing for a response whose content is not read (OA31-117).
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_20, OpenApi};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Reply, Seen, Wire, host_replies, source};
 
@@ -217,4 +218,59 @@ async fn given(parameter: &Value, input: &str) -> Result<(), (String, Option<Str
     let code = why.refusal().map_or("", |refusal| refusal.code());
     let class = why.class().map(|class| class.as_str().to_owned());
     Err((code.to_owned(), class, why.to_string()))
+}
+
+/// A first 401 past the size limit still asks for the credential, and a redirect past it is
+/// still followed, in every kind.
+#[tokio::test]
+async fn a_size_limit_changes_nothing_for_a_login_question_or_a_redirect() {
+    const LONG: &[u8] = b"longer than the limit";
+    let key = json!({"type": "apiKey", "in": "header", "name": "X-Key"});
+    let paths = json!({"/notes": {"get": {
+        "security": [{"Key": []}],
+        "responses": {"204": {"description": "empty"}}
+    }}});
+    let info = json!({"title": "Notes", "version": "1"});
+    let context = json!({"credentials": {"https://notes.example.test": {"Key": "held"}}});
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let document = if kind == KIND_20 {
+            json!({"swagger": version, "info": info, "host": "notes.example.test",
+                "schemes": ["https"], "securityDefinitions": {"Key": key}, "paths": paths})
+        } else {
+            json!({"openapi": version, "info": info,
+                "servers": [{"url": "https://notes.example.test"}],
+                "components": {"securitySchemes": {"Key": key}}, "paths": paths})
+        };
+        let source = source(kind, &document, None);
+        let run = async |replies: Vec<Reply>| {
+            let mut options = Options::default();
+            options.limits.body_bytes = 8;
+            let seen = Seen::default();
+            let provider = (OpenApi::new(options).unwrap())
+                .with_transport(host_replies(seen.clone(), replies));
+            let result =
+                wire::call(&provider, &source, "/notes", "get", &["{}"], Some(&context)).await;
+            let targets: Vec<_> = seen.borrow().iter().map(|w| w.target.clone()).collect();
+            (result, targets)
+        };
+
+        let (result, sent) = run(vec![(401, vec![], LONG)]).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version}");
+        let offered = sdk::alternatives(&sdk::challenge(&error));
+        assert_eq!(offered.len(), 1, "{version}");
+        assert_eq!(sdk::credentials(&offered[0]), ["Key"], "{version}");
+        assert_eq!(sent, ["https://notes.example.test/notes"], "{version}");
+
+        let moved = vec![("location", "/moved")];
+        let (result, sent) = run(vec![(302, moved, LONG), (204, vec![], b"")]).await;
+        result.unwrap();
+        let to = |path| format!("https://notes.example.test{path}");
+        assert_eq!(sent, [to("/notes"), to("/moved")], "{version}");
+    }
 }

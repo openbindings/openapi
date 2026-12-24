@@ -5,6 +5,16 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+# Q184 passes without sourceRepresentation. The vector's document already writes the keys in another order than `Accept`.
+# Q223 passes without cookieJar. This host keeps no cookies. The adapter's own request holds none.
+# Q224 passes without expectedClientCertificateOrigins. This implementation presents no certificate, and the vector expects none.
+# Q224 passes without clientCertificateOrigins. This implementation holds no client certificate. In these vectors no usable or elected login takes one.
+# Q264 passes without unsupportedSchemaDialects. The implementation's own dialects are fixed, and it does not know these either.
+# Q270 passes without clientCertificateOrigins. This implementation holds no client certificate. In these vectors no usable or elected login takes one.
+# Q327 passes without binary64StringCast. The implementation's own evaluator casts through binary64.
+# Q463 passes without unsupportedSchemaDialects. The implementation's own dialects are fixed, and it does not know these either.
+# S038 passes without trailers. The client's response has no place for trailers, so none can reach a value.
+# S122 passes without maxResponseDepth. One depth limit holds for the description and the response, so the runner sets none. The pass shows little: the content is read, and the vector's constant gives the same value.
 Q097 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
 Q100 profile target-absent -- The Path Item reference for "/items" names "pieces/part.json#/item", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
 Q120 profile security-unimplemented -- No security alternative is one this implementation can use: each needs a client certificate it does not hold, or a scheme it does not implement. "cert": "cert" is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate. Use an implementation that supports the declared security alternative.
