@@ -122,8 +122,6 @@ reasons! {
     "additional-operation-unusable" Unusable;
     "trace-unsendable" CannotBeSent "OA31-109":
         "A TRACE request cannot carry the content, credential, cookie or header the operation requires (OA31-109).";
-    "operation-responses-absent" Unusable "OA30-009" @ Description "/responses":
-        "The operation lacks its required responses field (OA30-009).";
     "response-declaration-unusable" Unusable "OA31-023" @ Description "/responses":
         "A response media declaration is malformed (OA31-023).";
     "response-media-key-unusable" Unusable "OA31-105":

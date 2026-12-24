@@ -2061,40 +2061,33 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
 }
 
 #[tokio::test]
-async fn a_reference_in_place_of_a_30_operation_names_its_file() {
-    let api = description(
-        "3.0.4",
-        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},"/other":{"get":{}}}),
-        json!({}),
-    );
-    let report = report(KIND_30, &api).await;
-    let row = omitted(&report, "/paths/~1jobs/get");
-    assert_eq!(row["rule"], "OA30-009");
-    let private = omitted(&report, "/paths/~1private/get");
-    let plain = omitted(&report, "/paths/~1other/get");
-    for entry in [&row, &private, &plain] {
-        assert_eq!(
-            entry["reasonCode"],
-            "openbindings.openapi.operation-responses-absent"
+async fn a_reference_in_place_of_an_operation_is_disclosed_and_ignored() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let api = description(
+            version,
+            json!({"/jobs":{"get":{"operationId":"jobs","$ref":"jobs.yaml#/list"}},"/private":{"get":{"operationId":"private","$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},"/other":{"get":{"operationId":"other"}}}),
+            json!({}),
         );
-        assert_eq!(entry["rule"], "OA30-009");
+        let report = report(kind, &api).await;
+        for (name, shown) in [
+            ("jobs", Some("jobs.yaml#/list")),
+            ("private", Some("https://docs.example.test/a@b.yaml#/list")),
+            ("other", None),
+        ] {
+            let row = added(&report, name);
+            let notes = row["lossy"].as_array().cloned().unwrap_or_default();
+            let note = notes.iter().find(|note| {
+                note["reasonCode"] == "openbindings.openapi.operation-reference-ignored"
+            });
+            let message = shown.map(|shown| {
+                format!(
+                    r#"The Operation Object holds "$ref": "{shown}", which OpenAPI does not define there. The call ignores it and what it points to (OA31-023). Correct the description at /paths/~1{name}/get/$ref."#
+                )
+            });
+            let said = note.map(|note| note["message"].as_str().unwrap().to_owned());
+            assert_eq!(said, message, "{version}: {row}");
+        }
     }
-    assert_eq!(
-        private["message"],
-        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009). Correct the description at /paths/~1private/get/responses."#
-    );
-    let message = row["message"].as_str().unwrap();
-    assert!(
-        message
-            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009). Correct the description at /paths/~1jobs/get/responses."#,
-        "{message}"
-    );
-    assert!(
-        !omitted(&report, "/paths/~1other/get")["message"]
-            .as_str()
-            .unwrap()
-            .contains("$ref")
-    );
 }
 
 #[tokio::test]

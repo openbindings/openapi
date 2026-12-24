@@ -2168,6 +2168,18 @@ impl<'a> Projector<'a> {
                 ));
             }
         }
+        // A whole operation kept in another file reads as one that declares nothing.
+        let reference = unit.operation.value().get("$ref");
+        if let Some(spelling) = reference.as_ref().and_then(Value::as_str) {
+            let message = format!(
+                "The Operation Object holds \"$ref\": {}, which OpenAPI does not define there. The call ignores it and what it points to (OA31-023).",
+                crate::stop::quoted(&crate::needs::display_uri(spelling))
+            );
+            self.charge(message.len())?;
+            let pointer = unit.operation.value().location().pointer;
+            let remedy = crate::Remedy::description(format!("{pointer}/$ref"));
+            notes.push(("operation-reference-ignored", message, Some(remedy)));
+        }
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",

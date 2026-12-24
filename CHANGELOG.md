@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Call an OpenAPI 3.0 operation that lacks the `responses` its edition requires. The field says
+  nothing about the request. The operation was refused and left out of a pull. Where an Operation
+  Object of any edition holds a `$ref`, which OpenAPI does not define there, a pull now says
+  that the call ignores it (`operation-reference-ignored`).
+
 - Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
   OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
   choice makes the body sendable.

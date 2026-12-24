@@ -413,7 +413,7 @@ outcome. The test keeps these totals current and checks each recorded difference
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
 and the 3.0 delta corpus's 98 vectors give 98 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 130 merged vectors, 32 for 3.1, 8 for 3.0 and 90 for 3.2, and hold 14
+whole merged corpus: the copies lack 130 merged vectors, 32 for 3.1, 8 for 3.0 and 90 for 3.2, and hold 13
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1270,8 +1270,8 @@ explicit `contentType`. The adapter frames composed 3.0 multipart bodies from th
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013). The kind refuses supplied request content, and pull omits the payload member.
 In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109).
-A 3.0 operation without `responses` lacks a required field (OA30-009), so its target is unusable
-(`operation-responses-absent`).
+A 3.0 operation without `responses` lacks a required field, but the field says nothing about the
+request, so the call is sent, with no `Accept` (OA30-009).
 
 A 3.0 form body follows OAS 3.0.4's form rules (OA30-014 to OA30-020), which differ from
 the above in four places. In `multipart/form-data` an Encoding Object's `style`, `explode`
@@ -2563,7 +2563,7 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 `ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
 `cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
 `request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
-`operation-responses-absent` under the 3.0 kind (`OA30-009`), `path-template-unmatched`
+`path-template-unmatched`
 (`OA31-031`), naming the template expression no path parameter corresponds to or the path
 parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
 naming by its JSON Pointer the effective parameter whose reference does not resolve in the

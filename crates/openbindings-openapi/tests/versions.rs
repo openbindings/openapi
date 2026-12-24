@@ -904,10 +904,10 @@ async fn get_request_body_uses_the_source_edition_semantics() {
 }
 
 /// OAS 3.0.4 makes consumers ignore the request body of an OPTIONS target, as of GET, HEAD
-/// and DELETE (OA30-013), and requires an Operation Object's `responses` (OA30-009). Under
-/// the 3.1 kind both are ordinary: OPTIONS content is sent and `responses` is optional.
+/// and DELETE (OA30-013). Under the 3.1 kind OPTIONS content is sent. An operation without
+/// `responses`, which only 3.0 requires, is called under both (OA30-009).
 #[tokio::test]
-async fn the_30_edition_ignores_options_bodies_and_requires_responses() {
+async fn the_30_edition_ignores_options_bodies_and_needs_no_responses() {
     let sent = Rc::new(Cell::new(0));
     let targets = Rc::new(RefCell::new(Vec::new()));
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
@@ -954,15 +954,13 @@ async fn the_30_edition_ignores_options_bodies_and_requires_responses() {
                 .await
                 .is_ok()
         );
-        // An operation without `responses` is unusable under the 3.0 kind only.
         let bare = invoke(&provider, &src, "/bare", "get", &[], None).await;
-        assert_eq!(bare.is_err(), thirty, "{kind}: {bare:?}");
+        assert!(bare.is_ok(), "{kind}: {bare:?}");
         if thirty {
             assert_eq!(body.unwrap_err().code(), "ERR_REFUSED");
             assert_eq!(slot.unwrap_err().code(), "ERR_REFUSED");
-            assert_eq!(bare.unwrap_err().code(), "ERR_REFUSED");
-            // Only the OPTIONS request without content was sent.
-            assert_eq!(sent.get() - before, 1, "{kind}");
+            // Only the requests without content were sent.
+            assert_eq!(sent.get() - before, 2, "{kind}");
         } else {
             assert_eq!(sent.get() - before, 4, "{kind}");
         }

@@ -2134,20 +2134,6 @@ fn profile(
     if matches!(operation.method(), Method::Extension(_)) && kind != Kind::OpenApi32 {
         return Err("unqualified-method".into());
     }
-    // OAS 3.0.4 requires an Operation Object's `responses` (OA30-009): without it the
-    // operation lacks a required field, so its target is unusable.
-    if kind == Kind::OpenApi30 && operation.value().get("responses").is_none() {
-        const ABSENT: &str = "operation-responses-absent";
-        let reference = operation.value().get("$ref");
-        return Err(match reference.as_ref().and_then(Value::as_str) {
-            Some(spelling) => ProfileFailure::said(
-                ABSENT,
-                message!("The Operation Object holds \"$ref\": {:?}, which OpenAPI 3.0 ignores there, and lacks its required responses field (OA30-009).", crate::needs::display_uri(spelling)),
-            ),
-            None => ABSENT.into(),
-        }
-        .into());
-    }
     let (d, missing_scheme) = match operation.describe_for_security_selection(stop.cancellation) {
         Ok(d) => d,
         Err(diagnostic) => {
