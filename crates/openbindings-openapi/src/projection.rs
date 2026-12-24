@@ -2220,6 +2220,7 @@ impl<'a> Projector<'a> {
         let mut body_octets = Vec::new();
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
+        let mut files = Vec::new();
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
@@ -2354,6 +2355,7 @@ impl<'a> Projector<'a> {
             urlencoded = row == Row::Form;
             if let Some(form) = &mut projected {
                 legacy_binary = std::mem::take(&mut form.legacy_binary);
+                files = std::mem::take(&mut form.files);
                 for choice in &form.choices {
                     self.charge(choice.message().len())?;
                 }
@@ -2538,6 +2540,23 @@ impl<'a> Projector<'a> {
                 required.push(J::str(PAYLOAD_MEMBER));
             }
             properties.push((PAYLOAD_MEMBER.into(), schema.clone()));
+        }
+        // Swagger 2.0 has no such slot. A required body can still be left out above, but its
+        // members are then in no input.
+        if body.is_some() && self.kind != Kind::Swagger20 {
+            let mut taken = properties.iter().map(|(name, _)| name.clone()).collect();
+            for file in &files {
+                let member = qualified(crate::binding::FILE_NAMES, &file.name, &mut taken);
+                let message = file.message(&member);
+                self.charge(message.len())?;
+                let slot = format!(
+                    "/input/{}/{}",
+                    crate::binding::FILE_NAMES,
+                    crate::request::pointer_token(&file.name)
+                );
+                let remedy = crate::Remedy::binding_data(slot).stated();
+                notes.push(("file-name-not-given", message, Some(remedy)));
+            }
         }
         let mut input = vec![
             ("type", J::str("object")),

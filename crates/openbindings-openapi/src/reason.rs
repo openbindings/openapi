@@ -233,6 +233,7 @@ reasons! {
     "body-undeclared" CannotBeSent;
     "body-required-absent" CannotBeSent;
     "body-unsendable";
+    "file-name-unsendable" CannotBeSent;
     "parameter-value-unsendable";
     "request-unbuildable";
     // The context.

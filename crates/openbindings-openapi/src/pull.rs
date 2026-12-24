@@ -19,7 +19,7 @@ mod through;
 
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
-    binding::{BindingData, Slot},
+    binding::{BindingData, FILE_NAMES, Slot},
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
 };
@@ -4737,7 +4737,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
     let mut added = Vec::new();
     let mut dropped = Vec::new();
     let mut changed = Vec::new();
-    for location in ["path", "query", "header", "cookie"] {
+    for location in ["path", "query", "header", "cookie", FILE_NAMES] {
         let slots = |map: Option<JsonRef<'_>>| -> Vec<(String, JsonValue)> {
             map.and_then(|m| m.get(location))
                 .and_then(|l| l.members())
@@ -5077,6 +5077,10 @@ fn generated_but(
         if location == "body" {
             return member.value.as_str().as_deref() == Some(PAYLOAD_MEMBER);
         }
+        // Pull never writes a file name's slot, so a map holding one is the author's.
+        if location == FILE_NAMES {
+            return false;
+        }
         member.value.members().is_some_and(|mut slots| {
             slots.all(|slot| {
                 let Some(name) = slot.name.as_str() else {
@@ -5342,6 +5346,10 @@ fn wire(
                 }
                 continue;
             }
+            if location == FILE_NAMES {
+                locations.push((location, J::Raw(member.value.text().into_owned())));
+                continue;
+            }
             let mut slots = Vec::new();
             let mut removed = false;
             for slot in member.value.members().into_iter().flatten() {
@@ -5416,6 +5424,14 @@ fn wire(
         }
         (media, _) => media,
     };
+    // The names of files go with the form that carries them.
+    if let Some(J::Obj(locations)) = &mut map_written
+        && crate::binding::file_name_media(profile, media).is_err()
+    {
+        let kept = locations.len();
+        locations.retain(|(location, _)| location != FILE_NAMES);
+        changed |= locations.len() != kept;
+    }
     let formats =
         crate::formats::proposed(profile, media, Some(data), |_, _| true, &mut Vec::new());
     let formatted = formats.as_ref().and_then(|value| {

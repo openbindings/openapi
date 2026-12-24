@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Name the files of a `multipart/form-data` body in OpenAPI 3.x. The native request takes `filename`,
+  keyed by form member, and a member map takes slots for it, as in
+  `{"filename": {"file": "name"}, "body": "*"}`. Every binary part went as `filename="blob"`, and
+  a text part without a name. A pull now says so for each member sent as a file, and gives the slot
+  that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
+
 - Name no possible rename in a pull that stopped looking for them. Past the limit on comparisons it
   could name one operation where a full search names two. The report now says that the search
   stopped.

@@ -35,8 +35,9 @@
 //! `_charset_`, if supplied. Otherwise unlabelled form text uses UTF-8 (OA31-074).
 //!
 //! In `multipart/form-data`, each media-branch field is a part carrying its media type,
-//! with `filename="blob"` when that media type falls in the content table's last row; the
-//! client frames the parts and chooses a boundary that occurs in none of them. Under OAS's
+//! with the file name the request gives it (OA31-136), or `filename="blob"` when that media
+//! type falls in the content table's last row; the client frames the parts and chooses a
+//! boundary that occurs in none of them. Under OAS's
 //! default the client chooses a part's media type itself, so it is given the part's value,
 //! and a part whose media type it would choose otherwise than the kinds cannot be sent
 //! here (see [`client_media`]). Nor can a media-branch member whose body schema, or whose
@@ -78,7 +79,8 @@ use crate::{Message, RefusalClass};
 use crate::{
     content::{Unsendable, ValueProblem, past},
     media::{self, Form, Media},
-    stop::quoted,
+    request::{FileNames, Names},
+    stop::{Stop, quoted},
 };
 use dynamic_openapi_client::{
     Limits, PairEvent,
@@ -185,11 +187,12 @@ pub(crate) enum FieldContent {
     FramedStyle(Vec<(String, String)>),
 }
 /// One media-branch part of a `multipart/form-data` member: its media type, what the client
-/// writes as its content, and whether it carries `filename="blob"`.
+/// writes as its content, and its file name: the one given for it, or `blob` for a binary
+/// part without one.
 pub(crate) struct MediaPart {
     pub media: Option<String>,
     pub payload: Payload,
-    pub binary: bool,
+    pub filename: Option<Cow<'static, str>>,
 }
 /// What the client writes as a media-branch part's content.
 pub(crate) enum Payload {
@@ -514,6 +517,7 @@ pub(crate) fn multipart(
             return Err(Unsendable::member(name, part_name_problem(name)));
         }
         let mut parts = Vec::new();
+        let mut names = part_names(form.file_names, name, value);
         for (item, kind) in items(value, kind) {
             let piece = piece(
                 item,
@@ -537,7 +541,11 @@ pub(crate) fn multipart(
                 && declared
                     .as_ref()
                     .map_or(piece.binary(), |(_, kind)| *kind == Kind::Octets);
-            let filename = if binary { BLOB.len() } else { 0 };
+            let filename = match names.next().flatten() {
+                Some(given) => Some(Cow::Owned(given.to_owned())),
+                None => binary.then_some(Cow::Borrowed(BLOB)),
+            };
+            let named = filename.as_deref().map_or(0, str::len);
             let charged = budget
                 .part()
                 // `Content-Disposition` and `Content-Type`.
@@ -545,7 +553,11 @@ pub(crate) fn multipart(
                     budget.bytes(
                         PART_FRAMING
                             .saturating_add(name.len())
-                            .saturating_add(if binary { FILENAME_FRAMING } else { 0 })
+                            .saturating_add(if filename.is_some() {
+                                FILENAME_FRAMING.saturating_add(named)
+                            } else {
+                                0
+                            })
                             .saturating_add(if style_octets {
                                 0
                             } else {
@@ -556,28 +568,28 @@ pub(crate) fn multipart(
                     )
                 })
                 .and_then(|()| {
-                    budget.metadata(
-                        name.len()
-                            .saturating_add(filename)
-                            .saturating_add(media_len),
-                    )
+                    budget.metadata(name.len().saturating_add(named).saturating_add(media_len))
                 })
-                .and_then(|()| charges.part(filename.saturating_add(media_len), limits));
+                .and_then(|()| charges.part(named.saturating_add(media_len), limits));
             if charged.is_none() {
                 return Err(failed(&budget, &charges, form_work_limit(limits)));
             }
             // Its headers' and content's writes: the disposition and its closing quote,
-            // the name, `filename="blob"` in three, the `Content-Type` line in two, the blank
-            // line, and the content.
+            // the name, the file name and what stands around it in three, the `Content-Type`
+            // line in two, the blank line, and the content.
             charges.written(
                 4usize
                     .saturating_add(units(name.len()))
-                    .saturating_add(if binary { 3 } else { 0 })
+                    .saturating_add(if filename.is_some() { 2 } else { 0 })
+                    .saturating_add(units(named))
                     .saturating_add(units(media_len))
                     .saturating_add(units(piece.octets.len())),
             );
             if let Some(media) = media {
                 charges.collide(media.as_bytes(), limits.boundary_attempts);
+            }
+            if let Some(filename) = &filename {
+                charges.collide(filename.as_bytes(), limits.boundary_attempts);
             }
             charges.collide(&piece.octets, limits.boundary_attempts);
             let taken = |cause: &dynamic_openapi_client::Diagnostic| {
@@ -623,7 +635,7 @@ pub(crate) fn multipart(
             parts.push(MediaPart {
                 media: (!style_octets).then_some(piece.media),
                 payload,
-                binary,
+                filename,
             });
         }
         if parts.is_empty() {
@@ -710,8 +722,8 @@ pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, Strin
                 )
                 .as_bytes(),
             );
-            if part.binary {
-                bytes.extend_from_slice(b"; filename=\"blob\"");
+            if let Some(filename) = part.filename {
+                bytes.extend_from_slice(format!("; filename=\"{filename}\"").as_bytes());
             }
             if let Some(media) = part.media {
                 bytes.extend_from_slice(b"\r\nContent-Type: ");
@@ -738,9 +750,10 @@ const PART_FRAMING: usize = 2 + BOUNDARY + 2 + 38 + 1 + 4 + 2;
 /// The boundary's octets, whichever attempt the client chooses: `openapi-boundary-` and the
 /// attempt's 16 lowercase hexadecimal digits.
 const BOUNDARY: usize = 33;
-/// The filename a binary part carries, and `; filename="` with its closing `"` around it.
+/// The filename of a binary part whose file has no given name.
 const BLOB: &str = "blob";
-const FILENAME_FRAMING: usize = 12 + BLOB.len() + 1;
+/// `; filename="` and its closing `"`.
+const FILENAME_FRAMING: usize = 12 + 1;
 /// CR LF and `Content-Type: ` before a media-branch part's media type.
 const CONTENT_TYPE_FRAMING: usize = 16;
 /// The close delimiter: `--`, the boundary, `--` and CR LF.
@@ -924,8 +937,7 @@ impl Charges {
 }
 
 /// Each media-branch field's parts as the client takes them, none for a style-branch field:
-/// a part carries its media type, and a binary one `filename="blob"`; its content is
-/// octets, or under OAS's default a value whose media type the client chooses as the
+/// a part carries its media type and its file name; its content is octets, or under OAS's default a value whose media type the client chooses as the
 /// adapter did.
 pub(crate) fn client_parts(fields: &[Field]) -> Vec<Vec<Part<'_>>> {
     fields
@@ -944,10 +956,9 @@ pub(crate) fn client_parts(fields: &[Field]) -> Vec<Vec<Part<'_>>> {
                             .as_deref()
                             .expect("client media parts carry Content-Type"),
                     );
-                    if piece.binary {
-                        part.filename(BLOB)
-                    } else {
-                        part
+                    match piece.filename.as_deref() {
+                        Some(filename) => part.filename(filename),
+                        None => part,
                     }
                 })
                 .collect(),
@@ -2036,11 +2047,47 @@ pub(crate) struct FormProjection {
     pub members: Vec<(String, Projected)>,
     /// String schemas annotated for binary data whose form media defaults to text/plain.
     pub legacy_binary: Vec<String>,
+    /// Members sent as files, for which a binding can give a name (OA31-136).
+    pub files: Vec<FormFile>,
     /// Index, deepObject style and required flag of each styled member.
     pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
     pub missing_part_media: Vec<String>,
     pub unusable_members: Vec<(String, Message, crate::Remedy)>,
+}
+
+/// A form member sent as a file.
+pub(crate) struct FormFile {
+    pub name: String,
+    /// Whether the member is an array of files.
+    pub array: bool,
+    /// Whether it goes as `blob` without a name, as a part of octets does.
+    pub blob: bool,
+}
+
+impl FormFile {
+    /// What a pull says of the name, in the words of the header that carries it. `member` is a
+    /// free name for the operation's input member that would hold it.
+    pub fn message(&self, member: &str) -> String {
+        let (name, member) = (quoted(&self.name), quoted(member));
+        let (sent, names, value) = if self.array {
+            (
+                "as files, each",
+                "the files' own names",
+                "an array of one string or null per file",
+            )
+        } else {
+            ("as a file", "the file's own name", "a string")
+        };
+        let filename = if self.blob {
+            "with filename=\"blob\""
+        } else {
+            "without a filename"
+        };
+        format!(
+            "The multipart member {name} is sent {sent} {filename} in its Content-Disposition. To send {names}, add the member {member}, {value}, to the operation's input, and \"filename\": {{{name}: {member}}} beside \"body\" in the binding's input (OA31-136)."
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -2266,6 +2313,16 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                             excluded,
                         ));
                 }
+                if multipart
+                    && (kind == Kind::Octets
+                        || (declared.as_ref()).is_some_and(|(media, _)| file_media(media)))
+                {
+                    out.files.push(FormFile {
+                        name: name.to_owned(),
+                        array,
+                        blob: kind == Kind::Octets,
+                    });
+                }
                 match kind {
                     Kind::Octets if array => Projected::Base64Items {
                         nullable: rules.nullable(&property),
@@ -2287,6 +2344,13 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                                 && uncoded_string(&s)
                         }) {
                             out.legacy_binary.push(name.to_owned());
+                            if multipart {
+                                out.files.push(FormFile {
+                                    name: name.to_owned(),
+                                    array,
+                                    blob: false,
+                                });
+                            }
                         }
                         Projected::AsDeclared
                     }
@@ -2321,6 +2385,12 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         return Err(ProjectionProblem::MissingPartMedia(name.to_owned()));
     }
     Ok(out)
+}
+
+/// Whether a declared `contentType` says a text part is a file, such as `text/csv`: one that
+/// is neither JSON nor `text/plain`, which plain form values have too.
+fn file_media(media: &str) -> bool {
+    Media::parse(media).is_some_and(|m| !m.json() && !m.is("text", "plain"))
 }
 
 pub(crate) fn requires_member(schema: Option<&Value>, name: &str) -> bool {
@@ -2643,6 +2713,7 @@ pub(crate) fn send_fields<'a>(
     query: Option<&str>,
     fields: &[(String, Value)],
     choices: impl Fn(&str) -> Option<&'a str>,
+    names: Option<&FileNames>,
     formats: Option<JsonRef<'_>>,
     openapi32: bool,
 ) -> dynamic_openapi_client::RequestBuilder {
@@ -2654,24 +2725,40 @@ pub(crate) fn send_fields<'a>(
     let parts: Vec<_> = fields
         .iter()
         .map(|(name, value)| {
-            choices(name).and_then(|media| {
-                Some(
-                    value
-                        .elements()?
-                        .filter(|v| openapi32 || v.kind() != ValueKind::Null)
-                        .map(|v| Part::value(v).media_type(media))
-                        .collect::<Vec<_>>(),
-                )
-            })
+            let media = choices(name);
+            let given = names.and_then(|names| names.get(name)).map(|n| &n.given);
+            let given = match given {
+                Some(Names::Items(given)) => given.as_slice(),
+                _ => &[],
+            };
+            if media.is_none() && given.is_empty() {
+                return None;
+            }
+            let filename = |index: usize| given.get(index)?.as_deref();
+            Some(
+                value
+                    .elements()?
+                    .enumerate()
+                    .filter(|(_, v)| openapi32 || v.kind() != ValueKind::Null)
+                    .map(|(index, v)| described(Part::value(v), media, filename(index)))
+                    .collect::<Vec<_>>(),
+            )
         })
         .collect();
     let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
+        let filename = match names.and_then(|names| names.get(name)).map(|n| &n.given) {
+            Some(Names::One(filename)) => Some(filename.as_str()),
+            _ => None,
+        };
         let field = match (parts, choices(name)) {
             (Some(items), _) => FormField::parts(name.as_str(), items),
             // OA32-030 retains OA31-080's null omission even for an explicit
             // media choice. Leave a null as a plain field for the encoder.
-            (None, Some(media)) if value.kind() != ValueKind::Null => {
-                FormField::part(name.as_str(), Part::value(value.clone()).media_type(media))
+            (None, media)
+                if (media.is_some() || filename.is_some()) && value.kind() != ValueKind::Null =>
+            {
+                let part = described(Part::value(value.clone()), media, filename);
+                FormField::part(name.as_str(), part)
             }
             _ => FormField::exact(name.as_str(), value.clone()),
         };
@@ -2690,6 +2777,92 @@ pub(crate) fn send_fields<'a>(
         Some(name) => input.querystring_fields(name, fields),
         None => input.form_fields(fields),
     }
+}
+
+/// A part with the media type and the file name chosen for it, if any.
+fn described<'a>(part: Part<'a>, media: Option<&'a str>, filename: Option<&'a str>) -> Part<'a> {
+    let part = match media {
+        Some(media) => part.media_type(media),
+        None => part,
+    };
+    match filename {
+        Some(filename) => part.filename(filename),
+        None => part,
+    }
+}
+
+/// The name given for each part of member `name`, in the order of [`items`].
+fn part_names<'n>(
+    names: Option<&'n FileNames>,
+    name: &str,
+    value: JsonRef<'n>,
+) -> impl Iterator<Item = Option<&'n str>> + use<'n> {
+    let given = names.and_then(|names| names.get(name)).map(|n| &n.given);
+    let (one, items) = match given {
+        Some(Names::One(name)) => (Some(Some(name.as_str())), None),
+        Some(Names::Items(names)) => (None, value.elements().map(|items| items.zip(names))),
+        None => (None, None),
+    };
+    let items = (items.into_iter().flatten())
+        .filter(|(item, _)| item.kind() != JsonKind::Null)
+        .map(|(_, name)| name.as_deref());
+    one.into_iter().chain(items)
+}
+
+/// Refuse a file name the form cannot carry (OA31-136): one whose member gives no part or is
+/// serialized by style, one string for an array member or an array for any other, or an array
+/// that does not match the member's items. A US-ASCII form takes ASCII names (OA31-074).
+pub(crate) fn check_file_names(
+    names: &FileNames,
+    body: JsonRef<'_>,
+    form: Form<'_>,
+) -> Result<(), Stop> {
+    // The form's own reader refuses a body that is not an object.
+    if body.kind() != JsonKind::Object {
+        return Ok(());
+    }
+    let rules = form.rules(true);
+    let ascii = (body.get("_charset_").and_then(|charset| charset.as_str()))
+        .is_some_and(|charset| charset.eq_ignore_ascii_case("us-ascii"));
+    for (member, name) in names.iter() {
+        if ascii && !name.ascii() {
+            return Err(name.refused(
+                member,
+                "it is not ASCII, and the form's _charset_ is US-ASCII (OA31-074)",
+            ));
+        }
+        let encoding = form.encoding.and_then(|e| e.get(member));
+        let value = body.get(member).filter(|v| v.kind() != JsonKind::Null);
+        let items = value.and_then(|v| v.elements());
+        let why = match (&name.given, value) {
+            (Names::Items(names), None) if names.iter().all(Option::is_none) => continue,
+            (_, None) => "the body has no value for that member",
+            (_, Some(_)) if rules.styled(encoding.as_ref()) => {
+                "the member's Encoding Object sets style, explode or allowReserved, so it is sent as a form value and not as a file"
+            }
+            (Names::One(_), Some(_)) if items.is_some() => {
+                "the member is an array, which takes an array of one name or null per item"
+            }
+            (Names::Items(_), Some(_)) if items.is_none() => {
+                "the member is one file, which takes one string"
+            }
+            (Names::One(_), Some(_)) => continue,
+            (Names::Items(names), Some(_)) => {
+                let items: Vec<_> = items.into_iter().flatten().map(|v| v.kind()).collect();
+                if items.len() != names.len() {
+                    "the member's array has another number of items"
+                } else if (items.iter().zip(names))
+                    .any(|(item, name)| *item == JsonKind::Null && name.is_some())
+                {
+                    "it names an item that is null, which is not sent"
+                } else {
+                    continue;
+                }
+            }
+        };
+        return Err(name.refused(member, why));
+    }
+    Ok(())
 }
 
 /// Prepare logical fields for shapes and codings the client serializes itself.

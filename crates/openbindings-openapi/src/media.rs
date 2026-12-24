@@ -566,6 +566,8 @@ pub(crate) struct Form<'a> {
     pub schema_issue: Option<&'a crate::form_schema::SchemaIssue>,
     pub encoding: Option<&'a Value>,
     pub part_media: Option<openbindings::JsonRef<'a>>,
+    /// The names of the body's files, which [`crate::form::check_file_names`] admitted.
+    pub file_names: Option<&'a crate::request::FileNames>,
     /// Whether the body is read under the 3.0 kind, whose form rules differ (OA30-014 to
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
     /// on `format` and its Schema Object's one `type` name.
@@ -1852,6 +1854,7 @@ impl RequestMedia {
             schema_issue,
             encoding: key.encoding.as_ref(),
             part_media: None,
+            file_names: None,
             openapi30: self.openapi30,
             openapi32: self.openapi32,
             binary_format_default: self.binary_format_default,
