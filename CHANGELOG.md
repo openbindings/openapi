@@ -19,6 +19,15 @@
 - Answer `implicit_request_media` for a QUERY body and for a body of a method under
   `additionalOperations`, so that a refresh can warn when their format comes open.
 
+- Give one value for each record or event of a final 2xx in OpenAPI 3.0 and 3.1, as it arrives,
+  where the binding sets `responseRecords` to `true`. It applies to JSON Lines, NDJSON, JSON
+  text sequences and `text/event-stream`, and `$json` reads an event's JSON text. A pull of such a
+  response says how to ask for it, in the note `response-given-whole`. The member was refused.
+
+- End an OpenAPI 3.2 call whose content is cut off inside a malformed NDJSON or JSON text sequence
+  record with `ERR_EXECUTION_FAILED`. That record had not ended, so the cut decides. The call ended
+  with `openbindings.openapi.response` where a CR or a missing first separator had spoiled it.
+
 - Ask for `media` where a patch document type, such as `application/json-patch+json` or
   `application/xml-patch+xml`, stands beside another declared type, under any method. A
   POST declaring JSON Patch and `text/plain` was sent as JSON Patch. In OpenAPI 3.2 a QUERY

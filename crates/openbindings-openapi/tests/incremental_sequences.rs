@@ -1,5 +1,6 @@
-//! The 3.2 kind: a final 2xx in a JSON sequence media type delivers each record as its own
-//! output, with the binding's `output` applied once to each, whether the
+//! A final 2xx in a JSON sequence media type delivers each record as its own output under the
+//! 3.2 kind, and under the 3.0 and 3.1 kinds where the binding sets `responseRecords`, with
+//! the binding's `output` applied once to each, whether the
 //! host offers the content while receiving it or retains it whole, and when the content is
 //! cut off. An ordinary `application/json` array stays one output.
 #[path = "support/sdk.rs"]
@@ -145,9 +146,14 @@ impl Transport for Host {
     }
 }
 
-/// A GET of `/records`, with the binding's `output` when given. Its 200 is one array of
-/// objects for [`JSON`], and otherwise records of objects in either sequence media type.
+/// A GET of `/records` under OpenAPI 3.2, with the binding's `output` when given. Its 200 is
+/// one array of objects for [`JSON`], and otherwise records of objects in either sequence
+/// media type.
 fn request(media: &str, output: Option<Value>) -> BindingRequest {
+    asked(KIND_32, "3.2.1", media, output)
+}
+/// The same request under `kind`, which asks for records where the kind needs that.
+fn asked(kind: &str, version: &str, media: &str, output: Option<Value>) -> BindingRequest {
     let content = if media == JSON {
         json!({"application/json": {"schema": {"type": "array", "items": {"type": "object"}}}})
     } else {
@@ -157,7 +163,7 @@ fn request(media: &str, output: Option<Value>) -> BindingRequest {
         })
     };
     let document = json!({
-        "openapi": "3.2.1",
+        "openapi": version,
         "info": {"title": "Records", "version": "1"},
         "servers": [{"url": "https://records.example.test"}],
         "paths": {"/records": {"get": {"responses": {"200": {"description": "records",
@@ -165,17 +171,43 @@ fn request(media: &str, output: Option<Value>) -> BindingRequest {
     });
     let data = json!({"document": document.to_string()}).to_string();
     let mut binding = json!({"path": "/records", "method": "get"});
+    if kind != KIND_32 {
+        binding["responseRecords"] = json!(true);
+    }
     if let Some(output) = output {
         binding["output"] = output;
     }
-    sdk::request(KIND_32, &data, &binding, None)
+    sdk::request(kind, &data, &binding, None)
 }
 
 /// The outputs of [`request`] for the host's media through `host`, and the terminal's code.
+/// The earlier kinds, asked for records, must give the same and read the host as far.
 async fn call(host: &Host, output: Option<Value>) -> (Vec<String>, Result<(), String>) {
+    let mut earlier = vec![];
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let host = Host {
+            requests: Rc::default(),
+            offers: Rc::default(),
+            refused: Rc::default(),
+            ..host.clone()
+        };
+        let request = asked(kind, version, host.media, output.clone());
+        let provider = OpenApi::default().with_transport(host.clone());
+        let (values, terminal) = sdk::drive(&provider, request, &["{}"]).await;
+        let ended = (values, terminal.map_err(|error| error.code().to_owned()));
+        earlier.push((version, ended, host.offers.get(), host.refused.get()));
+    }
+    let (offers, refused_before) = (host.offers.get(), host.refused.get());
     let provider = OpenApi::default().with_transport(host.clone());
     let (values, terminal) = sdk::drive(&provider, request(host.media, output), &["{}"]).await;
-    (values, terminal.map_err(|error| error.code().to_owned()))
+    let ended = (values, terminal.map_err(|error| error.code().to_owned()));
+    for (version, same, offered, refused) in earlier {
+        assert_eq!(same, ended, "{version}");
+        assert_eq!(offered, host.offers.get() - offers, "{version}");
+        // The host's flag stays set from an earlier call through it.
+        assert!(refused_before || refused == host.refused.get(), "{version}");
+    }
+    ended
 }
 
 fn texts(values: &[&str]) -> Vec<String> {
@@ -331,7 +363,7 @@ async fn content_cut_off_delivers_the_same_ended_records_offered_or_retained() {
         &'static [&'static str],
         &'static str,
     );
-    let cases: [Case; 14] = [
+    let cases: [Case; 16] = [
         // Vector S32-061. The last line has no line feed, so the content was cut off in it,
         // though its octets are JSON.
         (JSONL, &["1\n2", "\n3"], None, &["1", "2"], FAILED),
@@ -347,6 +379,9 @@ async fn content_cut_off_delivers_the_same_ended_records_offered_or_retained() {
         (JSONL, &["1\n2\n"], None, &["1", "2"], FAILED),
         // An NDJSON record ends with its line feed, not with the carriage return before it.
         (NDJSON, &["1\r\n2\n3\r"], None, &["1", "2"], FAILED),
+        // Vectors S153 and S32-075. A record already malformed has not ended.
+        (NDJSON, &["1\n2\r", "3"], None, &["1"], FAILED),
+        (JSON_SEQ, &["1", "\n"], None, &[], FAILED),
         // An RFC 7464 record ends at the next RS. Whitespace after it does not end it.
         (
             JSON_SEQ,

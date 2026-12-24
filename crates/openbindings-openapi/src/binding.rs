@@ -1,4 +1,4 @@
-//! Binding data under the kinds: `{path, method, media?, partMedia?, responseMedia?, input?, output?, failure?}`.
+//! Binding data under the kinds: `{path, method, media?, partMedia?, responseMedia?, responseRecords?, input?, output?, failure?}`.
 //!
 //! The data is closed. Any other member makes it not valid under the kind, except members
 //! whose names begin with `x-`, which carry no meaning. `input` and `output` are each a
@@ -44,7 +44,7 @@ impl Unacted {
         Self { cause, pointer }
     }
 }
-const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
+const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, responseRecords, input, output, failure and members beginning x-";
 const INPUT_SHAPE: &str = "the input location must be an object of parameter or file name slots";
 const OUTPUT_SHAPE: &str = "the header slots must be an object of field names and output members";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
@@ -69,6 +69,8 @@ const RESPONSE_MEDIA: Unacted = Unacted::invalid(
     "responseMedia is not a media type with no *, CR, LF or q parameter",
     "/responseMedia",
 );
+const RESPONSE_RECORDS: Unacted =
+    Unacted::invalid("responseRecords takes only true", "/responseRecords");
 const INPUT: Unacted = Unacted::invalid(
     "input is neither a member map nor a JSONata expression",
     "/input",
@@ -93,6 +95,8 @@ pub(crate) struct BindingData<'a> {
     pub part_media: Option<JsonRef<'a>>,
     /// The representation selected for final success content.
     pub response_media: Option<crate::media::Media>,
+    /// Whether a final 2xx of records or events gives one value for each (OA31-137).
+    pub response_records: bool,
     /// The member map, when `input` is one; without it the input is the native request.
     pub input: Option<JsonRef<'a>>,
     /// The response keys `failure` maps, empty without `failure`.
@@ -481,6 +485,15 @@ impl<'a> BindingData<'a> {
                 ));
             }
         }
+        if matches!(kind, crate::Kind::Swagger20 | crate::Kind::OpenApi32)
+            && data.get("responseRecords").is_some()
+        {
+            return Err(Unacted::member(
+                "responseRecords is available only under the OpenAPI 3.0 and 3.1 kinds. Under OpenAPI 3.2 each record or event is a value without it",
+                "",
+                "responseRecords",
+            ));
+        }
         if kind != crate::Kind::OpenApi32 {
             if data.get("additionalMethod").is_some() {
                 return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
@@ -519,6 +532,7 @@ impl<'a> BindingData<'a> {
             (None, None, None, None, Vec::new(), None);
         let mut additional = false;
         let mut response_media = None;
+        let mut response_records = false;
         let mut part_media = None;
         let mut array_format = None;
         let mut expressions = Expressions::default();
@@ -619,6 +633,9 @@ impl<'a> BindingData<'a> {
                             .ok_or(RESPONSE_MEDIA)?,
                     );
                 }
+                "responseRecords" => {
+                    response_records = value.as_bool().filter(|&b| b).ok_or(RESPONSE_RECORDS)?;
+                }
                 "input" => match value.kind() {
                     JsonKind::String => expressions.input = Some(value.as_str().ok_or(INPUT)?),
                     JsonKind::Object => {
@@ -668,6 +685,7 @@ impl<'a> BindingData<'a> {
             part_media,
             array_format,
             response_media,
+            response_records,
             input,
             failure,
             output,
@@ -828,6 +846,8 @@ mod tests {
             r#"{"path":"a","method":"get"}"#,
             r#"{"path":"/a"}"#,
             r#"{"path":"/a","method":"get","media":1}"#,
+            r#"{"path":"/a","method":"get","responseRecords":false}"#,
+            r#"{"path":"/a","method":"get","responseRecords":"true"}"#,
             r#"{"path":"/a","method":"get","output":[]}"#,
             r#"{"path":"/a","method":"get","output":{"status":"s"}}"#,
             r#"{"path":"/a","method":"get","output":{"body":1}}"#,

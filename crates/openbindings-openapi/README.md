@@ -6,7 +6,7 @@ for three private kinds and an experimental private preview kind. Its `OpenApi<T
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
-| `local.openapi-3.2.r4` | `openapi` 3.2.x, read under OpenAPI 3.2.1; [sequence records](#32-sequence-records) | `KIND_32` | 3.2.1 |
+| `local.openapi-3.2.r4` | `openapi` 3.2.x, read under OpenAPI 3.2.1; [records and events](#records-and-events) | `KIND_32` | 3.2.1 |
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
 | `local.openapi-2.0.r3` | `swagger` `"2.0"`; an experimental partial [preview](#swagger-20-preview) | `KIND_20` | — |
@@ -14,10 +14,16 @@ for three private kinds and an experimental private preview kind. Its `OpenApi<T
 The unreleased `local.openapi-3.2.r3` label is retired: every role refuses it as an
 unknown kind ([roles and kinds](#roles-and-kinds)).
 
-### 3.2 sequence records
+### Records and events
 
-Under `local.openapi-3.2.r4`, a final 2xx JSON sequence is read record by record, and a
-final 2xx event stream event by event:
+A final 2xx JSON sequence is read record by record, and a final 2xx event stream event by
+event, always under `local.openapi-3.2.r4`, and under the 3.0 and 3.1 kinds where the binding
+sets `responseRecords` (OA31-137 to OA31-143):
+
+```json
+{"path": "/chat", "method": "post", "responseMedia": "text/event-stream", "responseRecords": true,
+ "output": "data = '[DONE]' ? () : $json(data)"}
+```
 
 - A final 2xx response whose content is a JSON sequence the binding accepts
   (`application/json-seq` or a `+json-seq` type, `application/jsonl` or
@@ -35,10 +41,11 @@ final 2xx event stream event by event:
   carried over, no reconnection. The binding's `output` applies to each event once.
 - An empty sequence, or a stream that dispatches no event, delivers no output values.
   An empty line in `application/x-ndjson`, which a server can send to keep a quiet connection
-  open, is no record (OA32-021). In `application/jsonl` a blank line is malformed.
+  open, is no record (OA31-138, OA32-021). In `application/jsonl` a blank line is malformed.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
-  JSON sequence or event stream is read whole, as one array of its records or events, for
-  `failure` mapping and diagnostics; it is `[]` when there are none. A 204, a 304, an empty 205 and a response to HEAD
+  JSON sequence or event stream is read whole for `failure` mapping and diagnostics: in 3.2 as
+  one array of its records or events, `[]` when there are none, and in 3.0 and 3.1 as the one
+  value it gives without `responseRecords`. A 204, a 304, an empty 205 and a response to HEAD
   have no content to read, whatever their `Content-Type`.
 - When a record is malformed, a mapping fails or the body fails, the values already
   delivered stay delivered, and the call then fails (`openbindings.openapi.response`, or
@@ -52,8 +59,11 @@ final 2xx event stream event by event:
 Records and events are delivered as they arrive only when the transport offers the
 content through its `TransportReport` while receiving it. Otherwise they are read from the
 retained content once the response ends. Either way, the configured limits still apply.
-The kind promises no unbounded streaming, and no streaming on every host. The 3.1 and 3.0
-kinds read every response whole, an event stream as one string.
+The kinds promise no unbounded streaming, and no streaming on every host. A stream that never
+ends goes on until the caller cancels or `limits.body_bytes` is reached, which counts every
+octet of it, also those of records already delivered. Raise that limit for a long stream.
+Without `responseRecords`, a 3.0 or 3.1 binding gives such content as one value once it is
+complete, an event stream as one string.
 
 ## Embedding
 
@@ -397,10 +407,10 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 642 vectors give 629 passes and 9 refusals, with 4 known differences,
+the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
-and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 169 merged vectors, 68 for 3.1, 11 for 3.0 and 90 for 3.2, and hold 18
+and the 3.0 delta corpus's 98 vectors give 98 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 130 merged vectors, 32 for 3.1, 8 for 3.0 and 90 for 3.2, and hold 18
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -524,6 +534,7 @@ add the request media, member maps and response keys:
 | `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
+| `responseRecords` | `true`, in 3.0 and 3.1 only | Gives one value for each record or event of a final 2xx, as it arrives ([records and events](#records-and-events), OA31-137) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -1406,10 +1417,10 @@ How content becomes a value:
   `openbindings.openapi.response`.
 - **Typed zero-length representations** follow the same decoding rules as other
   representations. Empty text and empty binary data both yield `""`. Empty JSON
-  fails decoding. In 3.2 a final 2xx JSON Lines, NDJSON or JSON text sequence the
+  fails decoding. In 3.2, or with `responseRecords`, a final 2xx JSON Lines, NDJSON or JSON text sequence the
   binding accepts gives one value per record, and an event stream one per dispatched
-  event ([sequence records](#32-sequence-records)).
-  Any other complete JSON sequence, such as a non-2xx one, becomes one ordered array, and an
+  event ([records and events](#records-and-events)).
+  In 3.2 any other complete JSON sequence, such as a non-2xx one, becomes one ordered array, and an
   empty one yields `[]`. There an incomplete item fails the whole representation, and the
   decoder never emits a partial array. In 3.2 any other event stream, such as a non-2xx
   one, and mixed multipart remain unreadable.
@@ -2419,7 +2430,11 @@ plain `items` of a whole-sequence `schema`, constrain. What that
 is left out and reported as `sequence-constraints-not-projected`. An event stream projects
 one output value per dispatched event, which the projected `itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
 so nothing of it, `items` included, is carried into an event, and any constraint it states
-is reported the same way. Other representations follow
+is reported the same way. In 3.0 and 3.1 a new binding gives a JSON sequence or an event stream
+as one value, and `response-given-whole` says how to get each record or event instead. Pull
+keeps an authored `responseRecords` and leaves the operation's output as the author wrote it,
+since the description does not say whether its schema describes one record or the whole
+content. Other representations follow
 the ordinary media rules. A JSON type (`application/json`, `text/json` or any
 `+json` subtype) uses its schema and admits any value without one. A `text/*`
 type or another type with a `charset` parameter, including a non-sequential

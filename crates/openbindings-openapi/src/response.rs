@@ -35,11 +35,11 @@ pub(crate) enum Reader {
 }
 impl Reader {
     /// The reader of media [`incremental`] admitted.
-    pub(crate) fn new(media: &MediaType) -> Self {
+    pub(crate) fn new(media: &MediaType, kind: crate::Kind) -> Self {
         if crate::media::event_stream(media) {
             Self::Events(events::Events::new())
         } else {
-            Self::Records(sequence::Records::new(media))
+            Self::Records(sequence::Records::new(media, kind))
         }
     }
     /// Receive the next octet: the record it ends, if any.
@@ -685,7 +685,7 @@ pub(crate) fn decoded(
     ))
 }
 
-/// The media of a 2xx whose records or events the 3.2 kind delivers one at a time, judged
+/// The media of a 2xx whose records or events can be delivered one at a time, judged
 /// from its header section alone: content the status and method allow, one `Content-Type`
 /// naming a JSON sequence or `text/event-stream`, and one the binding's `responseMedia`
 /// accepts when it names one. `None` leaves the response to [`content`], which reads it

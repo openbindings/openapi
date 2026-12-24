@@ -4009,6 +4009,15 @@ impl<'a> Projector<'a> {
                 }
                 only_files = only_files && self.file(fields.schema.as_ref())?;
                 let key = media.canonical();
+                if matches!(self.kind, Kind::OpenApi30 | Kind::OpenApi31)
+                    && crate::media::item_sequence(&media)
+                    && !keys.contains_key(&key)
+                {
+                    let message = one_value_note(&media);
+                    self.charge(message.len())?;
+                    let remedy = crate::Remedy::binding_data("/responseRecords").stated();
+                    notes.push(("response-given-whole", message, Some(remedy)));
+                }
                 if typed_wildcard {
                     typed_wildcard = matches!(key.as_str(), "*/*" | "application/*")
                         && match fields.schema {
@@ -4124,6 +4133,27 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
         exact.push(default);
     }
     exact
+}
+
+/// What a pull says of a success response in records or events, which a 3.0 or 3.1 binding
+/// gives as one value unless it asks for each (OA31-137, OA31-143).
+fn one_value_note(media: &Media) -> String {
+    let events = crate::media::event_stream(media);
+    let (item, output) = if events {
+        (
+            "event",
+            "make the operation's output describe one event, an object with the string \"data\" and any \"event\", \"id\" and \"retry\" it has. If the data is JSON text, also set \"output\" to \"$json(data)\" and describe that JSON value instead (OA31-137, OA31-143)",
+        )
+    } else {
+        (
+            "record",
+            "make the operation's output describe one record (OA31-137)",
+        )
+    };
+    let media = crate::stop::quoted(&media.canonical());
+    format!(
+        "The response content {media} is given as one value, and only once it is complete. To get one value for each {item} as it arrives, set \"responseMedia\" to {media} and \"responseRecords\" to true in the binding's data, and {output}."
+    )
 }
 
 /// Whether a sequential response's whole-sequence schema says anything a one-record value

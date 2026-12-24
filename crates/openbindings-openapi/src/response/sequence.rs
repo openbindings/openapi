@@ -4,9 +4,15 @@
 use super::{InvocationError, JsonLimits, JsonValue, Limits, MediaType, Unread};
 
 fn invalid() -> Unread {
+    invalid_under("(OA32-021)")
+}
+
+/// An invalid or incomplete record, under the rule that says so.
+fn invalid_under(rule: &'static str) -> Unread {
     // A location within our temporary array is not a location on the wire.
     Unread::MalformedJson(
-        "the complete JSON sequence has an invalid or incomplete record (OA32-021)".into(),
+        crate::Message::from("the complete JSON sequence has an invalid or incomplete record ")
+            .fixed(rule),
         None,
     )
 }
@@ -20,9 +26,9 @@ fn unlocated(error: Unread) -> Unread {
 }
 
 /// An error already returned, to return again.
-fn again(error: &Unread) -> Unread {
+fn again(error: &Unread, rule: &'static str) -> Unread {
     match *error {
-        Unread::MalformedJson(..) => invalid(),
+        Unread::MalformedJson(..) => invalid_under(rule),
         Unread::Bound(limit, maximum) => Unread::Bound(limit, maximum),
         Unread::ValueLimit(maximum) => Unread::ValueLimit(maximum),
         _ => InvocationError::execution_failed().into(),
@@ -167,7 +173,7 @@ pub(super) fn read(
     .map_err(unlocated)
 }
 
-/// Incremental delivery of a JSON-based sequence (OA32-021, OA32-034). Each record is its
+/// Incremental delivery of a JSON-based sequence (OA31-138, OA32-021, OA32-034). Each record is its
 /// own value as soon as its end is received, and is checked as `read` checks it: the same
 /// framing, the same JSON validation, exact numbers and last-occurrence member names. Only
 /// the record being received is kept, within the room `read` would leave for it.
@@ -185,6 +191,8 @@ pub(super) fn read(
 ///   of every record before any JSON.
 pub(crate) struct Records {
     mode: Framing,
+    /// The rule of the source's kind that an unreadable record breaks.
+    rule: &'static str,
     /// `JsonLimits::max_bytes`, the bound of `read`'s array.
     max: usize,
     /// Octets received, counted against `limits.body_bytes`.
@@ -217,6 +225,8 @@ struct Part {
     over: bool,
     /// NDJSON: the previous octet was a CR, which must end the line.
     cr: bool,
+    /// The record cannot be read, whatever follows until it ends.
+    broken: bool,
     /// The octets received, up to two.
     octets: u8,
 }
@@ -229,9 +239,13 @@ enum State {
 }
 
 impl Records {
-    pub(crate) fn new(media: &MediaType) -> Self {
+    pub(crate) fn new(media: &MediaType, kind: crate::Kind) -> Self {
         Self {
             mode: Framing::of(media),
+            rule: match kind {
+                crate::Kind::OpenApi32 => "(OA32-021)",
+                _ => "(OA31-138)",
+            },
             max: JsonLimits::default().max_bytes,
             received: 0,
             last: None,
@@ -265,16 +279,19 @@ impl Records {
     fn open(&self) -> Result<(), Unread> {
         match &self.state {
             State::Open => Ok(()),
-            State::Failed(error) => Err(again(error)),
+            State::Failed(error) => Err(again(error, self.rule)),
             State::Finished => Err(InvocationError::execution_failed().into()),
         }
     }
 
     fn settle<T>(&mut self, result: Result<T, Unread>) -> Result<T, Unread> {
-        if let Err(error) = &result {
-            self.state = State::Failed(again(error));
-        }
-        result
+        result.map_err(|error| {
+            self.state = State::Failed(again(&error, self.rule));
+            match error {
+                Unread::MalformedJson(..) => invalid_under(self.rule),
+                error => error,
+            }
+        })
     }
 
     fn receive(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
@@ -292,14 +309,19 @@ impl Records {
                     Ok(None)
                 }
             }
-            Framing::RecordSeparator if first => Err(invalid()),
             Framing::Ndjson if byte == b'\n' && self.part.octets == u8::from(self.part.cr) => {
                 self.part = Part::default();
                 Ok(None)
             }
             Framing::JsonLines | Framing::Ndjson if byte == b'\n' => self.record(limits).map(Some),
-            Framing::Ndjson if self.part.cr => Err(invalid()),
             mode => {
+                // Octets before the first RS, or a CR that no LF follows, spoil the record.
+                // It fails once it ends, and content cut off before then decides nothing.
+                self.part.broken |= match mode {
+                    Framing::RecordSeparator => first,
+                    Framing::Ndjson => self.part.cr,
+                    Framing::JsonLines => false,
+                };
                 self.part.cr = matches!(mode, Framing::Ndjson) && byte == b'\r';
                 self.add(byte);
                 Ok(None)
@@ -330,6 +352,9 @@ impl Records {
         part.started = true;
         part.octets = part.octets.saturating_add(1).min(2);
         part.last = byte;
+        if part.broken {
+            return;
+        }
         let blank = whitespace(byte);
         if part.first.is_none() {
             if blank {
@@ -356,7 +381,7 @@ impl Records {
         let Some(first) = part.first else {
             return Err(invalid());
         };
-        if !self.mode.complete(first, part.last) {
+        if part.broken || !self.mode.complete(first, part.last) {
             return Err(invalid());
         }
         if self.delivered.saturating_add(1) >= limits.nodes {
@@ -528,7 +553,7 @@ mod tests {
     /// Each delivered record with the index of the octet that ended it, the length for
     /// `finish`, and where an error came.
     fn deliveries(media: &str, bytes: &[u8], limits: &Limits) -> Deliveries {
-        let mut records = Records::new(&MediaType::parse(media).unwrap());
+        let mut records = Records::new(&MediaType::parse(media).unwrap(), crate::Kind::OpenApi32);
         let mut delivered = Vec::new();
         for (at, &byte) in bytes.iter().enumerate() {
             match records.push(byte, limits) {
@@ -685,7 +710,8 @@ mod tests {
             assert_eq!(delivered, at(expected), "{media} {bytes:?}");
         }
         for media in MEDIA {
-            let mut records = Records::new(&MediaType::parse(media).unwrap());
+            let mut records =
+                Records::new(&MediaType::parse(media).unwrap(), crate::Kind::OpenApi32);
             assert!(records.finish(&limits).unwrap().is_none());
             assert!(records.finish(&limits).unwrap().is_none());
             assert!(records.push(b'1', &limits).is_err());
@@ -704,11 +730,12 @@ mod tests {
             ("application/jsonl", "\"a\nb\"", 0, 2),
             ("application/jsonl", "1\n{", 1, 3),
             ("application/jsonl", long.as_str(), 1000, 2001),
-            ("application/x-ndjson", "1\n2\r3\n", 1, 4),
+            ("application/x-ndjson", "1\n2\r3\n", 1, 5),
             ("application/x-ndjson", "1\n2", 1, 3),
             ("application/json-seq", "\x1e1\n\x1e1\x1e2\n", 1, 5),
             ("application/json-seq", "\x1e1\n\x1e", 1, 4),
-            ("application/json-seq", "1\n", 0, 0),
+            ("application/json-seq", "1\n", 0, 2),
+            ("application/json-seq", "1\n\x1e2\n", 0, 2),
         ] {
             let (records, end) = deliveries(media, bytes.as_bytes(), &limits);
             assert_eq!(records.len(), delivered, "{media} {bytes:?}");
@@ -725,7 +752,10 @@ mod tests {
             );
         }
         // The error ends the sequence.
-        let mut records = Records::new(&MediaType::parse("application/jsonl").unwrap());
+        let mut records = Records::new(
+            &MediaType::parse("application/jsonl").unwrap(),
+            crate::Kind::OpenApi32,
+        );
         assert!(records.push(b'[', &limits).unwrap().is_none());
         let failed = format!("{:?}", records.push(b'\n', &limits).map(|_| ()));
         assert!(failed.starts_with("Err(MalformedJson("), "{failed}");
@@ -904,7 +934,10 @@ mod tests {
             nodes: usize::MAX,
             ..Limits::default()
         };
-        let mut records = Records::new(&MediaType::parse("application/x-ndjson").unwrap());
+        let mut records = Records::new(
+            &MediaType::parse("application/x-ndjson").unwrap(),
+            crate::Kind::OpenApi32,
+        );
         let count = (JsonLimits::default().max_bytes / 8).min(100_000);
         for _ in 0..count {
             for &byte in b"[12]\n" {
