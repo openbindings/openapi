@@ -78,14 +78,60 @@
   no longer counts the sources the client has read, a number that changed between
   a preflight and a call.
 
+- Read an empty Swagger 2.0 reply as success without a value where its response
+  declares no `schema`. One labelled `application/json` failed after the request
+  was sent, and one labelled `text/plain` gave an empty string.
+
+- Return a Swagger 2.0 reply whose response declares `type: file` as Base64
+  whatever its `Content-Type`. A JSON file came back as its value, a text file as
+  text, and one in another charset failed after it was sent. Pull projects such a
+  reply as a Base64 string and names no `responseMedia` for it, so an existing
+  binding of a file operation reports a changed output.
+
+- Send the `produces` of a Swagger 2.0 operation as `Accept` after a redirect to
+  another origin, where a supplied `Accept` parameter is withheld. No `Accept`
+  was sent there.
+
+- Ask before a Swagger 2.0 call goes on without an optional login that its
+  `Authorization` header parameter supplies in part. It was sent with that value
+  and without the rest of the login.
+
+- Send a Swagger 2.0 operation's `produces` as `Accept` when no response declares
+  a `schema`, and on a HEAD request. It was left out. A `produces` entry with `q` now
+  refuses such an operation too. A supplied `Accept` header parameter is the only
+  `Accept` field, where two were sent.
+
+- Require `media` for a Swagger 2.0 string or binary body under a sole `*/*` for
+  every method but PATCH, not only POST and PUT, and also when `type` is a list
+  holding `string`. Such a string was sent as JSON, in quotes. Pull withholds the
+  body, and reports the JSON convention where it applies, for those methods too.
+
+- Refuse a Swagger 2.0 body holding a `readOnly` property of an array item whose
+  schema is at its position in an `items` list. It was sent. An item whose schema
+  there refers to another file is refused too, since that file is not read.
+
+- Ask before a Swagger 2.0 call goes to a server that the `schemes` of an
+  operation in a referenced file declare, unless it is at the origin of the
+  source's `location`. The call went there unasked, so the file could move it
+  from `https` to `http`. Where the `location` gives the scheme or host of a server
+  at another origin, only `server.baseUrl` names it. Its URL at `server.url` was
+  accepted. The challenge offers every declared scheme that `server.url` can name.
+
+- Use `https` for a Swagger 2.0 operation that declares it, else `http`, when
+  context names no server. A call to an operation declaring both asked which to
+  use. Context `server.url` still names a declared one, and `server.baseUrl`
+  still replaces the base. Pull now also discloses such a default server on a
+  loopback address.
+
 - Send Swagger 2.0 path, query and header arrays under every `collectionFormat`:
   `csv`, the default, `ssv`, `tsv` and `pipes`, beside `multi` in a query. An
   operation declaring one was refused whole. An item holding the character that
   joins the items is refused before any request, and an operation declaring an
   array of arrays still is. An empty array is one empty value, so a query sends
-  it as `name=` only with `allowEmptyValue: true`. Pull writes `minItems: 1` on
-  a query array without that permission, so an existing `multi` binding reports
-  a stale input.
+  it as `name=` only with `allowEmptyValue: true`. Under `multi` it is refused
+  even then, since nothing sent would tell it from an absent parameter. Pull
+  writes `minItems: 1` on a `multi` array and on a query array without that
+  permission, so an existing `multi` binding reports a stale input.
 
 - Refuse a `null`, array or object supplied for a Swagger 2.0 path, query or
   header parameter that declares no array. A `null`, `[]` or `{}` was dropped

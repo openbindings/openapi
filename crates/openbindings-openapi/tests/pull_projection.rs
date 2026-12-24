@@ -6012,7 +6012,9 @@ async fn swagger_no_content_keeps_the_operation_but_cannot_supply_an_explicit_se
             let (wire, values) =
                 run(&pull.document, "ping", "{}", None, reply(status, None, "")).await;
             assert!(values.is_empty());
-            assert_eq!(wire.header("accept"), None);
+            // The field lists `produces` whatever the responses declare (OA20-041).
+            let accept = with_media.then_some("application/json, text/plain");
+            assert_eq!(wire.header("accept"), accept);
             let (current, _) = report(pull.document.clone()).await;
             assert_eq!(entry(&current, "ping.api")["status"], "current");
 

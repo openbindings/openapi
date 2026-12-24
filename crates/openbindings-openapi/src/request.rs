@@ -307,6 +307,9 @@ pub(crate) struct Native<'a> {
     /// pointer for the input's members no other slot names. `None` for a literal of the
     /// binding.
     pub body_at: Option<String>,
+    /// The field that goes in place of a supplied Swagger 2.0 `Accept` parameter's value once
+    /// a redirect left the destination's origin (OA20-032).
+    pub accept: Option<Value>,
 }
 
 /// The values that stand in for a parameter only a call's input gives ([`Native::stand_in`]).
@@ -358,6 +361,12 @@ impl<'a> Native<'a> {
             ));
         }
         self.parameters.len() > before
+    }
+
+    /// Whether the request gives a header parameter `name`, whatever its value.
+    pub(crate) fn gives_header(&self, name: &str) -> bool {
+        (self.parameters.iter())
+            .any(|(at, key, _, _)| *at == "header" && key.eq_ignore_ascii_case(name))
     }
 
     /// Whether the binding gives this parameter a constant, and one that is sent.
@@ -457,6 +466,7 @@ impl<'a> Native<'a> {
             input_map: None,
             body: None,
             body_at: None,
+            accept: None,
         }
     }
 }
@@ -474,6 +484,7 @@ pub(crate) fn identity<'a>(
         parameters: Vec::new(),
         body: None,
         body_at: None,
+        accept: None,
     };
     let Some(value) = value else {
         return Ok(native);
@@ -664,6 +675,7 @@ pub(crate) fn mapped<'a>(
         parameters: Vec::new(),
         body: None,
         body_at: None,
+        accept: None,
     };
     // Every member a parameter slot names, which a rest body leaves out.
 
@@ -914,6 +926,8 @@ pub(crate) fn emitted(
     Ok(crate::security::SuppliedFields {
         keys: fields,
         json_query: occupied.is_some(),
+        authorization: profile.kind == Kind::Swagger20
+            && native.is_some_and(|native| native.gives_header("authorization")),
     })
 }
 
@@ -985,6 +999,12 @@ pub(crate) fn parameter_fields(
                     formats,
                     true,
                 );
+            }
+            if location == ParameterLocation::Header
+                && name.eq_ignore_ascii_case("accept")
+                && let Some(accept) = &native.accept
+            {
+                return input.parameter_exact(location, name, accept);
             }
             // A content coding describes the content, which a redirect to another origin
             // keeps, so it is no secret (OA31-115).
@@ -1257,10 +1277,8 @@ fn checked<'n>(
         if owned && !swagger && value.kind() == JsonKind::Null {
             continue;
         }
-        // No Swagger 2.0 value is undefined. A null cannot be serialized (openapi-2.0 §4.1),
-        // and an array or object has no text form (openapi-2.0 §4.3): only a parameter of
-        // `type: array` has a `collectionFormat` to write an array under (Swagger 2.0 §6.4.9),
-        // and there an empty one is one empty value, not absence (openapi-2.0 §5).
+        // No Swagger 2.0 value is undefined: a null, an object, and an array for a parameter
+        // whose `type` is not `array` cannot be sent (OA20-023).
         let array = profile.swagger_arrays.get(&slot).copied();
         let scalar = |kind| {
             matches!(
@@ -1330,8 +1348,13 @@ fn checked<'n>(
             ));
         }
         if *location == "query"
-            && profile.empty_refused.contains(name)
-            && let Some(why) = empty_pair(*value, array, origin, name)
+            && let Some(why) = empty_pair(
+                *value,
+                array,
+                profile.empty_refused.contains(name),
+                origin,
+                name,
+            )
         {
             return Err(value_problem(
                 location,
@@ -1738,20 +1761,36 @@ fn empty_string(value: JsonRef<'_>) -> bool {
 }
 
 /// Why a Swagger 2.0 query value cannot be sent when it writes a pair with an empty value and
-/// its declaration does not set `allowEmptyValue: true` (Swagger 2.0 §6.4.9). A scalar
-/// declaration writes one pair, which is empty for the empty string. The client refuses an
-/// array or object given to one, so only the value itself is checked here. An array
-/// declaration writes one empty pair for `[]`. Under `multi` each item is its own pair, so any
-/// empty item counts; other formats join the items into one pair, which is empty only when
-/// its sole item is. A null writes no pair, and a string holding any character, a space
-/// included, is not empty. `None` when no pair is empty.
+/// its declaration does not set `allowEmptyValue: true`, that is `refused` (OA20-024). A
+/// scalar declaration writes one pair, which is empty for the empty string. The client
+/// refuses an array or object given to one, so only the value itself is checked here. Under
+/// `multi` each item is its own pair, so any empty item counts, and `[]` writes nothing that
+/// would tell it from absence, so it cannot be sent either way. Other formats join the items
+/// into one pair, which is empty for `[]` and when its sole item is. A null writes no pair,
+/// and a string holding any character, a space included, is not empty. `None` when the value
+/// can be sent.
 fn empty_pair(
     value: JsonRef<'_>,
     array: Option<SwaggerArray>,
+    refused: bool,
     origin: &ParameterInput<'_>,
     name: &str,
 ) -> Option<ValueProblem> {
     let constant = matches!(origin, ParameterInput::Constant);
+    if array.is_some_and(|array| array.delimiter.is_none()) && value.elements()?.next().is_none() {
+        return Some(ValueProblem::from(message!(
+            "{}{} is an empty array, which collectionFormat multi cannot tell from an absent parameter (OA20-024). To leave the parameter out, supply no value for it",
+            Message::from(if constant {
+                "the binding's constant at "
+            } else {
+                "the value at "
+            }),
+            origin.query_pointer(name)
+        )));
+    }
+    if !refused {
+        return None;
+    }
     let mut held = "an empty string";
     let mut item = None;
     if let Some(array) = array {
@@ -1949,9 +1988,9 @@ const SWAGGER_ITEMS: &str =
 
 /// A Swagger 2.0 array parameter's value as the JSON array the client writes under `array`:
 /// the client percent-encodes each item once, outside a header, and puts the delimiter
-/// between items. An empty array is one empty value (openapi-2.0 §5). A number is the
+/// between items. An empty joined array is one empty value (OA20-024). A number is the
 /// canonical numeral of its exact value, as in [`canonical`]. An item holding the delimiter
-/// cannot be sent, since the recipient would read two items (openapi-2.0 §9), nor can a
+/// cannot be sent, since the recipient would read two items (OA20-025), nor can a
 /// header whose joined items are no field value. Each item, and each delimiter or repeated
 /// name, is charged against `budget` before the text grows.
 fn collected(

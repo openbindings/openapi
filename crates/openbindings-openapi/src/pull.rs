@@ -4012,8 +4012,10 @@ impl<'a> Pull<'a> {
         for unit in &self.prepared.units {
             check(self.control)?;
             if let Ok(profile) = unit.pull_profile()
-                && let Some(base) =
-                    crate::server::sole_loopback(&profile.servers, self.options.limits.target_bytes)
+                && let Some(base) = crate::server::unasked_loopback(
+                    &profile.servers,
+                    self.options.limits.target_bytes,
+                )
             {
                 let group = targets.entry(base);
                 if let std::collections::btree_map::Entry::Vacant(entry) = &group {
@@ -5824,7 +5826,10 @@ fn wildcard_request_notice(
     data: JsonRef<'_>,
 ) -> Option<Row> {
     use dynamic_openapi_client::inspect::Method;
-    if !matches!(unit.operation.method(), Method::Post | Method::Put)
+    let method = unit.operation.method();
+    let profile = unit.pull_profile().ok()?;
+    if !matches!(method, Method::Post | Method::Put)
+        && (profile.kind != crate::Kind::Swagger20 || method == Method::Patch)
         || data.get("media").is_some()
         || data
             .get("input")
@@ -5832,7 +5837,7 @@ fn wildcard_request_notice(
     {
         return None;
     }
-    let (range, _) = unit.pull_profile().ok()?.body.as_ref()?.wildcard_json()?;
+    let (range, _) = profile.body.as_ref()?.wildcard_json()?;
     Some(notice(
         field,
         "wildcard-request-json",

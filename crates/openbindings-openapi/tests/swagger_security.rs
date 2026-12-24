@@ -542,6 +542,48 @@ async fn a_login_held_in_part_asks_before_going_on_without_one() {
     sends("both held", &request, &get(WITH_QUERY_KEY, &[BASIC])).await;
 }
 
+/// An `Authorization` parameter supplies the field basic and OAuth 2 credentials take. One that
+/// supplies a login in part configures it, so the call does not go on without it. One that
+/// supplies it whole is that login (OA20-038, OA31-100).
+#[tokio::test]
+async fn an_authorization_parameter_that_supplies_part_of_a_login_asks() {
+    let run = async |security: Value, choice: Option<Value>| {
+        let mut api = description(Some(&security));
+        api["paths"]["/things"]["get"]["parameters"] =
+            json!([{"name": "Authorization", "in": "header", "type": "string"}]);
+        let binding = json!({"path": "/things", "method": "get"});
+        let context = choice.map(|choice| json!({"security": choice}));
+        let data = sdk::source_data(&api, None);
+        let request = sdk::request(KIND_20, &data, &binding, context.as_ref());
+        let seen = Rc::default();
+        let provider = OpenApi::default().with_transport(host(&seen, Reply::Status(204)));
+        let input = r#"{"header":{"Authorization":"Custom x"}}"#;
+        let (result, _) = sdk::diagnosed(&provider, request, &[input]).await;
+        let sent = seen.borrow().clone();
+        (result.map_err(|error| sdk::challenge(&error)), sent)
+    };
+    let sent = [get(PLAIN, &[("authorization", "Custom x")])];
+    for login in ["Basic", "OAuth"] {
+        let part = json!([{}, {login: [], "Key": []}]);
+        let (result, none) = run(part.clone(), None).await;
+        assert_eq!(none, [], "{login}");
+        let offered: Vec<_> = sdk::alternatives(&result.unwrap_err())
+            .iter()
+            .map(|a| set(&sdk::selected(a)))
+            .collect();
+        assert_eq!(offered, [set::<&str>(&[]), set(&[login, "Key"])]);
+        assert_eq!(run(part, Some(json!([]))).await.1, sent, "{login}");
+        for whole in [
+            json!([{}, {login: []}]),
+            json!([{login: [], "Key": []}, {}, {login: []}]),
+        ] {
+            assert_eq!(run(whole, None).await.1, sent, "{login}");
+        }
+    }
+    // No login here takes the field.
+    assert_eq!(run(json!([{}, {"Key": []}]), None).await.1, sent);
+}
+
 #[tokio::test]
 async fn preflight_describes_the_credential_each_scheme_needs() {
     for (scheme, scopes) in [

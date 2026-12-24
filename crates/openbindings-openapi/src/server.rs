@@ -61,6 +61,11 @@ pub(crate) struct Server {
     live: bool,
     /// The same written URL has unequal variable declarations.
     ambiguous: bool,
+    /// Whether Swagger 2.0's `schemes` declare it, which [`unasked`] elects among.
+    pub swagger: bool,
+    /// Whether the entry document's retrieval URI gives its scheme or host, so that context
+    /// cannot name its origin by `server.url` (OA20-035).
+    retrieved: bool,
 }
 struct Variable {
     default: String,
@@ -327,10 +332,29 @@ impl Server {
                 })
             })
     }
+    /// Whether a call may go to this server because `server.url` names it, when the kind
+    /// declares no variables, as Swagger 2.0 ([`Self::admits_live`]).
+    pub fn nameable(
+        &self,
+        location: Option<&str>,
+        retrieved_entry: bool,
+        target_bytes: usize,
+    ) -> bool {
+        let choice = Choice {
+            url: Some(Cow::Borrowed(&self.url)),
+            variables: None,
+        };
+        self.usable
+            && (self.target(&choice, target_bytes))
+                .is_ok_and(|to| self.admits_live(&choice, &to, location, retrieved_entry))
+    }
     /// The variables in the scheme and authority of an absolute URL template, `None` when
-    /// the template does not begin with a literal scheme, so its origin would come from a
-    /// base rather than the caller.
+    /// the template does not begin with a literal scheme, or a retrieval URI gives the
+    /// scheme or host, so its origin would come from a base rather than the caller.
     pub fn authority_variables(&self) -> Option<Vec<&str>> {
+        if self.retrieved {
+            return None;
+        }
         let (scheme, rest) = self.url.split_once("://")?;
         if scheme.is_empty()
             || !scheme
@@ -477,6 +501,9 @@ impl Lists {
                 return Ok(failure);
             }
         };
+        let schemes = operation.value().get("schemes");
+        let retrieved =
+            root.get("host").is_none() || schemes.or_else(|| root.get("schemes")).is_none();
         let mut declarations = Vec::new();
         for server in list {
             check(control)?;
@@ -490,9 +517,11 @@ impl Lists {
                 url_pointer: "/host".to_owned(),
                 variables: None,
                 description: None,
+                retrieved,
             });
         }
-        let result = self.analyze(document, &root, &declarations, budget, control)?;
+        // `schemes` in a resource obtained by reference are live input (OA20-035).
+        let result = self.analyze(document, &declaring, &declarations, budget, control)?;
         self.analyzed.insert(key, result.clone());
         Ok(result)
     }
@@ -529,6 +558,7 @@ impl Lists {
                 url_pointer: "/servers".to_owned(),
                 variables: None,
                 description: None,
+                retrieved: false,
             }]),
             Some(list) => declared(&list),
         };
@@ -651,6 +681,9 @@ impl Lists {
                 }
             }
             server.description = declaration.description.clone();
+            server.retrieved = declaration.retrieved;
+            server.swagger =
+                document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
                 server.defect_pointer = Some(match &server.defect_variable {
                     Some(name) => {
@@ -786,6 +819,8 @@ struct Declaration {
     url_pointer: String,
     variables: Option<Value>,
     description: Option<String>,
+    /// Whether a retrieval URI gives the scheme or host of `url`.
+    retrieved: bool,
 }
 /// The Server Objects of a list: each needs a string `url`.
 fn declared(list: &Value) -> Result<Vec<Declaration>, crate::analysis::ProfileFailure> {
@@ -815,6 +850,7 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, crate::analysis::ProfileFa
                 description: server
                     .get("description")
                     .and_then(|said| said.as_str().map(str::to_owned)),
+                retrieved: false,
             })
         })
         .collect()
@@ -876,6 +912,8 @@ fn declare(
         excluded: false,
         live: false,
         ambiguous: false,
+        swagger: false,
+        retrieved: false,
     };
     server.excluded = absolute(&server.url)
         && server.url.split_once(':').is_some_and(|(scheme, _)| {
@@ -1389,11 +1427,23 @@ fn object<'t>(members: impl Iterator<Item = (&'t str, String)>) -> String {
     text.push('}');
     text
 }
+/// The server a call uses when the caller names none: the only one, or of the schemes
+/// Swagger 2.0 declares `https` when present, else `http` (OA20-049). Several 3.x
+/// servers are asked about instead (OA31-088).
+fn unasked(servers: &[Server]) -> Option<&Server> {
+    match servers {
+        [only] => Some(only),
+        [first, ..] if first.swagger => ["https:", "http:"]
+            .into_iter()
+            .find_map(|scheme| servers.iter().find(|s| s.url.starts_with(scheme))),
+        _ => None,
+    }
+}
 /// What the caller's `server` decides.
 pub(crate) enum Chosen<'s, 'c> {
     /// One effective server, with the caller's values for it.
     Server(&'s Server, Choice<'c>),
-    /// Several servers are effective and `server.url` names none, or it names no effective
+    /// No server is used unasked and `server.url` names none, or it names no effective
     /// server: the caller chooses among these declared servers, in document order, each of
     /// which admits the variables already supplied, which are asked for again (each name
     /// and value as JSON text) when some offered URL substitutes them, or supplies a base
@@ -1403,10 +1453,10 @@ pub(crate) enum Chosen<'s, 'c> {
     BaseUrl(Option<&'static str>),
     AmbiguousUrl,
 }
-/// The base URL to disclose when the only effective server elects a loopback host
+/// The base URL to disclose when the server a call uses unasked elects a loopback host
 /// with its default variables.
-pub(crate) fn sole_loopback(servers: &[Server], target_bytes: usize) -> Option<String> {
-    let [_] = servers else { return None };
+pub(crate) fn unasked_loopback(servers: &[Server], target_bytes: usize) -> Option<String> {
+    unasked(servers)?;
     let Chosen::Server(server, choice) = choose(servers, None, false).ok()? else {
         return None;
     };
@@ -1440,12 +1490,11 @@ pub(crate) fn choose<'s, 'c>(
     let named = url
         .as_deref()
         .map(|url| servers.iter().find(|s| s.url == url));
-    let server = match named {
-        Some(Some(server)) => server,
-        None if servers.len() == 1 => &servers[0],
+    let server = match named.unwrap_or_else(|| unasked(servers)) {
+        Some(server) => server,
         // Several servers and none named, or a `url` naming no effective server, which
         // the current document may no longer declare: the caller chooses again.
-        _ => {
+        None => {
             // Only declarations that admit the variables already supplied are offered, and
             // those variables are asked for again, so an answer keeps them.
             let offered: Vec<&Server> = servers

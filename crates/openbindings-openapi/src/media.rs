@@ -12,9 +12,10 @@
 //! is used, a single `*/*` or `application/*` resolves to `application/json`, and among several keys
 //! exactly one concrete JSON type (`application/json`, `text/json` or any `+json` subtype)
 //! is used, a `text/json` key not counting beside an `application/json` key (OA31-033).
-//! Under a sole `*/*`, a POST or PUT with a declared string body needs explicit
-//! media to distinguish raw text from a JSON string. Binary declarations likewise
-//! leave JSON versus raw bytes open, including under `application/*`.
+//! Under a sole `*/*`, a POST or PUT, and in Swagger 2.0 any method but PATCH, with a
+//! declared string body needs explicit media to distinguish raw text from a JSON string.
+//! Binary declarations likewise leave JSON versus raw bytes open, including under
+//! `application/*`.
 //! A PATCH body in any kind is sent without `media` only under a sole concrete key, or,
 //! when every key is `application/json` or `text/json` with one schema and the same
 //! parameters, `charset=utf-8` aside, under one of them, `application/json` first. A range,
@@ -264,7 +265,8 @@ pub(crate) struct ResponseMedia {
     keys: std::collections::BTreeMap<String, Vec<String>>,
 }
 // The same list applies to every response with a schema. Do not copy
-// the list for every status, or reparse it for each response.
+// the list for every status, or reparse it for each response. `Accept` names it whether
+// or not a response has one (OA20-041).
 struct SwaggerProduces {
     statuses: std::collections::BTreeSet<String>,
     ranges: Vec<String>,
@@ -324,27 +326,26 @@ impl ResponseMedia {
             {
                 statuses.remove("default");
             }
-            if !statuses.is_empty() {
-                let produces = operation
-                    .value()
-                    .get("produces")
-                    .or_else(|| document.root().get("produces"));
-                for key in produces
-                    .as_ref()
-                    .and_then(Value::elements)
-                    .into_iter()
-                    .flatten()
-                {
-                    let key = key.as_str().and_then(Self::key).ok_or_else(|| {
-                        Message::from("Swagger produces contains an unusable media type.")
-                    })?;
-                    all.insert(key);
+            let produces = operation
+                .value()
+                .get("produces")
+                .or_else(|| document.root().get("produces"));
+            for key in produces
+                .as_ref()
+                .and_then(Value::elements)
+                .into_iter()
+                .flatten()
+            {
+                // An entry that is no media range contributes nothing (OA31-105).
+                let Some(key) = key.as_str() else { continue };
+                if Media::parse(key).is_some_and(|media| media.parameter("q").is_some()) {
+                    return Err("Swagger produces contains a media type with q (OA31-105).".into());
                 }
+                all.extend(Self::key(key));
             }
-            let ranges = all.iter().cloned().collect();
-            // The client writes Swagger's Accept from produces, so the field stays its own.
+            let ranges = all.into_iter().collect();
             return Ok(Self {
-                all: accept_field(all),
+                all: None,
                 swagger: Some(SwaggerProduces { statuses, ranges }),
                 narrowed: false,
                 keys,
@@ -416,6 +417,15 @@ impl ResponseMedia {
         }
         ranges.insert(selected);
         accept_field(ranges.into_iter().map(str::to_owned).collect())
+    }
+    /// The Swagger 2.0 `Accept` field (OA20-041), `None` for another kind: the binding's
+    /// `selected` type, and every effective `produces` range without one or beside an array
+    /// `failure`.
+    pub fn swagger_accept(&self, selected: Option<&str>, failure: bool) -> Option<Option<String>> {
+        let ranges = &self.swagger.as_ref()?.ranges;
+        let declared = ranges.iter().filter(|_| selected.is_none() || failure);
+        let named = selected.map(str::to_owned);
+        Some(accept_field(declared.cloned().chain(named).collect()))
     }
     pub fn key(key: &str) -> Option<String> {
         let media = Media::parse(key)?;
@@ -569,10 +579,12 @@ pub(crate) struct Form<'a> {
 
 /// Decide from the body declaration, never a particular input's runtime type.
 /// Text is an alternative under */* only. A raw binary body can also be a
-/// different representation from a JSON string under application/*.
+/// different representation from a JSON string under application/*. `lists` says whether
+/// `type` may be a list, and `json_schema` whether the content keywords apply.
 fn wildcard_ambiguous(
     roots: &[Value],
     range: &str,
+    lists: bool,
     json_schema: bool,
     control: &dyn WorkControl,
 ) -> Result<bool, Error> {
@@ -586,7 +598,7 @@ fn wildcard_ambiguous(
             // Each type restriction applies to the same body. An object or
             // other non-string type rules out the string representation.
             let mut string = ty.as_str() == Some("string");
-            if json_schema && let Some(types) = ty.elements() {
+            if lists && let Some(types) = ty.elements() {
                 for name in types {
                     crate::check(control)?;
                     string |= name.as_str() == Some("string");
@@ -653,8 +665,9 @@ pub(crate) struct RequestMedia {
     /// The Swagger preview can send nothing under these declarations, and the body is
     /// optional: a call without it goes, and one that supplies it is refused.
     unsupported: bool,
-    /// A POST or PUT under a sole wildcard admits representations with different
-    /// effects for a declared string or binary body. Only the author can choose.
+    /// A POST or PUT, or in Swagger 2.0 any method but PATCH, under a sole wildcard admits
+    /// representations with different effects for a declared string or binary body. Only the
+    /// author can choose.
     wildcard_hold: Option<WildcardHold>,
     /// Why the media type decides what the body does, so that only a sole concrete key or
     /// JSON aliases of one schema are sent without `media`. `None` for any other body.
@@ -919,7 +932,9 @@ impl RequestMedia {
             )?;
         }
         use dynamic_openapi_client::inspect::Method;
-        if matches!(operation.method(), Method::Post | Method::Put)
+        // Swagger 2.0's convention covers every method but PATCH (OA20-048).
+        if (matches!(operation.method(), Method::Post | Method::Put)
+            || swagger && operation.method() != Method::Patch)
             && let Some((range, index)) = media.wildcard_json()
             && let Some(schema) = media
                 .described(index)
@@ -941,6 +956,7 @@ impl RequestMedia {
                     if wildcard_ambiguous(
                         roots,
                         range,
+                        !reader.openapi30,
                         !swagger && !reader.openapi30,
                         control,
                     )? =>

@@ -1063,9 +1063,10 @@ async fn constant_route_preflight_uses_the_selected_scheme_and_preserves_cancell
         None,
     );
     let binding = json!({"path":"/x/{id}","method":"get","input":{"path":{"id":{"const":"new"}}}});
-    for scheme in ["http", "https"] {
+    // The caller's choice of scheme, then none, which uses the declared https.
+    for (scheme, chosen) in [("http", true), ("https", true), ("https", false)] {
         let context = json!({"server":{"url":format!("{scheme}://fields.example.test/v1")}});
-        let request = || sdk::request(KIND_20, &data, &binding, Some(&context));
+        let request = || sdk::request(KIND_20, &data, &binding, chosen.then_some(&context));
         let api = OpenApi::default();
         let cancelled = CancellationToken::new();
         cancelled.cancel();

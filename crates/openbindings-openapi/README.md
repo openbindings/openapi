@@ -787,7 +787,8 @@ gives the client its URL Standard serialization as the request's base URL.
   declare refuses before any request (`server-variables-unadmitted`), naming the variable
   and the values its `enum` allows, or the variables the server declares. A declared
   variable the URL does not use changes nothing.
-- With several effective servers, the caller chooses one at context `server`. Without a
+- With several effective servers, the caller chooses one at context `server`. Swagger 2.0
+  settles its own schemes instead ([preview](#swagger-20-preview)). Without a
   choice the result is a challenge whose `server` is titled `oneOf` branches: one for
   each declared server this implementation can use, in document order, titled by its URL
   as written, with the Server Object's `description` when it gives one, asking for that
@@ -1603,15 +1604,23 @@ no full Swagger 2.0 conformance is claimed.
   An `input` member map places input members in parameter and `body` slots, as in
   [the native request](#the-native-request).
 - **Destinations.** The destination comes from the effective `host`, `basePath` and
-  `schemes`. When the document leaves one to the retrieval information and that is
-  missing, no origin is invented. Server selection, which the host authorizes in its
-  transport, stays separate from credential custody: credentials stay keyed by the
-  destination's canonical origin ([embedding](#embedding)).
+  `schemes`. Of the declared schemes, `https` is used when present, else `http`, without
+  asking. Context can name another declared scheme with `server.url`, such as
+  `http://api.example/v1`, or replace the whole base with `server.baseUrl`. A server that
+  an operation's own `schemes` declare in a referenced file is used unasked only at the
+  origin of the source's `location`, and so is any server of a retrieved description.
+  Elsewhere the call asks for it. Where the `location` gives the scheme or host, only
+  `server.baseUrl` names another origin (OA20-035). When the
+  document leaves one to the retrieval information and that is missing, no origin is
+  invented. Server selection, which the host authorizes in its transport, stays separate
+  from credential custody: credentials stay keyed by the destination's canonical origin
+  ([embedding](#embedding)).
 - **Media.** Request and response media come from the effective `consumes` and
   `produces`, where an operation's own list overrides the document's. The basic supported
   body path is a `body` parameter sent as JSON under a declared media type.
   The POST and PUT [request media](#request-media) convention applies to
-  `consumes: ["*/*"]`. For those methods the preview still cannot send a body under
+  `consumes: ["*/*"]` for every method but PATCH, and `type` may be a list there too
+  (OA20-048). For those methods the preview still cannot send a body under
   absent or empty effective `consumes` or a sole `application/*`. It treats `text/json`
   as JSON even outside PATCH, where the Swagger draft uses character media.
   When a PATCH
@@ -1620,6 +1629,22 @@ no full Swagger 2.0 conformance is claimed.
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
   octets already are XML, and they are sent as they are. No JSON object is converted to
   XML. Not every media type is covered.
+- **`Accept`.** The field lists the effective `produces` whether or not a response declares
+  a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
+  `produces` beside an array `failure`. An entry with `q` makes the target unusable.
+  An entry that is no media type still refuses the operation, though it should count for
+  nothing. A value supplied for an
+  `Accept` header parameter is sent in its place until a redirect leaves the
+  destination's origin. Later requests carry the field (OA20-032, OA20-041).
+- **File replies.** Where the response a status selects declares a `schema` whose root
+  `type` is `file`, directly or through references, the content is its octets in Base64
+  whatever its `Content-Type`, in a mapped failure too. `responseMedia` is still compared
+  first. Pull writes a Base64 string output and no `responseMedia` when every success is a
+  file (OA20-042).
+- **Empty replies.** Where that response declares no `schema`, an empty reply is success
+  without a value whatever its `Content-Type`, such as an empty `200` labelled
+  `application/json`. Content that arrives anyway is read as usual. Where a `schema` is
+  declared, or no response is, an empty reply is read by its `Content-Type` (OA20-043).
 - **Optional bodies.** When the preview cannot choose or encode an optional body, the
   operation stays usable without it, and the call carries no body and no `Content-Type`.
   A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull
@@ -1660,14 +1685,16 @@ no full Swagger 2.0 conformance is claimed.
   declaration overrides the Path Item's in both directions. Without that permission, or
   with `false` or a value that is not a boolean, a supplied empty string refuses before any
   request (`parameter-value-unsendable`), and the message names the parameter and where
-  the empty string is in the input. An empty array is one empty value, so `[]` needs the
-  permission and is then sent as `name=`. Under `collectionFormat: multi` each item is its
-  own pair, so `["", "x"]` needs the permission too. Joined items are one pair, so `[""]`
-  needs it and `["", "x"]` does not. The permission lets a scalar declaration take no other
+  the empty string is in the input. Joined items are one pair, so `[]` and `[""]` need the
+  permission and are then sent as `name=`, and `["", "x"]` does not. Under
+  `collectionFormat: multi` each item is its own pair, so `["", "x"]` needs the permission
+  too. There `[]` writes nothing that would tell it from an absent parameter, so it refuses
+  with or without the permission (OA20-024). The permission lets a scalar declaration take no other
   shape. A member map's empty constant refuses every call, and a preflight refuses it
   too. An omitted optional parameter stays omitted, a missing required one still refuses
   (`parameter-required-absent`), and a space, `false` and `0` are values. A pull writes `minLength: 1` on the member's string schema.
   On an array it writes `minItems: 1`, and `minLength: 1` on the items under `multi` only.
+  A `multi` array takes `minItems: 1` with the permission too.
   It keeps a larger bound, and leaves `type`, `format`
   and `enum` as declared. A schema admitting no string, such as an `integer` one, is
   unchanged. A later pull reports a changed permission as a stale input. A call through a
@@ -1689,7 +1716,7 @@ no full Swagger 2.0 conformance is claimed.
   holding the character that joins the items refuses before any request
   (`parameter-value-unsendable`), a single item included. So does anything but an array of
   strings, numbers and booleans, a `null` included. An empty array is one empty value: an
-  empty header field, or `name=` in a query that permits it. A path segment it would leave
+  empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
   empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
   the array with its items, and does not state the refused character in the schema. A
   target declaring an array of arrays is refused (`swagger-profile-unimplemented`).
@@ -1698,11 +1725,19 @@ no full Swagger 2.0 conformance is claimed.
   defines none of these keys, and the client reads none of them there. The checks of
   the items and of `allowEmptyValue` still apply, a malformed Swagger declaration keeps
   its refusal, and a pull projects the array as it does without those keys.
+- **An `Authorization` header parameter.** A value supplied for it takes the place of a
+  basic or OAuth 2 credential. Where it supplies only a part of a login beside `{}`, the call
+  asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
+  context `security` elects, or where the operation needs one, and never puts a credential in
+  a required one.
 - **Outside this preview.** `formData` parameters, and arrays of arrays outside the body, are
   outside this initial preview. Not every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
-`properties`, schema-valued `additionalProperties`, `items`, `allOf` and references.
+`properties`, schema-valued `additionalProperties`, `items`, `allOf` and references. Where
+`items` is a list, each item takes the schema at its position, and one past the end none.
+A reference inside such a list is followed only within its own file, and one to another
+file counts as a reference that does not resolve.
 A `$ref` stands for its target alone, so a `readOnly` beside it does not count. A
 `discriminator` also selects a subtype (Swagger 2.0 §6.4.18.2.1). The selected subtype is
 the member of the entry document's `definitions` whose name exactly equals the string the

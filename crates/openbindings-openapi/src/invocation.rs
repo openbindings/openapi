@@ -496,8 +496,27 @@ struct Plan {
     /// What a final 401 to the first request asks for, when the target has a usable
     /// alternative that needs credentials at the destination.
     reauthentication: Option<Reauthentication>,
+    /// The request with the kind's own `Accept` where a supplied Swagger 2.0 `Accept`
+    /// parameter replaced it. It follows each redirect beside the request sent, and is sent
+    /// instead once a redirect left the destination's origin, since a header parameter then
+    /// goes no further (OA20-032).
+    generated_accept: Option<PreparedRequest>,
 }
 impl Plan {
+    /// The request that follows a redirect: `next`, or once the destination's origin is
+    /// `left`, the one with the kind's own `Accept`.
+    fn follow(&mut self, next: PreparedRequest, outcome: &Outcome, left: bool) -> PreparedRequest {
+        let generated = self.generated_accept.take();
+        let Some(Ok(Some(generated))) = generated.map(|request| request.follow_redirect(outcome))
+        else {
+            return next;
+        };
+        if left {
+            return generated;
+        }
+        self.generated_accept = Some(generated);
+        next
+    }
     fn maps(&self, status: u16) -> bool {
         self.failure.iter().any(|key| key.matches(status))
     }
@@ -926,10 +945,21 @@ impl<T: Transport> InvocationFuture<'_, T> {
     ) -> Result<Option<JsonValue>, response::Unread> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
+        let reading = || {
+            let mut reading = response::Reading::from(plan.prepared.kind);
+            if reading.kind == Kind::Swagger20
+                && let Some((_, response)) = sent.response_declaration(status)
+            {
+                let document = &plan.prepared.document;
+                reading.declared = response::Declared::of(document, &response, &self.cancellation)
+                    .map_err(|_| InvocationError::execution_failed())?;
+            }
+            Ok::<_, InvocationError>(reading)
+        };
         let content = || {
             response::content(
                 outcome,
-                plan.prepared.kind,
+                reading()?,
                 self.head,
                 plan.response_media.as_ref(),
                 &options.limits,
@@ -1208,6 +1238,8 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         if cancelled || this.work.is_cancelled() {
                             break Poll::Ready(Err(InvocationError::cancelled()));
                         }
+                        let plan = this.plan.as_mut().expect("a prepared request's plan");
+                        let next = plan.follow(next, &outcome, this.left_origin);
                         this.hops += 1;
                         this.previous_redirect = response::ResponseDiagnostics::of(
                             &sent, &outcome, this.head, 0,
@@ -1672,6 +1704,26 @@ fn elect<'s, 'c>(
         p.location_origin.as_deref(),
         p.retrieved,
     ) {
+        // The caller may name any of Swagger 2.0's schemes that the rule then lets through,
+        // such as `http` at the origin of `location` (OA20-035, OA31-130).
+        if server.swagger {
+            let bytes = options.limits.target_bytes;
+            let offered: Vec<_> = (profile.servers.iter())
+                .filter(|s| s.nameable(p.location_origin.as_deref(), p.retrieved, bytes))
+                .map(server::Server::declared)
+                .collect();
+            if !offered.is_empty() {
+                return Err(challenge::server(
+                    LIVE,
+                    Remedy::context("/server/url").stated(),
+                    &offered,
+                    &[],
+                    &[],
+                    base_url,
+                    options.result_bytes,
+                ));
+            }
+        }
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
         let Some(names) = server.authority_variables() else {
@@ -2158,6 +2210,11 @@ fn acceptance(
     data: &BindingData<'_>,
 ) -> Result<Option<Header>, Stop> {
     let selected = data.response_media.as_ref().map(|m| m.canonical());
+    if let Some(line) =
+        (profile.responses).swagger_accept(selected.as_deref(), !data.failure.is_empty())
+    {
+        return Ok(line.map(|line| Header::new("accept", line)));
+    }
     // Without a selection, under 3.2, the declared ranges the kind can read once it has left
     // out what no response of the operation can be read in (OA32-021). Otherwise the client's.
     if selected.is_none()
@@ -2272,7 +2329,8 @@ fn prepare_request<T>(
         Some(evaluated) => evaluated.as_ref(),
         None => value,
     };
-    let prepare = || {
+    // With `generated`, a supplied Swagger 2.0 `Accept` parameter gives way to the kind's field.
+    let prepare = |generated: bool| {
         // The native request, and every check that needs no context, come before any
         // challenge: a request that can be refused is refused, never challenged first.
         if !profile.shared_keys.is_empty() && value.is_some_and(JsonValue::has_duplicate_names) {
@@ -2282,10 +2340,16 @@ fn prepare_request<T>(
                 Remedy::input("").stated(),
             ));
         }
-        let native = match data.input {
+        let mut native = match data.input {
             Some(map) => request::mapped(map, value, &options.limits)?,
             None => request::identity(value, &options.limits, profile.kind)?,
         };
+        // A Swagger 2.0 `Accept` parameter's value goes in place of the field (OA20-032).
+        let replaced = profile.kind == Kind::Swagger20 && native.gives_header("accept");
+        if generated && let Some(accept) = acceptance(&unit.operation, profile, &data)? {
+            let text = serde_json_compat::Value::from(String::from_utf8_lossy(accept.value()));
+            native.accept = request::client_value(&text.to_string(), &options.limits).ok();
+        }
         let input = unit.operation.request().cancellation(cancellation.clone());
         let (mut input, mut totals) = request::parameters(
             &native,
@@ -2318,6 +2382,8 @@ fn prepare_request<T>(
             totals.add(*taken);
         }
         let accept = acceptance(&unit.operation, profile, &data)?;
+        let withheld = replaced && accept.is_some();
+        let accept = accept.filter(|_| !replaced);
         if let Some(accept) = &accept {
             totals.text("Accept".len().saturating_add(accept.value().len()));
         }
@@ -2456,15 +2522,20 @@ fn prepare_request<T>(
             destination,
             server: applied,
         });
-        Ok((prepared, reauthentication))
+        Ok((prepared, reauthentication, withheld))
     };
-    let (prepared, reauthentication) = prepare().map_err(|stop| {
+    let (prepared, reauthentication, withheld) = prepare(false).map_err(|stop| {
         let stop = match made {
             Some(_) => expression::made(stop, value),
             None => stop,
         };
         request::protect_credentials(stop, data.input, value, profile)
     })?;
+    // Only a declaration that cannot hold the field's text, an array for one, fails here. A
+    // later request to another origin then has no `Accept`.
+    let generated_accept = withheld
+        .then(|| prepare(true).ok().map(|(request, _, _)| request))
+        .flatten();
     Ok((
         prepared,
         Plan {
@@ -2476,6 +2547,7 @@ fn prepare_request<T>(
             output_expression: data.expressions.output.map(Cow::into_owned),
             failure_expression: data.expressions.failure.map(Cow::into_owned),
             reauthentication,
+            generated_accept,
         },
     ))
 }

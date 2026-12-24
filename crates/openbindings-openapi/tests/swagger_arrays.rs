@@ -230,11 +230,19 @@ async fn an_item_holding_the_delimiter_is_never_sent() {
 }
 
 #[tokio::test]
-async fn an_empty_array_is_one_empty_value() {
+async fn an_empty_array_is_one_empty_value_except_under_multi() {
     let open = || json!({"allowEmptyValue": true});
     let mut failures = Vec::new();
     for format in [None, Some("ssv"), Some("tsv"), Some("pipes"), Some("multi")] {
         for value in ["[]", r#"[""]"#] {
+            if (format, value) == (Some("multi"), "[]") {
+                // No pair would tell it from an absent parameter, permitted or not (OA20-024).
+                for keys in [open(), json!({})] {
+                    let expected = Err((UNSENDABLE, "cannot tell from an absent parameter"));
+                    check(("query", format, keys), value, expected, &mut failures).await;
+                }
+                continue;
+            }
             check(
                 ("query", format, open()),
                 value,
@@ -540,11 +548,8 @@ async fn moby_exports_several_images_end_to_end() {
     let seen = Seen::default();
     let answer = wire::host_reply(seen.clone(), 200, Some("application/x-tar"), b"tar\0\xff");
     let provider = OpenApi::default().with_transport(answer);
-    // The original declares http and https, so the caller names the server.
-    let context = json!({"server": {"url": "https://engine.example/v1.47"}});
     let call = async |input: &str| {
-        let request = BindingRequest::new(pulled.document.clone(), key.clone())
-            .with_context(sdk::context(&context));
+        let request = BindingRequest::new(pulled.document.clone(), key.clone());
         let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
         (result, why.map(|why| why.to_string()))
     };
