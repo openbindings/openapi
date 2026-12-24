@@ -96,7 +96,9 @@
   now asks which to use, as it did when it satisfied several. An anonymous
   alternative is used only when nothing is configured for any other: a login held in
   part, or one that cannot be used, asks before any request. Give context `security`
-  with the call to choose in advance.
+  with the call to choose in advance. Under OpenAPI 3.0, 3.1 and 3.2 alike, a call also
+  asks when the document of a login's scheme is not supplied, and a choice then works. It
+  was refused, under 3.2 as `security-selection-required`, a code that is gone.
 
 - **Changed:** a member map may take a part of the operation's input, as a JSONata
   expression may. A member that no slot takes is ignored, whatever its value, and

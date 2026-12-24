@@ -269,7 +269,6 @@ The table lists the refusal codes and the facts each message explains.
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
 | `request-unbuildable` | What the client reports, and the setting that would admit the request |
-| `security-selection-required` | An unavailable scheme requires an explicit choice of a fully resolved, unambiguous alternative (OpenAPI 3.2) |
 | `security-unusable` | Why no alternative is usable at the destination (OA31-098, OA31-102) |
 | `second-input` | The call received a second input value (OA31-037) |
 | `server-needs-base-url` | That the server has no base a request can be sent from, and this host accepts no base URL (OA31-130) |
@@ -395,9 +394,9 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 611 vectors give 599 passes and 9 refusals, with 3 known differences,
-the 3.2 delta corpus's 252 vectors give 248 passes and 2 refusals, with 2 known differences,
-and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 619 vectors give 606 passes and 9 refusals, with 4 known differences,
+the 3.2 delta corpus's 272 vectors give 270 passes and 2 refusals,
+and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -904,19 +903,19 @@ condition a host relies on when choosing `DirectLoopback::Every`.
 
 In OpenAPI 3.2, security keys first name entry-document components. Other
 keys are URI references resolved against the applicable description base.
-An unavailable external scheme resource leaves the choice to the host that
-supplies binding context. For instance, `{"security":["companyKey"]}` chooses
-the alternative requiring exactly that scheme. Credentials are supplied separately
-for the destination origin. The operation and its input carry no scheme names.
 
-With such a resource unavailable, every selected scheme must resolve and the
-choice must identify one scope or role set per scheme. Ordering and repeated
-scope names have no effect. Only an explicit `[]` can select a declared anonymous
-alternative. The adapter never borrows credentials from other alternatives to
-fill parameters or offers those alternatives after a 401. A pull cannot assume
-a host's election and reports the missing declaration.
+When the document of a security scheme is not supplied, the login that is meant may be the
+one it describes. So under every 3.x kind nothing but context `security` then chooses, and
+without it the call asks, offering each alternative that can be used (OA31-100). For
+instance, `{"security":["companyKey"]}` chooses the alternative requiring exactly that
+scheme, and `[]` a declared anonymous one. Credentials are supplied separately for the
+destination origin. The operation and its input carry no scheme names. An alternative that
+could not be used with its document either asks nothing, and a call left with no usable
+alternative is refused. Under 3.2 the adapter then never borrows credentials from other
+alternatives to fill parameters, nor offers those alternatives after a 401 (OA32-033). A
+pull cannot assume a host's election and reports the missing declaration.
 
-With all resources available, the adapter selects an alternative in this order.
+Otherwise the adapter selects an alternative in this order.
 
 1. the usable alternative whose exact scheme set context `security` names, `[]` naming
    the anonymous one. A set naming no usable alternative is asked for again, offering
@@ -924,8 +923,8 @@ With all resources available, the adapter selects an alternative in this order.
    explicit choice of authentication never becomes an anonymous request;
 2. otherwise, an alternative whose every credential is also a declared parameter that the
    request supplies or must supply;
-3. otherwise, the only usable alternative that needs credentials, when every scheme it
-   names has one for the destination origin. Holding the credentials of one of several
+3. otherwise, the only usable alternative that needs credentials, deprecated ones not
+   counted, when every scheme it names has one for the destination origin. Holding the credentials of one of several
    does not choose it, since different logins can act as different identities;
 4. otherwise, the anonymous alternative when one is declared and nothing is configured for
    any other. A credential for the destination, or a parameter that supplies one, counts
@@ -936,8 +935,8 @@ With all resources available, the adapter selects an alternative in this order.
 A caller answers in advance by giving `security` with the credentials, and the adapter
 keeps no choice between calls.
 
-All schemes of the chosen alternative apply together. With complete declarations,
-alternatives with the same schemes count once, whatever scope
+All schemes of the chosen alternative apply together.
+Alternatives with the same schemes count once, whatever scope
 or role names they list, which never change the request. A defect disables only the
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
@@ -1325,8 +1324,8 @@ most one value.
   403, is an ordinary non-2xx that `failure` may map. A 407 comes from a proxy and is
   never mapped. A first-request 401 never reaches `failure`.
 - **The first-request 401** completes with a challenge for the destination's credentials,
-  offering each usable alternative that needs them. For an incomplete 3.2 security
-  declaration, only the explicitly selected alternative is eligible. An anonymous
+  offering each usable alternative that needs them. Under 3.2, while the
+  document of a scheme is not supplied, only the explicitly selected alternative is eligible. An anonymous
   election leaves the 401 as an ordinary response. A challenge omits response details,
   including content, `WWW-Authenticate` parameters and realm. It also omits any
   credential the request carried. A challenge after credentials were supplied means they were rejected, so an

@@ -8,12 +8,12 @@
 //! only at an `https` or guaranteed direct loopback destination. A supplied `security`
 //! set naming a usable alternative wins. Otherwise the request uses the sole usable
 //! alternative whose every scheme has a credential for the destination. When nothing is
-//! satisfied and an anonymous alternative exists, the request uses it. In other cases
-//! the caller chooses. Incomplete 3.2 descriptions require an explicit, fully
-//! resolved choice. No unselected alternative can supply or renew credentials.
+//! held for any login and an anonymous alternative exists, the request uses it. In other cases
+//! the caller chooses, as it does while a login's document is not supplied. Under OpenAPI
+//! 3.2 no other alternative then supplies or renews credentials.
 use crate::Message;
 use crate::{
-    DirectLoopback, Options,
+    DirectLoopback, Kind, Options,
     analysis::Profile,
     challenge::{Challenge, Credentials, Secret, established, offered},
     context::{Destination, Supplied},
@@ -226,6 +226,9 @@ pub(crate) struct Alternative {
     /// implementation holds no client certificate (OA31-098). Once the source is analyzed,
     /// such an alternative is also [`Self::defective`].
     pub certificate: bool,
+    /// Whether unsupplied documents alone make it unusable (OA31-100): with them it might
+    /// be the login that is meant.
+    pub unavailable: bool,
 }
 
 impl Alternative {
@@ -303,53 +306,29 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
         })
         .collect()
 }
-/// With a missing resource the name set must identify one complete requirement,
-/// including scopes. Preserve original indices for request preparation and 401s.
-/// The same authored names at this operation resolve against the same bases.
-pub(crate) fn unambiguous(
-    d: &dynamic_openapi_client::inspect::NegotiationDescription,
-) -> Vec<usize> {
-    let mut seen = BTreeMap::new();
-    for (index, alternative) in d.security.iter().enumerate() {
-        if !alternative.undefined_schemes.is_empty() {
-            continue;
-        }
-        let requirement: BTreeMap<_, BTreeSet<_>> = alternative
-            .requirements
-            .iter()
-            .map(|r| (&r.name, r.scopes.iter().collect()))
-            .collect();
-        let names: Vec<_> = requirement.keys().copied().collect();
-        seen.entry(names)
-            .and_modify(|previous: &mut Option<(usize, BTreeMap<_, _>)>| {
-                if previous
-                    .as_ref()
-                    .is_some_and(|(_, first)| first != &requirement)
-                {
-                    *previous = None;
-                }
-            })
-            .or_insert(Some((index, requirement)));
-    }
-    let mut indices: Vec<_> = seen.into_values().flatten().map(|(i, _)| i).collect();
-    indices.sort_unstable();
-    indices
+/// Whether only an unsupplied document keeps some alternative from being used, so nothing
+/// but context elects one (OA31-100). An alternative that is unusable anyway does not count.
+fn partial(
+    profile: &Profile,
+    emitted: &SuppliedFields,
+    destination: &Destination,
+    options: &Options,
+) -> bool {
+    profile
+        .security
+        .iter()
+        .any(|a| a.unavailable && reachable(a, emitted, destination, options))
 }
 
-/// Called after context admission, before any destination or credential challenge.
-/// A context-free profile must never retain a caller's election.
-pub(crate) fn check_choice(profile: &Profile, supplied: &Supplied<'_>) -> Result<(), Stop> {
-    if profile.security_failure.is_some()
-        && !profile.distinct.iter().any(|&i| {
-            let alternative = &profile.security[i];
-            !alternative.defective && alternative.elected(supplied)
-        })
-    {
-        return Err(refused_because("security-selection-required",
-            "A security scheme needs an unavailable resource. Supply the resource or explicitly select a complete alternative with unambiguous scopes.".into(),
-            crate::Remedy::context("/security")));
-    }
-    Ok(())
+/// Whether [`partial`] also confines the call to the elected alternative's credentials, as
+/// OpenAPI 3.2 has it (OA32-033).
+fn confined(
+    profile: &Profile,
+    emitted: &SuppliedFields,
+    destination: &Destination,
+    options: &Options,
+) -> bool {
+    profile.kind == Kind::OpenApi32 && partial(profile, emitted, destination, options)
 }
 
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
@@ -361,6 +340,20 @@ fn usable(
     destination: &Destination,
     options: &Options,
 ) -> bool {
+    index.is_none_or(|i| {
+        let alternative = &profile.security[i];
+        !alternative.defective && reachable(alternative, emitted, destination, options)
+    })
+}
+
+/// Whether the destination and the request leave room for the credentials `alternative` is
+/// known to need.
+fn reachable(
+    alternative: &Alternative,
+    emitted: &SuppliedFields,
+    destination: &Destination,
+    options: &Options,
+) -> bool {
     let bearer_allowed = destination.canonical.starts_with("https:")
         || (destination.secure
             && match &options.direct_loopback {
@@ -368,16 +361,12 @@ fn usable(
                 DirectLoopback::Origins(origins) => origins.contains(&destination.canonical),
                 DirectLoopback::Every => true,
             });
-    index.is_none_or(|i| {
-        let alternative = &profile.security[i];
-        !alternative.defective
-            && !emitted.excludes(alternative)
-            && (bearer_allowed
-                || alternative
-                    .schemes
-                    .values()
-                    .all(|family| *family != Family::Bearer))
-    })
+    !emitted.excludes(alternative)
+        && (bearer_allowed
+            || alternative
+                .schemes
+                .values()
+                .all(|family| *family != Family::Bearer))
 }
 
 const QUERY_OCCUPIED: &str = "The JSON value occupies the entire query. No usable security alternative remains without appending a query API key (OA32-014, OA31-100).";
@@ -386,6 +375,8 @@ const UNMATCHED: &str = "The supplied security set names no usable security alte
 const MISSING: &str = "Supply the credentials of one security alternative for ";
 const SELECT: &str = "The credentials satisfy several security alternatives. Choose one for ";
 const HELD: &str = "The credentials satisfy one of several security alternatives. Choose one for ";
+const UNAVAILABLE: &str =
+    "The document of one security scheme is not supplied. Choose a security alternative for ";
 const INCOMPLETE: &str =
     "The credentials held satisfy no usable security alternative. Choose one for ";
 const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
@@ -428,9 +419,10 @@ pub(crate) fn select<'p>(
         totals,
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
-    let partial = profile.security_failure.is_some();
+    let partial = partial(profile, emitted, destination, options);
+    let confined = partial && profile.kind == Kind::OpenApi32;
     let credential = |name: &str| {
-        if partial
+        if confined
             && !supplied
                 .security
                 .as_ref()
@@ -453,10 +445,7 @@ pub(crate) fn select<'p>(
         .collect();
     let groups = |i: usize| profile.security[i].groups.iter();
     let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
-    let mut alternatives = alternatives(profile);
-    if partial {
-        alternatives.retain(|(_, i)| i.is_some_and(|i| profile.security[i].elected(supplied)));
-    }
+    let alternatives = alternatives(profile);
     // The client counts each credential's scheme name, its value and the origin it is
     // released to with the call's other values against `document_bytes`. The names and the
     // origin are known before any credential is asked for, and so is each value context
@@ -581,6 +570,9 @@ pub(crate) fn select<'p>(
             }
             chosen
         }
+        // The missing document may describe the login that is meant, so nothing but context
+        // chooses among the rest (OA31-100, OA32-033).
+        None if partial => return Err(offer(UNAVAILABLE, None)),
         None if let Some(one) = alternatives.iter().find(|(names, i)| {
             !names.is_empty()
                 && usable(profile, *i, emitted, destination, options)
@@ -608,9 +600,9 @@ pub(crate) fn select<'p>(
                 // Different logins can act as different identities, so holding the
                 // credentials of one of several does not choose it (OA31-100).
                 (Some(one), None) => {
-                    let credentialed = alternatives.iter().filter(|(names, index)| {
-                        !names.is_empty() && usable(profile, *index, emitted, destination, options)
-                    });
+                    let credentialed = alternatives
+                        .iter()
+                        .filter(|(names, index)| !names.is_empty() && implicit(*index));
                     if credentialed.count() > 1 {
                         return Err(offer(HELD, None));
                     }
@@ -645,13 +637,10 @@ pub(crate) fn select<'p>(
         index: *index,
         credentials: Vec::new(),
     };
-    // Only complete profiles can enlist a different alternative's API key.
-    // Otherwise the actual input must provide the required parameter.
+    // Under OpenAPI 3.2 only the elected alternative's credentials fill a required parameter
+    // while a login's document is missing (OA32-033).
     let mut extra = Vec::new();
-    for (location, name) in profile
-        .required()
-        .filter(|_| profile.security_failure.is_none())
-    {
+    for (location, name) in profile.required().filter(|_| !confined) {
         let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
             continue;
         };
@@ -792,6 +781,7 @@ pub(crate) fn reauthentication_options(
     emitted: &SuppliedFields,
     supplied: &Supplied<'_>,
 ) -> Vec<usize> {
+    let confined = confined(profile, emitted, destination, options);
     profile
         .distinct
         .iter()
@@ -799,8 +789,7 @@ pub(crate) fn reauthentication_options(
         .filter(|&i| {
             let alternative = &profile.security[i];
             !alternative.schemes.is_empty()
-                && ((!alternative.deprecated && profile.security_failure.is_none())
-                    || alternative.elected(supplied))
+                && ((!alternative.deprecated && !confined) || alternative.elected(supplied))
                 && usable(profile, Some(i), emitted, destination, options)
                 && alternative
                     .groups
@@ -861,6 +850,7 @@ fn challenge(
     work: &dyn WorkControl,
 ) -> Result<InvocationError, InvocationError> {
     let (destination, server) = target;
+    let confined = confined(profile, emitted, destination, options);
     let message = format!("{message}{}.", destination.canonical);
     let mut challenge = Challenge::new(
         &message,
@@ -878,10 +868,7 @@ fn challenge(
             let alt = &profile.security[*index];
             groups.extend(alt.groups.iter().map(|g| (g.as_slice(), alt)));
         }
-        for (location, name) in profile
-            .required()
-            .filter(|_| profile.security_failure.is_none())
-        {
+        for (location, name) in profile.required().filter(|_| !confined) {
             let Some(keys) = profile.shared_keys.get(&(location, name.into())) else {
                 continue;
             };

@@ -244,7 +244,6 @@ reasons! {
     "server-unusable";
     "server-url-unsendable" CannotBeSent;
     "security-unusable" Unusable;
-    "security-selection-required" Unusable;
     "credentials-origin-invalid" CannotBeSent;
     "credential-absent" CannotBeSent;
     "credential-form-invalid" CannotBeSent;
