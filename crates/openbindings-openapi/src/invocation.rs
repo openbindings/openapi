@@ -1551,12 +1551,11 @@ impl PreparedSource {
             self.prepared.clone()
         }))
     }
-    /// Inspect a POST, PUT, PATCH, QUERY or additional method's request format before and
-    /// after a source change.
+    /// Inspect the request format of a binding's body before and after a source change.
     /// This looks only at the declaration and kind rules. An optional body can be
     /// omitted, and an elected format does not establish that a call will succeed.
     ///
-    /// Returns `None` for an explicit `media`, another method, no body, an unreadable
+    /// Returns `None` for an explicit `media`, no body, an unreadable
     /// binding, source or target, or a declaration with no comparable election.
     pub fn implicit_request_media(&self, binding: &str) -> Option<RequestMediaElection> {
         self.unnamed_body(binding)?.implicit_election()
@@ -1596,12 +1595,6 @@ impl PreparedSource {
             return None;
         }
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
-        if !matches!(
-            unit.operation.method(),
-            Method::Post | Method::Put | Method::Patch | Method::Query | Method::Extension(_)
-        ) {
-            return None;
-        }
         unit.profile.as_ref().ok()?.body.as_ref()
     }
 }

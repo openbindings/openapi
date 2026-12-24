@@ -90,8 +90,8 @@ one source, `prepare_source(source, &cancellation)` reads it once, and the retur
 `PreparedSource` answers `preflight_details` for each binding key.
 
 To compare two source snapshots, call `implicit_request_media(binding_key)`
-on each prepared source. For a POST, PUT, PATCH, QUERY or additional method's body without a
-binding `media`, `RequestMediaElection::Format` carries the canonical type and
+on each prepared source. For a body under any method without a binding `media`,
+`RequestMediaElection::Format` carries the canonical type and
 `Open` means the author needs to choose. `None` means no comparison is
 available, including for an explicit selection or unavailable profile. This
 inspection predicts neither the presence of a body nor successful dispatch.

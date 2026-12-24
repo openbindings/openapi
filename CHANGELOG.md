@@ -54,8 +54,9 @@
   could name one operation where a full search names two. The report now says that the search
   stopped.
 
-- Answer `implicit_request_media` for a QUERY body and for a body of a method under
-  `additionalOperations`, so that a refresh can warn when their format comes open.
+- Answer `implicit_request_media` for a body under any method, so that a refresh can warn
+  when its format comes open, such as that of a Swagger 2.0 DELETE. It answered for
+  POST, PUT and PATCH only.
 
 - Give one value for each record or event of a final 2xx in OpenAPI 3.0 and 3.1, as it arrives,
   where the binding sets `responseRecords` to `true`. It applies to JSON Lines, NDJSON, JSON
