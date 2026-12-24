@@ -67,14 +67,13 @@ impl Kind {
                 "path, query, querystring, header, cookie, body",
                 " A final 2xx response whose content is a JSON sequence the binding accepts, \
                  application/json-seq or a +json-seq type, application/jsonl or \
-                 application/x-ndjson, delivers each record as its own output value, a \
-                 one-element array holding that record, as the record is received; a \
-                 binding's output applies to each such array once. An empty sequence delivers \
-                 no output values. A sequence that fails partway may deliver the values of the \
-                 records before the failure, and the call then fails. A final 2xx \
-                 text/event-stream response with content that the binding accepts delivers each \
-                 event it dispatches the same way, a one-element array holding the event object; \
-                 events dispatched before the content ends early stay delivered. A complete \
+                 application/x-ndjson, delivers each record as its own output value, as the \
+                 record is received; a binding's output applies to each record once. An empty \
+                 sequence delivers no output values. A sequence that fails partway may deliver \
+                 the values of the records before the failure, and the call then fails. A final \
+                 2xx text/event-stream response with content that the binding accepts delivers \
+                 each event it dispatches the same way, as an event object; events dispatched \
+                 before the content ends early stay delivered. A complete \
                  application/json array remains one output value, unchanged.",
             )
         } else {

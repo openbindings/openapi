@@ -16,8 +16,8 @@
 //!   `anyOf` of the distinct ones. A media range, whose content may be read in more than
 //!   one way, gives any value unless pull selects a concrete representation. Under the 3.2
 //!   kind a JSON sequence gives one value per record, and an event stream one per dispatched
-//!   event, each a one-item array of what `itemSchema` says; what its `schema` says of the
-//!   whole content is disclosed.
+//!   event, each what `itemSchema` says; what its `schema` says of the whole content is
+//!   disclosed.
 //! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
 //!   each reference rewritten to `#/schemas/<key>`. Requests keep `readOnly` properties
 //!   as optional under 3.1 and omit them under 3.0. Responses omit `writeOnly` properties. A schema
@@ -47,22 +47,6 @@ use std::{
 
 /// The input member pull writes for request content.
 pub(crate) const PAYLOAD_MEMBER: &str = "payload";
-
-/// How a projection's output values come from record sequences under [`crate::KIND_32`],
-/// which gives one value for each record or dispatched event, a one-item array, least
-/// certain first.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Records {
-    /// No success reading is a record sequence.
-    #[default]
-    None,
-    /// A reading can be a record sequence, but none is certain: the response offers other
-    /// media, declares a range, or is the default response.
-    Possible,
-    /// A documented 2xx response declares only concrete record-sequence or event-stream
-    /// media, so every value it gives is a one-item array.
-    Certain,
-}
 
 const NO_DEEP_OBJECT: &str = "deepObject requires an object and the schema admits none";
 
@@ -324,7 +308,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success response is a string, or its media can be read in more than one way, so the output stays open."
         }
         SEQUENCE_LOSS => {
-            "Each output value is one record of the sequential success response, as a one-item array, so the output leaves out what the response schema says of the whole sequence."
+            "Each output value is one record of the sequential success response, so the output leaves out what the response schema says of the whole sequence."
         }
         CALLBACKS_LOSS => "The operation declares callbacks, which no operation here represents.",
         BODY_LOSS => {
@@ -505,7 +489,7 @@ pub(crate) struct Projection {
     /// Whether the output schema itself leaves a constraint out.
     pub output_omits: bool,
     /// Whether output values come one record at a time from a sequential response.
-    pub records: Records,
+    pub records: bool,
     /// The absolute reference when the whole output is a missing external schema in
     /// the ordinary 200 JSON response.
     pub external_output_reference: Option<String>,
@@ -825,7 +809,7 @@ pub(crate) struct Projector<'a> {
     constants: BTreeMap<Identity, Rc<str>>,
     cookie_api_key: Option<bool>,
     /// What the last output read of record sequences.
-    read_records: Records,
+    read_records: bool,
     /// Steps taken by the loops whose work grows with the schemas: key claims and side
     /// propagation.
     #[cfg(test)]
@@ -868,7 +852,7 @@ impl<'a> Projector<'a> {
             relocated: BTreeMap::new(),
             constants: BTreeMap::new(),
             cookie_api_key: None,
-            read_records: Records::None,
+            read_records: false,
             #[cfg(test)]
             steps: 0,
         };
@@ -2668,7 +2652,7 @@ impl<'a> Projector<'a> {
             data.push(("partMedia", J::Obj(parts)));
         }
         let mut output_emit = Emit::default();
-        self.read_records = Records::None;
+        self.read_records = false;
         let (response_choice, output) = if head {
             (ResponseChoice::Unselected, None)
         } else if let Some(choice) = response {
@@ -2781,11 +2765,7 @@ impl<'a> Projector<'a> {
         {
             losses.insert(SCHEMA_LOSS);
         }
-        let records = if output.is_some() {
-            self.read_records
-        } else {
-            Records::None
-        };
+        let records = output.is_some() && self.read_records;
         let input = input.text();
         let output = output.map(|o| o.text());
         self.charge(
@@ -3687,7 +3667,7 @@ impl<'a> Projector<'a> {
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
-        self.read_records = Records::None;
+        self.read_records = false;
         for response in chosen {
             // A 204 or 205 carries no content that is read.
             if matches!(response.status.as_str(), "204" | "205") {
@@ -3696,15 +3676,6 @@ impl<'a> Projector<'a> {
             let content = response.declaration.target.get("content");
             let kind = self.kind;
             let entries = || entries(kind, response, content.as_ref());
-            // Whatever representation the service sends, a documented 2xx declaring only
-            // concrete record sequences or event streams gives one-item arrays. Another key, a
-            // range or the default response leaves that open.
-            let only_records = self.kind == Kind::OpenApi32
-                && response.status != "default"
-                && entries().all(|(key, _)| {
-                    Media::parse(key)
-                        .is_some_and(|m| m.concrete() && crate::media::item_sequence(&m))
-                });
             // A key whose parameters the selector already requires always applies.
             // More specific compatible keys can apply when the service sends extra parameters.
             let guaranteed = selected.and_then(|choice| {
@@ -3736,12 +3707,7 @@ impl<'a> Projector<'a> {
                         .or(Media::parse(key).as_ref().filter(|m| m.concrete()))
                         .is_some_and(|m| crate::media::item_sequence(m))
                 {
-                    let read = if only_records {
-                        Records::Certain
-                    } else {
-                        Records::Possible
-                    };
-                    self.read_records = self.read_records.max(read);
+                    self.read_records = true;
                 }
                 let schema = self.response_media(key, &fields, selected, emit, losses)?;
                 if matches!(media, OutputMedia::Common(_)) {
@@ -3825,8 +3791,8 @@ impl<'a> Projector<'a> {
                 .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
     }
-    /// One value of a record sequence under [`crate::KIND_32`]: a one-item array whose item is
-    /// what `itemSchema`, and a whole-sequence schema's plain `items`, say of every record.
+    /// One value of a record sequence under [`crate::KIND_32`]: a record, which is what
+    /// `itemSchema`, and a whole-sequence schema's plain `items`, say of every record.
     /// The rest of the whole-sequence schema, such as `minItems`, constrains no single value,
     /// so it is left out and disclosed, never written as a constraint of the output.
     fn record(
@@ -3849,21 +3815,14 @@ impl<'a> Projector<'a> {
             }
         }
         items.retain(|item| *item != J::any() && *item != J::Bool(true));
-        let one = || J::Raw("1".into());
-        let mut shape = vec![
-            ("type", J::str("array")),
-            ("minItems", one()),
-            ("maxItems", one()),
-        ];
-        match items.len() {
-            0 => {}
-            1 => shape.push(("items", items.pop().unwrap())),
-            _ => shape.push(("items", J::obj(vec![("allOf", J::Arr(items))]))),
-        }
-        Ok(J::obj(shape))
+        Ok(match items.len() {
+            0 => J::any(),
+            1 => items.pop().unwrap(),
+            _ => J::obj(vec![("allOf", J::Arr(items))]),
+        })
     }
-    /// One value of an event stream under [`crate::KIND_32`]: a one-item array whose item is
-    /// what `itemSchema` says of every dispatched event. A `schema` describes the stream's
+    /// One value of an event stream under [`crate::KIND_32`]: an event object, which is what
+    /// `itemSchema` says of every dispatched event. A `schema` describes the stream's
     /// whole content, not an array of its events, so neither it nor any `items` of it is
     /// carried into an event; what it constrains is left out and disclosed.
     fn event(
@@ -3872,24 +3831,15 @@ impl<'a> Projector<'a> {
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<J, Error> {
-        let one = || J::Raw("1".into());
-        let mut shape = vec![
-            ("type", J::str("array")),
-            ("minItems", one()),
-            ("maxItems", one()),
-        ];
-        if let Some(item) = &fields.item_schema {
-            let item = self.root(item, Side::Response, emit)?;
-            if item != J::any() && item != J::Bool(true) {
-                shape.push(("items", item));
-            }
-        }
         if let Some(schema) = &fields.schema
             && whole_sequence_constraint(schema, false)
         {
             losses.insert(SEQUENCE_LOSS);
         }
-        Ok(J::obj(shape))
+        match &fields.item_schema {
+            Some(item) => self.root(item, Side::Response, emit),
+            None => Ok(J::any()),
+        }
     }
     /// The `items` a whole-sequence schema applies to every element alike, when it says so
     /// itself: no reference, dialect or `prefixItems` beside it, and a schema object the

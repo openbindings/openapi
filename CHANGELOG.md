@@ -83,6 +83,14 @@
   those operations as gone from a complete read. The operations it can read are
   offered as before.
 
+- **Changed:** each OpenAPI 3.2 sequence record or event is the output value itself,
+  no longer inside an array of one. A record that is an array stays that array. In an
+  output map, `"*"` places the members of an object record or event, and any other
+  record fails the call. A non-2xx sequence that `failure` reads is still one array.
+  Pull offers what `itemSchema` says as the operation's output. It keeps an output
+  written for the whole sequence and reports `sequence-record-output-indeterminate`.
+  The code `sequence-record-output-conflict` is gone.
+
 - **Changed:** holding a credential no longer chooses between logins. When a target
   offers several usable alternatives that need credentials, a call that satisfies one
   now asks which to use, as it did when it satisfied several. An anonymous

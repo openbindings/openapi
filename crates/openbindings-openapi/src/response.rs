@@ -28,7 +28,7 @@ pub(crate) mod sequence;
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// A final 2xx read one record at a time: a JSON-based sequence's records, or an event
-/// stream's dispatched events. Each becomes a singleton array as soon as its end is received.
+/// stream's dispatched events. Each is its own value as soon as its end is received.
 pub(crate) enum Reader {
     Records(sequence::Records),
     Events(events::Events),
@@ -42,14 +42,14 @@ impl Reader {
             Self::Records(sequence::Records::new(media))
         }
     }
-    /// Receive the next octet: the singleton array of the record it ends, if any.
+    /// Receive the next octet: the record it ends, if any.
     pub(crate) fn push(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         match self {
             Self::Records(records) => records.push(byte, limits),
             Self::Events(events) => events.push(byte, limits),
         }
     }
-    /// End the content: the singleton array of a last record it ends, if any.
+    /// End the content: a last record it ends, if any.
     pub(crate) fn finish(&mut self, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         match self {
             Self::Records(records) => records.finish(limits),

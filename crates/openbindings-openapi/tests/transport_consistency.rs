@@ -42,7 +42,7 @@ const REFUSED: &str = "ERR_REFUSED";
 const CHALLENGE: &str = "CONTEXT_REQUIRED";
 /// The record a contradicting host offers before its outcome, and the output it becomes.
 const FIRST: &str = "{\"n\":1}\n";
-const DELIVERED: &str = r#"[{"n":1}]"#;
+const DELIVERED: &str = r#"{"n":1}"#;
 const RECORDS: &str = "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n";
 const MISMATCH: &str = "does not match the response content it offered";
 
@@ -342,7 +342,7 @@ async fn a_redirect_after_a_delivered_record_sends_nothing_again() {
     assert_eq!(control.entered.len(), 2);
     assert_eq!(
         (control.values, control.terminal),
-        (vec![r#"[{"n":2}]"#.to_owned()], Ok(()))
+        (vec![r#"{"n":2}"#.to_owned()], Ok(()))
     );
 
     // Once a record of a 200 was delivered, a 3xx outcome cannot be the response that
@@ -419,7 +419,7 @@ async fn a_missing_response_after_delivered_records_is_no_advice_to_send_again()
     let seen = call(&host, request(KIND_32, "/records", "get")).await;
     assert_eq!(*host.acknowledged.borrow(), [true, true]);
     assert_eq!(seen.entered.len(), 1, "no replay: {:?}", seen.entered);
-    assert_eq!(seen.values, [DELIVERED, r#"[{"n":2}]"#]);
+    assert_eq!(seen.values, [DELIVERED, r#"{"n":2}"#]);
     assert_eq!(seen.terminal, Err(FAILED.into()));
     let why = sdk::openapi(seen.why.as_ref().expect("a diagnostic")).to_string();
     assert!(why.contains(MISMATCH), "{why}");
@@ -473,7 +473,7 @@ async fn an_admission_with_no_content_taken_reads_the_retained_response() {
     // Control: the host asks to observe, offers nothing, and retains the whole content.
     let host = Host::new([after(&[], records(RECORDS))]);
     let seen = call(&host, request(KIND_32, "/records", "get")).await;
-    let expected: Vec<String> = (1..=3).map(|n| format!(r#"[{{"n":{n}}}]"#)).collect();
+    let expected: Vec<String> = (1..=3).map(|n| format!(r#"{{"n":{n}}}"#)).collect();
     assert_eq!((seen.values, seen.terminal), (expected, Ok(())));
     assert!(seen.why.is_none(), "{:?}", seen.why);
     assert_eq!(seen.entered.len(), 1);
@@ -534,7 +534,7 @@ async fn a_redirect_the_report_did_not_admit_is_followed_under_every_kind() {
 #[tokio::test]
 async fn a_kept_report_cannot_change_a_completed_call_or_the_next_one() {
     let host = Host::new([plain(records(RECORDS)), plain(records(RECORDS))]);
-    let expected: Vec<String> = (1..=3).map(|n| format!(r#"[{{"n":{n}}}]"#)).collect();
+    let expected: Vec<String> = (1..=3).map(|n| format!(r#"{{"n":{n}}}"#)).collect();
     let first = call(&host, request(KIND_32, "/records", "get")).await;
     assert_eq!((&first.values, &first.terminal), (&expected, &Ok(())));
     {
@@ -601,7 +601,7 @@ async fn a_kept_report_cannot_change_records_read_after_the_outcome() {
         };
         (values, terminal, late.expect("a first output"))
     };
-    let expected: Vec<String> = (1..=3).map(|n| format!(r#"[{{"n":{n}}}]"#)).collect();
+    let expected: Vec<String> = (1..=3).map(|n| format!(r#"{{"n":{n}}}"#)).collect();
     assert_eq!((values, terminal), (expected, Ok(())));
     assert_eq!(host.entered.borrow().len(), 1);
     // With the call dropped, the late offer is refused rather than left waiting.

@@ -21,16 +21,18 @@ final 2xx event stream event by event:
 
 - A final 2xx response whose content is a JSON sequence the binding accepts
   (`application/json-seq` or a `+json-seq` type, `application/jsonl` or
-  `application/x-ndjson`) delivers each record as its own output value, a one-element
-  array holding that record. The binding's `output` applies to each array once. It is not
-  applied again at the end of the sequence.
+  `application/x-ndjson`) delivers each record as its own output value, an
+  array only when the record is one. The binding's `output` applies to each record once. It
+  is not applied again at the end of the sequence. In an output map, `"*"` places the
+  members of a record that is an object, and any other record fails the call
+  (`openbindings.openapi.response`).
 - A final 2xx response with content in `text/event-stream` that the binding accepts
   delivers each event it dispatches (WHATWG HTML, "Server-sent events") as its own output
-  value, a one-element array holding the event object: `data`, a string, then `event` and
+  value, an event object: `data`, a string, then `event` and
   `id`, strings, and `retry`, an integer, each only when the event's own block supplied a
   valid one. `data` lines are joined with LF and never parsed as JSON. A block without
   `data` dispatches nothing, and nothing is implied: no `message` type, no last event ID
-  carried over, no reconnection. The binding's `output` applies to each array once.
+  carried over, no reconnection. The binding's `output` applies to each event once.
 - An empty sequence, or a stream that dispatches no event, delivers no output values.
 - A complete `application/json` array is still one output value, unchanged. A non-2xx
   JSON sequence is read whole, as one array, for `failure` mapping and diagnostics. A
@@ -394,7 +396,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delt
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 611 vectors give 599 passes and 9 refusals, with 3 known differences,
-the 3.2 delta corpus's 250 vectors give 246 passes and 2 refusals, with 2 known differences,
+the 3.2 delta corpus's 252 vectors give 248 passes and 2 refusals, with 2 known differences,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -2322,12 +2324,11 @@ Other sets of ranges leave the selector absent.
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
 media keys give what the kinds' response reading (OA31-121) yields. In 3.2 a JSON
-sequence projects one output value per record: a one-item array whose item the projected
-`itemSchema`, and the plain `items` of a whole-sequence `schema`, constrain. What that
+sequence projects one output value per record, which the projected `itemSchema`, and the
+plain `items` of a whole-sequence `schema`, constrain. What that
 `schema` says of the whole sequence, such as `minItems`, constrains no single value, so it
 is left out and reported as `sequence-constraints-not-projected`. An event stream projects
-one output value per dispatched event: a one-item array whose item the projected
-`itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
+one output value per dispatched event, which the projected `itemSchema` constrains. Its `schema` describes the whole stream, not an array of events,
 so nothing of it, `items` included, is carried into an event, and any constraint it states
 is reported the same way. Other representations follow
 the ordinary media rules. A JSON type (`application/json`, `text/json` or any

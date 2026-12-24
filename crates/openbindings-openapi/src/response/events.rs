@@ -1,7 +1,7 @@
 //! Server-sent events, read as the 3.2 kind reads a final 2xx `text/event-stream` with
 //! content (WHATWG HTML, "Server-sent events"; OAS 3.2, "Special Considerations for
-//! Server-Sent Events"). `Events` delivers each dispatched event as a singleton array,
-//! `[event]`, as soon as the blank line that dispatches it is received, and keeps only the
+//! Server-Sent Events"). `Events` delivers each dispatched event as its own value, an event
+//! object, as soon as the blank line that dispatches it is received, and keeps only the
 //! event being received.
 //!
 //! - The stream is UTF-8, each invalid sequence replaced by U+FFFD, and one leading byte
@@ -20,8 +20,8 @@
 //!   carried to a later event, no reconnection and no replay. An event the content ends
 //!   before its blank line is discarded.
 //! - Received octets count against `limits.body_bytes`, values against `limits.nodes` as an
-//!   array of every event would hold them (the array counting one), and each event's
-//!   singleton against `limits.depth` and `JsonLimits::max_bytes`. A block is bounded as it
+//!   array of every event would hold them (the array counting one), and each event object
+//!   against `limits.depth` and `JsonLimits::max_bytes`. A block is bounded as it
 //!   is received, whether or not it dispatches. Events delivered before an error stay
 //!   delivered. The error ends the stream, and every later call returns it again.
 //! - Content that ends early, offered while received or retained, delivers the events its
@@ -77,7 +77,7 @@ enum State {
 }
 
 pub(crate) struct Events {
-    /// `JsonLimits::max_bytes`, the bound of each event's singleton.
+    /// `JsonLimits::max_bytes`, the bound of each event object.
     max: usize,
     /// Octets received, counted against `limits.body_bytes`.
     received: usize,
@@ -124,7 +124,7 @@ impl Events {
         }
     }
 
-    /// Receive the next octet: the singleton array of the event it dispatches, if any.
+    /// Receive the next octet: the event it dispatches, if any.
     pub(crate) fn push(&mut self, byte: u8, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         self.open()?;
         let result = self.receive(byte, limits);
@@ -251,7 +251,7 @@ impl Events {
         Ok(None)
     }
 
-    /// The octets the block keeps stay within the room of one event's singleton.
+    /// The octets the block keeps stay within the room of one event object.
     fn bounded(&self) -> Result<(), Unread> {
         let kept = [&self.event, &self.id, &self.retry]
             .into_iter()
@@ -264,7 +264,7 @@ impl Events {
         Ok(())
     }
 
-    /// The singleton array of the block's event, if it has `data`; the block ends either way.
+    /// The block's event object, if it has `data`; the block ends either way.
     fn dispatch(&mut self, limits: &Limits) -> Result<Option<JsonValue>, Unread> {
         let mut data = std::mem::take(&mut self.data);
         let (event, id, retry) = (self.event.take(), self.id.take(), self.retry.take());
@@ -273,7 +273,7 @@ impl Events {
         }
         // The LF after the last line.
         data.pop();
-        let mut text = String::from("[{\"data\":");
+        let mut text = String::from("{\"data\":");
         string(&mut text, &data)?;
         for (name, value) in [("event", event), ("id", id)] {
             if let Some(value) = value {
@@ -289,21 +289,21 @@ impl Events {
             text.push_str(",\"retry\":");
             text.extend(digits.iter().copied().map(char::from));
         }
-        text.push_str("}]");
+        text.push('}');
         if text.len() > self.max {
             return Err(Unread::Bound("JsonLimits.max_bytes", self.max));
         }
         // Escapes can make the text longer than the octets received, so only the bound of
-        // the singleton applies to its length.
+        // the event object applies to its length.
         let own = Limits {
             body_bytes: usize::MAX,
-            // The values left in the array of every event, and the singleton itself.
-            nodes: limits.nodes.saturating_sub(self.values).saturating_add(1),
+            // The values left in the array of every event.
+            nodes: limits.nodes.saturating_sub(self.values),
             ..limits.clone()
         };
         let mut counted = 0;
         let value = super::checked_json(text.as_bytes(), &own, |_, count| {
-            counted = count - 1;
+            counted = count;
             Ok(())
         })
         .map_err(|error| match error {
@@ -362,69 +362,69 @@ mod tests {
     fn events_follow_the_whatwg_field_rules() {
         for (bytes, expected) in [
             // One leading space is removed, and only one. A value keeps later colons.
-            (&b"data: a\n\n"[..], &[r#"[{"data":"a"}]"#][..]),
-            (b"data:a\n\n", &[r#"[{"data":"a"}]"#]),
-            (b"data:  a\n\n", &[r#"[{"data":" a"}]"#]),
-            (b"data:\ta\n\n", &[r#"[{"data":"\ta"}]"#]),
-            (b"data: a:b\n\n", &[r#"[{"data":"a:b"}]"#]),
+            (&b"data: a\n\n"[..], &[r#"{"data":"a"}"#][..]),
+            (b"data:a\n\n", &[r#"{"data":"a"}"#]),
+            (b"data:  a\n\n", &[r#"{"data":" a"}"#]),
+            (b"data:\ta\n\n", &[r#"{"data":"\ta"}"#]),
+            (b"data: a:b\n\n", &[r#"{"data":"a:b"}"#]),
             // Data lines join with LF; JSON stays a string.
-            (b"data: 1\ndata: 2\n\n", &[r#"[{"data":"1\n2"}]"#]),
-            (b"data: {\"a\":1}\n\n", &[r#"[{"data":"{\"a\":1}"}]"#]),
-            (b"data: 12\n\n", &[r#"[{"data":"12"}]"#]),
+            (b"data: 1\ndata: 2\n\n", &[r#"{"data":"1\n2"}"#]),
+            (b"data: {\"a\":1}\n\n", &[r#"{"data":"{\"a\":1}"}"#]),
+            (b"data: 12\n\n", &[r#"{"data":"12"}"#]),
             // An empty data line dispatches the empty string; a field without a colon has
             // an empty value.
-            (b"data\n\n", &[r#"[{"data":""}]"#]),
-            (b"data:\n\n", &[r#"[{"data":""}]"#]),
-            (b"data\ndata\n\n", &[r#"[{"data":"\n"}]"#]),
+            (b"data\n\n", &[r#"{"data":""}"#]),
+            (b"data:\n\n", &[r#"{"data":""}"#]),
+            (b"data\ndata\n\n", &[r#"{"data":"\n"}"#]),
             // No data line, no event, and nothing carried to the next block.
             (
                 b"event: e\nid: 1\nretry: 5\n\ndata: x\n\n",
-                &[r#"[{"data":"x"}]"#],
+                &[r#"{"data":"x"}"#],
             ),
             (b"\n\n\n", &[]),
             // Only fields the block supplied, the last valid of each.
             (
                 b"event: a\nevent: b\nid: 1\nid: 2\nretry: 3\nretry: 4\ndata: x\n\n",
-                &[r#"[{"data":"x","event":"b","id":"2","retry":4}]"#],
+                &[r#"{"data":"x","event":"b","id":"2","retry":4}"#],
             ),
             (
                 b"event:\nid\ndata: x\n\n",
-                &[r#"[{"data":"x","event":"","id":""}]"#],
+                &[r#"{"data":"x","event":"","id":""}"#],
             ),
             (
                 b"id: 1\nid: a\0b\ndata: x\n\n",
-                &[r#"[{"data":"x","id":"1"}]"#],
+                &[r#"{"data":"x","id":"1"}"#],
             ),
-            (b"id: \0\ndata: x\n\n", &[r#"[{"data":"x"}]"#]),
+            (b"id: \0\ndata: x\n\n", &[r#"{"data":"x"}"#]),
             // Retry: ASCII digits, exact, leading zeros allowed; anything else is ignored.
-            (b"retry: 007\ndata: x\n\n", &[r#"[{"data":"x","retry":7}]"#]),
-            (b"retry: 000\ndata: x\n\n", &[r#"[{"data":"x","retry":0}]"#]),
+            (b"retry: 007\ndata: x\n\n", &[r#"{"data":"x","retry":7}"#]),
+            (b"retry: 000\ndata: x\n\n", &[r#"{"data":"x","retry":0}"#]),
             (
                 b"retry: 123456789012345678901234567890\ndata: x\n\n",
-                &[r#"[{"data":"x","retry":123456789012345678901234567890}]"#],
+                &[r#"{"data":"x","retry":123456789012345678901234567890}"#],
             ),
             (
                 b"retry: 3\nretry: x\ndata: x\n\n",
-                &[r#"[{"data":"x","retry":3}]"#],
+                &[r#"{"data":"x","retry":3}"#],
             ),
             (
                 b"retry\nretry:\nretry: -1\nretry: 1.5\nretry: 1 \nretry: \xd9\xa1\ndata: x\n\n",
-                &[r#"[{"data":"x"}]"#],
+                &[r#"{"data":"x"}"#],
             ),
             // Comments, unknown fields and other case are ignored.
             (b": data: x\n\n", &[]),
-            (b":\ndata: x\n: c\n\n", &[r#"[{"data":"x"}]"#]),
+            (b":\ndata: x\n: c\n\n", &[r#"{"data":"x"}"#]),
             (b"Data: x\nDATA: y\ndatax: z\nfoo: w\nfoo\n\n", &[]),
             (
                 b"data: x\nfoo: y\nextremely-long-name: z\n\n",
-                &[r#"[{"data":"x"}]"#],
+                &[r#"{"data":"x"}"#],
             ),
             // NUL in data is kept, escaped.
-            (b"data: a\0b\n\n", &[r#"[{"data":"a\u0000b"}]"#]),
+            (b"data: a\0b\n\n", &[r#"{"data":"a\u0000b"}"#]),
             // An event without its blank line at the end is discarded.
             (b"data: x\n", &[]),
             (b"data: x", &[]),
-            (b"data: x\n\ndata: y\n", &[r#"[{"data":"x"}]"#]),
+            (b"data: x\n\ndata: y\n", &[r#"{"data":"x"}"#]),
         ] {
             assert_eq!(
                 read(bytes),
@@ -452,13 +452,13 @@ mod tests {
         ] {
             let (delivered, end) = deliveries(&mut Events::new(), bytes, &limits);
             assert!(end.is_ok());
-            let singleton = |data: &str| {
+            let event = |data: &str| {
                 let data = serde_json_compat::to_string(data).unwrap();
-                format!(r#"[{{"data":{data}}}]"#)
+                format!(r#"{{"data":{data}}}"#)
             };
             let expected: Vec<_> = expected
                 .iter()
-                .map(|&(at, data)| (at, singleton(data)))
+                .map(|&(at, data)| (at, event(data)))
                 .collect();
             assert_eq!(delivered, expected, "{:?}", String::from_utf8_lossy(bytes));
         }
@@ -467,29 +467,26 @@ mod tests {
     #[test]
     fn the_stream_is_utf8_with_one_optional_byte_order_mark() {
         for (bytes, expected) in [
-            (&b"\xEF\xBB\xBFdata: a\n\n"[..], &[r#"[{"data":"a"}]"#][..]),
-            (b"\xEF\xBB\xBF: c\n\ndata: a\n\n", &[r#"[{"data":"a"}]"#]),
+            (&b"\xEF\xBB\xBFdata: a\n\n"[..], &[r#"{"data":"a"}"#][..]),
+            (b"\xEF\xBB\xBF: c\n\ndata: a\n\n", &[r#"{"data":"a"}"#]),
             (b"\xEF\xBB\xBF\n\n", &[]),
             // A second mark is part of the field name, which is then unknown.
             (b"\xEF\xBB\xBF\xEF\xBB\xBFdata: a\n\n", &[]),
             // A mark that is not the stream's first octets stays in the value.
-            (b"data: \xEF\xBB\xBFa\n\n", &["[{\"data\":\"\u{feff}a\"}]"]),
+            (b"data: \xEF\xBB\xBFa\n\n", &["{\"data\":\"\u{feff}a\"}"]),
             // A partial mark is content, replaced as invalid UTF-8.
             (b"\xEF\xBBdata: a\n\n", &[]),
             // Invalid sequences become U+FFFD, a maximal subpart at a time.
-            (
-                b"data: \xff\xfe\n\n",
-                &["[{\"data\":\"\u{fffd}\u{fffd}\"}]"],
-            ),
-            (b"data: \xE2\x82\n\n", &["[{\"data\":\"\u{fffd}\"}]"]),
+            (b"data: \xff\xfe\n\n", &["{\"data\":\"\u{fffd}\u{fffd}\"}"]),
+            (b"data: \xE2\x82\n\n", &["{\"data\":\"\u{fffd}\"}"]),
             (
                 b"data: \xE2\x82\ndata: x\n\n",
-                &["[{\"data\":\"\u{fffd}\\nx\"}]"],
+                &["{\"data\":\"\u{fffd}\\nx\"}"],
             ),
-            (b"data: caf\xC3\xA9\n\n", &["[{\"data\":\"caf\u{e9}\"}]"]),
+            (b"data: caf\xC3\xA9\n\n", &["{\"data\":\"caf\u{e9}\"}"]),
             (
                 b"event: \xC3\nid: \xC3\ndata\n\n",
-                &["[{\"data\":\"\",\"event\":\"\u{fffd}\",\"id\":\"\u{fffd}\"}]"],
+                &["{\"data\":\"\",\"event\":\"\u{fffd}\",\"id\":\"\u{fffd}\"}"],
             ),
         ] {
             assert_eq!(
@@ -538,11 +535,11 @@ mod tests {
         let (delivered, end) = run(b"id: 1\ndata: a\n\n", limits(64, 3, 64));
         assert!(delivered.is_empty());
         assert!(matches!(end, Err((14, Unread::ValueLimit(3)))));
-        // Depth applies to each singleton, an array holding an object.
-        assert_eq!(run(two, limits(64, 64, 2)).0.len(), 2);
+        // Depth applies to each event object.
+        assert_eq!(run(two, limits(64, 64, 1)).0.len(), 2);
         assert!(matches!(
-            run(two, limits(64, 64, 1)),
-            (delivered, Err((8, Unread::Bound("limits.depth", 1)))) if delivered.is_empty()
+            run(two, limits(64, 64, 0)),
+            (delivered, Err((8, Unread::Bound("limits.depth", 0)))) if delivered.is_empty()
         ));
         // A block is bounded as it is received, and an event's escaped text as a whole.
         let mut events = Events::new();
@@ -554,11 +551,11 @@ mod tests {
             end,
             Err((22, Unread::Bound("JsonLimits.max_bytes", 16)))
         ));
-        // `[{"data":"\u0001"}]` is 19 octets, and each further escape adds six.
+        // `{"data":"\u0001"}` is 17 octets, and each further escape adds six.
         let mut events = Events::new();
         events.max = 20;
         let (delivered, end) = deliveries(&mut events, b"data: \x01\n\n", &Limits::default());
-        assert_eq!(delivered, vec![(8, r#"[{"data":"\u0001"}]"#.to_owned())]);
+        assert_eq!(delivered, vec![(8, r#"{"data":"\u0001"}"#.to_owned())]);
         assert!(end.is_ok());
         let mut events = Events::new();
         events.max = 20;

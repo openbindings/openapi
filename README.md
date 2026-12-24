@@ -58,7 +58,7 @@ the project's candidate `openbindings.openapi-3.1@1` text, and its conformance c
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
 the 3.1 corpus's 611 vectors give 599 passes and 9 refusals, with 3 known differences,
-the 3.2 delta corpus's 250 vectors give 246 passes and 2 refusals, with 2 known differences,
+the 3.2 delta corpus's 252 vectors give 248 passes and 2 refusals, with 2 known differences,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
@@ -73,7 +73,7 @@ documents. Pull does not judge a binding that carries a JSONata expression. The 
 path text. OpenAPI 3.2 also offers the HTTP tokens declared under `additionalOperations`.
 A binding selects the exact case with `additionalMethod`. These calls carry no safe or idempotent retry assumption. Under OpenAPI 3.2, a final 2xx
 JSON sequence delivers each record, and a final 2xx `text/event-stream` with content each
-dispatched event, as its own output value, a one-element array; other streaming delivery
+dispatched event, as its own output value; other streaming delivery
 remains outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports; its

@@ -1,10 +1,8 @@
 //! The 3.2 kind reads a final 2xx `text/event-stream` with content event by event: each
-//! dispatched event becomes its own output, a one-element array holding the event object,
-//! with the binding's `output` applied once to each. The outputs are the same whether the
+//! dispatched event becomes its own output, an event object, with the binding's `output` applied once to each. The outputs are the same whether the
 //! host offers the content while receiving it or retains it whole, and when the content ends
 //! early. Other statuses and the earlier kinds read such a response as before. Pull offers it
-//! as one event per value, a one-item array whose item `itemSchema` constrains, and claims
-//! nothing that the whole stream's `schema` says.
+//! as one event per value, which `itemSchema` constrains, and claims nothing that the whole stream's `schema` says.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -242,12 +240,12 @@ const STREAM: [&[u8]; 8] = [
 
 /// The events of [`STREAM`]: its block without data dispatches nothing, its last event has
 /// no `id` of an earlier block's, and its unfinished event is discarded.
-fn singletons() -> Vec<String> {
+fn dispatched() -> Vec<String> {
     texts(&[
-        r#"[{"data":"{\"n\":1}\ntwo"}]"#,
-        r#"[{"data":"","event":"tick","id":"7","retry":10}]"#,
-        "[{\"data\":\"caf\u{e9}\"}]",
-        r#"[{"data":"after"}]"#,
+        r#"{"data":"{\"n\":1}\ntwo"}"#,
+        r#"{"data":"","event":"tick","id":"7","retry":10}"#,
+        "{\"data\":\"caf\u{e9}\"}",
+        r#"{"data":"after"}"#,
     ])
 }
 
@@ -255,9 +253,9 @@ fn singletons() -> Vec<String> {
 async fn each_dispatched_event_becomes_one_output_mapped_once() {
     for observe in [false, true] {
         let host = Host::new(200, &STREAM, observe);
-        assert_eq!(call(&host, None).await, (singletons(), Ok(())), "{observe}");
+        assert_eq!(call(&host, None).await, (dispatched(), Ok(())), "{observe}");
         assert_eq!(host.offers.get() > 0, observe);
-        assert_eq!(call(&host, Some(json!("$"))).await, (singletons(), Ok(())));
+        assert_eq!(call(&host, Some(json!("$"))).await, (dispatched(), Ok(())));
         // Each event is evaluated on its own, with the response's status.
         let ones = texts(&["1", "1", "1", "1"]);
         assert_eq!(call(&host, Some(json!("$count($)"))).await, (ones, Ok(())));
@@ -266,14 +264,17 @@ async fn each_dispatched_event_becomes_one_output_mapped_once() {
             call(&host, Some(json!("$status"))).await,
             (statuses, Ok(()))
         );
+        // `"*"` places an event's members.
+        let members = Some(json!({"body": "*"}));
+        assert_eq!(call(&host, members).await, (dispatched(), Ok(())));
         // An event the mapping leaves undefined produces no output.
         assert_eq!(
             call(&host, Some(json!("event"))).await,
             (texts(&[r#""tick""#]), Ok(()))
         );
-        // A member map shapes each singleton, with the response's header fields.
+        // A member map shapes each event, with the response's header fields.
         let map = json!({"body": "events", "header": {"content-type": "type"}});
-        let shaped: Vec<String> = singletons()
+        let shaped: Vec<String> = dispatched()
             .iter()
             .map(|s| format!(r#"{{"events":{s},"type":"text/event-stream"}}"#))
             .collect();
@@ -288,10 +289,7 @@ async fn vector_s32_008s_stream_delivers_its_two_events() {
         let host = Host::new(200, &[b"data: one\n\ndata: two\n\n"], observe);
         assert_eq!(
             call(&host, None).await,
-            (
-                texts(&[r#"[{"data":"one"}]"#, r#"[{"data":"two"}]"#]),
-                Ok(())
-            ),
+            (texts(&[r#"{"data":"one"}"#, r#"{"data":"two"}"#]), Ok(())),
             "{observe}"
         );
     }
@@ -375,7 +373,7 @@ async fn an_event_is_delivered_at_its_blank_line_before_the_stream_continues() {
             .expect("the first event is delivered before the second chunk is offered");
     assert_eq!(
         (values, terminal),
-        (texts(&[r#"[{"data":"a"}]"#, r#"[{"data":"b"}]"#]), Ok(()))
+        (texts(&[r#"{"data":"a"}"#, r#"{"data":"b"}"#]), Ok(()))
     );
     assert_eq!(host.offers.get(), 2);
 }
@@ -401,13 +399,13 @@ async fn a_late_failure_keeps_delivered_events_and_ends_honestly() {
     let host = Host::new(200, &[b"data: a\n\nda", b"ta: b\n"], true).ending(BodyState::Failed);
     assert_eq!(
         call(&host, None).await,
-        (texts(&[r#"[{"data":"a"}]"#]), Err(FAILED.into()))
+        (texts(&[r#"{"data":"a"}"#]), Err(FAILED.into()))
     );
 }
 
 #[tokio::test]
 async fn content_that_ends_early_delivers_the_same_events_offered_or_retained() {
-    let one = || texts(&[r#"[{"data":"one"}]"#]);
+    let one = || texts(&[r#"{"data":"one"}"#]);
     for end in [BodyState::Truncated, BodyState::Failed] {
         for observe in [false, true] {
             let label = format!("{end:?} {observe}");
@@ -462,7 +460,7 @@ async fn a_limit_reached_after_an_event_keeps_it_and_names_the_limit() {
     let host = Host::new(200, &[b"data: a\n\n", b"data: b\n\n"], true);
     let provider = provider(&host, Some(12));
     let (values, terminal, limit, _) = run(&provider, None).await;
-    assert_eq!(values, texts(&[r#"[{"data":"a"}]"#]));
+    assert_eq!(values, texts(&[r#"{"data":"a"}"#]));
     assert_eq!(terminal, Err(FAILED.into()));
     assert_eq!(limit.as_deref(), Some("limits.body_bytes"));
     assert!(host.refused.get());
@@ -507,7 +505,7 @@ async fn cancelling_while_events_arrive_ends_the_call() {
     let (values, terminal) = cancelled_after_the_first(&host).await;
     assert_eq!(
         (values, terminal),
-        (texts(&[r#"[{"data":"a"}]"#]), Err(CANCELLED.into()))
+        (texts(&[r#"{"data":"a"}"#]), Err(CANCELLED.into()))
     );
     assert_eq!(host.offers.get(), 1);
     assert!(host.token.borrow().as_ref().unwrap().is_cancelled());
@@ -518,7 +516,7 @@ async fn cancelling_while_events_arrive_ends_the_call() {
     let (values, terminal) = cancelled_after_the_first(&host).await;
     assert_eq!(
         (values, terminal),
-        (texts(&[r#"[{"data":"a"}]"#]), Err(CANCELLED.into()))
+        (texts(&[r#"{"data":"a"}"#]), Err(CANCELLED.into()))
     );
 }
 
@@ -528,7 +526,7 @@ async fn accept_names_an_event_stream_only_where_a_2xx_can_read_it() {
     let problem = json!({"description": "missing", "content": {"application/problem+json": {}}});
     let items = json!({"description": "items", "content": {"application/json": {}}});
     type Ended = (Vec<String>, Result<(), String>);
-    let events = || -> Ended { (texts(&[r#"[{"data":"a"}]"#]), Ok(())) };
+    let events = || -> Ended { (texts(&[r#"{"data":"a"}"#]), Ok(())) };
     let unmapped = || -> Ended { (vec![], Err(CODE_STATUS.into())) };
     let none: &[&[u8]] = &[];
     let one: &[&[u8]] = &[b"data: a\n\n"];
@@ -612,7 +610,7 @@ async fn accept_names_a_success_event_stream_the_client_leaves_out() {
     let malformed = json!({"description": "events", "content": {"json": {}, (SSE): {}}});
     let both = json!({"description": "events", "content": {"application/json": {}, (SSE): {}}});
     let items = json!({"description": "items", "content": {"application/json": {}}});
-    let events = || (texts(&[r#"[{"data":"a"}]"#]), Ok(()));
+    let events = || (texts(&[r#"{"data":"a"}"#]), Ok(()));
     let whole = || (texts(&[r#""data: a\n\n""#]), Ok(()));
     for (kind, version, responses, status, accept, terminal) in [
         // An exact 200 whose only key is an event stream.
@@ -696,7 +694,7 @@ async fn accept_names_a_success_event_stream_the_client_leaves_out() {
 // Pull.
 
 const SEQUENCE_LOSS: &str = "openbindings.openapi.sequence-constraints-not-projected";
-const CONFLICT: &str = "openbindings.openapi.sequence-record-output-conflict";
+const KEPT: &str = "openbindings.openapi.sequence-record-output-indeterminate";
 
 /// A 3.2 description whose one operation answers 200 with `content`, with an `Event` schema.
 fn api(content: Value) -> Value {
@@ -751,16 +749,8 @@ fn satisfies(document: &ConformantDocument, text: &str) -> bool {
         ValueOutcome::Satisfies
     )
 }
-fn one_event(items: Option<Value>) -> Value {
-    let mut output = json!({"type":"array","minItems":1,"maxItems":1});
-    if let Some(items) = items {
-        output["items"] = items;
-    }
-    output
-}
-
 #[tokio::test]
-async fn pull_offers_each_event_as_a_one_item_array_of_its_item_schema() {
+async fn pull_offers_each_event_as_its_item_schema() {
     let pulled = pulled(&events(None)).await;
     let result = sdk::result_json(&pulled.result);
     assert_eq!(
@@ -769,7 +759,7 @@ async fn pull_offers_each_event_as_a_one_item_array_of_its_item_schema() {
     );
     assert_eq!(
         result["additions"]["operations"]["events"]["output"],
-        one_event(Some(json!({"$ref":"#/schemas/Event"}))),
+        json!({"$ref":"#/schemas/Event"}),
         "{result}"
     );
     assert!(
@@ -777,13 +767,12 @@ async fn pull_offers_each_event_as_a_one_item_array_of_its_item_schema() {
         "{result}"
     );
     for (text, expect) in [
-        (r#"[{"data":"x"}]"#, true),
-        (r#"[{"data":"","event":"tick","id":"7","retry":10}]"#, true),
-        (r#"[{"data":1}]"#, false),
-        (r#"[{"event":"tick"}]"#, false),
-        (r#"[{"data":"a"},{"data":"b"}]"#, false),
+        (r#"{"data":"x"}"#, true),
+        (r#"{"data":"","event":"tick","id":"7","retry":10}"#, true),
+        (r#"{"data":1}"#, false),
+        (r#"{"event":"tick"}"#, false),
         ("[]", false),
-        (r#"{"data":"x"}"#, false),
+        (r#"[{"data":"x"}]"#, false),
     ] {
         assert_eq!(satisfies(&pulled.document, text), expect, "{text}");
     }
@@ -796,14 +785,14 @@ async fn pull_claims_nothing_from_the_whole_streams_schema() {
     let result = sdk::result_json(&counted.result);
     assert_eq!(
         result["additions"]["operations"]["events"]["output"],
-        one_event(Some(json!({"$ref":"#/schemas/Event"}))),
+        json!({"$ref":"#/schemas/Event"}),
         "{result}"
     );
     assert!(
         losses(&result).contains(&SEQUENCE_LOSS.to_owned()),
         "{result}"
     );
-    assert!(satisfies(&counted.document, r#"[{"data":"x"}]"#));
+    assert!(satisfies(&counted.document, r#"{"data":"x"}"#));
 
     // A stream's `schema` is no array of its events, so even its plain `items` is not
     // carried into one; a schema of the stream as text is not either.
@@ -815,14 +804,14 @@ async fn pull_claims_nothing_from_the_whole_streams_schema() {
         let result = sdk::result_json(&pulled.result);
         assert_eq!(
             result["additions"]["operations"]["events"]["output"],
-            one_event(None),
+            json!({}),
             "{whole} {result}"
         );
         assert!(
             losses(&result).contains(&SEQUENCE_LOSS.to_owned()),
             "{whole}"
         );
-        assert!(satisfies(&pulled.document, r#"[{"data":"x"}]"#), "{whole}");
+        assert!(satisfies(&pulled.document, r#"{"data":"x"}"#), "{whole}");
     }
 
     // Without any schema each value is still one event, and nothing is lost.
@@ -830,7 +819,7 @@ async fn pull_claims_nothing_from_the_whole_streams_schema() {
     let result = sdk::result_json(&bare.result);
     assert_eq!(
         result["additions"]["operations"]["events"]["output"],
-        one_event(None),
+        json!({}),
         "{result}"
     );
     assert!(
@@ -852,7 +841,7 @@ async fn pull_chooses_the_event_stream_over_text_and_reads_only_it() {
     );
     assert_eq!(
         result["additions"]["operations"]["events"]["output"],
-        one_event(Some(json!({"$ref":"#/schemas/Event"}))),
+        json!({"$ref":"#/schemas/Event"}),
         "{result}"
     );
 }
@@ -866,7 +855,7 @@ async fn a_pulled_event_stream_binding_delivers_outputs_its_operation_admits() {
         let (values, terminal) = call_with(&host, request).await;
         assert_eq!(
             (values.clone(), terminal),
-            (singletons(), Ok(())),
+            (dispatched(), Ok(())),
             "{observe}"
         );
         assert_eq!(host.accept.borrow().as_deref(), Some(SSE));
@@ -902,7 +891,7 @@ async fn pull_reports_an_authored_output_one_event_breaks_and_keeps_it() {
         .iter()
         .find(|e| e["binding"] == "events.api")
         .unwrap_or_else(|| panic!("{result}"));
-    assert_eq!(entry["reasonCode"], CONFLICT, "{result}");
+    assert_eq!(entry["reasonCode"], KEPT, "{result}");
     let proposal = entry.get("proposal");
     assert!(
         proposal.is_none_or(|p| p.get("output").is_none() && p.get("remove").is_none()),

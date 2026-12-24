@@ -5183,7 +5183,7 @@ const SEQUENCE_LOSS: &str = "openbindings.openapi.sequence-constraints-not-proje
 
 #[tokio::test]
 async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_schema() {
-    // Each value is one record as a one-item array: `itemSchema` holds for its item, and the
+    // Each value is one record, for which `itemSchema` holds, and the
     // whole sequence's `minItems` constrains no value, so it is left out and disclosed.
     for media in [
         "application/jsonl",
@@ -5202,7 +5202,7 @@ async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_s
         assert_eq!(offer.data("items")["responseMedia"], media, "{media}");
         assert_eq!(
             offer.operation("items")["output"],
-            json!({"type":"array","minItems":1,"maxItems":1,"items":{"$ref":"#/schemas/Number"}}),
+            json!({"$ref":"#/schemas/Number"}),
             "{media} {}",
             offer.result
         );
@@ -5212,13 +5212,12 @@ async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_s
             offer.result
         );
         for (text, expect) in [
-            ("[1]", true),
-            ("[2]", true),
-            ("[1,2]", false),
+            ("1", true),
+            ("2", true),
+            ("[1]", false),
             ("[]", false),
-            ("[false]", false),
-            ("[1.5]", false),
-            ("1", false),
+            ("false", false),
+            ("1.5", false),
         ] {
             assert_eq!(
                 satisfies(&doc.document, "items", true, text),
@@ -5241,7 +5240,7 @@ async fn a_sequence_pull_projects_each_record_and_discloses_the_whole_sequence_s
         )
         .await;
         assert_eq!(wire.header("accept"), Some(media));
-        assert_eq!(out, ["[1]", "[2]"], "{media}");
+        assert_eq!(out, ["1", "2"], "{media}");
         for value in &out {
             assert!(satisfies(&doc.document, "items", true, value), "{media}");
         }
@@ -5310,7 +5309,7 @@ async fn a_sequence_maps_each_record_once_and_a_late_failure_keeps_the_delivered
         Result<(), &'a str>,
     );
     let cases: [Case<'_>; 9] = [
-        // Each record's one-item array is mapped alone: 1 then 2, never their sum.
+        // Each record is mapped alone: 1 then 2, never their sum.
         (200, "1\n2\n", true, sum, &["1", "2"], Ok(())),
         (200, "1\n2\n", true, "$count($)", &["1", "1"], Ok(())),
         // An empty sequence gives no value and maps nothing.
@@ -5405,14 +5404,14 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
         "schema":{"type":"array","minItems":2},"itemSchema":{"type":"integer"}
     }}}});
     // The sequence key keeps the item and whole-sequence schemas its reference chain
-    // resolves to: each record is a one-item array of an integer, and the whole sequence's
+    // resolves to: each record is an integer, and the whole sequence's
     // count is disclosed, never written as a constraint of one record.
     let doc = pulled(KIND_32, &api.to_string()).await;
     let offer = Offer::new(&doc);
     assert_eq!(offer.data("items")["responseMedia"], "application/x-ndjson");
     assert_eq!(
         offer.operation("items")["output"],
-        json!({"type":"array","minItems":1,"maxItems":1,"items":{"type":"integer"}}),
+        json!({"type":"integer"}),
         "{}",
         offer.result
     );
@@ -5421,13 +5420,7 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
         "{}",
         offer.result
     );
-    for (text, expect) in [
-        ("[1]", true),
-        ("[1,2]", false),
-        ("[]", false),
-        ("[false]", false),
-        ("[1,false]", false),
-    ] {
+    for (text, expect) in [("1", true), ("[1]", false), ("[]", false), ("false", false)] {
         assert_eq!(
             satisfies(&doc.document, "items", true, text),
             expect,
@@ -5443,7 +5436,7 @@ async fn negotiation_keeps_media_keys_attached_to_their_resolved_schemas() {
     )
     .await;
     assert_eq!(wire.header("accept"), Some("application/x-ndjson"));
-    assert_eq!(out, ["[1]", "[2]"]);
+    assert_eq!(out, ["1", "2"]);
 
     // The same chain under an ordinary JSON key gives one whole array, its count kept.
     let mut json_api = api.clone();

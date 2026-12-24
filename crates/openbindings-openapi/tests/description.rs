@@ -460,8 +460,8 @@ async fn the_32_kind_describes_each_sequence_record_as_its_own_output() {
         "OpenAPI 3.2 descriptions, read under OpenAPI 3.2.1.",
         "A final 2xx response whose content is a JSON sequence the binding accepts",
         "application/json-seq or a +json-seq type, application/jsonl or application/x-ndjson",
-        "each record as its own output value, a one-element array holding that record",
-        "a binding's output applies to each such array once",
+        "each record as its own output value, as the record is received",
+        "a binding's output applies to each record once",
         "An empty sequence delivers no output values.",
         "may deliver the values of the records before the failure, and the call then fails",
         "A complete application/json array remains one output value, unchanged.",
@@ -476,7 +476,7 @@ async fn the_32_kind_describes_each_sequence_record_as_its_own_output() {
     for (kind, _) in KINDS {
         let base = describe(&provider, kind).await;
         let base = base.description().as_str().unwrap();
-        assert!(!base.contains("one-element array"), "{kind}: {base}");
+        assert!(!base.contains("each record"), "{kind}: {base}");
         assert!(!base.contains("JSON sequence"), "{kind}: {base}");
     }
     assert!(described.invoke().is_none());
