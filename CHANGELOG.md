@@ -94,6 +94,9 @@
 - Take a Swagger 2.0 `Authorization` header parameter beside a login that uses the same field. A
   supplied value takes the credential's place.
 
+- Name what a chosen login still needs when its credential is missing, and name the stored key when it
+  is empty and its Swagger 2.0 query parameter admits no empty value. The latter blamed the input.
+
 - Describe each login of a credential request by its own scheme, also where several names share one
   credential. They all took the description of one.
 

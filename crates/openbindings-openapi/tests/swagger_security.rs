@@ -1015,6 +1015,21 @@ async fn each_offered_login_is_described_by_its_own_scheme() {
     }
 }
 
+/// The question for a chosen login names the scheme whose credential is missing, and not one that is
+/// held.
+#[tokio::test]
+async fn a_chosen_login_names_the_credential_it_still_needs() {
+    let security = json!([{"Basic": [], "Second": []}, {"Key": []}]);
+    let mut context = holding(ORIGIN, &["Second", "Key"]);
+    context["security"] = json!(["Basic", "Second"]);
+    let request = request(Some(&security), Some(&context));
+    let challenge = asks("half held", &request, &[&["Basic", "Second"]]).await;
+    assert_eq!(
+        challenge["message"],
+        "Supply what the chosen security alternative still needs, the credential for \"Basic\", for https://api.example.test."
+    );
+}
+
 /// A stored key that is empty cannot supply a declared query parameter that admits no empty value
 /// (OA20-024). The refusal names the scheme and the parameter and points to the credential, since
 /// the input is not at fault. The input's own value takes the key's place.

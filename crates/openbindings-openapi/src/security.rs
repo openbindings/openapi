@@ -403,7 +403,6 @@ const UNAVAILABLE: &str =
     "The document of one security scheme is not supplied. Choose a security alternative for ";
 const INCOMPLETE: &str =
     "The credentials held satisfy no usable security alternative. Choose one for ";
-const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
 const REJECTED: &str =
     "The request was not authorized. Supply the credentials of one security alternative for ";
 
@@ -718,12 +717,21 @@ pub(crate) fn select<'p>(
         ));
     }
     let alternative = &profile.security[index].schemes;
-    if !groups(index).all(|g| supplied_group(g) || g.iter().any(|name| credential(name).is_some()))
-    {
+    let missing: Vec<_> = groups(index)
+        .filter(|g| !supplied_group(g) && !g.iter().any(|name| credential(name).is_some()))
+        .collect();
+    if !missing.is_empty() {
         check_totals(adds(Some(index)))?;
+        // A credential under any name of a group is enough.
+        let missing = (missing.into_iter())
+            .map(|g| Message::join(g.iter().map(|name| message!("{:?}", name)), " or "));
+        let said = message!(
+            "Supply what the chosen security alternative still needs, the credential for {}, for ",
+            Message::join(missing, " and for ")
+        );
         let one = [chosen];
         return Err(offered(challenge(
-            CHOSEN,
+            &said.to_string(),
             &one,
             emitted,
             profile,
