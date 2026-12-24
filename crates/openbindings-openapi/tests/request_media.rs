@@ -907,11 +907,15 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
                 "{version} {input}"
             );
         }
-        // A required Encoding header other than `Content-Type`, and a `contentType` that is
-        // not a media type, make the request body unusable, even when that member is not
-        // sent.
+        // A part goes without a header its Encoding Object requires (OA31-083).
+        for input in [r#"{"body":{"g":"x"}}"#, r#"{"body":{"f":"y","g":"x"}}"#] {
+            let wire = send(&src, "/required-header", "post", None, input).await;
+            let body = wire.unwrap().body.unwrap();
+            assert!(!body.to_lowercase().contains("x-part"), "{version} {body}");
+        }
+        // A `contentType` that is not a media type makes the request body unusable, even when
+        // that member is not sent.
         for (path, input) in [
-            ("/required-header", r#"{"body":{"g":"x"}}"#),
             ("/bad-type/multipart", r#"{"body":{"g":"x"}}"#),
             ("/bad-type/application", r#"{"body":{"g":"x"}}"#),
         ] {

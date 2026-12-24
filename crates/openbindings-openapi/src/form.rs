@@ -48,8 +48,8 @@
 //! `"`, `\`, or a control character, and a part whose schema, the member's property schema
 //! or, for a member whose value is an array, its `items`, declares a coding other than `7bit`, `8bit` or `binary`
 //! in either branch (OA31-084, rulings R3-10 to R3-12), cannot be
-//! sent. Identity-coded parts carry the decoded octets of canonical Base64. A required Encoding header other than `Content-Type` makes the request body
-//! unusable.
+//! sent. Identity-coded parts carry the decoded octets of canonical Base64. Another header
+//! that an Encoding Object declares is left out, also when it is required (OA31-083).
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Under the 3.1 and 3.2 kinds the form reader also checks the
@@ -58,8 +58,7 @@
 //! [`crate::form_schema`] resolves static
 //! references in the Media Type schema, its named properties and their items. Unreadable
 //! references and 3.1 dynamic references retain their pre-send refusal. A 3.0 member's
-//! unresolved reference affects that member alone (OA30-017). An Encoding header of
-//! `multipart/form-data` reached through `$ref` is also refused since it may be required.
+//! unresolved reference affects that member alone (OA30-017).
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
@@ -765,7 +764,7 @@ fn units(octets: usize) -> usize {
 }
 
 /// The member's Encoding `headers`, read once for the logical field: how many there are,
-/// and how many name a field other than `Content-Type`, which the client
+/// and how many name `Content-Transfer-Encoding`, which the client
 /// resolves. `None` when `headers` is not an object.
 fn encoding_headers(encoding: Option<&Value>, name: &str) -> Option<(usize, usize)> {
     let Some(headers) = encoding
@@ -777,7 +776,7 @@ fn encoding_headers(encoding: Option<&Value>, name: &str) -> Option<(usize, usiz
     let (mut all, mut resolved) = (0usize, 0usize);
     for (header, _) in headers.members()? {
         all += 1;
-        if !header.eq_ignore_ascii_case("content-type") {
+        if header.eq_ignore_ascii_case("content-transfer-encoding") {
             resolved += 1;
         }
     }
@@ -2043,6 +2042,8 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 #[derive(Default)]
 pub(crate) struct FormProjection {
     pub transfer: Vec<(String, String)>,
+    /// Each part header that is declared as required and left out, after its member (OA31-083).
+    pub headers_left_out: Vec<(String, String)>,
     pub members: Vec<(String, Projected)>,
     /// String schemas annotated for binary data whose form media defaults to text/plain.
     pub legacy_binary: Vec<String>,
@@ -2182,6 +2183,23 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
     let (rules, schema, properties) =
         readable(form, multipart).map_err(|why| ProjectionProblem::Body(why.message))?;
     let mut out = FormProjection::default();
+    let encodings = form.encoding.and_then(Value::members).into_iter().flatten();
+    for (name, entry) in encodings.filter(|_| multipart) {
+        let headers = entry.get("headers");
+        for (header, declaration) in headers
+            .as_ref()
+            .and_then(Value::members)
+            .into_iter()
+            .flatten()
+        {
+            let sent = ["content-type", "content-transfer-encoding"];
+            if !sent.iter().any(|known| header.eq_ignore_ascii_case(known))
+                && declaration.get("required").and_then(|r| r.as_bool()) == Some(true)
+            {
+                out.headers_left_out.push((name.into(), header.into()));
+            }
+        }
+    }
     if form.openapi32 {
         // An Encoding Object also applies to a member that only a pattern covers (OA32-020).
         for (name, entry) in form.encoding.and_then(Value::members).into_iter().flatten() {
@@ -3063,9 +3081,8 @@ fn part_media_remedy(name: &str) -> crate::Remedy {
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,
 /// `multipart` for `multipart/form-data`: an Encoding Object's `contentType` that is not a
 /// media type or holds CR or LF, which makes the request body unusable, or that is a list or
-/// a range, so that the member it names cannot be sent without a choice (OA31-078); in multipart, a
-/// required Encoding header other than `Content-Type`, which makes the body unusable
-/// (OA31-083), and a member whose property schema, or for an array its `items`, declares a
+/// a range, so that the member it names cannot be sent without a choice (OA31-078); and in
+/// multipart a member whose property schema, or for an array its `items`, declares a
 /// excluded content coding, whose part cannot be sent (OA31-084; OA30-019 under the 3.0 kind). A
 /// member's defect makes the body unusable only when the body schema requires the member.
 /// What is read through a reference is not judged here. `None` when no such defect is found.
@@ -3093,30 +3110,6 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
         return Some(defect);
     }
     let rules = form.rules(multipart);
-    for (name, entry) in form.encoding.and_then(Value::members).into_iter().flatten() {
-        if entry.kind() != ValueKind::Object {
-            continue;
-        }
-        if multipart && let Some(headers) = entry.get("headers") {
-            for (header, declaration) in headers.members().into_iter().flatten() {
-                if !header.eq_ignore_ascii_case("content-type")
-                    && !header.eq_ignore_ascii_case("content-transfer-encoding")
-                    && declaration.get("required").and_then(|r| r.as_bool()) == Some(true)
-                {
-                    return Some(Defect {
-                        rule: "OA31-083",
-                        sentence: message!(
-                            "The multipart member {:?} requires the part header {:?}, which nothing supplies (OA31-083).",
-                            name,
-                            header
-                        ),
-                        body_unusable: true,
-                        remedy: crate::Remedy::description(declaration.location().pointer),
-                    });
-                }
-            }
-        }
-    }
     if let Err(problem) = check_encodings(form.encoding, rules)
         && problem.class == Some(RefusalClass::Unusable)
         && let Some(remedy) = problem.remedy
@@ -3131,8 +3124,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
     None
 }
 
-/// Report the first encoding declaration that prevents writing the body. A multipart
-/// header reference may resolve to a required header, which this writer cannot check.
+/// Report the first encoding declaration that prevents writing the body.
 fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValueProblem> {
     let Some(encoding) = encoding else {
         return Ok(());
@@ -3194,7 +3186,13 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValuePr
         if rules.multipart
             && let Some(headers) = entry.get("headers")
         {
-            check_part_headers(&headers)?;
+            headers.members().ok_or_else(|| {
+                ValueProblem::from(FormProblem::new(
+                    RefusalClass::Unusable,
+                    "an Encoding Object's headers field is not an object (OA31-023)",
+                ))
+                .with_remedy(crate::Remedy::description(headers.location().pointer))
+            })?;
         }
     }
     Ok(())
@@ -3213,63 +3211,6 @@ fn boolean_field(field: &'static str, value: &Value) -> ValueProblem {
             value.location().pointer,
         ))),
     }
-}
-
-fn check_part_headers(headers: &Value) -> Result<(), ValueProblem> {
-    let unusable = |at: &Value, why| {
-        ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why))
-            .with_remedy(crate::Remedy::description(at.location().pointer))
-    };
-    let headers = headers.members().ok_or_else(|| {
-        unusable(
-            headers,
-            "an Encoding Object's headers field is not an object (OA31-023)",
-        )
-    })?;
-    for (name, header) in headers {
-        if name.eq_ignore_ascii_case("content-type")
-            || name.eq_ignore_ascii_case("content-transfer-encoding")
-        {
-            continue;
-        }
-        if let Some(reference) = header.get("$ref") {
-            if reference.as_str().is_none() {
-                return Err(unusable(
-                    &reference,
-                    "a part header's $ref is not a string (OA31-023)",
-                ));
-            }
-            return Err(FormProblem::new(
-                RefusalClass::NotSupported,
-                "this implementation does not resolve part header references (OA31-135)",
-            )
-            .into());
-        }
-        if header.kind() != ValueKind::Object
-            || header.get("name").is_some()
-            || header.get("in").is_some()
-        {
-            return Err(unusable(
-                &header,
-                "a part header is not a Header Object (OA31-023)",
-            ));
-        }
-        if let Some(required) = header.get("required") {
-            match required.as_bool() {
-                Some(true) => {
-                    return Err(unusable(
-                        &required,
-                        "a part header is required but nothing supplies its value (OA31-083)",
-                    ));
-                }
-                None => {
-                    return Err(boolean_field("a part header's required field", &required));
-                }
-                Some(false) => {}
-            }
-        }
-    }
-    Ok(())
 }
 
 /// A media-branch value's field or part: under `declared`, the member's `contentType` as
@@ -3870,82 +3811,41 @@ mod tests {
     }
 
     #[test]
-    fn encoding_refusals_identify_the_declaration_or_writer_limit() {
-        use crate::RefusalClass::{NotSupported, Unusable};
+    fn encoding_refusals_identify_the_declaration() {
         let limits = Limits::default();
         let input = JsonValue::parse(r#"{"v":"ok"}"#).unwrap();
-        for (encoding, class, cause) in [
-            (
-                "[]",
-                Unusable,
-                "the encoding map is not an object (OA31-023)",
-            ),
+        for (encoding, cause) in [
+            ("[]", "the encoding map is not an object (OA31-023)"),
             (
                 r#"{"v":5}"#,
-                Unusable,
                 "an Encoding Object is not an object (OA31-023)",
             ),
             (
                 r#"{"v":{"contentType":5}}"#,
-                Unusable,
                 "a malformed contentType (OA31-078)",
             ),
             (
                 r#"{"v":{"contentType":"text/"}}"#,
-                Unusable,
                 "a malformed contentType (OA31-078)",
             ),
             (
                 r#"{"v":{"explode":"yes"}}"#,
-                Unusable,
                 r#"its Encoding Object's explode is the string "yes", but must be a boolean (OA31-023)"#,
             ),
             (
                 r#"{"v":{"allowReserved":1}}"#,
-                Unusable,
                 "its Encoding Object's allowReserved is 1, but must be a boolean (OA31-023)",
             ),
             (
                 r#"{"v":{"headers":[]}}"#,
-                Unusable,
                 "headers field is not an object (OA31-023)",
-            ),
-            (
-                r#"{"v":{"headers":{"X":5}}}"#,
-                Unusable,
-                "not a Header Object (OA31-023)",
-            ),
-            (
-                r#"{"v":{"headers":{"X":{"in":"header"}}}}"#,
-                Unusable,
-                "not a Header Object (OA31-023)",
-            ),
-            (
-                r#"{"v":{"headers":{"X":{"required":"true"}}}}"#,
-                Unusable,
-                r#"required field is the string "true", but must be a boolean (OA31-023)"#,
-            ),
-            (
-                r#"{"v":{"headers":{"X":{"required":true}}}}"#,
-                Unusable,
-                "nothing supplies its value (OA31-083)",
-            ),
-            (
-                r#"{"v":{"headers":{"X":{"$ref":5}}}}"#,
-                Unusable,
-                "$ref is not a string (OA31-023)",
-            ),
-            (
-                r##"{"v":{"headers":{"X":{"$ref":"#/components/headers/X"}}}}"##,
-                NotSupported,
-                "does not resolve part header references (OA31-135)",
             ),
         ] {
             let encoding = Value::parse(encoding, limits.clone()).unwrap();
             let why = multipart(input.view(), form(None, Some(&encoding)), &limits)
                 .err()
                 .expect("expected encoding refusal");
-            assert_eq!(why.reason.class, Some(class), "{why:?}");
+            assert_eq!(why.reason.class, Some(RefusalClass::Unusable), "{why:?}");
             assert!(why.reason.message.contains(cause), "{why:?}");
         }
     }

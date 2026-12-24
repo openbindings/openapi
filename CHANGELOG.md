@@ -13,6 +13,11 @@
   refused. The whole body was refused unless the list was inline beside one concrete
   `contentType`. A pull offers the form without a member that cannot be sent.
 
+- Send a multipart body whose Encoding Object requires a part header other than
+  `Content-Type`. RFC 7578 allows a form part no such header, so the part goes without it, and a
+  pull says so (`part-header-left-out`). The body was refused, also for a flaw in a header
+  that is never sent or a reference to one.
+
 - Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
   OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
   choice makes the body sendable.

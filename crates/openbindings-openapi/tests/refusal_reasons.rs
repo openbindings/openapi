@@ -683,40 +683,33 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
 }
 
 #[tokio::test]
-async fn a_referenced_part_header_is_a_writer_limit_at_invocation() {
-    let mut api = document("3.1.2");
-    api["components"]["headers"]["Trace"] = json!({"schema":{"type":"string"}});
-    api["paths"]["/json"]["post"]["requestBody"]["content"] = json!({
-        "multipart/form-data":{
-            "schema":{"type":"object","properties":{"v":{"type":"string"}}},
-            "encoding":{"v":{"headers":{"X-Trace":{"$ref":"#/components/headers/Trace"}}}}
-        }
-    });
-    let request = sdk::request(
-        KIND_31,
-        &sdk::source_data(&api, None),
-        &json!({"path":"/json","method":"post"}),
-        None,
-    );
-    let input = sdk::value(&json!({"body":{"v":"abc"}}));
-    let call = OpenApi::default().call_result(&request, Some(&input)).await;
-    let Ok(Call::Refused(why)) = call else {
-        panic!("{call:?}")
-    };
-    assert_eq!(
-        (why.code(), why.class()),
-        (
-            "body-unsendable",
-            Some(openbindings_openapi::RefusalClass::NotSupported)
-        ),
-        "{why}"
-    );
-    assert!(
-        why.message()
-            .unwrap()
-            .contains("does not resolve part header references (OA31-135)"),
-        "{why}"
-    );
+async fn a_part_header_that_is_left_out_is_not_read() {
+    // OA31-083: only `Content-Transfer-Encoding` can go with a part, so a flaw in the
+    // declaration of another header refuses nothing (OA31-023).
+    for header in [
+        json!({"$ref": "#/components/headers/Absent"}),
+        json!({"$ref": 5}),
+        json!({"required": "yes"}),
+        json!({"in": "header"}),
+        json!(5),
+    ] {
+        let mut api = document("3.1.2");
+        api["paths"]["/json"]["post"]["requestBody"]["content"] = json!({
+            "multipart/form-data":{
+                "schema":{"type":"object","properties":{"v":{"type":"string"}}},
+                "encoding":{"v":{"headers":{"X-Trace":header}}}
+            }
+        });
+        let request = sdk::request(
+            KIND_31,
+            &sdk::source_data(&api, None),
+            &json!({"path":"/json","method":"post"}),
+            None,
+        );
+        let input = sdk::value(&json!({"body":{"v":"abc"}}));
+        let call = OpenApi::default().call_result(&request, Some(&input)).await;
+        assert!(matches!(call, Ok(Call::Sent)), "{header}: {call:?}");
+    }
 }
 
 #[tokio::test]

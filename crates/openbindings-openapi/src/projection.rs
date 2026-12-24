@@ -2461,6 +2461,15 @@ impl<'a> Projector<'a> {
                         );
                         notes.push(("part-transfer-encoding", message, None));
                     }
+                    for (field, header) in &form.headers_left_out {
+                        let message = format!(
+                            "The part of the multipart member {} is sent without the header {}, which its Encoding Object requires. RFC 7578 allows a form part no such header (OA31-083).",
+                            crate::stop::quoted(field),
+                            crate::stop::quoted(header)
+                        );
+                        self.charge(message.len())?;
+                        notes.push(("part-header-left-out", message, None));
+                    }
                     for name in &form.missing_part_media {
                         let (message, remedy) = crate::form::part_media_required(name);
                         self.charge(message.len())?;

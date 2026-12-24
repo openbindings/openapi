@@ -502,9 +502,7 @@ pub(crate) fn preparation_remedy(cause: &Diagnostic) -> Remedy {
                 FormReason::StructuredMultipart => {
                     Remedy::implementation("nested or positional multipart")
                 }
-                FormReason::UnsupportedHeader
-                | FormReason::FramingConflict
-                | FormReason::DuplicateMetadata => {
+                FormReason::FramingConflict | FormReason::DuplicateMetadata => {
                     Remedy::implementation("the declared multipart metadata")
                 }
                 _ => Remedy::implementation("the reported form serialization"),

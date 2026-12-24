@@ -181,8 +181,6 @@ reasons! {
         "The encoding of the required form body is malformed (OA31-023).";
     "form-content-type-unusable" "OA31-078":
         "A contentType of the required form body is unusable (OA31-078).";
-    "form-header-unusable" "OA31-083":
-        "The required multipart body needs a part header that nothing supplies (OA31-083).";
     "form-part-unsendable" "OA31-084":
         "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary (OA31-084).";
     // Its servers and security.

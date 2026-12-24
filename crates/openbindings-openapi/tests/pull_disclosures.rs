@@ -446,21 +446,25 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
         )
     };
     let string = json!({"type": "string"});
-    // A required Encoding header other than Content-Type makes the body unusable (OA31-083).
+    // A part goes without another header its Encoding Object requires (OA31-083), and pull says so.
     let header = form(
         "3.1.2",
         json!({"type": "object", "properties": {"f": string}}),
-        json!({"f": {"headers": {"X-Rate": {"required": true, "schema": string}}}}),
+        json!({"f": {"headers": {
+            "X-Rate": {"required": true, "schema": string},
+            "X-Note": {"schema": string}
+        }}}),
     );
-    let entry = omitted(&report(KIND_31, &header).await, "/paths/~1upload/post");
-    assert_eq!(entry["status"], "excluded");
-    assert_eq!(entry["rule"], "OA31-083");
-    assert!(
-        entry["message"]
-            .as_str()
-            .unwrap()
-            .contains(r#"requires the part header "X-Rate""#),
-        "{entry}"
+    let rows = report(KIND_31, &header).await;
+    let notes = added(&rows, "post_upload")["lossy"].as_array().unwrap();
+    let left: Vec<_> = notes
+        .iter()
+        .filter(|n| n["reasonCode"] == "openbindings.openapi.part-header-left-out")
+        .collect();
+    assert_eq!(left.len(), 1, "{rows}");
+    assert_eq!(
+        left[0]["message"],
+        r#"The part of the multipart member "f" is sent without the header "X-Rate", which its Encoding Object requires. RFC 7578 allows a form part no such header (OA31-083)."#
     );
     // Required and optional byte members both offer the encoded text and disclose the header.
     for required in [json!(["f"]), json!([])] {

@@ -412,8 +412,8 @@ beside it. A profile refusal is one before any request where the kinds send one 
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
-and the 3.0 delta corpus's 102 vectors give 102 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 126 merged vectors, 32 for 3.1, 4 for 3.0 and 90 for 3.2, and hold 8
+and the 3.0 delta corpus's 103 vectors give 103 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 125 merged vectors, 32 for 3.1, 3 for 3.0 and 90 for 3.2, and hold 7
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1239,9 +1239,10 @@ character, text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
 reads in the form's charset. A non-identity coding sends the supplied encoded string as text with one `Content-Transfer-Encoding` header. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
-`"null"` chooses by its other type. A required Encoding header other than `Content-Type`
-makes the request body unusable, and so, in either form, does a `contentType` that is not
-a media type, even for a member not sent. A member whose media type OAS's defaults take
+`"null"` chooses by its other type. A part goes without any other header its
+Encoding Object declares, also a required one, since RFC 7578 allows a form part none
+(OA31-083), and pull says so for a required one (`part-header-left-out`). In either form a
+`contentType` that is not a media type makes the request body unusable, even for a member not sent. A member whose media type OAS's defaults take
 from its value, with no property schema or a `type` naming no row of the default table,
 is a part under that value's media type: an object or array `application/json`, any other
 value `text/plain`, an array member one part per item by each item's value. Under OAS's
@@ -1621,7 +1622,7 @@ For mixed content an outer array supplies field occurrences. An inner
 array supplies the positions for one occurrence, so `[[1]]` can send
 one JSON number whereas `[1]` lacks a positional array. Each supplied
 position needs a concrete JSON, plain text or octet-stream media type.
-Further nesting, extra required part headers, top-level positional requests
+Further nesting, top-level positional requests
 and decoding multipart responses are outside this profile.
 
 ## Swagger 2.0 preview
@@ -2159,10 +2160,9 @@ serialization, without the fragment, as the kinds do (OA31-114).
   any but JSON Schema 2020-12, OAS 3.1's two and OAS 3.2's, an `$id` that is not a string
   naming a URI reference with no user information and no fragment, or an `$anchor` or
   `$dynamicAnchor` that is not an anchor name. Under a concrete form key the client's
-  description already refuses such a body schema, so only a range key reaches it. It reads each Encoding Object it applies as
-  an object, and each Encoding header but `Content-Type` as a Header Object, with no `name`
-  or `in`. The adapter refuses each of these before any challenge, an Encoding Object or
-  header for any member, and a pull does not offer a required body holding one and offers
+  description already refuses such a body schema, so only a range key reaches it. It reads each Encoding Object it applies, and its
+  `headers`, as an object. The adapter refuses each of these before any challenge, an Encoding
+  Object for any member, and a pull does not offer a required body holding one and offers
   an optional one without its body; a member the schema does not declare, for which the
   client reads such a schema, is refused when sent, so a schema declaring no member then
   offers no body. The client takes
@@ -2361,7 +2361,7 @@ kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, as `request-body-dialect-unsupported` for an unsupported dialect, or under the form rule that
 makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
-objects, `form-content-type-unusable`, `form-header-unusable`,
+objects, `form-content-type-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
@@ -2568,7 +2568,7 @@ declare `required: true`, `response-declaration-unusable` (OA31-023) for a scala
 response declaration, `request-charset-unsendable` (`OA31-074`) for a required body
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
-`form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
+and `form-part-unsendable` for a member the body
 requires whose transfer coding declarations conflict (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
