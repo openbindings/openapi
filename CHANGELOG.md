@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Name no possible rename in a pull that stopped looking for them. Past the limit on comparisons it
+  could name one operation where a full search names two. The report now says that the search
+  stopped.
+
 - Ask for `media` where a patch document type, such as `application/json-patch+json` or
   `application/xml-patch+xml`, stands beside another declared type, under any method. A
   POST declaring JSON Patch and `text/plain` was sent as JSON Patch. In OpenAPI 3.2 a QUERY

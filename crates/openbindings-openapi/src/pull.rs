@@ -986,7 +986,7 @@ impl<'a> Pull<'a> {
             disputed: BTreeSet::new(),
             changed_sites: BTreeSet::new(),
             references: OnceCell::new(),
-            rename_steps: AtomicUsize::new(RENAME_STEPS),
+            rename_steps: AtomicUsize::new(rename_steps()),
             #[cfg(test)]
             compared: Default::default(),
         })
@@ -1416,7 +1416,9 @@ impl<'a> Pull<'a> {
                 }
                 targets::Bound::Absent => self.absent(
                     &binding,
-                    candidates.remove(binding.key()).unwrap_or_default(),
+                    candidates
+                        .as_mut()
+                        .map(|found| found.remove(binding.key()).unwrap_or_default()),
                 ),
                 targets::Bound::Unread(needs) => {
                     let data = binding.data().expect("matched binding has target data");
@@ -1894,11 +1896,12 @@ impl<'a> Pull<'a> {
     }
 
     /// Prefer matches in both directions. A new target can fit several old maps,
-    /// and an old binding can fit several additions with the same input and output.
+    /// and an old binding can fit several additions with the same input and output. `None`
+    /// when [`RENAME_STEPS`] ran out first: what was found by then may be one of several.
     fn rename_candidates(
         &self,
         bindings: &[(openbindings::Binding, targets::Bound)],
-    ) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    ) -> Result<Option<BTreeMap<String, Vec<String>>>, Error> {
         let mut pairs = Vec::new();
         let mut old_best = BTreeMap::new();
         let mut new_best = BTreeMap::new();
@@ -1924,6 +1927,9 @@ impl<'a> Pull<'a> {
                 .map(|(key, index)| (key, *index, true));
             for (key, index, omitted) in additions.chain(omissions) {
                 check(self.control)?;
+                if self.rename_steps.load(Relaxed) == 0 {
+                    return Ok(None);
+                }
                 let offered = self
                     .offered
                     .at(&format!("/operations/u{index}"))
@@ -1968,6 +1974,9 @@ impl<'a> Pull<'a> {
                 }
             }
         }
+        if self.rename_steps.load(Relaxed) == 0 {
+            return Ok(None);
+        }
         let mut result = BTreeMap::<String, Vec<String>>::new();
         let mut bytes = 0usize;
         for (old, key, rank, omitted) in pairs {
@@ -1981,7 +1990,7 @@ impl<'a> Pull<'a> {
                 });
             }
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn renamed_slots(
@@ -2050,7 +2059,8 @@ impl<'a> Pull<'a> {
         Ok(same.unwrap_or(false))
     }
 
-    fn absent(&self, binding: &openbindings::Binding, candidates: Vec<String>) -> Row {
+    /// `candidates` is `None` when pull stopped looking for renames ([`Self::rename_candidates`]).
+    fn absent(&self, binding: &openbindings::Binding, candidates: Option<Vec<String>>) -> Row {
         let data = binding.data();
         let text = |name| data.as_ref()?.get(name)?.as_str();
         let path = text("path").unwrap_or_default();
@@ -2070,6 +2080,10 @@ impl<'a> Pull<'a> {
                 Remedy::binding_data("/path"),
             )
         };
+        if candidates.is_none() {
+            message.push_str(RENAMES_UNSOUGHT);
+        }
+        let candidates = candidates.unwrap_or_default();
         if candidates.len() > 1 {
             message.push_str(" Possible renames are ");
             message.push_str(
@@ -5575,9 +5589,23 @@ fn rows(notices: Vec<Row>) -> J {
 const MIN_RENAME_WORK: usize = 16_384;
 /// The steps that comparing the slots of renamed operations can take in one pull. Each absent
 /// binding is compared with each offered operation, so one comparison's own limits leave the
-/// total open. Once it is spent, no other pair is found equal, and pull names no candidate for
-/// it. It counts steps, not time, so every machine gives the same report.
+/// total open. Once it is spent, pull names no candidate and says so ([`RENAMES_UNSOUGHT`]).
+/// It counts steps, not time, so every machine gives the same report.
 const RENAME_STEPS: usize = 100_000_000;
+const RENAMES_UNSOUGHT: &str = " Pull stopped looking for the operation under another path or method, because comparing the operations took too long. It names no possible rename.";
+
+#[cfg(not(test))]
+fn rename_steps() -> usize {
+    RENAME_STEPS
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_RENAME_STEPS: Cell<usize> = const { Cell::new(RENAME_STEPS) };
+}
+#[cfg(test)]
+fn rename_steps() -> usize {
+    TEST_RENAME_STEPS.get()
+}
 
 /// The caller's cancellation, and a step of what is left at each point that observes it.
 struct RenameSteps<'a> {
@@ -5963,6 +5991,59 @@ mod tests {
         }
         assert!(found > 0 && left.into_inner() == 0);
         assert!(!control.is_cancelled());
+    }
+
+    /// A search cut off after one of two equal operations must not present it as the only one.
+    #[test]
+    fn a_search_for_renames_that_was_cut_off_names_none_and_says_so() {
+        let operation = serde_json_compat::json!({
+            "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}],
+            "responses": {"200": {"description": "ok",
+                "content": {"application/json": {"schema": {"type": "string"}}}}}
+        });
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Moved", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/a": {"get": operation}, "/b": {"get": operation}}
+        });
+        let operations = serde_json_compat::json!({"old": {
+            "input": {"type": "object", "properties": {"limit": {"type": "integer"}},
+                "additionalProperties": false},
+            "output": {"type": "string"}
+        }});
+        let bindings = serde_json_compat::json!({"old.api": {"operation": "old", "source": "api",
+            "data": {"path": "/old", "method": "get", "input": {"query": {"limit": "limit"}}}}});
+        let pull = |steps| {
+            TEST_RENAME_STEPS.set(steps);
+            let request = PullRequest::new(
+                document(&description, operations.clone(), bindings.clone()),
+                "api",
+            );
+            let result = OpenApi::default().pull(&request, &CancellationToken::new());
+            TEST_RENAME_STEPS.set(RENAME_STEPS);
+            let report = result.unwrap().value().value().text().into_owned();
+            let report: serde_json_compat::Value = serde_json_compat::from_str(&report).unwrap();
+            let entry = report["report"]["existing"][0].clone();
+            let named = entry["details"]["renameCandidates"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let said = entry["message"]
+                .as_str()
+                .unwrap()
+                .contains(RENAMES_UNSOUGHT);
+            (named, said)
+        };
+        assert_eq!(pull(RENAME_STEPS), (2, false));
+        // Every smaller total, from none to one that suffices, gives both names or none.
+        let mut steps = 0;
+        let mut cut = 0;
+        while pull(steps) != (2, false) {
+            assert_eq!(pull(steps), (0, true), "{steps}");
+            cut += 1;
+            steps = (steps * 5 / 4).max(steps + 1);
+        }
+        assert!(cut > 2, "{cut}");
     }
 
     /// A Swagger 2.0 `Content-Type` header slot is never pull's, even once the source withdraws
