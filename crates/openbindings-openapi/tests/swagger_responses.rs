@@ -190,6 +190,46 @@ async fn an_empty_reply_is_no_value_where_no_schema_is_declared() {
 }
 
 #[tokio::test]
+async fn the_charset_of_a_json_type_is_not_compared_with_response_media() {
+    let problem = "application/problem+json; charset=utf-8";
+    let api = api(
+        json!([
+            JSON,
+            "application/json; charset=utf-8",
+            problem,
+            "text/csv; charset=utf-8"
+        ]),
+        json!({"200": with(json!({"type": "object"}))}),
+    );
+    let call = async |chosen: &str, received| {
+        reply(
+            &api,
+            json!({"responseMedia": chosen}),
+            200,
+            Some(received),
+            b"{}",
+        )
+        .await
+    };
+    let read = Ok(vec!["{}".to_owned()]);
+    let chosen = "application/json; charset=utf-8";
+    assert_eq!(call(chosen, JSON).await, read);
+    assert_eq!(call(chosen, "application/json; charset=ascii").await, read);
+    assert_eq!(call(problem, "application/problem+json").await, read);
+    // Another type, and the charset of a text type, still count.
+    for (chosen, received) in [
+        (chosen, "application/problem+json"),
+        ("text/csv; charset=utf-8", "text/csv"),
+    ] {
+        assert_eq!(
+            call(chosen, received).await,
+            Err(CODE_RESPONSE.into()),
+            "{received}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_pull_projects_a_file_as_base64_and_names_no_media() {
     for produces in [
         json!([JSON]),
