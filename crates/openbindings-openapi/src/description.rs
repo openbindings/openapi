@@ -156,6 +156,11 @@ fn binding_data(kind: Kind) -> Value {
         ]
     });
     let slots = json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/slot"}});
+    let mut file_names = slots.clone();
+    file_names["title"] = json!("File names");
+    file_names["description"] = json!(
+        "The file names of a multipart/form-data body, keyed by form member: each part's filename in Content-Disposition, as in {\"filename\": {\"photo\": \"photoName\"}, \"body\": \"*\"}. The value is a string, or for an array member an array of one string or null per item. It is sent as given, so a quotation mark or backslash in it is written \\\" or \\\\. A part without one is sent as blob when it is binary, and without a file name otherwise."
+    );
     let mut data = json!({
         "type": "object",
         "properties": {
@@ -201,8 +206,9 @@ fn binding_data(kind: Kind) -> Value {
                             "path": slots.clone(),
                             "query": slots.clone(),
                             "header": slots.clone(),
-                            "cookie": slots,
-                            "body": {"$ref": "#/$defs/slot"}
+                            "cookie": slots.clone(),
+                            "body": {"$ref": "#/$defs/slot"},
+                            "filename": file_names
                         },
                         "additionalProperties": false
                     },
@@ -249,6 +255,9 @@ fn binding_data(kind: Kind) -> Value {
     let formats = json!({"type":"object","additionalProperties":{"enum":["brackets","indices","repeat","comma"]}});
     let mut places = json!({"query":formats, "body":formats});
     if kind == Kind::Swagger20 {
+        (data["properties"]["input"]["oneOf"][0]["properties"].as_object_mut())
+            .expect("a member map's properties")
+            .remove("filename");
         data["properties"]["failure"]["oneOf"][0]["items"]["pattern"] = json!("^[345][0-9]{2}$");
         data["properties"]["method"]["enum"] =
             json!(["get", "put", "post", "delete", "options", "head", "patch"]);

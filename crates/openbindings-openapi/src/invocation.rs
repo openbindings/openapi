@@ -1052,13 +1052,33 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 Remedy::service(target).stated(),
             ));
         }
-        let profile = plan.prepared.units[plan.unit].profile.as_ref().ok();
+        let unit = &plan.prepared.units[plan.unit];
+        if status == 401 && self.hops != 0 && lost_fixed_key(&unit.operation, sent.target()) {
+            return Err(response::Unread::Status(
+                "The redirect left out the API key written in the binding's path, and a redirect does not add it again (OA31-115). Use a binding for the redirect's destination.".into(),
+                Remedy::service("the redirect that dropped the API key").stated(),
+            ));
+        }
+        let profile = unit.profile.as_ref().ok();
         Err(response::status_guidance(
             outcome, status, self.head, sent, profile,
         ))
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
+
+/// Whether a redirect's `target` lacks an API key that a literal pair of the Paths key writes.
+/// The description publishes that key, so the client lists it as no credential of the call.
+fn lost_fixed_key(operation: &dynamic_openapi_client::Operation, target: &str) -> bool {
+    let (Ok(target), Ok(parameters)) = (url::Url::parse(target), operation.parameters()) else {
+        return false;
+    };
+    parameters.iter().any(|p| {
+        p.supplied_by_key()
+            && !p.api_keys.is_empty()
+            && !target.query_pairs().any(|(name, _)| name == p.name())
+    })
+}
 impl<T: Transport> Drop for InvocationFuture<'_, T> {
     fn drop(&mut self) {
         self.cancellation.cancel();
@@ -1504,7 +1524,8 @@ impl PreparedSource {
             self.prepared.clone()
         }))
     }
-    /// Inspect a POST, PUT or PATCH request format before and after a source change.
+    /// Inspect a POST, PUT, PATCH, QUERY or additional method's request format before and
+    /// after a source change.
     /// This looks only at the declaration and kind rules. An optional body can be
     /// omitted, and an elected format does not establish that a call will succeed.
     ///
@@ -1550,7 +1571,7 @@ impl PreparedSource {
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
         if !matches!(
             unit.operation.method(),
-            Method::Post | Method::Put | Method::Patch
+            Method::Post | Method::Put | Method::Patch | Method::Query | Method::Extension(_)
         ) {
             return None;
         }
@@ -2103,10 +2124,10 @@ fn refused_constant(
     let input = unit.operation.request().cancellation(cancel.clone());
     let (mut input, _) =
         request::parameter_fields(&native, profile, limits, control, input, Some(data)).ok()?;
-    if let Some(body) = &native.body {
+    if let Some(body) = native.given_body().ok()? {
         let declared = profile.sent_body();
-        let (media, sent, _) = content(body, None, profile, declared, data, limits, None).ok()?;
-        input = with_body(input, media, sent, profile, data);
+        let (media, sent, _) = content(&body, profile, declared, data, limits, None).ok()?;
+        input = with_body(input, media, sent, &body.names, profile, data);
     }
     input = match elected {
         Some(elected) => {
@@ -2155,6 +2176,7 @@ fn with_body(
     input: dynamic_openapi_client::RequestBuilder,
     media: Cow<'_, str>,
     sent: Sent,
+    names: &request::FileNames,
     profile: &analysis::Profile,
     data: &BindingData<'_>,
 ) -> dynamic_openapi_client::RequestBuilder {
@@ -2162,7 +2184,7 @@ fn with_body(
         Sent::Json(body) => input.media(media).json_exact(&body),
         Sent::Octets(octets) => input.media(media).raw_body(octets),
         Sent::Written(octets) => input.media(media).serialized_body(octets),
-        Sent::Fields(fields) => form_body(input, media, &fields, profile, data),
+        Sent::Fields(fields) => form_body(input, media, &fields, names, profile, data),
         // Each media-branch field's parts, which the builder copies as it admits the fields,
         // and each style-branch field's exact value, which the client serializes into parts
         // without `Content-Type`.
@@ -2180,6 +2202,7 @@ fn form_body(
     input: dynamic_openapi_client::RequestBuilder,
     media: Cow<'_, str>,
     fields: &[(String, Value)],
+    names: &request::FileNames,
     profile: &analysis::Profile,
     data: &BindingData<'_>,
 ) -> dynamic_openapi_client::RequestBuilder {
@@ -2199,6 +2222,7 @@ fn form_body(
             let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
             Some(&**choice)
         },
+        Some(names),
         data.array_format,
         profile.kind == Kind::OpenApi32,
     )
@@ -2361,13 +2385,15 @@ fn prepare_request<T>(
         )?;
         // The body becomes content under the media type chosen, by the content table's first
         // row that matches.
-        let body = native
-            .body
+        let given = native.given_body()?;
+        if given.is_none() {
+            (native.file_names()?).none("the request gives no body")?;
+        }
+        let body = given
             .as_ref()
             .map(|body| {
                 content(
                     body,
-                    native.body_at.as_deref(),
                     profile,
                     profile.sent_body(),
                     &data,
@@ -2434,8 +2460,8 @@ fn prepare_request<T>(
                 native.parameter_remedy("querystring", None),
             ));
         }
-        if let Some((media, sent, _)) = body {
-            input = with_body(input, media, sent, profile, &data);
+        if let (Some((media, sent, _)), Some(given)) = (body, &given) {
+            input = with_body(input, media, sent, &given.names, profile, &data);
         }
         if let Some(accept) = accept {
             input = input.header(accept);
@@ -2665,14 +2691,15 @@ fn content_media<'p>(
 /// `declared` is the request body as the caller reads it: a call's
 /// ([`analysis::Profile::sent_body`]), or a pull's judgment's.
 fn content<'p>(
-    body: &request::Body<'_>,
-    at: Option<&str>,
+    given: &request::GivenBody<'_>,
     profile: &'p analysis::Profile,
     declared: Option<&'p crate::media::RequestMedia>,
     data: &'p BindingData<'_>,
     limits: &dynamic_openapi_client::Limits,
     invocation: Option<&BindingRequest>,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
+    let request::GivenBody { body, at, names } = given;
+    let at = *at;
     if profile.trace {
         return Err(refused_because(
             analysis::TRACE_UNSENDABLE,
@@ -2691,6 +2718,12 @@ fn content<'p>(
     // 9110 admits, is this implementation's limit.
     let parsed = request_media(sent)?;
     let multipart = parsed.is("multipart", "form-data");
+    if !multipart {
+        names.none(message!(
+            "the request body is sent as {}, and only multipart/form-data carries a file name",
+            sent
+        ))?;
+    }
     if body.view().kind() != openbindings::JsonKind::Object
         && let Some((sentence, remedy)) =
             declared.non_object_form_choice(media, profile.body_required, || body_place(at, ""))
@@ -2737,6 +2770,10 @@ fn content<'p>(
             issue.message.clone(),
             issue.remedy.clone(),
         ));
+    }
+    if multipart {
+        crate::form::check_file_names(names, body.view(), form)?;
+        form.file_names = Some(names);
     }
     // A string or member name holding an unpaired surrogate cannot be sent under any media
     // type (OA31-053), whatever the media's own serializer would do with it.
@@ -3061,8 +3098,8 @@ pub(crate) fn constant_defects<'d>(
         Some(map) => {
             let constants = request::mapped(map, None, &options.limits)?;
             let mut totals = request::constants(&constants, profile, &options.limits, control)?;
-            if let Some(body) = &constants.body {
-                let sent = content(body, None, profile, declared, data, &options.limits, None)?;
+            if let Some(body) = constants.given_body()? {
+                let sent = content(&body, profile, declared, data, &options.limits, None)?;
                 totals.add(sent.2);
             }
             (
@@ -3649,8 +3686,11 @@ mod tests {
             };
             let call = |limits: &dynamic_openapi_client::Limits| {
                 content(
-                    &body,
-                    Some("/payload"),
+                    &request::GivenBody {
+                        body: &body,
+                        at: Some("/payload"),
+                        names: Default::default(),
+                    },
                     profile,
                     profile.sent_body(),
                     &data,
@@ -3750,8 +3790,11 @@ mod tests {
                 ..Default::default()
             };
             content(
-                &request::Body::Value(value.view()),
-                Some("/data"),
+                &request::GivenBody {
+                    body: &request::Body::Value(value.view()),
+                    at: Some("/data"),
+                    names: Default::default(),
+                },
                 profile,
                 profile.sent_body(),
                 &data,

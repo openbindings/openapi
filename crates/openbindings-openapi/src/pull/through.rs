@@ -9,7 +9,8 @@
 //! required when any of its slots is. A constant slot is the binding's own and gives no
 //! member, and so does a slot for an optional parameter no value of which can be sent, which
 //! pull's own projection leaves out. The input is a closed object of these members, or, with
-//! the rest slot `"*"`, the body's schema beside them.
+//! the rest slot `"*"`, the body's schema beside them. A `filename` slot's member is a string,
+//! or a list of them for an array of files (OA31-136).
 //!
 //! An output member map (OA31-045) gives a closed object: its body member holds the value
 //! pull projects the content as, and is required when every documented success response
@@ -24,7 +25,7 @@ use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
     Error,
     analysis::Profile,
-    binding::{OutputMap, Slot},
+    binding::{FILE_NAMES, OutputMap, Slot},
 };
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{
@@ -263,6 +264,20 @@ pub(super) fn input(
             else {
                 continue;
             };
+            // A file's name is a string, and an array member takes one or `null` per item.
+            if location == FILE_NAMES {
+                let array = input
+                    .and_then(|input| projection.payload_schema(input))
+                    .and_then(|body| body.get("properties")?.get(&name)?.get("type"))
+                    .is_some_and(|ty| array_type(ty));
+                let schema = if array {
+                    r#"{"type":"array","items":{"type":["string","null"]}}"#
+                } else {
+                    r#"{"type":"string"}"#
+                };
+                members.add(&member, schema, false, None)?;
+                continue;
+            }
             let compared = if location == "header" {
                 name.to_ascii_lowercase()
             } else {
@@ -312,6 +327,12 @@ pub(super) fn input(
     };
     let unread = rest.is_some() && projection.unread_members.contains(PAYLOAD_MEMBER);
     side(written, members, rest.is_some(), unread).map(Ok)
+}
+
+/// Whether a schema's `type` is an array, or an array beside `null`.
+fn array_type(ty: JsonRef<'_>) -> bool {
+    let array = |ty: JsonRef<'_>| ty.as_str().as_deref() == Some("array");
+    array(ty) || ty.elements().is_some_and(|mut types| types.any(array))
 }
 
 /// The output pull would write for `map`, an author's output member map of target `index`,

@@ -5139,7 +5139,10 @@ async fn dated_openapi_32_form_offers_send_the_decoded_file() {
                 }
                 assert_eq!(
                     offer.losses("upload"),
-                    ["openbindings.openapi.form-member-octets"],
+                    [
+                        "openbindings.openapi.file-name-not-given",
+                        "openbindings.openapi.form-member-octets"
+                    ],
                     "{label}"
                 );
                 let payload = &offer.operation("upload")["input"]["properties"]["payload"];

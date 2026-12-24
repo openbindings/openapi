@@ -14,7 +14,17 @@ pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 /// The native request's members, which a member map mirrors.
-pub(crate) const NATIVE: [&str; 6] = ["path", "query", "header", "cookie", "body", "querystring"];
+pub(crate) const NATIVE: [&str; 7] = [
+    "path",
+    "query",
+    "header",
+    "cookie",
+    "body",
+    "querystring",
+    FILE_NAMES,
+];
+/// The member that names the files of a `multipart/form-data` body, by form member (OA31-136).
+pub(crate) const FILE_NAMES: &str = "filename";
 
 /// Why binding data cannot be acted on: it is not valid under the kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +45,7 @@ impl Unacted {
     }
 }
 const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
-const INPUT_SHAPE: &str = "the input location must be an object of parameter slots";
+const INPUT_SHAPE: &str = "the input location must be an object of parameter or file name slots";
 const OUTPUT_SHAPE: &str = "the header slots must be an object of field names and output members";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
 const NAME: Unacted = Unacted::invalid("a member name holds an unpaired surrogate", "");
@@ -147,6 +157,9 @@ impl BindingData<'_> {
         if let Some((said, remedy)) = self.rest_body_mismatch(profile) {
             return Some(("member-map-unusable", None, said, remedy));
         }
+        if let Some((said, remedy)) = self.misplaced_file_name(profile) {
+            return Some(("member-map-unusable", None, said, remedy));
+        }
         if let Some(said) = self.unmatched_response(profile) {
             return Some((
                 "response-media-unmatched",
@@ -202,6 +215,27 @@ impl BindingData<'_> {
         }
     }
 
+    /// A `filename` slot where no `multipart/form-data` body can be sent (OA31-054).
+    fn misplaced_file_name(&self, profile: &crate::analysis::Profile) -> Option<(Message, Remedy)> {
+        let slot = self.input?.get(FILE_NAMES)?.members()?.next()?;
+        let member = slot.name.as_str()?;
+        let remedy = Remedy::binding_data(format!("/input/filename/{}", pointer_token(&member)));
+        Some(match file_name_media(profile, self.media.as_deref()).err()? {
+            None => (
+                "The operation declares no request body for the member map's file name slot (OA31-054). Remove the slot.".into(),
+                remedy.stated(),
+            ),
+            Some(sent) => (
+                message!(
+                    "The binding's filename slot {:?} names a file, and only multipart/form-data carries a file name. The request body is sent as {:?} (OA31-054, OA31-136).",
+                    &*member,
+                    sent
+                ),
+                remedy,
+            ),
+        })
+    }
+
     pub(crate) fn rest_body_mismatch(
         &self,
         profile: &crate::analysis::Profile,
@@ -232,6 +266,24 @@ impl BindingData<'_> {
             ),
         })
     }
+}
+
+/// Whether a body sent under `media` can name its files, or the media type it is sent as
+/// instead, `None` without a body. Where the call is still to be told the media type, that
+/// choice can be the form.
+pub(crate) fn file_name_media<'p>(
+    profile: &'p crate::analysis::Profile,
+    media: Option<&'p str>,
+) -> Result<(), Option<&'p str>> {
+    let body = (profile.body.as_ref())
+        .filter(|_| profile.kind != crate::Kind::Swagger20)
+        .ok_or(None)?;
+    let sent = body.elect(media).map(|(sent, _)| sent);
+    let form = |sent| {
+        crate::media::Media::parse(sent).is_some_and(|sent| sent.is("multipart", "form-data"))
+    };
+    sent.filter(|sent| !form(sent))
+        .map_or(Ok(()), |sent| Err(Some(sent)))
 }
 
 /// The top-level operation input members this binding takes (OA31-044). A map may take a
@@ -419,6 +471,13 @@ impl<'a> BindingData<'a> {
                     "Swagger 2.0 status selections use exact codes",
                     "",
                     "failure",
+                ));
+            }
+            if data.get("input").and_then(|m| m.get(FILE_NAMES)).is_some() {
+                return Err(Unacted::member(
+                    "this adapter does not support filename for Swagger 2.0 yet (OA20-019)",
+                    "/input",
+                    FILE_NAMES,
                 ));
             }
         }
@@ -682,9 +741,7 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
             let invalid_slot =
                 |cause| Unacted::member(cause, &format!("/input/{name}"), &parameter);
             Slot::read(slot.value, false).ok_or_else(|| {
-                invalid_slot(
-                    "the parameter slot must name an input member or hold one const member",
-                )
+                invalid_slot("the slot must name an input member or hold one const member")
             })?;
             let key = if name == "header" {
                 parameter.to_ascii_lowercase()
@@ -785,6 +842,8 @@ mod tests {
             r#"{"path":"/a","method":"get","failure":["1XX"]}"#,
             r#"{"path":"/a","method":"get","failure":["404","404"]}"#,
             r#"{"path":"/a","method":"get","input":{"other":{}}}"#,
+            r#"{"path":"/a","method":"get","input":{"filename":"name"}}"#,
+            r#"{"path":"/a","method":"get","input":{"filename":{"file":["a"]}}}"#,
             r#"{"path":"/a","method":"get","input":{"query":{"a":1}}}"#,
             r#"{"path":"/a","method":"get","input":{"query":{"a":{"const":1,"x":2}}}}"#,
             r#"{"path":"/a","method":"get","input":{"header":{"A":"a","a":"b"}}}"#,

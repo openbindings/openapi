@@ -2,6 +2,23 @@
 
 ## Working draft
 
+- Name the files of a `multipart/form-data` body in OpenAPI 3.x. The native request takes `filename`,
+  keyed by form member, and a member map takes slots for it, as in
+  `{"filename": {"file": "name"}, "body": "*"}`. Every binary part went as `filename="blob"`, and
+  a text part without a name. A pull that adds a binding now says so for each member sent as a file,
+  and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
+
+- Follow a redirect that repeats at another origin an API key written in the binding's path. The
+  description publishes that key, so it is no caller's credential. The 3xx was the final response.
+  A 401 after a redirect that left the key out says so.
+
+- Name no possible rename in a pull that stopped looking for them. Past the limit on comparisons it
+  could name one operation where a full search names two. The report now says that the search
+  stopped.
+
+- Answer `implicit_request_media` for a QUERY body and for a body of a method under
+  `additionalOperations`, so that a refresh can warn when their format comes open.
+
 - Ask for `media` where a patch document type, such as `application/json-patch+json` or
   `application/xml-patch+xml`, stands beside another declared type, under any method. A
   POST declaring JSON Patch and `text/plain` was sent as JSON Patch. In OpenAPI 3.2 a QUERY

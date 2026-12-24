@@ -218,6 +218,8 @@ async fn cancelled_after<T: Transport>(
 async fn cancelling_while_an_expression_runs_ends_the_call_as_cancelled() {
     let host = Host::default();
     let provider = host.provider();
+    // The process's first evaluation also starts the evaluator, which no later call does.
+    cancelled_after(&provider, &host, MEMBERS[0], "1", None).await;
     for at in MEMBERS {
         // Everything but the evaluation, then the whole of one that runs to its limit.
         let (_, around) = cancelled_after(&provider, &host, at, "1", None).await;

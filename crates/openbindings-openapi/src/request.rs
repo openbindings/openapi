@@ -1,4 +1,4 @@
-//! The native request `{path, query, header, cookie, body}`: the operation's input value
+//! The native request `{path, query, header, cookie, body, filename}`: the operation's input value
 //! itself, or what a binding's member map takes from it.
 //!
 //! A member map is the native request's shape with each value replaced by the name of the
@@ -11,7 +11,7 @@ use crate::content::ValueProblem;
 use crate::{Kind, Message, RefusalClass, Remedy};
 use crate::{
     analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
-    binding::{NATIVE, Slot},
+    binding::{FILE_NAMES, NATIVE, Slot},
     stop::{Stop, refused_because},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
@@ -310,6 +310,89 @@ pub(crate) struct Native<'a> {
     /// The field that goes in place of a supplied Swagger 2.0 `Accept` parameter's value once
     /// a redirect left the destination's origin (OA20-032).
     pub accept: Option<Value>,
+    /// The value given as the file name of each form member ([`Self::file_names`]).
+    files: Vec<(Cow<'a, str>, JsonRef<'a>, ParameterInput<'a>)>,
+}
+
+/// A body to send, with where it is in the input value ([`Native::body_at`]) and the names of
+/// its files.
+pub(crate) struct GivenBody<'n> {
+    pub body: &'n Body<'n>,
+    pub at: Option<&'n str>,
+    pub names: FileNames,
+}
+
+/// The names a request gives the files of its form, by form member (OA31-136).
+#[derive(Default)]
+pub(crate) struct FileNames(BTreeMap<String, FileName>);
+pub(crate) struct FileName {
+    pub given: Names,
+    /// Where the name comes from.
+    remedy: Remedy,
+}
+pub(crate) enum Names {
+    /// The name of a member that gives one part.
+    One(String),
+    /// One name, or none, for each item of an array member.
+    Items(Vec<Option<String>>),
+}
+impl FileName {
+    /// Whether it names a file, and not only lists none.
+    fn any(&self) -> bool {
+        match &self.given {
+            Names::One(_) => true,
+            Names::Items(names) => names.iter().any(Option::is_some),
+        }
+    }
+    /// Whether every name is ASCII.
+    pub fn ascii(&self) -> bool {
+        match &self.given {
+            Names::One(name) => name.is_ascii(),
+            Names::Items(names) => names.iter().flatten().all(|name| name.is_ascii()),
+        }
+    }
+    /// The refusal of a name that cannot be sent, for `why`.
+    pub fn refused(&self, member: &str, why: impl Into<Message>) -> Stop {
+        refused_because(
+            "file-name-unsendable",
+            message!(
+                "The file name given for the form member {:?} cannot be sent: {}",
+                member,
+                why.into()
+            )
+            .fixed(" (OA31-136)."),
+            self.remedy.clone(),
+        )
+    }
+}
+impl FileNames {
+    pub fn get(&self, member: &str) -> Option<&FileName> {
+        self.0.get(member)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &FileName)> {
+        self.0.iter().map(|(member, name)| (member.as_str(), name))
+    }
+    /// Refuse a name when nothing sent can carry one, for `why`.
+    pub fn none(&self, why: impl Into<Message>) -> Result<(), Stop> {
+        match self.iter().find(|(_, name)| name.any()) {
+            Some((member, name)) => Err(name.refused(member, why)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether text can stand between the quotation marks of `filename="..."` as it is: no
+/// control character, and `"` and `\` only as `\"` and `\\` (OA31-082).
+fn quotable(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' | 0..=0x1F | 0x7F => return false,
+            b'\\' if !matches!(bytes.next(), Some(b'"' | b'\\')) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The values that stand in for a parameter only a call's input gives ([`Native::stand_in`]).
@@ -329,7 +412,59 @@ impl Default for StandIns {
 
 impl<'a> Native<'a> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.parameters.is_empty() && self.body.is_none()
+        self.parameters.is_empty() && self.body.is_none() && self.files.is_empty()
+    }
+
+    /// The file names given, each a string, or an array of one string or `null` for each item
+    /// of an array member. `null` gives none (OA31-136).
+    pub(crate) fn file_names(&self) -> Result<FileNames, Stop> {
+        let mut names = FileNames::default();
+        for (member, value, origin) in &self.files {
+            let refused = |why: &'static str| {
+                let given = Names::Items(Vec::new());
+                let remedy = origin.remedy(FILE_NAMES, member);
+                FileName { given, remedy }.refused(member, why)
+            };
+            let name = |value: JsonRef<'_>| {
+                let name = value.as_str().ok_or_else(|| {
+                    refused(match value.kind() {
+                        JsonKind::String => SURROGATE,
+                        _ => "it must be a string, or for an array member an array of one string or null per item",
+                    })
+                })?;
+                if !quotable(&name) {
+                    return Err(refused(
+                        "it holds a control character, or a quotation mark or backslash without a backslash before it. It is sent as given, so write \\\" and \\\\",
+                    ));
+                }
+                Ok(name.into_owned())
+            };
+            let given = match value.kind() {
+                JsonKind::Null => continue,
+                JsonKind::Array => Names::Items(
+                    (value.elements().into_iter().flatten())
+                        .map(|item| match item.kind() {
+                            JsonKind::Null => Ok(None),
+                            _ => name(item).map(Some),
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                _ => Names::One(name(*value)?),
+            };
+            let remedy = origin.remedy(FILE_NAMES, member);
+            (names.0).insert(member.to_string(), FileName { given, remedy });
+        }
+        Ok(names)
+    }
+
+    /// The body with the names of its files, or `None` without a body.
+    pub(crate) fn given_body(&self) -> Result<Option<GivenBody<'_>>, Stop> {
+        let names = self.file_names()?;
+        let Some(body) = &self.body else {
+            return Ok(None);
+        };
+        let at = self.body_at.as_deref();
+        Ok(Some(GivenBody { body, at, names }))
     }
 
     /// Give each required parameter that has no value one of `values`, so that the client goes
@@ -467,6 +602,7 @@ impl<'a> Native<'a> {
             body: None,
             body_at: None,
             accept: None,
+            files: Vec::new(),
         }
     }
 }
@@ -485,6 +621,7 @@ pub(crate) fn identity<'a>(
         body: None,
         body_at: None,
         accept: None,
+        files: Vec::new(),
     };
     let Some(value) = value else {
         return Ok(native);
@@ -502,11 +639,20 @@ pub(crate) fn identity<'a>(
                 "An input member's name holds an unpaired surrogate",
             ));
         };
-        let known = |n: &str| n == name && (n != "querystring" || kind == crate::Kind::OpenApi32);
+        let known = |n: &str| {
+            n == name
+                && (n != "querystring" || kind == crate::Kind::OpenApi32)
+                && (n != FILE_NAMES || kind != crate::Kind::Swagger20)
+        };
         let Some(location) = NATIVE.iter().find(|n| known(n)).copied() else {
             return Err(not_native(message!(
-                "The input member /{} is none of path, query, header, cookie and body",
-                pointer_token(&name)
+                "The input member /{} is none of {}",
+                pointer_token(&name),
+                Message::from(if kind == crate::Kind::Swagger20 {
+                    "path, query, header, cookie and body"
+                } else {
+                    "path, query, header, cookie, body and filename"
+                })
             )));
         };
         if location == "body" {
@@ -527,6 +673,10 @@ pub(crate) fn identity<'a>(
                     location
                 )));
             };
+            if location == FILE_NAMES {
+                (native.files).push((parameter_name, parameter.value, ParameterInput::Native));
+                continue;
+            }
             native.parameters.push((
                 location,
                 parameter_name,
@@ -676,6 +826,7 @@ pub(crate) fn mapped<'a>(
         body: None,
         body_at: None,
         accept: None,
+        files: Vec::new(),
     };
     // Every member a parameter slot names, which a rest body leaves out.
 
@@ -707,10 +858,14 @@ pub(crate) fn mapped<'a>(
                 Slot::Const(value) => (Some(value), ParameterInput::Constant),
                 Slot::Rest => return Err(refused()),
             };
-            if let Some(supplied) = supplied {
-                native
-                    .parameters
-                    .push((location_name, parameter, supplied, origin));
+            match supplied {
+                Some(supplied) if location_name == FILE_NAMES => {
+                    native.files.push((parameter, supplied, origin));
+                }
+                Some(supplied) => {
+                    (native.parameters).push((location_name, parameter, supplied, origin));
+                }
+                None => {}
             }
         }
     }
@@ -823,6 +978,8 @@ pub(crate) fn unusable(
                     });
                 }
             }
+            // `BindingData::misplaced_file_name` judges these against the request media.
+            Some(FILE_NAMES) if profile.kind != Kind::Swagger20 => {}
             _ => return shape(),
         }
     }
@@ -996,6 +1153,7 @@ pub(crate) fn parameter_fields(
                     Some(name),
                     &fields,
                     |_| None,
+                    None,
                     formats,
                     true,
                 );

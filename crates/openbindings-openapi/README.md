@@ -75,8 +75,8 @@ one source, `prepare_source(source, &cancellation)` reads it once, and the retur
 `PreparedSource` answers `preflight_details` for each binding key.
 
 To compare two source snapshots, call `implicit_request_media(binding_key)`
-on each prepared source. For a POST, PUT or PATCH body without a binding
-`media`, `RequestMediaElection::Format` carries the canonical type and
+on each prepared source. For a POST, PUT, PATCH, QUERY or additional method's body without a
+binding `media`, `RequestMediaElection::Format` carries the canonical type and
 `Open` means the author needs to choose. `None` means no comparison is
 available, including for an explicit selection or unavailable profile. This
 inspection predicts neither the presence of a body nor successful dispatch.
@@ -246,6 +246,7 @@ The table lists the refusal codes and the facts each message explains.
 | `expression-declined` | The binding member whose expression the evaluator declines, and why (OA31-052) |
 | `expression-failed` | The binding member whose expression failed (OA31-052) |
 | `expression-limit` | The binding member whose expression needs more steps, nesting or memory than the evaluator allows (OA31-052) |
+| `file-name-unsendable` | The form member whose given file name cannot be sent, and why: no part to name, a request that is not `multipart/form-data`, a list that does not match the member's items, or characters the name cannot hold (OA31-082, OA31-136) |
 | `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
 | `array-format-required` | The missing choice and the binding entry that supplies it (OA31-059) |
 | `array-format-unusable` | The binding field whose array format cannot carry its declared shape |
@@ -254,7 +255,7 @@ The table lists the refusal codes and the facts each message explains.
 | `input-not-object` | That the binding's member map takes an object, and the input is not one (OA31-044) |
 | `input-not-native` | The input member, by JSON Pointer, that is not the native request's shape (OA31-053) |
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
-| `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
+| `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body, a `filename` slot where the request is not `multipart/form-data` (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
 | `parameter-declaration-unusable` | The unresolved Swagger 2.0 request schema reference needed to check supplied members for `readOnly`; it proves no violation |
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
 | `parameter-required-absent` | The required parameter given no value, or given an empty object, which sends nothing under a style (OA31-055, OA31-061) |
@@ -396,10 +397,10 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 626 vectors give 613 passes and 9 refusals, with 4 known differences,
-the 3.2 delta corpus's 290 vectors give 282 passes and 8 refusals,
+the 3.1 corpus's 642 vectors give 629 passes and 9 refusals, with 4 known differences,
+the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
 and the 3.0 delta corpus's 95 vectors give 95 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 186 merged vectors, 84 for 3.1, 11 for 3.0 and 91 for 3.2, and hold 18
+whole merged corpus: the copies lack 169 merged vectors, 68 for 3.1, 11 for 3.0 and 90 for 3.2, and hold 18
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -565,7 +566,7 @@ each value, the name of the top-level input member that supplies it:
 - A map may take a part of the input. A member that no slot takes is ignored, whatever its
   value, as a JSONata expression that does not read it ignores it. It is never forwarded.
 - `{"const": <value>}` supplies a literal, sent as if it were supplied.
-- A `body` slot of `"*"` supplies the object of the input's members that no parameter slot names,
+- A `body` slot of `"*"` supplies the object of the input's members that no other slot names,
   `{}` included, whenever the input is an object.
 - A member map refuses a supplied non-object. With no input value it takes only constants.
 - `input_members(binding_data)` gives the set of names a map takes and the `rest` flag, so a
@@ -573,7 +574,8 @@ each value, the name of the top-level input member that supplies it:
   leaving one out makes neither the binding nor a call unusable. A native input or string
   expression gives no report.
 - A slot naming a parameter the target does not declare in that location, a `body` slot
-  for a target without a request body, two `header` slots equal ignoring ASCII case, a map
+  for a target without a request body, a `filename` slot where the request is not sent as
+  `multipart/form-data`, two `header` slots equal ignoring ASCII case, a map
   with no slot for a required parameter, or one with no `body` slot for a required request
   body, make the binding unusable, and every call of it is refused before any request:
   a preflight refuses it too, and a pull's repair proposal must leave none of these.
@@ -582,6 +584,31 @@ each value, the name of the top-level input member that supplies it:
   a body its media cannot carry) refuses every call, and a preflight refuses it too.
 - The map computes nothing: no defaults, nesting or computation. Anything more is a
   [JSONata expression](#jsonata-expressions).
+
+#### File names
+
+In OpenAPI 3.x, `filename` in the native request names the files of a `multipart/form-data` body
+(OA31-136). It is keyed by form member, so a member map takes a name from the input like this:
+
+```json
+{"path": "/files", "method": "post", "input": {"filename": {"file": "name"}, "body": "*"}}
+```
+
+The input `{"file": "AAE=", "name": "usage.csv"}` then sends the part `file` with
+`filename="usage.csv"`. A name is a string, or for an array member an array of one string or
+`null` per item. Without a name, or with `null`, a binary part goes with `filename="blob"` and
+any other part with none.
+
+A name is sent as given, in UTF-8. A quotation mark or a backslash in it must already have a
+backslash before it, and a control character cannot be sent. A name the form has no part for
+refuses the call before any request, and so does one for a member serialized by `style`.
+
+A pull that adds a binding says which members it sends as files, and gives the slot and the input
+member that would name each (`file-name-not-given`). It adds neither, since the description has
+no field for a file's name. A refresh of a binding you already have says nothing about names.
+
+Swagger 2.0 has the same member for its `file` parameters (OA20-029), which this adapter does
+not support yet.
 
 #### JSONata expressions
 
@@ -1170,12 +1197,13 @@ media type, sent in either form.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with
+its [file name](#file-names) if one is given, or
 `filename="blob"` when its media type falls in the content table's last row, and
 `Content-Type` with that media type; its content is the value's octets under it, text as
 written. The adapter gives the client each part's name, media type and octets, or under
 OAS's default its value, and the client frames them. The adapter frames composed members
 and bodies with `partMedia` choices directly. It also frames a 3.1.0 or 3.1.1
-form using the binary string default, with decoded octets and filename `blob`.
+form using the binary string default, with decoded octets and `blob` as the default filename.
 Both choose a boundary that occurs in
 none of them, trying `openapi-boundary-` and 16 hexadecimal digits counting up. The adapter
 charges the body as the client does before any challenge: its framing against
@@ -1445,7 +1473,8 @@ client derives the next request. It also applies the invocation's credential his
   its fragment is dropped. A followed hop uses that target as given. The client refuses
   to follow a `Location` that repeats an applied query API key at an origin other than the
   destination origin, and the 3xx is the final response (OA31-113). One back at the
-  destination origin that repeats the key is followed as written.
+  destination origin that repeats the key is followed as written. A key that the Paths key writes is
+  published in the description, so a `Location` that repeats it is followed to any origin.
 - **Credentials.** A credential goes only on requests to the destination origin. On the
   same origin (scheme, host and effective port, compared lowercase) the request keeps its
   header and cookie credentials. The client drops them on the first hop to another
@@ -2623,7 +2652,8 @@ added operation whose input and output compare equal under the same rules as reu
 Adding the candidate's operation key to the existing operation's aliases lets the
 next pull reuse it. An operation with no input members and no output gives no rename
 evidence. Pull omits the detail when there are no candidates. These comparisons share one
-bound for the whole pull, a count of steps, and past it pull names no further candidate.
+bound for the whole pull, a count of steps. Past it, pull names no candidate, and each
+`target-absent` message says that it stopped looking.
 
 Pull judges the matched binding side by side. The input side is pull's when its
 member map is one pull writes: the `body` slot names `payload`, and each parameter slot its
