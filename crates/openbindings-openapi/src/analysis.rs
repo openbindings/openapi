@@ -581,11 +581,13 @@ fn parameter_defect(
             return unusable("A whole-query parameter cannot share the query with another query or querystring parameter (OA32-014).".into());
         }
         let required = parameter.get("required");
-        if location == "body" && parameter.get("schema").is_none() {
+        if swagger && let Some(cause) = swagger_parameter_defect(&parameter, location) {
             return unusable(message!(
-                "The body parameter {:?}{} declares no schema (OA20-018).",
+                "The {} parameter {:?}{} {}.",
+                location,
                 name,
-                via()
+                via(),
+                cause
             ));
         }
         if !swagger && parameter.get("schema").is_none() && parameter.get("content").is_none() {
@@ -634,6 +636,46 @@ fn parameter_defect(
         }
     }
     Ok(None)
+}
+
+/// What makes a Swagger 2.0 parameter's declaration malformed (OA20-018). An optional one that
+/// only lacks a known `type` is not: its target is usable without it.
+fn swagger_parameter_defect(parameter: &Value, location: &str) -> Option<Message> {
+    let text = |key: &str| {
+        parameter
+            .get(key)
+            .and_then(|v| v.as_str().map(str::to_owned))
+    };
+    let required = parameter.get("required");
+    if let Some(value) = required.as_ref().filter(|v| v.as_bool().is_none()) {
+        return Some(message!(
+            "declares required as {}, not a boolean (OA31-023)",
+            non_boolean(value)
+        ));
+    }
+    if location == "body" {
+        return (parameter.get("schema").is_none()).then(|| "declares no schema (OA20-018)".into());
+    }
+    let form = location == "formData";
+    match text("type").as_deref() {
+        Some("string" | "number" | "integer" | "boolean") => None,
+        Some("file") => (!form).then(|| {
+            "has the type file, which only a formData parameter can have (OA20-018)".into()
+        }),
+        Some("array") if parameter.get("items").is_none() => {
+            Some("is an array without items (OA20-018)".into())
+        }
+        Some("array") => match text("collectionFormat").as_deref() {
+            None | Some("csv" | "ssv" | "tsv" | "pipes") => None,
+            Some("multi") if form || location == "query" => None,
+            Some(format) => Some(message!(
+                "declares collectionFormat {:?}, which Swagger 2.0 does not define for it (OA20-018)",
+                format
+            )),
+        },
+        _ => (required.and_then(|v| v.as_bool()) == Some(true))
+            .then(|| "is required and declares no type that Swagger 2.0 defines (OA20-018)".into()),
+    }
 }
 
 /// Describe a malformed boolean field, keeping the document's value maskable.
