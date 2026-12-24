@@ -1,8 +1,8 @@
 //! Security selection: a supplied `security` set naming a usable alternative wins.
-//! Otherwise, of the usable alternatives whose every scheme has a credential for the
-//! destination, a single one that needs credentials is used; with none, the anonymous
-//! alternative; with several, the caller chooses. When nothing is satisfied and nothing is
-//! anonymous, the missing credentials are challenged. A credential is read only at context
+//! Otherwise the only usable alternative that needs credentials is used when each of its
+//! schemes has one for the destination, and the anonymous alternative when no credential is
+//! held for any alternative. In every other case the caller chooses: holding a credential
+//! never chooses between logins. A credential is read only at context
 //! `credentials[<destination origin>][<scheme name>]`; no other member supplies one, and a
 //! bearer token goes only to an `https` or loopback origin.
 #[path = "support/sdk.rs"]
@@ -210,29 +210,21 @@ async fn an_explicit_set_is_checked_before_the_anonymous_alternative_is_used() {
 }
 
 #[tokio::test]
-async fn the_one_alternative_the_credentials_satisfy_is_used() {
+async fn the_only_login_is_used_when_its_credentials_are_held() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for (path, names, expected) in [
             (
-                "/either",
-                vec!["Token"],
+                "/one",
+                vec!["Token", "Key"],
                 vec![("authorization", "Bearer fixture-Token")],
             ),
-            ("/either", vec!["Key"], vec![("x-key", "fixture-Key")]),
-            // A satisfied alternative that needs credentials wins over the anonymous one.
-            (
-                "/either-or-anonymous",
-                vec!["Token"],
-                vec![("authorization", "Bearer fixture-Token")],
-            ),
+            // It is used before the anonymous one.
             (
                 "/anonymous-first",
                 vec!["Key"],
                 vec![("x-key", "fixture-Key")],
             ),
-            // A credential for one scheme of a pair satisfies only the single-key alternative.
-            ("/pair-or-key", vec!["Key"], vec![("x-key", "fixture-Key")]),
             // Equivalent alternatives are one choice.
             (
                 "/repeated",
@@ -286,7 +278,125 @@ async fn the_one_alternative_the_credentials_satisfy_is_used() {
 }
 
 #[tokio::test]
-async fn without_satisfied_credentials_the_anonymous_alternative_is_used() {
+async fn holding_the_credentials_of_one_of_several_logins_does_not_choose_it() {
+    // Different logins can act as different identities (OA31-100). The question lists every
+    // usable login, the anonymous one included, and nothing is sent.
+    for (kind, version) in [(KIND_32, "3.2.0"), KINDS[0], KINDS[1]] {
+        let src = source(kind, &document(version), None);
+        for (path, held, choices) in [
+            ("/either", "Token", json!([["Token"], ["Key"]])),
+            ("/either", "Key", json!([["Token"], ["Key"]])),
+            (
+                "/either-or-anonymous",
+                "Token",
+                json!([["Token"], ["Key"], []]),
+            ),
+            // The pair is another login than the key alone.
+            ("/pair-or-key", "Key", json!([["Key", "Second"], ["Key"]])),
+        ] {
+            let mut context = context(&[held]);
+            let error = send(&src, path, Some(&context)).await.unwrap_err();
+            assert_eq!(json!(offered(&error)), choices, "{version} {path} {held}");
+            assert_eq!(
+                challenge(&error)["message"],
+                format!(
+                    "The credentials satisfy one of several security alternatives. Choose one for {ORIGIN}."
+                )
+            );
+            // A choice given with the call needs no question.
+            context["security"] = json!([held]);
+            let wire = send(&src, path, Some(&context)).await.unwrap();
+            assert_eq!(credentials(&wire).len(), 1, "{version} {path} {held}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_login_held_in_part_or_that_cannot_be_used_never_becomes_an_anonymous_call() {
+    for (kind, version) in [(KIND_32, "3.2.0"), KINDS[0], KINDS[1]] {
+        let mut document = document(version);
+        let schemes = &mut document["components"]["securitySchemes"];
+        schemes["HostKey"] = json!({"type": "apiKey", "in": "header", "name": "Host"});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let pair = json!([{"Key": [], "Second": []}, {}]);
+        document["paths"]["/pair-or-anonymous"] = get(pair.clone());
+        // One of the two keys is also a parameter.
+        let mut shared = get(pair);
+        shared["get"]["parameters"] =
+            json!([{"name": "X-Key", "in": "header", "schema": {"type": "string"}}]);
+        document["paths"]["/shared-or-anonymous"] = shared.clone();
+        shared["get"]["parameters"][0]["required"] = json!(true);
+        document["paths"]["/required-or-anonymous"] = shared;
+        document["paths"]["/unusable-or-anonymous"] = get(json!([{"HostKey": []}, {}]));
+        let src = source(kind, &document, None);
+        let provider = |seen: &Seen| OpenApi::default().with_transport(host(seen.clone()));
+        for (path, input, held, choices) in [
+            (
+                "/pair-or-anonymous",
+                "{}",
+                vec!["Key"],
+                json!([["Key", "Second"], []]),
+            ),
+            (
+                "/shared-or-anonymous",
+                r#"{"header":{"X-Key":"typed"}}"#,
+                vec![],
+                json!([["Key", "Second"], []]),
+            ),
+            (
+                "/required-or-anonymous",
+                "{}",
+                vec![],
+                json!([["Key", "Second"], []]),
+            ),
+            // The login cannot be used at all, so only going on without one is offered.
+            ("/unusable-or-anonymous", "{}", vec!["HostKey"], json!([[]])),
+        ] {
+            let seen = Seen::default();
+            let mut context = context(&held);
+            let error = call(
+                &provider(&seen),
+                &src,
+                path,
+                "get",
+                &[input],
+                Some(&context),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version} {path}");
+            assert_eq!(json!(offered(&error)), choices, "{version} {path}");
+            assert!(seen.borrow().is_empty(), "{version} {path}");
+            if path == "/required-or-anonymous" {
+                continue;
+            }
+            // Going on without the login is a choice.
+            context["security"] = json!([]);
+            call(
+                &provider(&seen),
+                &src,
+                path,
+                "get",
+                &[input],
+                Some(&context),
+            )
+            .await
+            .unwrap();
+            assert_eq!(seen.borrow().len(), 1, "{version} {path}");
+        }
+        // Credentials for another origin, or for a scheme no alternative names, are no
+        // part of a login here.
+        for context in [keyed(ELSEWHERE, &["Key"]), context(&["Token"])] {
+            let wire = send(&src, "/pair-or-anonymous", Some(&context))
+                .await
+                .unwrap();
+            assert!(credentials(&wire).is_empty(), "{version} {context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn with_no_login_configured_the_anonymous_alternative_is_used() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for path in ["/either-or-anonymous", "/anonymous-first"] {
@@ -304,7 +414,7 @@ async fn without_satisfied_credentials_the_anonymous_alternative_is_used() {
                 );
             }
         }
-        // A credential for a scheme no alternative fully uses satisfies nothing.
+        // A credential for a scheme no alternative names configures none of them.
         let wire = send(&src, "/either-or-anonymous", Some(&context(&["Second"])))
             .await
             .unwrap();
@@ -405,13 +515,11 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
                 &offered[1]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"];
             assert!(key["description"].as_str().unwrap().contains("API key"));
         }
-        // Supplying one alternative's credentials then selects it.
+        // An answer names one alternative and supplies its credentials.
+        let mut answer = context(&["Key"]);
+        answer["security"] = json!(["Key"]);
         assert_eq!(
-            credentials(
-                &send(&src, "/either", Some(&context(&["Key"])))
-                    .await
-                    .unwrap()
-            ),
+            credentials(&send(&src, "/either", Some(&answer)).await.unwrap()),
             [("x-key", "fixture-Key")]
         );
         // A chosen alternative lacking a credential asks for it, with the set chosen.
@@ -450,6 +558,7 @@ async fn credentials_for_another_origin_are_never_read_or_offered_for() {
         }
         // Beside the destination's own credential, another origin's is never sent.
         let mut both = context(&["Key"]);
+        both["security"] = json!(["Key"]);
         both["credentials"][ELSEWHERE] = json!({"Token": "fixture-elsewhere"});
         let wire = send(&src, "/either", Some(&both)).await.unwrap();
         assert_eq!(credentials(&wire), [("x-key", "fixture-Key")]);
@@ -634,7 +743,12 @@ async fn query_and_cookie_api_keys_are_alternatives_and_cookies_go_unchanged() {
         // key goes as a query pair encoded as query values are.
         let error = send(&src, "/query-or-key", None).await.unwrap_err();
         assert_eq!(alternatives(&challenge(&error)).len(), 2, "{version}");
-        let wire = send(&src, "/query-or-key", Some(&context(&["Query"])))
+        let chosen = |name: &str| {
+            let mut context = context(&[name]);
+            context["security"] = json!([name]);
+            context
+        };
+        let wire = send(&src, "/query-or-key", Some(&chosen("Query")))
             .await
             .unwrap();
         assert_eq!(
@@ -651,7 +765,7 @@ async fn query_and_cookie_api_keys_are_alternatives_and_cookies_go_unchanged() {
             format!("{ORIGIN}/query-or-key?key=a%20b~"),
             "{version}"
         );
-        let wire = send(&src, "/query-or-key", Some(&context(&["Key"])))
+        let wire = send(&src, "/query-or-key", Some(&chosen("Key")))
             .await
             .unwrap();
         assert_eq!(wire.header("x-key"), Some("fixture-Key"), "{version}");
@@ -1594,6 +1708,7 @@ async fn relative_credential_endpoints_follow_each_calls_server_election() {
                 &json!({"metadataUrl":format!("{base}discovery")})
             );
             context["credentials"] = keyed(origin, &["OAuth"])["credentials"].clone();
+            context["security"] = json!(["OAuth"]);
             call(&provider, &src, "/one", "get", &["{}"], Some(&context))
                 .await
                 .unwrap();

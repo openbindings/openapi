@@ -393,8 +393,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 600 vectors give 589 passes and 9 refusals, with 2 known differences,
-the 3.2 delta corpus's 250 vectors give 248 passes and 2 refusals,
+the 3.1 corpus's 611 vectors give 599 passes and 9 refusals, with 3 known differences,
+the 3.2 delta corpus's 250 vectors give 246 passes and 2 refusals, with 2 known differences,
 and the 3.0 delta corpus's 93 vectors give 93 passes and 0 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -920,11 +920,19 @@ With all resources available, the adapter selects an alternative in this order.
    the anonymous one. A set naming no usable alternative is asked for again, offering
    each usable alternative; it is checked before an anonymous alternative is used, so an
    explicit choice of authentication never becomes an anonymous request;
-2. otherwise, of the usable alternatives that need credentials, the only one whose every
-   scheme has a credential for the destination origin;
-3. otherwise, when none is satisfied, the anonymous alternative when one is declared;
-4. otherwise the caller chooses: the challenge offers each usable alternative, and when
-   several are satisfied it asks which.
+2. otherwise, an alternative whose every credential is also a declared parameter that the
+   request supplies or must supply;
+3. otherwise, the only usable alternative that needs credentials, when every scheme it
+   names has one for the destination origin. Holding the credentials of one of several
+   does not choose it, since different logins can act as different identities;
+4. otherwise, the anonymous alternative when one is declared and nothing is configured for
+   any other. A credential for the destination, or a parameter that supplies one, counts
+   as configured, also when it completes no login or when its login cannot be used;
+5. otherwise the caller chooses: the challenge offers each usable alternative, the
+   anonymous one included.
+
+A caller answers in advance by giving `security` with the credentials, and the adapter
+keeps no choice between calls.
 
 All schemes of the chosen alternative apply together. With complete declarations,
 alternatives with the same schemes count once, whatever scope
@@ -1970,9 +1978,9 @@ nor a pull needs or stores secrets.
   URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A lone scheme declared in a
   resource obtained by reference, which is live input, still gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
-  ordering requirement, and it is optional: without it the alternative is chosen by the
-  credentials supplied for the destination, as [security selection](#security-selection)
-  describes. All schemes in a chosen alternative apply together. Unselected credentials
+  ordering requirement. It is needed where the target has several logins: without it, only
+  a single login or the anonymous alternative is used, as
+  [security selection](#security-selection) describes. All schemes in a chosen alternative apply together. Unselected credentials
   are never forwarded. Equivalent duplicate alternatives share a choice; there is no
   fallback to another choice after failure.
 

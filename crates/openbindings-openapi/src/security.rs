@@ -385,6 +385,9 @@ const UNUSABLE: &str = "Every usable security alternative needs a bearer token, 
 const UNMATCHED: &str = "The supplied security set names no usable security alternative for ";
 const MISSING: &str = "Supply the credentials of one security alternative for ";
 const SELECT: &str = "The credentials satisfy several security alternatives. Choose one for ";
+const HELD: &str = "The credentials satisfy one of several security alternatives. Choose one for ";
+const INCOMPLETE: &str =
+    "The credentials held satisfy no usable security alternative. Choose one for ";
 const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
 const REJECTED: &str =
     "The request was not authorized. Supply the credentials of one security alternative for ";
@@ -602,11 +605,38 @@ pub(crate) fn select<'p>(
             });
             match (satisfied.next(), satisfied.next()) {
                 (Some(_), Some(_)) => return Err(offer(SELECT, None)),
-                (Some(one), None) => one,
-                (None, _) => alternatives
-                    .iter()
-                    .find(|(names, _)| names.is_empty())
-                    .ok_or_else(|| offer(MISSING, None))?,
+                // Different logins can act as different identities, so holding the
+                // credentials of one of several does not choose it (OA31-100).
+                (Some(one), None) => {
+                    let credentialed = alternatives.iter().filter(|(names, index)| {
+                        !names.is_empty() && usable(profile, *index, emitted, destination, options)
+                    });
+                    if credentialed.count() > 1 {
+                        return Err(offer(HELD, None));
+                    }
+                    one
+                }
+                (None, _) => {
+                    let anonymous = alternatives
+                        .iter()
+                        .find(|(names, _)| names.is_empty())
+                        .ok_or_else(|| offer(MISSING, None))?;
+                    // A credential held for any login, a usable one or not, shows that a
+                    // login may be meant. Going on without one would hide that (OA31-100).
+                    let configured = profile
+                        .security
+                        .iter()
+                        .flat_map(|alternative| alternative.schemes.keys())
+                        .any(|name| {
+                            emitted.keys.contains(name)
+                                || required.contains(name.as_str())
+                                || credential(name).is_some()
+                        });
+                    if configured {
+                        return Err(offer(INCOMPLETE, None));
+                    }
+                    anonymous
+                }
             }
         }
     };

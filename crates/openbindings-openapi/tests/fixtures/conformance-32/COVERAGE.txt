@@ -5,5 +5,7 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+Q32-038 known 0 requests sent where 1 are expected -- The vector states the earlier login rule. OA31-100 now asks when a credential is held for a login the call does not elect, a deprecated one included, instead of going on anonymously.
 Q32-064 profile document-admission -- Admission rejects userinfo in the document’s identity. The vector uses that identity to find an already supplied document without retrieval.
 Q32-065 profile target-absent -- Lookup interprets the fragment as a location within the document. The vector registers the complete self URI, including its fragment, as the identity of the root Path Item.
+Q32-180 known 0 requests sent where 1 are expected -- The vector states the earlier login rule. OA31-100 now asks when the credential of one of several logins is held.

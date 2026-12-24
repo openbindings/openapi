@@ -83,6 +83,13 @@
   those operations as gone from a complete read. The operations it can read are
   offered as before.
 
+- **Changed:** holding a credential no longer chooses between logins. When a target
+  offers several usable alternatives that need credentials, a call that satisfies one
+  now asks which to use, as it did when it satisfied several. An anonymous
+  alternative is used only when nothing is configured for any other: a login held in
+  part, or one that cannot be used, asks before any request. Give context `security`
+  with the call to choose in advance.
+
 - **Changed:** a member map may take a part of the operation's input, as a JSONata
   expression may. A member that no slot takes is ignored, whatever its value, and
   refuses neither the binding nor the call. It is never forwarded. The code

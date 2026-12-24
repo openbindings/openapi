@@ -15,4 +15,5 @@ Q186 profile parameter-value-unsendable -- The expression gives the exact number
 Q221 profile target-absent -- The Path Item reference for "/items" names "https://cdn.example/pieces/item.json#/item", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
 Q235 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
 Q254 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
+Q526 known 1 requests sent where 0 are expected -- The vector gives the host a client certificate. This implementation holds none, so nothing is configured for the login and the call goes out anonymously.
 S037 known outcome success where openbindings.openapi.response is expected -- The vector gives the host a limit this expression reaches. The evaluator's limits are fixed and it reaches none, so the call succeeds.
