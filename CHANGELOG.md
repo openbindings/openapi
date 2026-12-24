@@ -7,6 +7,12 @@
   Object of any edition holds a `$ref`, which OpenAPI does not define there, a pull now says
   that the call ignores it (`operation-reference-ignored`).
 
+- Send an OpenAPI 3.0 form whose member has a `type` that is not one type name, such as
+  `["string", "null"]`. In `multipart/form-data` a list leaves the member without a default
+  media type, so its `contentType` types the part, and only a value supplied without one is
+  refused. The whole body was refused unless the list was inline beside one concrete
+  `contentType`. A pull offers the form without a member that cannot be sent.
+
 - Refuse a form member whose media type nobody chose with class `cannotBeSent`, in a body and in an
   OpenAPI 3.2 whole query. The class was `excluded`, which blames the kind although a `partMedia`
   choice makes the body sendable.

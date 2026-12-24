@@ -26,7 +26,7 @@ pub(super) fn notices(
 ) -> Result<Vec<Row>, Error> {
     let schema = (unit.pull_profile().ok())
         .filter(|profile| profile.kind == crate::Kind::Swagger20)
-        .and_then(|profile| profile.sent_body()?.swagger_body());
+        .and_then(|profile| profile.body.as_ref()?.swagger_body());
     let Some(schema) = schema else {
         return Ok(Vec::new());
     };

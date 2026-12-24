@@ -2177,7 +2177,6 @@ impl<'a> Pull<'a> {
                 &data,
                 self.prepared,
                 profile,
-                profile.body.as_ref(),
                 self.options,
                 self.control,
             )
@@ -3018,7 +3017,6 @@ impl<'a> Pull<'a> {
                             &data,
                             self.prepared,
                             profile,
-                            profile.body.as_ref(),
                             self.options,
                             self.control,
                         )

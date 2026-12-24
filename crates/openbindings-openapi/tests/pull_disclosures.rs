@@ -2511,98 +2511,58 @@ async fn form_schema_diagnostics_distinguish_invalid_sites_from_unsupported_dial
 }
 
 #[tokio::test]
-async fn a_30_type_list_a_part_content_type_lets_a_call_send_gives_pull_no_contract() {
-    // OA30-017: a 3.0 `type` list names no 3.0 type. A member's own contentType decides how
-    // a call sends its part, but pull derives no input from the list: a required body is
-    // omitted at the type, an optional one is left out with that reason, and a saved
-    // binding is not judged against a contract. A call through that binding still sends.
-    let form = |meta: Value| {
-        json!({"multipart/form-data": {
-            "schema": {"type": "object", "properties": {"meta": meta, "note": {"type": "string"}}},
-            "encoding": {"meta": {"contentType": "application/json"}}
-        }})
+async fn a_pull_offers_a_30_form_whose_member_has_a_type_list() {
+    // OA30-017: a member's own contentType types its part, whatever its `type` holds. Without
+    // one the list leaves no media type, so pull offers the form without that member, says
+    // so, and offers no form that needs it.
+    let form = |encoded: bool, required: Value| {
+        let mut media = json!({"schema": {"type": "object", "required": required, "properties": {
+            "meta": {"$ref": "#/components/schemas/Listed"}, "note": {"type": "string"}}}});
+        if encoded {
+            media["encoding"] = json!({"meta": {"contentType": "application/json"}});
+        }
+        json!({"post": {"responses": empty(),
+            "requestBody": {"required": true, "content": {"multipart/form-data": media}}}})
     };
-    let listed = form(json!({"type": ["string", "null"]}));
     let doc = description(
         "3.0.3",
         json!({
-            "/upload": {"post": {"responses": empty(),
-                "requestBody": {"required": true, "content": listed.clone()}}},
-            "/optional": {"post": {"responses": empty(), "requestBody": {"content": listed}}},
-            "/valid": {"post": {"responses": empty(),
-                "requestBody": {"required": true, "content": form(json!({"type": "string"}))}}}
+            "/typed": form(true, json!(["meta"])),
+            "/bare": form(false, json!(["note"])),
+            "/needed": form(false, json!(["meta"]))
         }),
-        json!({}),
+        json!({"Listed": {"type": ["string", "null"]}}),
     );
-    let at = |path: &str| {
-        format!(
-            "/paths/~1{path}/post/requestBody/content/multipart~1form-data/schema/properties/meta/type"
-        )
-    };
-    let result = sdk::result_json(
-        &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&doc, None)).await,
-    );
+    let data = sdk::source_data(&doc, None);
+    let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_30, &data).await);
     let rows = &result["report"];
-    let row = omitted(rows, "/paths/~1upload/post");
-    assert_eq!(
-        row["reasonCode"], "openbindings.openapi.form-schema-declaration-unusable",
-        "{row}"
-    );
-    assert_eq!(row["rule"], "OA31-023");
-    assert_eq!(
-        row["details"]["remedy"],
-        remedy("description", &at("upload"))
-    );
-    let message = row["message"].as_str().unwrap();
-    assert!(
-        message.contains(&at("upload")) && message.contains("(OA30-017, OA31-023)"),
-        "{message}"
-    );
     let operations = &result["additions"]["operations"];
-    assert!(operations.get("post_upload").is_none(), "{operations}");
-    // The optional body is left out of the input, and the loss names the type.
-    let entry = added(rows, "post_optional");
-    let loss = entry["lossy"]
+    let members = |name: &str| &operations[name]["input"]["properties"]["payload"]["properties"];
+    added(rows, "post_typed");
+    assert!(members("post_typed").get("meta").is_some(), "{operations}");
+    let bare = added(rows, "post_bare");
+    assert!(members("post_bare").get("meta").is_none(), "{operations}");
+    assert!(members("post_bare").get("note").is_some(), "{operations}");
+    let note = bare["lossy"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|w| w["reasonCode"] == "openbindings.openapi.request-body-not-sendable")
-        .unwrap_or_else(|| panic!("{entry}"));
-    assert!(
-        loss["message"].as_str().unwrap().contains(&at("optional")),
-        "{loss}"
+        .find(|note| note["reasonCode"] == "openbindings.openapi.form-member-not-sendable");
+    let note = note.unwrap_or_else(|| panic!("{bare}"));
+    assert_eq!(
+        note["message"],
+        "The form member \"meta\" was omitted. Its schema gives no default media type, and its Encoding Object no contentType (OA30-017)."
     );
     assert_eq!(
-        loss["details"]["remedy"],
-        remedy("description", &at("optional"))
+        note["details"]["remedy"],
+        remedy("description", "/components/schemas/Listed")
     );
-    let input = &operations["post_optional"]["input"]["properties"];
-    assert!(input.get("payload").is_none(), "{input}");
+    let needed = omitted(rows, "/paths/~1needed/post");
+    let message = needed["message"].as_str().unwrap();
     assert!(
-        !result["additions"]
-            .to_string()
-            .contains(r#"["string","null"]"#),
-        "{result}"
+        message.contains("meta") && message.contains("(OA30-017)"),
+        "{message}"
     );
-    // A valid member under the same contentType is offered as before.
-    added(rows, "post_valid");
-    assert_eq!(
-        operations["post_valid"]["input"]["properties"]["payload"]["properties"]["meta"],
-        json!({"type": "string"})
-    );
-    // A saved binding of the omitted target is unassessed for the same reason.
-    let data = json!({"path": "/upload", "method": "post"});
-    let existing = recheck(KIND_30, &doc, &data).await;
-    assert_eq!(existing["status"], "unassessed", "{existing}");
-    assert_eq!(existing["reasonCode"], row["reasonCode"]);
-    assert_eq!(existing["details"]["remedy"], row["details"]["remedy"]);
-    // The manual mapping still dispatches: the member's contentType decides its part.
-    let request = sdk::request(KIND_30, &sdk::source_data(&doc, None), &data, None);
-    let input = sdk::value(&json!({"body": {"meta": {"n": 1}, "note": "y"}}));
-    match OpenApi::default().call_result(&request, Some(&input)).await {
-        Ok(Call::Sent) => {}
-        other => panic!("{other:?}"),
-    }
 }
 
 /// The report of a later pull over a source and one binding, `target`, with `data`.

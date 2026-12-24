@@ -65,10 +65,9 @@
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
 //! `allowReserved` are ignored, so every member takes the media branch; a member's default
 //! media type is keyed on its Schema Object's one `type` name and `format` (`binary` and
-//! `byte` are octets), a schema without `type` following the value; a `type` that is not one
-//! 3.0 type name makes the body unusable, but a list of type names on a multipart member's
-//! own schema stands where that member's Encoding Object names one concrete `contentType`,
-//! in a body the adapter frames ([`crate::form_schema`]); a member whose schema
+//! `byte` are octets), a schema without one following the value; a list of type names on a
+//! multipart member gives no default, so only its `contentType` can type its part, and the
+//! adapter frames the body ([`crate::form_schema`]); a member whose schema
 //! declares `format: byte`, whatever its `type`, is sent as its own text in form-urlencoded
 //! content, whatever its `contentType`, as is each item of an array value whose `items`
 //! declares it, whatever the property's `type`, and a multipart part whose schema declares
@@ -2214,7 +2213,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         }
     };
     let mut can_send_part = false;
-    let mut unchosen = None;
+    let mut unsendable = None;
     for (name, property) in declared {
         let excluded =
             |why: ValueProblem| ProjectionProblem::Excluded(name.to_owned(), why.message);
@@ -2384,8 +2383,25 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                     && !requires_member(schema, name)
                     && range_only =>
             {
-                unchosen.get_or_insert(name);
+                unsendable.get_or_insert(ProjectionProblem::MissingPartMedia(name.to_owned()));
                 out.members.push((name.to_owned(), Projected::AsDeclared));
+                continue;
+            }
+            // A body can leave the member out (OA30-017).
+            Err(why)
+                if why.message == CONFLICTED_DEFAULT.message && !requires_member(schema, name) =>
+            {
+                let at = conflict.map(|facts| facts.at.clone()).unwrap_or_default();
+                out.unusable_members.push((
+                    name.to_owned(),
+                    "Its schema gives no default media type, and its Encoding Object no contentType (OA30-017).".into(),
+                    crate::Remedy::description(at),
+                ));
+                out.members.push((name.to_owned(), Projected::Omitted));
+                unsendable.get_or_insert(ProjectionProblem::Member(
+                    name.to_owned(),
+                    why.message.into(),
+                ));
                 continue;
             }
             Err(why) if multipart => {
@@ -2403,8 +2419,8 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         out.members.push((name.to_owned(), projected));
         out.choices.extend(choice);
     }
-    if !can_send_part && let Some(name) = unchosen {
-        return Err(ProjectionProblem::MissingPartMedia(name.to_owned()));
+    if !can_send_part && let Some(why) = unsendable {
+        return Err(why);
     }
     Ok(out)
 }
@@ -3347,27 +3363,6 @@ fn content_type(declared: &str) -> Result<Kind, FormProblem> {
         media::Row::Text => Ok(Kind::Text),
         media::Row::Other => Ok(Kind::Octets),
     }
-}
-
-/// Whether the multipart member `name`'s own Encoding Object, in `encoding`, declares one
-/// concrete `contentType` that decides its part: no list, range or form ([`content_type`]),
-/// a media type the client reads, and no charset but UTF-8 ([`client_charset`]). That
-/// Encoding Object must declare no `Content-Transfer-Encoding` header and have readable
-/// `headers` ([`transfer_header`]). This adapter does not read such a header's coding, so it
-/// cannot rule out Base64, the effect of `format: byte` (OA30-019).
-pub(crate) fn declares_part_media(encoding: Option<&Value>, name: &str) -> bool {
-    let Some(entry) = encoding.and_then(|e| e.get(name)) else {
-        return false;
-    };
-    transfer_header(&entry) == Some(false)
-        && entry
-            .get("contentType")
-            .and_then(|t| t.as_str().map(str::to_owned))
-            .is_some_and(|text| {
-                content_type(&text).is_ok()
-                    && Media::parse(&text).is_some_and(|m| m.client_reads())
-                    && client_charset(&text)
-            })
 }
 
 /// A media-branch value's octets under a decided `kind`, at most `remaining` of them; in

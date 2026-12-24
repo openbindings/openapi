@@ -1584,7 +1584,7 @@ impl PreparedSource {
         ) {
             return None;
         }
-        unit.profile.as_ref().ok()?.sent_body()
+        unit.profile.as_ref().ok()?.body.as_ref()
     }
 }
 
@@ -1954,7 +1954,8 @@ fn preflight(
         .as_ref()
         .expect("bound checked the profile");
     let unchosen = profile
-        .sent_body()
+        .body
+        .as_ref()
         .filter(|_| profile.body_required && data.media.is_none())
         .and_then(|declared| content_media(declared, None).err())
         .filter(|stop| match stop {
@@ -1983,14 +1984,17 @@ fn predict(
     let profile = unit.profile.as_ref().expect("bound checked the profile");
     // A member map's constants are in every call, so one a call refuses at step 3
     // refuses them all.
-    let (emitted, mut totals) =
-        constant_defects(&data, &p, profile, profile.sent_body(), options, control)?;
+    let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
     // A member map whose body is a constant gives every call the same body, whatever its
     // parameter slots take. A call checks that body for Swagger 2.0 `readOnly` members before
     // it reads context, so a member it refuses refuses every call. A body taking input is
     // checked only in the call.
     if let Some(map) = data.input
-        && profile.sent_body().and_then(|b| b.swagger_body()).is_some()
+        && profile
+            .body
+            .as_ref()
+            .and_then(|b| b.swagger_body())
+            .is_some()
         && let Some(crate::binding::Slot::Const(value)) = map
             .get("body")
             .and_then(|s| crate::binding::Slot::read(s, true))
@@ -2014,7 +2018,8 @@ fn predict(
     // body whose election fails is refused before whatever the client would refuse.
     let first = |stop: Stop| {
         profile
-            .sent_body()
+            .body
+            .as_ref()
             .filter(|_| profile.body_required)
             .and_then(|declared| content_media(declared, data.media.as_deref()).err())
             .unwrap_or(stop)
@@ -2134,8 +2139,7 @@ fn refused_constant(
     let (mut input, _) =
         request::parameter_fields(&native, profile, limits, control, input, Some(data)).ok()?;
     if let Some(body) = native.given_body().ok()? {
-        let declared = profile.sent_body();
-        let (media, sent, _) = content(&body, profile, declared, data, limits, None).ok()?;
+        let (media, sent, _) = content(&body, profile, data, limits, None).ok()?;
         input = with_body(input, media, sent, &body.names, profile, data);
     }
     input = match elected {
@@ -2400,16 +2404,7 @@ fn prepare_request<T>(
         }
         let body = given
             .as_ref()
-            .map(|body| {
-                content(
-                    body,
-                    profile,
-                    profile.sent_body(),
-                    &data,
-                    &options.limits,
-                    Some(request),
-                )
-            })
+            .map(|body| content(body, profile, &data, &options.limits, Some(request)))
             .transpose()?;
         // The client's totals over the call's values, so far as they are known before context:
         // the parameters, the body and the `Accept` line.
@@ -2601,7 +2596,8 @@ fn read_only_member(
     cancellation: &Cancellation,
 ) -> Result<(), Stop> {
     let Some(schema) = profile
-        .sent_body()
+        .body
+        .as_ref()
         .and_then(|declared| declared.swagger_body())
     else {
         return Ok(());
@@ -2698,12 +2694,9 @@ fn content_media<'p>(
 /// text, each multipart field's name and each value it is given, and nothing of octets.
 /// `at` is where the body is in the input value, `None` for a literal of the binding, which
 /// a refusal of content that cannot be sent names with the media type and the reason.
-/// `declared` is the request body as the caller reads it: a call's
-/// ([`analysis::Profile::sent_body`]), or a pull's judgment's.
 fn content<'p>(
     given: &request::GivenBody<'_>,
     profile: &'p analysis::Profile,
-    declared: Option<&'p crate::media::RequestMedia>,
     data: &'p BindingData<'_>,
     limits: &dynamic_openapi_client::Limits,
     invocation: Option<&BindingRequest>,
@@ -2721,7 +2714,7 @@ fn content<'p>(
         Some(_) => "The request gives a body",
         None => "The binding's member map gives a constant body",
     };
-    let declared = declared.ok_or_else(|| request::body_undeclared(what))?;
+    let declared = (profile.body.as_ref()).ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media.as_deref();
     let (sent, mut form) = content_media(declared, media)?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
@@ -3095,12 +3088,10 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
 /// and the client's totals over
 /// the constants and the `Accept` line, which every call holds. The query names the
 /// constants emit, which a credential cannot share, are returned with those totals.
-/// `declared` is the request body as the caller reads it ([`content`]).
 pub(crate) fn constant_defects<'d>(
     data: &BindingData<'d>,
     p: &analysis::Prepared,
     profile: &analysis::Profile,
-    declared: Option<&crate::media::RequestMedia>,
     options: &crate::Options,
     control: &CancellationToken,
 ) -> Result<(security::SuppliedFields, request::Totals), Stop> {
@@ -3109,7 +3100,7 @@ pub(crate) fn constant_defects<'d>(
             let constants = request::mapped(map, None, &options.limits)?;
             let mut totals = request::constants(&constants, profile, &options.limits, control)?;
             if let Some(body) = constants.given_body()? {
-                let sent = content(&body, profile, declared, data, &options.limits, None)?;
+                let sent = content(&body, profile, data, &options.limits, None)?;
                 totals.add(sent.2);
             }
             (
@@ -3701,7 +3692,6 @@ mod tests {
                         names: Default::default(),
                     },
                     profile,
-                    profile.sent_body(),
                     &data,
                     limits,
                     None,
@@ -3805,7 +3795,6 @@ mod tests {
                     names: Default::default(),
                 },
                 profile,
-                profile.sent_body(),
                 &data,
                 &limits,
                 None,

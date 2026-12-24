@@ -260,7 +260,7 @@ pub(crate) fn before_context(
         return Ok(false);
     };
     if let Some(conflict) = declared.judge(generated) {
-        let keys = profile.sent_body().map(|b| b.keys()).unwrap_or_default();
+        let keys = profile.body.as_ref().map(|b| b.keys()).unwrap_or_default();
         return Err(declared.refusal(&conflict, generated, media, keys, profile.body_required));
     }
     Ok(matches!(generated, Generated::Framed(_)))
@@ -283,7 +283,7 @@ pub(crate) fn after_framing(
     if let Some(value) = field
         && let Some(conflict) = declared.judge(Generated::Exact(value))
     {
-        let keys = profile.sent_body().map(|b| b.keys()).unwrap_or_default();
+        let keys = profile.body.as_ref().map(|b| b.keys()).unwrap_or_default();
         return Err(declared.refusal(
             &conflict,
             Generated::Exact(value),
@@ -312,7 +312,7 @@ pub(crate) fn foreseen(
     if !profile.body_required && !constant {
         return None;
     }
-    let body = profile.sent_body()?;
+    let body = profile.body.as_ref()?;
     let media = data.media.as_deref();
     // A call refuses an excluded or unwritable media type before it judges the field.
     if body.excluded_choice(media).is_some() {

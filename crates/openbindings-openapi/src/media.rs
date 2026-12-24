@@ -921,15 +921,10 @@ impl RequestMedia {
                     }
                 }
             }
-            // A 3.0 multipart member's own contentType can stand in for a type list.
-            let parts = declared
-                .encoding
-                .as_ref()
-                .filter(|_| key.media.is("multipart", "form-data"));
             key.schema = reader.read(
                 declared.schema.as_ref(),
                 form_read(&key.media),
-                parts,
+                key.media.is("multipart", "form-data"),
                 budget,
             )?;
         }
@@ -1172,20 +1167,6 @@ impl RequestMedia {
             binary_format_default: false,
             swagger_body: None,
         })
-    }
-    /// Whether a call's reading ([`crate::form_schema::Reader::part_types`]) can differ from
-    /// this one: a 3.0 `multipart/form-data` key with an Encoding Object whose schema keeps
-    /// the OA30-017 refusal at a type.
-    pub fn part_typed(&self) -> bool {
-        self.openapi30
-            && self.keys.iter().any(|key| {
-                key.media.is("multipart", "form-data")
-                    && key.encoding.is_some()
-                    && matches!(
-                        &key.schema,
-                        Schema::Detailed(issue) if issue.reason == crate::pull::FORM_DECLARATION
-                    )
-            })
     }
     /// Whether the body is a PATCH's.
     pub fn patch(&self) -> bool {

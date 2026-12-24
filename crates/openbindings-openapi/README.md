@@ -412,8 +412,8 @@ beside it. A profile refusal is one before any request where the kinds send one 
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 678 vectors give 665 passes and 9 refusals, with 4 known differences,
 the 3.2 delta corpus's 291 vectors give 283 passes and 8 refusals,
-and the 3.0 delta corpus's 98 vectors give 98 passes and 0 refusals. Each count is of the copy in this repository, not of the
-whole merged corpus: the copies lack 130 merged vectors, 32 for 3.1, 8 for 3.0 and 90 for 3.2, and hold 13
+and the 3.0 delta corpus's 102 vectors give 102 passes and 0 refusals. Each count is of the copy in this repository, not of the
+whole merged corpus: the copies lack 126 merged vectors, 32 for 3.1, 4 for 3.0 and 90 for 3.2, and hold 8
 in an older form. Every vector of a copy that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1294,22 +1294,16 @@ so a static reference supplies its target’s wire facts. If the reference canno
 a member that needs those facts refuses when supplied. Other members can still be sent. A multipart member whose media type its value decides is a
 part as in 3.1.
 
-An absent 3.0 `type` keeps that fallback, but a `type` holding a list of type names is
-malformed, and it makes the `multipart/form-data` body declaration unusable even when the
-other parts are sound. The one exception is a direct inline property of the body's own
-schema whose `encoding.<member>.contentType` names a single concrete media type the
-adapter can send. For example, if a `meta` property has `"type": ["string", "null"]`
-and the supplied value is the object `{"n":1}`, that object is sent as one
-`application/json` part when `encoding.meta.contentType` is `application/json`. It is
-refused when that Encoding Object is absent. When the Encoding Object names `text/plain`,
-that object is refused, but a supplied string could be sent as `text/plain`. The
-exception covers only that shape in `multipart/form-data` content. It does not apply to
-a property reached by `$ref` or by `allOf`, `oneOf` or `anyOf`; to array `items`; to a
-schema that also declares `format: binary` or `format: byte`, or a malformed `nullable`
-or `format`; to form-urlencoded content; to a transfer coding; or to a list holding an
-invalid or repeated type name. Pull still warns
-about the malformed schema and does not derive an input contract from that list. No
-binding member is added for this case.
+An absent 3.0 `type` keeps that fallback. OAS 3.0 has no list of types, so in
+`multipart/form-data` a `type` holding a list gives its member, or that member's items, no
+default media type, whether the list is in the member's own schema, behind a `$ref` or in
+an `allOf` entry (OA30-017). The member's own `encoding.<member>.contentType` then types its
+part. For example, with `"type": ["string", "null"]` and `contentType` `application/json`,
+the value `{"n":1}` is sent as one `application/json` part. Without a `contentType` a
+supplied value is refused (`body-unsendable`), and a body without the member is sent. Pull
+then offers the form without that member, says so with `form-member-not-sendable`, and
+offers no form that requires it. In form-urlencoded content the value decides, as it does
+for any other `type` that names no 3.0 type.
 
 ### Fields the kinds set
 
@@ -2151,8 +2145,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   `patternProperties` or `unevaluatedProperties`. The adapter reads the same schemas'
   own `type` and refuses a part whose media type the client would choose otherwise,
   before any challenge, and a pull does not offer a multipart body it refuses whatever
-  the value. A 3.0 list of type names instead makes the whole body unusable, with the
-  one exception [request media](#request-media) gives. The client would need to take the part media type the adapter elects
+  the value. For a 3.0 `type` that is not one type name the adapter writes the body itself
+  ([request media](#request-media)). The client would need to take the part media type the adapter elects
   whenever no `contentType` is declared. It also reads a fact of the body schema for
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
