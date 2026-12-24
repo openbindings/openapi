@@ -1803,6 +1803,7 @@ fn bound<'d>(
     }
     // Check the static slots and any media match already required by the declaration.
     if let Some((reason, class, said, remedy)) = data.unusable_because(profile) {
+        let class = class.or(crate::reason::of(reason).class);
         return Err(classified(reason, said, class, remedy));
     }
     Ok((data, p, unit_index))

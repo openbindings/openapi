@@ -129,18 +129,14 @@ impl BindingData<'_> {
             message!("The binding's responseMedia {:?} matches no content key for a 2xx response (OA31-105).", selected.canonical())
         })
     }
-    /// [`Self::unusable`], with the refusal's class and what it says: the slot or `media` at
-    /// fault, the rule, and what to change.
+    /// [`Self::unusable`], with the refusal's class, `None` for the reason's own, and what it
+    /// says: the slot or `media` at fault, the rule, and what to change.
     pub fn unusable_because(
         &self,
         profile: &crate::analysis::Profile,
     ) -> Option<(&'static str, Option<RefusalClass>, Message, Remedy)> {
-        let of_reason = |reason, said, remedy| {
-            let class = crate::reason::of(reason).class;
-            (reason, class, said, remedy)
-        };
         if let Some((said, remedy)) = crate::formats::problem(self, profile) {
-            return Some(of_reason("array-format-unusable", said, remedy));
+            return Some(("array-format-unusable", None, said, remedy));
         }
         if let Some((class, said, remedy)) = self
             .input
@@ -149,17 +145,18 @@ impl BindingData<'_> {
             return Some(("member-map-unusable", Some(class), said, remedy));
         }
         if let Some((said, remedy)) = self.rest_body_mismatch(profile) {
-            return Some(of_reason("member-map-unusable", said, remedy));
+            return Some(("member-map-unusable", None, said, remedy));
         }
         if let Some(said) = self.unmatched_response(profile) {
-            return Some(of_reason(
+            return Some((
                 "response-media-unmatched",
+                None,
                 said,
                 Remedy::binding_data("/responseMedia"),
             ));
         }
         self.request_media_problem(profile)
-            .map(|(reason, said, remedy)| of_reason(reason, said, remedy))
+            .map(|(reason, said, remedy)| (reason, None, said, remedy))
     }
 
     pub(crate) fn request_media_problem(

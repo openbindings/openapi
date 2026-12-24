@@ -2393,7 +2393,7 @@ async fn s32_060_keeps_the_exact_retry_on_a_host_that_holds_it() {
     let retry = run
         .values
         .get(1)
-        .and_then(|value| value.view().at("/0/retry"))
+        .and_then(|value| value.view().at("/retry"))
         .map(|retry| retry.to_owned())
         .expect("the second event holds its retry");
     assert_eq!(retry.semantic_eq(&exact), Some(true));
