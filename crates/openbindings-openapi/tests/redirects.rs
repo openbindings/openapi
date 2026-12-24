@@ -661,45 +661,53 @@ async fn a_followed_redirect_targets_its_location_and_adds_no_query_key() {
 }
 
 #[tokio::test]
-async fn a_redirect_that_would_carry_a_query_credential_after_leaving_its_origin_is_final() {
+async fn a_redirect_that_repeats_a_query_credential_is_followed_only_at_its_own_origin() {
     for (kind, version) in KINDS {
         let src = source(kind, version);
         let context = credentials("Query");
-        for (replies, dispatched) in [
-            // The client's origin grant prevents forwarding the applied credential.
-            (
-                vec![Reply::to(
-                    307,
-                    "https://other.example.test/landing?api_key=fixture-credential",
-                )],
-                1,
-            ),
-            // The adapter still applies OA31-115 when Location goes back to that grant.
-            (
-                vec![
-                    Reply::to(307, "https://other.example.test/landing"),
-                    Reply::to(
-                        307,
-                        "https://api.example.test/back?api_key=fixture-credential",
-                    ),
-                ],
-                2,
-            ),
-        ] {
-            let (result, log) = run(&src, "/query", "get", "{}", Some(&context), replies).await;
-            unmapped(result);
+        let reply = Reply::to(
+            307,
+            "https://other.example.test/landing?api_key=fixture-credential",
+        );
+        let (result, log) = run(&src, "/query", "get", "{}", Some(&context), vec![reply]).await;
+        unmapped(result);
+        {
             let reported = log.diagnostic.borrow();
             let why = sdk::openapi(reported.as_ref().unwrap());
-            let expected = if dispatched == 1 {
-                "https://other.example.test"
-            } else {
-                ORIGIN
-            };
-            assert_eq!(why.response().unwrap().redirect_origin(), Some(expected));
-            assert!(why.to_string().contains("OA31-115"));
+            assert_eq!(
+                why.response().unwrap().redirect_origin(),
+                Some("https://other.example.test")
+            );
+            assert!(why.to_string().contains("OA31-113"));
             assert!(!why.to_string().contains("fixture-credential"));
-            assert_eq!(log.executed(), dispatched, "{version}");
-            assert_eq!(log.dispatched().len(), dispatched, "{version}");
+        }
+        assert_eq!(log.executed(), 1, "{version}");
+        // The key stops at another origin on a later hop too, but not back at its own.
+        let back = "https://api.example.test/back?api_key=fixture-credential";
+        for (last, followed) in [
+            (Reply::ok(), true),
+            (
+                Reply::to(
+                    302,
+                    "https://other.example.test/out?api_key=fixture-credential",
+                ),
+                false,
+            ),
+        ] {
+            let replies = vec![
+                Reply::to(307, "https://other.example.test/landing"),
+                Reply::to(307, back),
+                last,
+            ];
+            let (result, log) = run(&src, "/query", "get", "{}", Some(&context), replies).await;
+            if followed {
+                assert_eq!(result.unwrap().as_deref(), Some(OK), "{version}");
+            } else {
+                unmapped(result);
+            }
+            let hops = log.dispatched();
+            assert_eq!(hops.len(), 3, "{version}");
+            assert_eq!(hops[2].target, back, "{version}");
         }
     }
 }

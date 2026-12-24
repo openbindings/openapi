@@ -669,7 +669,7 @@
 [704,"openbindings.openapi.status \u00b7 302 \u00b7 Location does not resolve to a sendable URI","openbindings.openapi.status"]
 [705,"openbindings.openapi.status \u00b7 307 \u00b7 Location contains a backslash","openbindings.openapi.status"]
 [706,"openbindings.openapi.status \u00b7 307 \u00b7 Location uses the file scheme","openbindings.openapi.status"]
-[707,"openbindings.openapi.status \u00b7 307 \u00b7 following the redirect would carry a credential after leaving the destination origin","openbindings.openapi.status"]
+[707,"openbindings.openapi.status \u00b7 307 \u00b7 following the redirect would carry a credential to an origin other than the destination origin","openbindings.openapi.status"]
 [708,"openbindings.openapi.status \u00b7 404 \u00b7 undeclared status with response content","openbindings.openapi.status"]
 [709,"openbindings.openapi.status \u00b7 The final status is 407. It comes from a proxy and cannot be mapped","openbindings.openapi.status"]
 [710,"response-media-mismatch \u00b7 its media type \"application/vnd.stock+json\" does not match the binding's responseMedia\u2026","response-media-mismatch"]

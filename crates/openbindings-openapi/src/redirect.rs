@@ -54,14 +54,6 @@ pub(crate) fn step(
         return Err(End::Failed(None));
     }
     let target = target(sent, outcome)?;
-    let credential_stop = |cause| {
-        target.as_ref().map_or(End::Final, |url| End::Stopped {
-            origin: Some(url.origin().ascii_serialization()),
-            cause,
-            remedy: Remedy::service("the redirect across origins"),
-            reason: "Following the redirect would carry a credential after leaving the destination origin (OA31-115).".into(),
-        })
-    };
     let next = match sent.follow_redirect(outcome) {
         Ok(Some(next)) => next,
         // No response, a status that is not a redirect to follow (300, 304 and 305
@@ -70,7 +62,12 @@ pub(crate) fn step(
         // The client enforces the credential's origin grant. Its refusal leaves the
         // 3xx available as the final response (decision panel item 46).
         Err(refusal) if refusal.code() == Code::CredentialOrigin => {
-            return Err(credential_stop(Some(Box::new(refusal))));
+            return Err(target.map_or(End::Final, |url| End::Stopped {
+                origin: Some(url.origin().ascii_serialization()),
+                cause: Some(Box::new(refusal)),
+                remedy: Remedy::service("the redirect across origins"),
+                reason: "Following the redirect would carry a credential to an origin other than the destination origin (OA31-113).".into(),
+            }));
         }
         Err(refusal) => {
             return Err(match refusal.reason() {
@@ -90,12 +87,10 @@ pub(crate) fn step(
     let origin =
         |request: &PreparedRequest| uri::origin(request.target()).map_err(|_| End::Failed(None));
     *left_origin = *left_origin || origin(sent)? != origin(&next)?;
-    // Under OA31-115 the invocation cannot resume carrying a credential once it has
-    // left the destination origin. The client identifies the applied credentials that
-    // Location repeats, including a query credential on a return to its allowed origin.
-    if *left_origin && !next.credential_schemes().is_empty() {
-        return Err(credential_stop(None));
-    }
+    // A credential the adapter applied is granted to the destination origin alone, and the
+    // client stops a `Location` that repeats it anywhere else. A `Location` back at the
+    // destination origin that repeats a query key is followed as written: the pair is part of
+    // the target the service named (OA31-113, OA31-115).
     Ok(next)
 }
 

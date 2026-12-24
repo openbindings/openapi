@@ -35,6 +35,10 @@
   as one array. The content could not be read before, so an array `failure` ended the call
   with `openbindings.openapi.response` and an expression saw no `$`.
 
+- Follow a redirect that returns to the destination origin with the caller's query API key in its
+  `Location`. The 3xx was the final response. The adapter still places no credential itself once
+  a request has gone to another origin.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and
