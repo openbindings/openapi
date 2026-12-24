@@ -39,6 +39,10 @@
   `Location`. The 3xx was the final response. The adapter still places no credential itself once
   a request has gone to another origin.
 
+- Compare a renamed operation's schemas without writing out every path to a shared one, and hold all
+  such comparisons of a pull to one total. A description whose schemas each refer twice to the
+  next could keep a pull busy for minutes.
+
 - Use the SDK at `31ed9fed`, where only `InvocationInput::close` finishes a
   caller's input. A call whose input handle is dropped before that ends with
   `ERR_CANCELLED` and sends no request. Before, the drop finished the input and

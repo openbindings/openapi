@@ -2587,7 +2587,8 @@ Each entry is a binding label, such as `bindings/inventoryCount.api`, for a newl
 added operation whose input and output compare equal under the same rules as reuse.
 Adding the candidate's operation key to the existing operation's aliases lets the
 next pull reuse it. An operation with no input members and no output gives no rename
-evidence. Pull omits the detail when there are no candidates.
+evidence. Pull omits the detail when there are no candidates. These comparisons share one
+bound for the whole pull, a count of steps, and past it pull names no further candidate.
 
 Pull judges the matched binding side by side. The input side is pull's when its
 member map is one pull writes: the `body` slot names `payload`, and each parameter slot its

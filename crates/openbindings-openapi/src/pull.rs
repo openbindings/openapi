@@ -28,7 +28,8 @@ use contracts::operation_slot;
 use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
     ComparisonContext, ComparisonLimits, Direction, ReferenceContext, SchemaInput,
-    Verdict as Compatibility, compare_with_control, identical_with_references_and_control,
+    Verdict as Compatibility, compare_with_control, identical_with_control,
+    identical_with_references_and_control,
 };
 use openbindings_source_pull::{
     CancellationToken, PullFailure, PullOutcome, PullRequest, PullResult, SourcePuller,
@@ -38,6 +39,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     future::{Ready, ready},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 /// The reason a target is excluded when its request body declares only `multipart/*` types
@@ -842,6 +844,8 @@ struct Pull<'a> {
     disputed: BTreeSet<renames::Pair>,
     changed_sites: BTreeSet<String>,
     references: OnceCell<openbindings::ReferenceReport>,
+    /// What remains of [`RENAME_STEPS`].
+    rename_steps: AtomicUsize,
     /// Schema comparisons made.
     #[cfg(test)]
     compared: Cell<usize>,
@@ -979,6 +983,7 @@ impl<'a> Pull<'a> {
             disputed: BTreeSet::new(),
             changed_sites: BTreeSet::new(),
             references: OnceCell::new(),
+            rename_steps: AtomicUsize::new(RENAME_STEPS),
             #[cfg(test)]
             compared: Default::default(),
         })
@@ -1046,7 +1051,30 @@ impl<'a> Pull<'a> {
             existing,
             &BTreeSet::new(),
             &ComparisonLimits::default(),
+            self.control,
         )
+    }
+
+    /// [`Self::compare`] for one pair of slots while looking for renames, where a pair that
+    /// takes more work than its size explains is left to [`Self::compare_rename_slots`].
+    fn compare_candidate(
+        &self,
+        offered: Option<&SchemaInput>,
+        existing: Option<&SchemaInput>,
+    ) -> Judged {
+        let bytes = |side: Option<&SchemaInput>| side.map_or(0, |s| s.schema().text().len());
+        let bytes = bytes(offered).saturating_add(bytes(existing));
+        let mut limits = ComparisonLimits::default();
+        limits.max_work = Some(bytes.saturating_mul(16).max(MIN_RENAME_WORK));
+        let control = self.rename_control();
+        self.compare_accounting(offered, existing, &BTreeSet::new(), &limits, &control)
+    }
+
+    fn rename_control(&self) -> RenameSteps<'_> {
+        RenameSteps {
+            control: self.control,
+            left: &self.rename_steps,
+        }
     }
 
     fn compare_accounting(
@@ -1055,6 +1083,7 @@ impl<'a> Pull<'a> {
         existing: Option<&SchemaInput>,
         renamed: &BTreeSet<String>,
         limits: &ComparisonLimits,
+        control: &dyn WorkControl,
     ) -> Judged {
         #[cfg(test)]
         self.compared.set(self.compared.get() + 1);
@@ -1075,11 +1104,7 @@ impl<'a> Pull<'a> {
                     .is_some_and(|key| renamed.contains(key.as_ref()))
         };
         let verdict = match identical_with_references_and_control(
-            offered,
-            existing,
-            &accounted,
-            limits,
-            self.control,
+            offered, existing, &accounted, limits, control,
         ) {
             Ok(true) => Verdict::Same,
             Ok(false) => Verdict::Different,
@@ -1152,7 +1177,7 @@ impl<'a> Pull<'a> {
     ) -> Result<Judged, Error> {
         let input = self.offered_context.schema(value.clone());
         let (verdict, mut leaves) =
-            self.compare_accounting(Some(&input), Some(held), targets, limits);
+            self.compare_accounting(Some(&input), Some(held), targets, limits, self.control);
         // These leaves are accounted for by their pairs, not by the source's key.
         leaves.retain(|key| !targets.contains(key));
         check(self.control)?;
@@ -1909,7 +1934,7 @@ impl<'a> Pull<'a> {
                 }
                 let direct =
                     !different_properties(offered.get("input"), held.as_ref().map(JsonValue::view))
-                        && ((!omitted && self.reuse(&operation, index).0 == Verdict::Same)
+                        && ((!omitted && self.reuse(&operation, index, true).0 == Verdict::Same)
                             || self.renamed_slots(&operation, index)?);
                 if direct
                     || self
@@ -2006,14 +2031,20 @@ impl<'a> Pull<'a> {
         )?);
         // Candidate evidence must compare the actual targets, including a named
         // schema that may be the reason pull omitted an operation.
-        Ok(identical_with_references_and_control(
-            Some(&offer),
-            Some(&held),
-            &|_| false,
-            &ComparisonLimits::default(),
-            self.control,
-        )
-        .unwrap_or(false))
+        let control = self.rename_control();
+        // Most pairs differ at once, and the first comparison stops there. It writes out every
+        // path to a shared schema, though, so past a little work the other one decides, which
+        // reads each schema once but reads all of both.
+        let mut limits = ComparisonLimits::default();
+        limits.max_work = Some(MIN_RENAME_WORK);
+        let (offer, held) = (Some(&offer), Some(&held));
+        let quick =
+            identical_with_references_and_control(offer, held, &|_| false, &limits, &control);
+        let same = quick.or_else(|_| {
+            identical_with_control(offer, held, &ComparisonLimits::default(), &control)
+        });
+        check(self.control)?;
+        Ok(same.unwrap_or(false))
     }
 
     fn absent(&self, binding: &openbindings::Binding, candidates: Vec<String>) -> Row {
@@ -2190,10 +2221,14 @@ impl<'a> Pull<'a> {
             } else {
                 None
             };
-            let same = rename != Some(true)
-                && self.compare(side.as_ref(), held.as_ref()).0 == Verdict::Same
-                || rename.is_some()
-                    && self.compare_rename_slots(side.as_ref(), projected, held.as_ref())?;
+            let (side, held) = (side.as_ref(), held.as_ref());
+            let same = match rename {
+                None => self.compare(side, held).0 == Verdict::Same,
+                Some(omitted) => {
+                    !omitted && self.compare_candidate(side, held).0 == Verdict::Same
+                        || self.compare_rename_slots(side, projected, held)?
+                }
+            };
             if !same {
                 return Ok(None);
             }
@@ -3482,7 +3517,7 @@ impl<'a> Pull<'a> {
                     data = fixed;
                     self.round.reached.extend(reached.iter().cloned());
                 } else {
-                    match self.reuse(&existing, index) {
+                    match self.reuse(&existing, index, false) {
                         (Verdict::Same, leaves) => self.round.reached.extend(leaves),
                         (Verdict::Different, _) => {
                             return self.conflict(key, &existing, index);
@@ -3685,14 +3720,18 @@ impl<'a> Pull<'a> {
         Ok(entries)
     }
     /// Whether the offered operation's input and output equal those of the existing one it
-    /// would realize, with the relocated keys the comparisons rely on.
-    fn reuse(&self, existing: &openbindings::Operation, index: usize) -> Judged {
+    /// would realize, with the relocated keys the comparisons rely on. `search` says that the
+    /// two are only a possible rename.
+    fn reuse(&self, existing: &openbindings::Operation, index: usize, search: bool) -> Judged {
         let mut leaves = BTreeSet::new();
         let verdicts = [false, true].map(|output| {
-            let (verdict, kept) = self.compare(
-                self.offered_slot(index, output).as_ref(),
-                self.existing_slot(existing, output).as_ref(),
-            );
+            let offered = self.offered_slot(index, output);
+            let held = self.existing_slot(existing, output);
+            let (verdict, kept) = if search {
+                self.compare_candidate(offered.as_ref(), held.as_ref())
+            } else {
+                self.compare(offered.as_ref(), held.as_ref())
+            };
             leaves.extend(kept);
             verdict
         });
@@ -4041,6 +4080,7 @@ impl<'a> Pull<'a> {
                 right.as_ref().or(Some(held)),
                 &BTreeSet::from([String::new()]),
                 &ComparisonLimits::default(),
+                self.control,
             )
             .0
             == Verdict::Different)
@@ -5524,6 +5564,25 @@ fn rows(notices: Vec<Row>) -> J {
 // Limit the entire search as well as individual comparisons. After the work
 // has been spent, unproved candidates stay possible and cannot establish a pair.
 const MIN_RENAME_WORK: usize = 16_384;
+/// The steps that comparing the slots of renamed operations can take in one pull. Each absent
+/// binding is compared with each offered operation, so one comparison's own limits leave the
+/// total open. Once it is spent, no other pair is found equal, and pull names no candidate for
+/// it. It counts steps, not time, so every machine gives the same report.
+const RENAME_STEPS: usize = 100_000_000;
+
+/// The caller's cancellation, and a step of what is left at each point that observes it.
+struct RenameSteps<'a> {
+    control: &'a CancellationToken,
+    left: &'a AtomicUsize,
+}
+impl WorkControl for RenameSteps<'_> {
+    fn is_cancelled(&self) -> bool {
+        // One thread compares; the trait alone asks for an atomic.
+        let left = self.left.load(Relaxed);
+        self.left.store(left.saturating_sub(1), Relaxed);
+        left == 0 || self.control.is_cancelled()
+    }
+}
 
 impl renames::Proof for Pull<'_> {
     fn offered(&self, name: &str) -> bool {
@@ -5871,6 +5930,27 @@ mod tests {
             .unwrap()
             .conformant()
             .unwrap()
+    }
+
+    #[test]
+    fn rename_comparisons_stop_at_one_total() {
+        let control = CancellationToken::new();
+        let left = AtomicUsize::new(100);
+        let steps = RenameSteps {
+            control: &control,
+            left: &left,
+        };
+        let schema = ComparisonContext::new(JsonValue::parse(r#"{"type":"string"}"#).unwrap());
+        let schema = schema.schema(JsonValue::parse(r#"{"type":"string"}"#).unwrap());
+        let mut found = 0;
+        while identical_with_control(Some(&schema), Some(&schema), &Default::default(), &steps)
+            .unwrap_or(false)
+        {
+            found += 1;
+            assert!(found < 100, "each comparison takes a step");
+        }
+        assert!(found > 0 && left.into_inner() == 0);
+        assert!(!control.is_cancelled());
     }
 
     /// A Swagger 2.0 `Content-Type` header slot is never pull's, even once the source withdraws
