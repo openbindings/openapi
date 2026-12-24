@@ -116,7 +116,7 @@ async fn a_member_with_an_open_type_is_refused_and_part_media_does_not_choose_it
             let refusal = sdk::openapi(&why).refusal().unwrap();
             assert_eq!(
                 refusal.class(),
-                Some(openbindings_openapi::RefusalClass::Excluded)
+                Some(openbindings_openapi::RefusalClass::CannotBeSent)
             );
             assert!(why.to_string().contains("OA32-014"), "{why}");
         }
