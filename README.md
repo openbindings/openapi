@@ -135,6 +135,12 @@ just those two vectors with the guest evaluation step budget set to zero. The
 check verifies guest exhaustion and the distinct input and response outcomes.
 This checks the fixture host condition independently of the shipped limits.
 
+To check how JSONata expressions are contained, run
+`python3 tools/verify-jsonata-containment.py`. It runs hostile expressions and values against
+the shipped limits, on this machine and inside a WebAssembly host in Node, then cancels calls
+while an expression runs, checks the call after each stop, and ends with the replay above. It
+needs the wasm32-wasip1 target.
+
 Network tests can bind within an assigned range of loopback ports when
 `OPENAPI_TEST_PORT_RANGE` is set, for example `19940-19949`.
 

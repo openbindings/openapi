@@ -330,8 +330,9 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
 
 #[tokio::test]
 async fn query_styles_send_defined_pairs_and_refuse_unserializable_values_before_context() {
-    // OA31-059: a `deepObject` value that is not an object, and a `spaceDelimited` or
-    // `pipeDelimited` value that is a scalar, have no row in OAS's style table.
+    // OA31-059: a `deepObject` scalar is sent as one pair, and its array needs an
+    // `arrayFormat`. A `spaceDelimited` or `pipeDelimited` scalar has no row in OAS's style
+    // table and cannot be sent.
     for ask in ASKS {
         let target = document(
             ask,

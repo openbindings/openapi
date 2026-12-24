@@ -672,16 +672,19 @@ What the request carries:
   `matrix`; query `form`, `spaceDelimited`, `pipeDelimited` and `deepObject`; header
   `simple`; cookie `form`. Object members go in ascending order of their names' UTF-16
   code units, and each number is its canonical numeral, before the client serializes the
-  value. An item or member value that is an array, an object or null, a value shape OAS's
-  style table has no row for (a `deepObject` value that is not an object, a
-  `spaceDelimited` or `pipeDelimited` scalar), and data holding its style's delimiter (a
+  value. An item or member value that is an array, an object or null, a scalar under
+  `spaceDelimited` or `pipeDelimited`, which OAS's style table has no row for, and data
+  holding its style's delimiter (a
   space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a `deepObject`
   member name, `.` in an exploded `label` item, `,` or `=` in a header's items or members)
-  cannot be sent, and is refused before any challenge. A combination OAS marks `n/a`
-  (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
-  `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
+  cannot be sent, and is refused before any challenge. The kinds
+  define two `deepObject` cases that OAS 3.0 and 3.1 leave undefined (OA31-059). A scalar
+  is sent as one `name=value` pair, and an object is sent as `name[member]=value` pairs
+  whether `explode` is true, false or absent. An array under `deepObject`, and an array or
+  object under exploded `spaceDelimited` or `pipeDelimited`, needs the binding's `arrayFormat`.
+  `deepObject` under a parameter name holding `[` or `]` serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
-  refuses. The deepObject refusal names `explode: true` as the author's fix. A pull reports a
+  refuses. A pull reports a
   target that requires a parameter with a bracketed name, which OA31-067 says cannot be
   sent, as `excluded` under `OA31-067` (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
@@ -823,6 +826,10 @@ effective server unusable, pull excludes the operation under OA31-091. The
 An authored binding can call it with an explicit `server.baseUrl` (OA31-088).
 When pull cannot establish whether variable values make a usable URL, it reports
 `openbindings.openapi.server-profile-unimplemented` and names the server declaration.
+Under the Swagger 2.0 kind, a `basePath` that is not a plain path, such as the unrendered
+`{{AppSubUrl}}/api/v1` of a template, leaves every operation out as `invalid` with
+`openbindings.openapi.base-path-unusable`. Each omission has the same message and points
+to `/basePath`, so a host can show the cause once.
 An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
@@ -2416,7 +2423,11 @@ implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the
 never changed to avoid it. Its message names that binding and the source it binds, which
 may be the pulled source's own binding left unmatched after the source was replaced, and
 `details.binding` labels it, `bindings/<key>`. Implementation-unsupported omissions carry the target's
-operation pointer as `details.target` and, when it has one, its key as `item`. Each
+operation pointer as `details.target` and, when it has one, its key as `item`. A Path
+Item whose own `$ref` is malformed, such as one with a literal `{` in a file name, is
+reported as `invalid` with `openbindings.openapi.path-item-reference-malformed`. The
+message gives the reference, what is wrong with it and, where it can, the corrected
+spelling. The pull stays non-exhaustive, since that path was not read. Each
 webhook is reported as `excluded` under rule `OA31-025`. So is a target that needs
 something else the kinds' exclusions table lists (OA31-132), under the rule that applies
 it: a required request body declaring only `multipart/*` types other than
@@ -2496,9 +2507,15 @@ base, the report gives the resolved URI. When an offered input lacks an external
 warning names the resource to supply.
 For an unmatched relative schema reference under the private base, the report gives
 the authored reference and its pointer. A report is exhaustive when the
-supplied resources establish every interaction; otherwise its limitation is
+supplied resources establish every interaction and pull read every place under `paths`
+where an operation could be; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
-more.
+more. The kinds ignore what OpenAPI does not define (OA31-023), so an entry pull cannot
+read as a path or a method, such as `pets/{id}`, `GET` or a path written beside `paths`,
+is no fault and refuses nothing. Its operation may still be what an existing binding names, so the limitation
+names it, and an unmatched binding of that report is not known to be gone. Members that
+start with `x-` are the exception. A description without `paths` counts only when the
+source already has a binding. `paths: {}` says that there are no operations.
 
 Pull first matches an existing binding of the source by its exact `path` and `method`.
 If no operation is there, it checks for the same method at a path that differs only

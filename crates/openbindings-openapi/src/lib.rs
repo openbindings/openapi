@@ -43,6 +43,7 @@ mod stop;
 #[cfg(test)]
 #[path = "../tests/support/reason.rs"]
 mod test_reason;
+mod unread;
 mod yaml;
 
 pub use binding::{InputMembers, input_members, unexposed_output_headers};
