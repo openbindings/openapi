@@ -5621,8 +5621,8 @@ async fn swagger20_pull_wire_and_change() {
         r#"{"id":"seven"}"#
     ));
     assert_eq!(result.targets(), 3);
-    assert_eq!(sdk::added(&result.result).len(), 2);
-    assert_eq!(sdk::omissions(&result.result).len(), 1);
+    assert_eq!(sdk::added(&result.result).len(), 3);
+    assert_eq!(sdk::omissions(&result.result).len(), 0);
     let doc = result.document;
     assert!(satisfies(&doc, "read", false, r#"{"id":7,"q":"hi"}"#));
     assert!(!satisfies(&doc, "read", false, "{}"));
@@ -5935,18 +5935,11 @@ async fn swagger20_repeated_query() {
     );
     let (get, _) = run(&doc, "list", r#"{"tag":["x"]}"#, None, reply(204, None, "")).await;
     assert_eq!(get.target, "https://legacy.example/list?tag=x");
+    let (get, _) = run(&doc, "list", r#"{"tag":"x"}"#, None, reply(204, None, "")).await;
+    assert_eq!(get.target, "https://legacy.example/list?tag=x");
     let (get, _) = run(&doc, "list", "{}", None, reply(204, None, "")).await;
     assert_eq!(get.target, "https://legacy.example/list");
-    for bad in [
-        "null",
-        "[]",
-        "[null]",
-        "[1,null]",
-        "{}",
-        "[{}]",
-        "[[1]]",
-        r#""scalar""#,
-    ] {
+    for bad in ["null", "[]", "[null]", "[1,null]", "{}", "[{}]", "[[1]]"] {
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
         let req = BindingRequest::new(doc.clone(), format!("list.{}", sdk::SOURCE));
@@ -6178,14 +6171,17 @@ async fn swagger_mixed_consumes_requires_authored_json_selection() {
         for payload in [json!({"payload":[]}), json!({"payload":{"update":true}})] {
             sdk::assert_refused(KIND_20, &api, &binding, &payload, "request-media-unchosen").await;
         }
-        for (media, code) in [
-            (yaml, "swagger-profile-unimplemented"),
-            ("application/other+json", "media-unmatched"),
-        ] {
-            let mut choice = binding.clone();
-            choice["media"] = json!(media);
-            sdk::assert_refused(KIND_20, &api, &choice, &json!({"payload":"e30="}), code).await;
-        }
+        let mut choice = binding.clone();
+        choice["media"] = json!("application/other+json");
+        let encoded = json!({"payload":"e30="});
+        sdk::assert_refused(KIND_20, &api, &choice, &encoded, "media-unmatched").await;
+        // YAML is neither JSON nor text, so its value is the Base64 of its octets.
+        choice["media"] = json!(yaml);
+        let request = sdk::request(KIND_20, &sdk::source_data(&api, None), &choice, None);
+        let (ok, why, sent) = outcome(request, &encoded.to_string()).await;
+        assert!(ok && sent.len() == 1, "{choices}: {why} {sent:?}");
+        assert_eq!(sent[0].header("content-type"), Some(yaml), "{choices}");
+        assert_eq!(sent[0].text(), Some("{}"), "{choices}");
         for media in choices
             .as_array()
             .unwrap()
@@ -6299,9 +6295,7 @@ async fn swagger_mixed_consumes_preserves_overrides_and_independent_projections(
         json!([json_type, "invalid", yaml]),
         json!([json_type, 7]),
         json!([json_type, json_type, yaml]),
-        json!(["*/*", json_type, yaml]),
         json!([yaml]),
-        json!([json_type, "multipart/form-data"]),
     ] {
         api["paths"]["/items"]["patch"]["consumes"] = invalid;
         let seen = Seen::default();
@@ -6313,6 +6307,18 @@ async fn swagger_mixed_consumes_preserves_overrides_and_independent_projections(
                 .is_err()
         );
         assert!(seen.borrow().is_empty());
+    }
+    // The elected type is listed beside a range, or beside a type only forms use.
+    for listed in [
+        json!(["*/*", json_type, yaml]),
+        json!([json_type, "multipart/form-data"]),
+    ] {
+        api["paths"]["/items"]["patch"]["consumes"] = listed.clone();
+        let request = sdk::request(KIND_20, &sdk::source_data(&api, None), &binding, None);
+        let (ok, why, sent) = outcome(request, r#"{"payload":{}}"#).await;
+        assert!(ok && sent.len() == 1, "{listed}: {why} {sent:?}");
+        assert_eq!(sent[0].header("content-type"), Some(json_type), "{listed}");
+        assert_eq!(sent[0].text(), Some("{}"), "{listed}");
     }
 }
 
@@ -6345,20 +6351,27 @@ async fn swagger_mixed_consumes_keeps_server_and_form_checks() {
     assert!(sdk::base_url_offered(&sdk::challenge(&e)));
     assert!(seen.borrow().is_empty());
     // An optional body under the same election is sent; see the test below.
-    for param in [
-        json!({"name":"body","in":"body","required":true,"schema":{},"content":{"application/merge-patch+json":{}}}),
-        json!({"name":"x","in":"formData","type":"string","required":true}),
-    ] {
+    let request = |param: Value| {
         let mut api = patch_api(json!([json_type, yaml]));
         api["paths"]["/items"]["patch"]["parameters"] = json!([param]);
-        let req = sdk::request(KIND_20, &sdk::source_data(&api, None), &binding, None);
-        assert!(
-            sdk::values(&provider, req, &[r#"{"payload":{}}"#])
-                .await
-                .is_err()
-        );
-        assert!(seen.borrow().is_empty());
-    }
+        sdk::request(KIND_20, &sdk::source_data(&api, None), &binding, None)
+    };
+    // A form takes no `body` slot, and no form type is listed.
+    let req = request(json!({"name":"x","in":"formData","type":"string","required":true}));
+    assert!(
+        sdk::values(&provider, req, &[r#"{"payload":{}}"#])
+            .await
+            .is_err()
+    );
+    assert!(seen.borrow().is_empty());
+    // A 3.x `content` object means nothing on a Swagger body parameter and is ignored.
+    let req = request(
+        json!({"name":"body","in":"body","required":true,"schema":{},"content":{"text/plain":{}}}),
+    );
+    let (ok, why, sent) = outcome(req, r#"{"payload":{}}"#).await;
+    assert!(ok && sent.len() == 1, "{why} {sent:?}");
+    assert_eq!(sent[0].header("content-type"), Some(json_type));
+    assert_eq!(sent[0].text(), Some("{}"));
 }
 
 #[tokio::test]
@@ -6401,13 +6414,11 @@ async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_elect
         assert_eq!(sent[0].target, target, "{choices}");
         assert_eq!(sent[0].body, None, "{choices}");
         assert_eq!(sent[0].header("content-type"), None, "{choices}");
-        // Elections nothing can be sent under refuse a supplied body and leave an optional
-        // one omissible: a declared type the preview cannot send as unimplemented, and an
-        // undeclared one as unchosen, not unmatched.
-        for (media, code) in [
-            (yaml, "swagger-profile-unimplemented"),
-            ("application/other+json", "request-media-unchosen"),
-        ] {
+        // An undeclared type refuses a supplied body as unchosen, not unmatched, and leaves
+        // an optional one omissible.
+        {
+            let media = "application/other+json";
+            let code = "request-media-unchosen";
             let mut choice = unelected.clone();
             choice["media"] = json!(media);
             let encoded = json!({"payload":"e30="}).to_string();
@@ -6467,39 +6478,18 @@ async fn swagger_mixed_consumes_optional_body_sends_only_the_authored_json_elect
     }
     // Once the election is gone it is held for its author, never exchanged or dropped. Pull
     // reports it unmatched, while a call refuses only a supplied body, as unchosen, and
-    // sends an absent one bodiless. Consumes the preview cannot send are held and refused as
-    // unimplemented instead.
-    for (withdrawn, unmatched) in [
-        (json!([STRATEGIC, yaml]), true),
-        (json!(["application/other+json", yaml]), true),
-        (json!([yaml]), false),
+    // sends an absent one bodiless.
+    for withdrawn in [
+        json!([STRATEGIC, yaml]),
+        json!(["application/other+json", yaml]),
+        json!([yaml]),
     ] {
         let held = described(&pinned, &optional(patch_api(withdrawn.clone())));
-        if unmatched {
-            assert_held_unproposed(&held, "media-unmatched").await;
-        } else {
-            let (checked, after) = report(held.clone()).await;
-            let row = entry(&checked, PATCH_KEY);
-            assert_ne!(row["status"], "current", "{withdrawn}: {row}");
-            assert_ne!(
-                row["reasonCode"], "openbindings.openapi.media-unmatched",
-                "{withdrawn}: {row}"
-            );
-            assert!(
-                row.get("proposal").is_none() || row["proposal"]["data"]["media"] == MERGE,
-                "{withdrawn}: {row}"
-            );
-            assert_eq!(held_data(&after.document)["media"], MERGE, "{withdrawn}");
-        }
+        assert_held_unproposed(&held, "media-unmatched").await;
         assert_eq!(held_data(&held)["media"], MERGE, "{withdrawn}");
-        let refusal = if unmatched {
-            "request-media-unchosen"
-        } else {
-            "swagger-profile-unimplemented"
-        };
         let (ok, why, sent) = outcome(BindingRequest::new(held.clone(), PATCH_KEY), &input).await;
         assert!(!ok && sent.is_empty(), "{withdrawn}: {why} {sent:?}");
-        assert_eq!(why, refusal, "{withdrawn}");
+        assert_eq!(why, "request-media-unchosen", "{withdrawn}");
         let (ok, why, sent) = outcome(BindingRequest::new(held, PATCH_KEY), "{}").await;
         assert!(ok && sent.len() == 1, "{withdrawn}: {why} {sent:?}");
         assert_eq!(sent[0].method, "PATCH", "{withdrawn}");
@@ -6948,7 +6938,8 @@ async fn swagger_optional_patch_ties_and_stray_content_never_lose_an_election() 
         "{row}"
     );
     assert_body_unsent(&held, r#"{"payload":{}}"#).await;
-    // A stray 3.x content object never revives or replaces a withdrawn election.
+    // A stray 3.x content object is no declaration of a 2.0 body's types: it never revives
+    // or replaces a withdrawn election.
     let generated = adopted(KIND_20, &optional(patch_api(json!([MERGE]))).to_string()).await;
     let pinned = with_data(
         &with_data(&generated, "media", json!(MERGE)),
@@ -6961,11 +6952,7 @@ async fn swagger_optional_patch_ties_and_stray_content_never_lose_an_election() 
     assert_held_unproposed(&described(&pinned, &api), "media-unmatched").await;
     api["paths"]["/items"]["patch"]["parameters"][0]["content"] = json!({ (MERGE): {} });
     let held = described(&pinned, &api);
-    let (checked, after) = report(held.clone()).await;
-    let row = entry(&checked, PATCH_KEY);
-    assert_ne!(row["status"], "current", "{row}");
-    assert!(row.get("proposal").is_none(), "{row}");
-    assert_eq!(after.document.value().text(), held.value().text());
+    assert_held_unproposed(&held, "media-unmatched").await;
     assert_body_unsent(&held, r#"{"payload":{}}"#).await;
 }
 
@@ -6984,8 +6971,9 @@ async fn observe_patch_choices() {
         // Ambiguous: no election is taken by order, and nothing is sent.
         [[MERGE, STRATEGIC], null, {"a":1}, null, "request-media-unchosen", "request-media-unchosen"],
         [[STRATEGIC, MERGE], null, {"a":1}, null, "request-media-unchosen", "request-media-unchosen"],
+        // A type that is neither JSON nor text takes the Base64 of its octets.
+        [[MERGE, yaml], yaml, "e30=", yaml, null, null],
         // Elections nothing can be sent under.
-        [[MERGE, yaml], yaml, "e30=", null, "swagger-profile-unimplemented", null],
         [[MERGE, STRATEGIC], "application/other+json", "e30=", null, "media-unmatched", "media-unmatched"],
         [[STRATEGIC], MERGE, {"a":1}, null, "media-unmatched", "media-unmatched"]
     ]);
@@ -7026,7 +7014,11 @@ async fn observe_patch_choices() {
         if let Some(w) = wire.first() {
             assert!(status.is_ok(), "CASE {i}: {why}");
             assert_eq!(wire.len(), 1, "CASE {i}");
-            assert_eq!(parse(w.text().unwrap()), row[2]);
+            if row[1] == yaml {
+                assert_eq!(w.text(), Some("{}"), "CASE {i}");
+            } else {
+                assert_eq!(parse(w.text().unwrap()), row[2]);
+            }
             assert_eq!(w.target, "https://legacy.example/update");
             assert_eq!(w.method, "PATCH");
         } else {
@@ -7250,21 +7242,10 @@ async fn swagger_patch_stray_content_never_elects_between_two_declared_algorithm
             let case = format!("consumes {consumes:?}, content {keys:?}");
             let mut api = patch_api(json!(consumes));
             // A 3.x `content` object, meaningless on a Swagger body parameter, naming both.
-            // Written in consumes' order it is read as consumes, so the algorithm stays
-            // unchosen; in any other order the hybrid is unusable. Neither is elected.
+            // It is ignored in either order, so the algorithm stays unchosen.
             api["paths"]["/items"]["patch"]["parameters"][0]["content"] =
                 json!({ (keys[0]): {}, (keys[1]): {} });
-            let written: Vec<&str> = api["paths"]["/items"]["patch"]["parameters"][0]["content"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            let expected = if written == consumes {
-                "openbindings.openapi.request-media-unchosen"
-            } else {
-                "openbindings.openapi.request-media-unusable"
-            };
+            let expected = "openbindings.openapi.request-media-unchosen";
             let fresh = pulled(KIND_20, &api.to_string()).await;
             let omitted = sdk::omissions(&fresh.result);
             assert!(sdk::added(&fresh.result).is_empty(), "{case}");
@@ -7535,9 +7516,8 @@ async fn swagger_patch_sole_range_elects_no_algorithm() {
         }
         assert_eq!(observed[0], observed[1], "required={required}");
     }
-    // A parameterized `application/*`, the range on another method, and a range beside an
-    // algorithm in either order, stay the preview's refusal of a supplied body, with or
-    // without an election. Pull withholds the binding only when the body is required.
+    // Under another method the range goes as `application/json` or as elected. One with a
+    // parameter chooses nothing, and a type without that parameter is outside it.
     let put = |consumes: Value| {
         let mut api = patch_api(consumes);
         let item = api["paths"]["/items"].as_object_mut().unwrap();
@@ -7545,29 +7525,36 @@ async fn swagger_patch_sole_range_elects_no_algorithm() {
         item.insert("put".into(), operation);
         api
     };
-    for consumes in [json!(["application/*"]), json!(["application/*; v=1"])] {
-        let source = sdk::source_data(&put(consumes.clone()), None);
-        for media in [None, Some(MERGE)] {
-            let mut binding = json!({"method":"put","path":"/items","input":{"body":"payload"}});
-            if let Some(media) = media {
-                binding["media"] = json!(media);
+    for (consumes, media, expected) in [
+        ("application/*", None, Ok("application/json")),
+        ("application/*", Some(MERGE), Ok(MERGE)),
+        ("application/*; v=1", None, Err("request-media-unchosen")),
+        ("application/*; v=1", Some(MERGE), Err("media-unmatched")),
+    ] {
+        let case = format!("PUT {consumes} {media:?}");
+        let source = sdk::source_data(&put(json!([consumes])), None);
+        let mut binding = json!({"method":"put","path":"/items","input":{"body":"payload"}});
+        if let Some(media) = media {
+            binding["media"] = json!(media);
+        }
+        let (ok, why, sent) = outcome(sdk::request(KIND_20, &source, &binding, None), &input).await;
+        match expected {
+            Ok(media) => {
+                assert!(ok && sent.len() == 1, "{case}: {why} {sent:?}");
+                assert_eq!(sent[0].header("content-type"), Some(media), "{case}");
             }
-            let (ok, why, sent) =
-                outcome(sdk::request(KIND_20, &source, &binding, None), &input).await;
-            assert!(
-                !ok && sent.is_empty(),
-                "PUT {consumes} {binding}: {why} {sent:?}"
-            );
-            assert_eq!(
-                why, "swagger-profile-unimplemented",
-                "PUT {consumes} {binding}"
-            );
+            Err(code) => {
+                assert!(!ok && sent.is_empty(), "{case}: {why} {sent:?}");
+                assert_eq!(why, code, "{case}");
+            }
         }
     }
-    for consumes in [
-        json!(["application/*; v=1"]),
-        json!([MERGE, "*/*"]),
-        json!(["*/*", MERGE]),
+    // Beside a range a PATCH's algorithm still waits for the binding's media, and an election
+    // the declaration admits is sent as written.
+    for (consumes, admitted) in [
+        (json!(["application/*; v=1"]), false),
+        (json!([MERGE, "*/*"]), true),
+        (json!(["*/*", MERGE]), true),
     ] {
         for (api, offered) in [
             (patch_api(consumes.clone()), 0),
@@ -7576,14 +7563,15 @@ async fn swagger_patch_sole_range_elects_no_algorithm() {
             let fresh = pulled(KIND_20, &api.to_string()).await;
             assert_eq!(sdk::added(&fresh.result).len(), offered, "{consumes}");
             let source = sdk::source_data(&api, None);
-            for binding in [&authored, &elected] {
-                let (ok, why, sent) =
-                    outcome(sdk::request(KIND_20, &source, binding, None), &input).await;
-                assert!(
-                    !ok && sent.is_empty(),
-                    "{consumes} {binding}: {why} {sent:?}"
-                );
-                assert_eq!(why, "swagger-profile-unimplemented", "{consumes} {binding}");
+            let request = |binding| sdk::request(KIND_20, &source, binding, None);
+            let (ok, why, sent) = outcome(request(&authored), &input).await;
+            assert!(!ok && sent.is_empty(), "{consumes}: {why} {sent:?}");
+            assert_eq!(why, "request-media-unchosen", "{consumes}");
+            let (ok, why, sent) = outcome(request(&elected), &input).await;
+            assert_eq!(ok, admitted, "{consumes}: {why}");
+            assert_eq!(sent.len(), usize::from(admitted), "{consumes}: {why}");
+            if let Some(sent) = sent.first() {
+                assert_eq!(sent.header("content-type"), Some(MERGE), "{consumes}");
             }
         }
     }

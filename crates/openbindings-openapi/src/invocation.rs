@@ -1543,6 +1543,18 @@ impl<T> OpenApi<T> {
     }
 }
 
+/// The method and path a binding's data names in its source's description. See
+/// [`PreparedSource::request_line`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestLine {
+    /// The method as a call sends it, such as `DELETE`. A method under
+    /// `additionalOperations` keeps the description's own spelling.
+    pub method: String,
+    /// The path as the description writes it, such as `/orders/{id}`, without the server.
+    pub path: String,
+}
+
 /// One source of one document, read by [`OpenApi::prepare_source`]. It answers only for
 /// that document's bindings of that source.
 pub struct PreparedSource {
@@ -1573,6 +1585,23 @@ impl PreparedSource {
         predicted(preflight(&self.options, &request, control, |_, _| {
             self.prepared.clone()
         }))
+    }
+    /// The method and path of the request one of the bindings makes, so that a host can
+    /// compare them before and after a change. It needs no input or context, and does not
+    /// establish that a call would be sent: [`Self::preflight_details`] says more. The
+    /// server, the query and the values a call puts into the path are not part of it.
+    ///
+    /// `None` when this cannot be told: the binding or source cannot be read, or the source
+    /// has no such operation.
+    ///
+    /// Both texts are the description's own, at any length the source's limits allow and with
+    /// any character. Whoever shows them needs to cut and escape them.
+    pub fn request_line(&self, binding: &str) -> Option<RequestLine> {
+        let (_, unit) = self.target(binding)?;
+        Some(RequestLine {
+            method: unit.operation.method().as_str().into(),
+            path: unit.operation.path().into(),
+        })
     }
     /// Inspect the request format of a binding's body before and after a source change.
     /// This looks only at the declaration and kind rules. An optional body can be
@@ -1607,6 +1636,14 @@ impl PreparedSource {
     }
     /// The request body on the invocation path when the binding names no `media`.
     fn unnamed_body(&self, binding: &str) -> Option<&crate::media::RequestMedia> {
+        let (media_named, unit) = self.target(binding)?;
+        if media_named {
+            return None;
+        }
+        unit.profile.as_ref().ok()?.body.as_ref()
+    }
+    /// The operation one of the bindings names, and whether its data names a `media`.
+    fn target(&self, binding: &str) -> Option<(bool, &analysis::Unit)> {
         let document = self.source.document();
         let binding = document
             .binding(binding)
@@ -1614,11 +1651,8 @@ impl PreparedSource {
         let p = self.prepared.as_ref().ok()?;
         let data = binding.value().get("data")?;
         let data = BindingData::for_kind(data, p.graph.kind).ok()?;
-        if data.media.is_some() {
-            return None;
-        }
         let (_, unit) = p.selected_unit(&data.path, &data.method, data.additional)?;
-        unit.profile.as_ref().ok()?.body.as_ref()
+        Some((data.media.is_some(), unit))
     }
 }
 
@@ -1728,7 +1762,18 @@ fn elect<'s, 'c>(
     let (server, choice) = match server::choose(&profile.servers, supplied.server, base_url)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(offered, kept) => {
-            let declared: Vec<_> = offered.iter().map(|s| s.declared()).collect();
+            // Swagger 2.0 offers only the schemes a `server.url` can name for this document
+            // (OA20-035, OA31-130). The others take a base URL of the caller's own.
+            let bytes = options.limits.target_bytes;
+            let declared: Vec<_> = (offered.iter())
+                .filter(|s| {
+                    !s.swagger || s.nameable(p.location_origin.as_deref(), p.retrieved, bytes)
+                })
+                .map(|s| s.declared())
+                .collect();
+            if declared.is_empty() {
+                return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED.into()));
+            }
             return Err(challenge::server(
                 SERVER,
                 Remedy::context("/server/url").stated(),
@@ -2433,13 +2478,26 @@ fn prepare_request<T>(
         // The body becomes content under the media type chosen, by the content table's first
         // row that matches.
         let given = native.given_body()?;
-        if given.is_none() {
+        let form = profile.form.as_ref().filter(|_| native.form);
+        if given.is_none() && form.is_none() {
             (native.file_names()?).none("the request gives no body")?;
         }
-        let body = given
-            .as_ref()
-            .map(|body| content(body, profile, &data, &options.limits, Some(request)))
-            .transpose()?;
+        let body = match (&given, form) {
+            (Some(body), _) => Some(content(
+                body,
+                profile,
+                &data,
+                &options.limits,
+                Some(request),
+            )?),
+            (None, Some(form)) => {
+                let (media, octets) = form.content(&native, profile, &data, &options.limits)?;
+                let mut totals = request::Totals::default();
+                totals.text(media.len());
+                Some((Cow::Owned(media), Sent::Written(octets), totals))
+            }
+            (None, None) => None,
+        };
         // The client's totals over the call's values, so far as they are known before context:
         // the parameters, the body and the `Accept` line.
         if let Some((_, _, taken)) = &body {
@@ -2498,8 +2556,9 @@ fn prepare_request<T>(
                 native.parameter_remedy("querystring", None),
             ));
         }
-        if let (Some((media, sent, _)), Some(given)) = (body, &given) {
-            input = with_body(input, media, sent, &given.names, profile, &data);
+        if let Some((media, sent, _)) = body {
+            let names = given.map(|given| given.names).unwrap_or_default();
+            input = with_body(input, media, sent, &names, profile, &data);
         }
         if let Some(accept) = accept {
             input = input.header(accept);
@@ -2689,11 +2748,11 @@ fn content_media<'p>(
             choice.remedy,
         ));
     }
-    if let Some((cause, remedy)) = declared.unimplemented(media) {
+    if declared.repeated() {
         return Err(refused_because(
             "swagger-profile-unimplemented",
-            cause,
-            remedy,
+            declared.unchosen(media),
+            Remedy::description(declared.content_pointer()),
         ));
     }
     declared.elect(media).ok_or_else(|| {

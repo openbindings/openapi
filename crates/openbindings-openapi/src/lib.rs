@@ -58,7 +58,9 @@ pub use dynamic_openapi_client::{
     graph::{GraphLimits, ResourceInput, ResourceLayout},
     transport,
 };
-pub use invocation::{InvocationFuture, Preflight, PreparedSource, Transport, TransportReport};
+pub use invocation::{
+    InvocationFuture, Preflight, PreparedSource, RequestLine, Transport, TransportReport,
+};
 pub use media::RequestMediaElection;
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;

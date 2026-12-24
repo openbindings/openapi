@@ -73,6 +73,8 @@
 //! `format: byte` cannot be sent (OA30-019, OA30-020, rulings R3-12 and R3-13), an array
 //! value's items again taking their coding from `items` alone; and `contentEncoding`,
 //! `jsonSchemaDialect` and `$schema` carry no meaning.
+pub(crate) mod swagger;
+
 use crate::{Message, RefusalClass};
 use crate::{
     content::{Unsendable, ValueProblem, past},
@@ -2085,8 +2087,9 @@ pub(crate) struct FormFile {
 
 impl FormFile {
     /// What a pull says of the name, in the words of the header that carries it. `member` is a
-    /// free name for the operation's input member that would hold it.
-    pub fn message(&self, member: &str) -> String {
+    /// free name for the operation's input member that would hold it, and `beside` the slot that
+    /// gives the file.
+    pub fn message(&self, member: &str, beside: &str) -> String {
         let (name, member) = (quoted(&self.name), quoted(member));
         let (sent, names, value) = if self.array {
             (
@@ -2103,7 +2106,7 @@ impl FormFile {
             "without a filename"
         };
         format!(
-            "The multipart member {name} is sent {sent} {filename} in its Content-Disposition. To send {names}, add the member {member}, {value}, to the operation's input, and \"filename\": {{{name}: {member}}} beside \"body\" in the binding's input (OA31-136). A quotation mark or a backslash in a name needs a backslash before it."
+            "The multipart member {name} is sent {sent} {filename} in its Content-Disposition. To send {names}, add the member {member}, {value}, to the operation's input, and \"filename\": {{{name}: {member}}} beside \"{beside}\" in the binding's input (OA31-136). A quotation mark or a backslash in a name needs a backslash before it."
         )
     }
 }

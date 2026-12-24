@@ -203,6 +203,55 @@ async fn each_format_joins_items_encoded_once() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A string, number or boolean for an array parameter is one item, whatever the declared
+/// `type`, and meets the rules of one (OA20-023 to OA20-025).
+#[tokio::test]
+async fn one_value_for_an_array_parameter_is_one_item() {
+    let mut failures = Vec::new();
+    for (location, format, value, expected) in [
+        ("query", None, r#""a b""#, Ok("/items?v=a%20b")),
+        ("query", Some("multi"), r#""a""#, Ok("/items?v=a")),
+        ("query", Some("pipes"), "1.50", Ok("/items?v=1.5")),
+        ("path", None, "true", Ok("/items/true")),
+        ("header", Some("ssv"), r#""a,b""#, Ok("a,b")),
+        ("query", None, r#""a,b""#, Err((UNSENDABLE, "a comma"))),
+        ("path", None, r#""""#, Err((EMPTY_SEGMENT, ""))),
+        ("path", None, r#""..""#, Err(("path-dot-segment", ""))),
+        (
+            "query",
+            None,
+            r#""""#,
+            Err((UNSENDABLE, "allowEmptyValue: true")),
+        ),
+        (
+            "query",
+            Some("multi"),
+            r#""""#,
+            Err((UNSENDABLE, "allowEmptyValue: true")),
+        ),
+    ] {
+        check(
+            (location, format, json!({})),
+            value,
+            expected,
+            &mut failures,
+        )
+        .await;
+    }
+    let open = json!({"allowEmptyValue": true});
+    for format in [None, Some("multi")] {
+        let expected = Ok("/items?v=");
+        check(
+            ("query", format, open.clone()),
+            r#""""#,
+            expected,
+            &mut failures,
+        )
+        .await;
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[tokio::test]
 async fn an_item_holding_the_delimiter_is_never_sent() {
     let mut failures = Vec::new();
@@ -282,8 +331,6 @@ async fn a_value_no_format_writes_is_refused() {
     for location in ["path", "query", "header"] {
         for value in [
             "null",
-            r#""a""#,
-            "1",
             "{}",
             "[null]",
             r#"["a",null]"#,

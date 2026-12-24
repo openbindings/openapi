@@ -357,10 +357,10 @@ impl Reader<'_> {
     /// alternative schemas or discriminator branches.
     /// A missing target is distinct from an absent schema. No form inference
     /// is required, and every step shares the same work budget.
-    pub fn body_roots(&self, value: &Value, swagger: bool) -> Result<Option<Vec<Value>>, Error> {
+    pub fn body_roots(&self, value: &Value) -> Result<Option<Vec<Value>>, Error> {
         let mut work = self.limits.schema_fact_work;
         let mut read = || -> Result<Vec<Value>, Issue> {
-            let mut roots = self.reference_chain(value, Position::Body, &mut work, swagger)?;
+            let mut roots = self.chain(value, Position::Body, &mut work)?;
             let mut seen = BTreeSet::new();
             let mut at = 0;
             while at < roots.len() {
@@ -371,12 +371,7 @@ impl Reader<'_> {
                 }
                 if let Some(group) = part.get("allOf") {
                     for child in group.elements().ok_or(DEFECT)? {
-                        roots.extend(self.reference_chain(
-                            &child,
-                            Position::Body,
-                            &mut work,
-                            swagger,
-                        )?);
+                        roots.extend(self.chain(&child, Position::Body, &mut work)?);
                     }
                 }
             }
@@ -387,6 +382,37 @@ impl Reader<'_> {
             Err(Issue::Stopped(error)) => Err(error),
             Err(_) => Ok(None),
         }
+    }
+
+    /// A Swagger 2.0 body schema's root and those reached through `$ref` and `allOf`, and
+    /// whether every reference there resolves (OA20-048).
+    pub fn swagger_roots(&self, value: &Value) -> Result<(Vec<Value>, bool), Error> {
+        let mut work = self.limits.schema_fact_work;
+        let (mut roots, mut resolved) = (Vec::new(), true);
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![value.clone()];
+        while let Some(next) = pending.pop() {
+            let parts = match self.reference_chain(&next, Position::Body, &mut work, true) {
+                Ok(parts) => parts,
+                Err(Issue::Stopped(error)) => return Err(error),
+                Err(_) => {
+                    resolved = false;
+                    continue;
+                }
+            };
+            for part in parts {
+                if !seen.insert((part.source_context().id, part.location().start)) {
+                    continue;
+                }
+                pending.extend(
+                    part.get("allOf")
+                        .iter()
+                        .flat_map(|a| a.elements().into_iter().flatten()),
+                );
+                roots.push(part);
+            }
+        }
+        Ok((roots, resolved))
     }
 
     /// A 3.0 Reference Object contributes only its target. In 3.1 all the schema

@@ -262,6 +262,28 @@ async fn an_origin_taken_from_the_location_is_named_only_by_a_base_url() {
     );
 }
 
+/// A `server.url` that names no declared server is asked about again. The question offers no
+/// server that only a base URL can name, so each answer it gives lets the call go on.
+#[tokio::test]
+async fn an_outdated_server_url_is_offered_only_servers_it_can_name() {
+    let outdated = json!({"server": {"url": "https://old.example/v1"}});
+    let location = Some("https://api.example.test:8443/s.json");
+    let (options, api) = elsewhere(None, json!(["http"]));
+    let asked = call_with(options, KIND_20, &api, location, Some(&outdated)).await;
+    let asked = asked.unwrap_err();
+    assert!(sdk::server_choices(&asked).is_empty(), "{asked}");
+    assert!(sdk::base_url_offered(&asked), "{asked}");
+    // Of two schemes, only the one at the location's origin can be named.
+    let (options, api) = elsewhere(None, json!(["http", "https"]));
+    let ask = call_with(options.clone(), KIND_20, &api, location, Some(&outdated)).await;
+    let ask = ask.unwrap_err();
+    let offered = sdk::server_choices(&ask);
+    assert_eq!(offered, ["https://api.example.test:8443/v1"]);
+    let answer = json!({"server": {"url": offered[0]}});
+    let sent = call_with(options, KIND_20, &api, location, Some(&answer)).await;
+    assert_eq!(sent.unwrap(), "https://api.example.test:8443/v1/items");
+}
+
 /// Of a fetched document's schemes only the one at the location's own origin can be named by
 /// `server.url`, and no call uses it unasked in place of `https`.
 #[tokio::test]

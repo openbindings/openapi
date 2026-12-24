@@ -28,6 +28,7 @@ const TARGET: &str = "https://patch.example.test/items";
 /// The operation's pointer in either description.
 const POINTER: &str = "/paths/~1items/patch";
 const JSON: &str = "application/json";
+const MULTIPART: &str = "multipart/form-data";
 const TEXT_JSON: &str = "text/json";
 const TEXT: &str = "text/plain";
 const JSON_PATCH: &str = "application/json-patch+json";
@@ -38,7 +39,6 @@ const MERGE_SPELLED: &str = "APPLICATION/Merge-Patch+JSON";
 const MERGE_DOC: &str = r#"{"a":1.50,"gone":null}"#;
 const PATCH_DOC: &str = r#"[{"op":"remove","path":"/a"}]"#;
 const UNCHOSEN: &str = "request-media-unchosen";
-const UNIMPLEMENTED: &str = "swagger-profile-unimplemented";
 const UNCHOSEN_REASON: &str = "openbindings.openapi.request-media-unchosen";
 const UNMATCHED_REASON: &str = "openbindings.openapi.media-unmatched";
 
@@ -100,13 +100,6 @@ fn payload(media: &str) -> (&'static str, &'static str) {
 
 fn input(payload: &str) -> String {
     format!(r#"{{"payload":{payload}}}"#)
-}
-
-/// Whether the Swagger kind may lack a profile for the declared set. Its body profiles
-/// are JSON, so a declared text type is the shape it may refuse outright. These checks
-/// accept such a refusal when it comes before any request.
-fn profile_may_lack(version: &str, declared: &[&str]) -> bool {
-    version == "2.0" && declared.contains(&TEXT)
 }
 
 /// Each declared set that leaves a consequential choice open, pairs in both orders.
@@ -294,18 +287,13 @@ async fn open_choices_wait(kind: &str, version: &str) {
             let (text, _) = payload(declared[0]);
             let refused = call(kind, &api, &unchosen, &input(text)).await;
             let code = refused.refused(&case);
-            let lacking = profile_may_lack(version, &declared);
             if required {
-                let lacked = lacking && code == UNIMPLEMENTED;
-                assert!(code == UNCHOSEN || lacked, "{case}: {code}");
+                assert_eq!(code, UNCHOSEN, "{case}");
                 continue;
             }
-            let omitted = call(kind, &api, &unchosen, "{}").await;
-            if lacking && !omitted.completed {
-                omitted.refused(&case);
-                continue;
-            }
-            omitted.sent(&case, "patch", None, None);
+            call(kind, &api, &unchosen, "{}")
+                .await
+                .sent(&case, "patch", None, None);
         }
     }
 }
@@ -331,10 +319,6 @@ async fn explicit_media(kind: &str, version: &str) {
                 let chosen = binding("patch", Some(media));
                 let (text, body) = payload(media);
                 let sent = call(kind, &api, &chosen, &input(text)).await;
-                if profile_may_lack(version, &declared) && !sent.completed {
-                    sent.refused(&case);
-                    continue;
-                }
                 sent.sent(&case, "patch", Some(media), Some(body));
                 if !required {
                     call(kind, &api, &chosen, "{}")
@@ -452,13 +436,11 @@ async fn projection(kind: &str, version: &str) {
                 let omitted = result["report"]["omitted"].as_array().unwrap();
                 let entry = omitted.iter().find(|e| e["details"]["target"] == POINTER);
                 let entry = entry.expect("the operation is reported");
-                if !profile_may_lack(version, &declared) {
-                    assert_eq!(entry["reasonCode"], UNCHOSEN_REASON, "{case}: {entry}");
-                    let note = entry.to_string();
-                    assert!(note.contains("/media"), "{case}: {note}");
-                    for media in declared.iter().filter(|media| !media.contains('*')) {
-                        assert!(note.contains(media), "{case}: {note}");
-                    }
+                assert_eq!(entry["reasonCode"], UNCHOSEN_REASON, "{case}: {entry}");
+                let note = entry.to_string();
+                assert!(note.contains("/media"), "{case}: {note}");
+                for media in declared.iter().filter(|media| !media.contains('*')) {
+                    assert!(note.contains(media), "{case}: {note}");
                 }
                 continue;
             };
@@ -579,22 +561,8 @@ async fn refresh_held(kind: &str, version: &str) {
 
 /// POST and PUT keep the rules the kinds already pin. In 3.x a sole range goes as
 /// `application/json`, the one JSON type beside text is chosen, two JSON types wait for
-/// `media`, and a pull writes one declared type for two JSON keys. Swagger 2.0 sends a sole
-/// JSON type and refuses a sole `application/*` PUT as a profile it does not implement.
+/// `media`, and a pull writes one declared type for two JSON keys.
 async fn other_methods(kind: &str, version: &str) {
-    if version == "2.0" {
-        let api = description(version, "post", &[JSON], true);
-        call(kind, &api, &binding("post", None), &input(MERGE_DOC))
-            .await
-            .sent("2.0 post", "post", Some(JSON), Some(MERGE_DOC));
-        let api = description(version, "put", &["application/*"], true);
-        for media in [None, Some(MERGE)] {
-            let case = format!("{version} put {media:?}");
-            let result = call(kind, &api, &binding("put", media), &input(MERGE_DOC)).await;
-            assert_eq!(result.refused(&case), UNIMPLEMENTED, "{case}");
-        }
-        return;
-    }
     for method in ["post", "put"] {
         for (declared, chosen) in [
             (vec!["*/*"], Some(JSON)),
@@ -873,9 +841,11 @@ fn a_prepared_source_exposes_the_implicit_request_media_of_each_snapshot() {
         let sent = (kind != KIND_30).then(|| Format(JSON.into()));
         assert_eq!(snapshot(&delete, "delete", None), sent);
         if kind == KIND_20 {
-            // This edition's non-PATCH preview has no usable profile for this range.
-            let unavailable = description(version, "put", &["application/*"], true);
-            assert_eq!(snapshot(&unavailable, "put", None), None);
+            // JSON beside another type, and the types of forms, which count for nothing.
+            for declared in [&["application/*"][..], &[TEXT, JSON], &[MULTIPART, JSON]] {
+                let api = description(version, "put", declared, true);
+                assert_eq!(snapshot(&api, "put", None), Some(Format(JSON.into())));
+            }
         }
     }
 }

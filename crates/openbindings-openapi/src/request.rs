@@ -11,7 +11,7 @@ use crate::content::ValueProblem;
 use crate::{Kind, Message, RefusalClass, Remedy};
 use crate::{
     analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
-    binding::{FILE_NAMES, NATIVE, Slot},
+    binding::{FILE_NAMES, FORM_DATA, NATIVE, Slot},
     stop::{Stop, refused_because},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
@@ -284,11 +284,12 @@ impl<'a> ParameterInput<'a> {
         }
     }
 
-    fn query_pointer(&self, name: &str) -> String {
+    /// Where a value of a query or form parameter is, as a message names it.
+    fn pointer(&self, location: &str, name: &str) -> String {
         match self {
-            Self::Native => parameter_pointer("query", name),
+            Self::Native => parameter_pointer(location, name),
             Self::Member(member) => format!("/{}", pointer_token(member)),
-            Self::Constant => format!("/input/query/{}/const", pointer_token(name)),
+            Self::Constant => format!("/input{}/const", parameter_pointer(location, name)),
         }
     }
 }
@@ -310,6 +311,9 @@ pub(crate) struct Native<'a> {
     /// The field that goes in place of a supplied Swagger 2.0 `Accept` parameter's value once
     /// a redirect left the destination's origin (OA20-032).
     pub accept: Option<Value>,
+    /// Whether the request gives a Swagger 2.0 form, an empty one included, whose parameters
+    /// are among `parameters` (OA20-020).
+    pub form: bool,
     /// The value given as the file name of each form member ([`Self::file_names`]).
     files: Vec<(Cow<'a, str>, JsonRef<'a>, ParameterInput<'a>)>,
 }
@@ -412,7 +416,7 @@ impl Default for StandIns {
 
 impl<'a> Native<'a> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.parameters.is_empty() && self.body.is_none() && self.files.is_empty()
+        self.parameters.is_empty() && self.body.is_none() && !self.form && self.files.is_empty()
     }
 
     /// The file names given, each a string, or an array of one string or `null` for each item
@@ -481,7 +485,11 @@ impl<'a> Native<'a> {
         let before = self.parameters.len();
         for (location, name) in profile.required() {
             let slot = (location, name.to_owned());
-            if given.contains(&slot) || profile.shared_keys.contains_key(&slot) {
+            // The client takes no form parameter: a form is content.
+            if location == FORM_DATA
+                || given.contains(&slot)
+                || profile.shared_keys.contains_key(&slot)
+            {
                 continue;
             }
             let value = match location {
@@ -496,6 +504,17 @@ impl<'a> Native<'a> {
             ));
         }
         self.parameters.len() > before
+    }
+
+    /// The values the request gives the parameters of a Swagger 2.0 form.
+    pub(crate) fn form_values<'n>(&'n self, profile: &'n Profile) -> FormValues<'n> {
+        let form = self.parameters.iter().filter(|p| p.0 == FORM_DATA);
+        FormValues {
+            values: form
+                .map(|(_, name, v, origin)| (&**name, (*v, origin)))
+                .collect(),
+            profile,
+        }
     }
 
     /// Whether the request gives a header parameter `name`, whatever its value.
@@ -602,8 +621,67 @@ impl<'a> Native<'a> {
             body: None,
             body_at: None,
             accept: None,
+            form: false,
             files: Vec::new(),
         }
+    }
+}
+
+/// The values a request gives a Swagger 2.0 form, by parameter name. [`checked`] has found
+/// each one but a file's sendable.
+pub(crate) struct FormValues<'n> {
+    values: BTreeMap<&'n str, (JsonRef<'n>, &'n ParameterInput<'n>)>,
+    profile: &'n Profile,
+}
+impl<'n> FormValues<'n> {
+    pub fn get(&self, name: &str) -> Option<JsonRef<'n>> {
+        self.values.get(name).map(|(value, _)| *value)
+    }
+    /// The refusal of the value given for the parameter `name`, for `why`.
+    pub fn refused(&self, name: &str, why: ValueProblem) -> Stop {
+        let remedy = (self.values.get(name)).map_or_else(
+            || Remedy::input(parameter_pointer(FORM_DATA, name)),
+            |(_, origin)| origin.remedy(FORM_DATA, name),
+        );
+        value_problem(FORM_DATA, name, why, remedy)
+    }
+    /// The text of each field the parameter `name` sends, `None` when it has no value: one,
+    /// or one per item under `multi`. A `file` in URL-encoded content is its Base64 text, and
+    /// one of no octets is an empty value there (OA20-024, OA20-029).
+    pub fn texts(
+        &self,
+        name: &str,
+        file: bool,
+        limits: &Limits,
+    ) -> Result<Option<Vec<Cow<'n, str>>>, Stop> {
+        let Some((value, origin)) = self.values.get(name) else {
+            return Ok(None);
+        };
+        let refused = |why| self.refused(name, why);
+        let slot = (FORM_DATA, name.to_owned());
+        if file {
+            crate::content::decoded(*value, limits.body_bytes, limits.body_bytes)
+                .map_err(refused)?;
+            let empty = self.profile.empty_refused.contains(&slot);
+            if let Some(why) = empty_pair(*value, None, empty, origin, FORM_DATA, name) {
+                return Err(refused(why));
+            }
+            return Ok(value.as_str().map(|text| vec![text]));
+        }
+        let text = |value: JsonRef<'n>| {
+            scalar_text(value, limits.number_conversion_chars)
+                .ok_or_else(|| refused(numeral(limits)))
+        };
+        let Some(array) = self.profile.swagger_arrays.get(&slot) else {
+            return Ok(Some(vec![text(*value)?]));
+        };
+        let items = swagger_items(*value)
+            .map(text)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(match array.delimiter {
+            None => items,
+            Some(delimiter) => vec![Cow::Owned(items.join(delimiter.encode_utf8(&mut [0; 4])))],
+        }))
     }
 }
 
@@ -621,6 +699,7 @@ pub(crate) fn identity<'a>(
         body: None,
         body_at: None,
         accept: None,
+        form: false,
         files: Vec::new(),
     };
     let Some(value) = value else {
@@ -642,14 +721,14 @@ pub(crate) fn identity<'a>(
         let known = |n: &str| {
             n == name
                 && (n != "querystring" || kind == crate::Kind::OpenApi32)
-                && (n != FILE_NAMES || kind != crate::Kind::Swagger20)
+                && (n != FORM_DATA || kind == crate::Kind::Swagger20)
         };
         let Some(location) = NATIVE.iter().find(|n| known(n)).copied() else {
             return Err(not_native(message!(
                 "The input member /{} is none of {}",
                 pointer_token(&name),
                 Message::from(if kind == crate::Kind::Swagger20 {
-                    "path, query, header, cookie and body"
+                    "path, query, header, formData, body and filename"
                 } else {
                     "path, query, header, cookie, body and filename"
                 })
@@ -660,6 +739,7 @@ pub(crate) fn identity<'a>(
             native.body_at = Some("/body".into());
             continue;
         }
+        native.form |= location == FORM_DATA;
         let parameters = member.value.members().ok_or_else(|| {
             not_native(message!(
                 "The input member at /{} is not an object",
@@ -826,10 +906,10 @@ pub(crate) fn mapped<'a>(
         body: None,
         body_at: None,
         accept: None,
+        form: false,
         files: Vec::new(),
     };
-    // Every member a parameter slot names, which a rest body leaves out.
-
+    let mut rest_form = false;
     for location in map.members().ok_or_else(refused)? {
         let location_name = location.name.as_str().ok_or_else(refused)?;
         let location_name = NATIVE
@@ -851,6 +931,11 @@ pub(crate) fn mapped<'a>(
             };
             continue;
         }
+        if location_name == FORM_DATA && crate::binding::rest_form(location.value) {
+            native.form = true;
+            rest_form = true;
+            continue;
+        }
         for slot in location.value.members().ok_or_else(refused)? {
             let parameter = slot.name.as_str().ok_or_else(refused)?;
             let (supplied, origin) = match Slot::read(slot.value, false).ok_or_else(refused)? {
@@ -863,13 +948,23 @@ pub(crate) fn mapped<'a>(
                     native.files.push((parameter, supplied, origin));
                 }
                 Some(supplied) => {
+                    native.form |= location_name == FORM_DATA;
                     (native.parameters).push((location_name, parameter, supplied, origin));
                 }
                 None => {}
             }
         }
     }
-    if taken.rest
+    if rest_form {
+        for member in input.iter().flat_map(|i| i.members()).flatten() {
+            let name = (member.name.as_str())
+                .ok_or_else(|| not_native("An input member's name holds an unpaired surrogate"))?;
+            if !taken.names.contains(&*name) {
+                let origin = ParameterInput::Member(name.clone());
+                (native.parameters).push((FORM_DATA, name, member.value, origin));
+            }
+        }
+    } else if taken.rest
         && let Some(input) = input
     {
         let not_native = || not_native("An input member's name holds an unpaired surrogate");
@@ -920,9 +1015,17 @@ pub(crate) fn unusable(
         return shape();
     };
     let mut slots = BTreeSet::new();
-    let mut body = false;
+    let (mut body, mut rest_form) = (false, false);
     for location in locations {
         match location.name.as_str().as_deref() {
+            Some(FORM_DATA) if profile.form.is_none() => {
+                return Some((
+                    Unusable,
+                    "The operation declares no formData parameter for the member map's formData slot (OA20-020). Remove the slot.".into(),
+                    Remedy::binding_data("/input/formData").stated(),
+                ));
+            }
+            Some(FORM_DATA) if crate::binding::rest_form(location.value) => rest_form = true,
             Some("body") if profile.body.is_some() => body = true,
             Some("body") => {
                 return Some((
@@ -931,7 +1034,7 @@ pub(crate) fn unusable(
                     Remedy::binding_data("/input/body").stated(),
                 ));
             }
-            Some(name @ ("path" | "query" | "header" | "cookie" | "querystring")) => {
+            Some(name @ ("path" | "query" | "header" | "cookie" | "querystring" | FORM_DATA)) => {
                 let name = NATIVE.iter().copied().find(|n| *n == name)?;
                 let Some(members) = location.value.members() else {
                     return shape();
@@ -979,7 +1082,7 @@ pub(crate) fn unusable(
                 }
             }
             // `BindingData::misplaced_file_name` judges these against the request media.
-            Some(FILE_NAMES) if profile.kind != Kind::Swagger20 => {}
+            Some(FILE_NAMES) => {}
             _ => return shape(),
         }
     }
@@ -993,7 +1096,10 @@ pub(crate) fn unusable(
     profile
         .required()
         .filter(|(location, name)| !profile.shared_keys.contains_key(&(*location, name.to_string())))
-        .find(|(location, name)| !slots.contains(&(*location, Cow::Borrowed(*name))))
+        .find(|(location, name)| {
+            !(rest_form && *location == FORM_DATA)
+                && !slots.contains(&(*location, Cow::Borrowed(*name)))
+        })
         .map(|(location, name)| {
             let declared = profile.declared_name(location, name);
             (
@@ -1101,6 +1207,14 @@ pub(crate) fn parameters(
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let prepared = parameter_fields(native, profile, limits, control, input, data)?;
+    if native.form && profile.form.is_none() {
+        return Err(refused_because(
+            "body-undeclared",
+            "The request gives a form, and the operation declares no formData parameter (OA20-020)."
+                .into(),
+            Remedy::input("/formData"),
+        ));
+    }
     match (&native.body, &profile.body) {
         (Some(_), None) => Err(body_undeclared("The request gives a body")),
         (None, Some(_)) if profile.body_required => Err(refused_because(
@@ -1380,6 +1494,7 @@ fn checked<'n>(
     // `document_bytes`. A value is charged its characters, which its serialization never
     // shortens, so nothing past the client's own limits is built.
     let (mut target, mut fields) = (limits.target_bytes, limits.document_bytes);
+    let mut form = limits.body_bytes;
     for (location, name, value, origin) in &native.parameters {
         let name: &str = name;
         if control.is_cancelled() {
@@ -1453,7 +1568,7 @@ fn checked<'n>(
                 let remedy = origin.remedy(location, name);
                 value_problem(location, name, SWAGGER_ITEMS.into(), remedy)
             };
-            for item in value.elements().ok_or_else(invalid)? {
+            for item in swagger_items(*value) {
                 if control.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
@@ -1505,12 +1620,15 @@ fn checked<'n>(
                 remedy,
             ));
         }
-        if *location == "query"
+        let file = *location == FORM_DATA && profile.form.as_ref().is_some_and(|f| f.file(name));
+        if matches!(*location, "query" | FORM_DATA)
+            && !file
             && let Some(why) = empty_pair(
                 *value,
                 array,
-                profile.empty_refused.contains(name),
+                profile.empty_refused.contains(&slot),
                 origin,
+                location,
                 name,
             )
         {
@@ -1520,6 +1638,23 @@ fn checked<'n>(
                 why,
                 origin.remedy(location, name),
             ));
+        }
+        // A form is content, which the adapter writes ([`crate::form::swagger`]). A file's
+        // value is judged there.
+        if *location == FORM_DATA {
+            values.insert((*location, compared), Presence::Defined);
+            let why = if !decodes(*value) {
+                Err(SURROGATE.into())
+            } else if let Some(array) = array {
+                let limit = ("limits.body_bytes", limits.body_bytes);
+                collected(*value, array, location, name, limits, &mut form, limit).map(drop)
+            } else if !file && scalar_text(*value, limits.number_conversion_chars).is_none() {
+                Err(numeral(limits))
+            } else {
+                Ok(())
+            };
+            why.map_err(|why| value_problem(location, name, why, origin.remedy(location, name)))?;
+            continue;
         }
         let form_cookie =
             *location == "cookie" && content.is_none() && !profile.raw_cookies.contains(name);
@@ -1798,7 +1933,7 @@ fn wrong_kind(
         } else {
             "the value at "
         }),
-        origin.query_pointer(name),
+        origin.pointer("query", name),
         Message::from(kind_name(value.kind())),
         Message::from(needs)
     ))
@@ -1882,7 +2017,7 @@ fn query_problem(
         ValueProblem::from(message!(
             "{}{} holds {}, which reads as a delimiter of {} (OA31-067)",
             Message::from(lead),
-            format!("{}/{}", origin.query_pointer(name), pointer_token(token)),
+            format!("{}/{}", origin.pointer("query", name), pointer_token(token)),
             Message::from(delimiter),
             Message::from(style)
         ))
@@ -1918,7 +2053,7 @@ fn empty_string(value: JsonRef<'_>) -> bool {
     value.kind() == JsonKind::String && value.as_str().is_some_and(|text| text.is_empty())
 }
 
-/// Why a Swagger 2.0 query value cannot be sent when it writes a pair with an empty value and
+/// Why a Swagger 2.0 query or form value cannot be sent when it writes a pair with an empty value and
 /// its declaration does not set `allowEmptyValue: true`, that is `refused` (OA20-024). A
 /// scalar declaration writes one pair, which is empty for the empty string. The client
 /// refuses an array or object given to one, so only the value itself is checked here. Under
@@ -1932,9 +2067,12 @@ fn empty_pair(
     array: Option<SwaggerArray>,
     refused: bool,
     origin: &ParameterInput<'_>,
+    location: &str,
     name: &str,
 ) -> Option<ValueProblem> {
     let constant = matches!(origin, ParameterInput::Constant);
+    // One value for an array parameter writes one pair, as for any other.
+    let array = array.filter(|_| value.kind() == JsonKind::Array);
     if array.is_some_and(|array| array.delimiter.is_none()) && value.elements()?.next().is_none() {
         return Some(ValueProblem::from(message!(
             "{}{} is an empty array, which collectionFormat multi cannot tell from an absent parameter (OA20-024). To leave the parameter out, supply no value for it",
@@ -1943,7 +2081,7 @@ fn empty_pair(
             } else {
                 "the value at "
             }),
-            origin.query_pointer(name)
+            origin.pointer(location, name)
         )));
     }
     if !refused {
@@ -1974,7 +2112,7 @@ fn empty_pair(
     Some(ValueProblem::from(message!(
         "{}{} is {}, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9)",
         Message::from(lead),
-        format!("{}{token}", origin.query_pointer(name)),
+        format!("{}{token}", origin.pointer(location, name)),
         Message::from(held)
     )))
 }
@@ -2140,9 +2278,16 @@ fn canonical<'v>(
 
 /// Why a null, array or object cannot be sent for a Swagger 2.0 parameter declaring no array.
 const SWAGGER_SCALAR: &str = "a Swagger 2.0 parameter that declares no array needs a string, number or boolean value, and is left out by giving it no value";
-/// Why a value for a Swagger 2.0 array parameter is no array of scalars, all it can write.
-const SWAGGER_ITEMS: &str =
-    "a Swagger 2.0 array parameter needs an array of string, number or boolean values";
+/// Why a value for a Swagger 2.0 array parameter is neither a scalar nor an array of them, all
+/// it can write.
+const SWAGGER_ITEMS: &str = "a Swagger 2.0 array parameter needs an array of string, number or boolean values, or one such value";
+
+/// The items of a Swagger 2.0 array parameter's value: a value that is no array is one item,
+/// whatever the declared `type` (OA20-023).
+fn swagger_items(value: JsonRef<'_>) -> impl Iterator<Item = JsonRef<'_>> {
+    let one = (value.kind() != JsonKind::Array).then_some(value);
+    (value.elements().into_iter().flatten()).chain(one)
+}
 
 /// A Swagger 2.0 array parameter's value as the JSON array the client writes under `array`:
 /// the client percent-encodes each item once, outside a header, and puts the delimiter
@@ -2167,7 +2312,7 @@ fn collected(
         Ok(())
     };
     let (mut text, mut joined) = (String::from("["), String::new());
-    for (index, item) in value.elements().ok_or(SWAGGER_ITEMS)?.enumerate() {
+    for (index, item) in swagger_items(value).enumerate() {
         let scalar =
             scalar_text(item, limits.number_conversion_chars).ok_or_else(|| match item.kind() {
                 JsonKind::Number => numeral(limits),

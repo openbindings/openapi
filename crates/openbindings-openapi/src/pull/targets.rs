@@ -100,13 +100,14 @@ pub(super) fn match_bindings(
                             code: "request-media-unchosen",
                             ..
                         }))
-                    ) && unit
-                        .pull_profile()
-                        .ok()
-                        .and_then(|profile| profile.body.as_ref())
-                        .is_some_and(|body| {
-                            body.explicit_swagger_json || body.wildcard_unelected()
-                        }))
+                    ) && unit.pull_profile().ok().is_some_and(|profile| {
+                        profile.form.is_some()
+                            || profile.body.as_ref().is_some_and(|body| {
+                                body.wildcard_unelected()
+                                    || prepared.kind == crate::Kind::Swagger20
+                                        && body.needs_election()
+                            })
+                    }))
                 && unit.operation.id().as_deref() == Some(id)
             {
                 **target = Bound::Target(index, Identity::OperationId);

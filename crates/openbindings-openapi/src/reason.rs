@@ -157,6 +157,8 @@ reasons! {
         "A content key of the required request body is unusable (OA31-035).";
     "request-media-excluded" Excluded "OA31-073":
         "The required request body declares only multipart media other than multipart/form-data (OA31-073).";
+    "request-body-form-excluded" Excluded "OA20-030":
+        "The required request body is declared only under the types of forms, whose content comes from formData parameters (OA20-030).";
     "request-media-unimplemented" NotSupported @ Implementation "the declared request media";
     "request-media-unchosen" Unusable;
     "request-charset-unsendable" "OA31-074":

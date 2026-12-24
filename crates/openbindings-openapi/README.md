@@ -95,6 +95,9 @@ on each prepared source. For a body under any method without a binding `media`,
 `Open` means the author needs to choose. `None` means no comparison is
 available, including for an explicit selection or unavailable profile. This
 inspection predicts neither the presence of a body nor successful dispatch.
+`request_line(binding_key)` gives the method and path, such as `DELETE` and `/orders`, so
+that a host can say when a new version sends another request. `None` means it cannot be
+told. The path is text from the description: cut and escape it before showing it.
 
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. So is each
@@ -206,8 +209,9 @@ credential challenge a call would meet, `None` when the call needs neither, or
 A call may still refuse its input before any challenge, and only the call meets a 401.
 
 A preflight also has the client prepare a member map's constants, in every slot, with the
-server and credentials the context settles. That includes a form body in the 3.x kinds; a
-Swagger 2.0 form is refused as a whole. It refuses a constant the client cannot write,
+server and credentials the context settles. That includes a form body in the 3.x kinds. The
+client does not write a Swagger 2.0 form, whose constants are checked as those of other
+parameters are. It refuses a constant the client cannot write,
 as every call does, even while a server or a credential is still to be chosen. A required
 parameter that the input gives has a stand-in, which is never sent and never refused.
 
@@ -604,7 +608,7 @@ each value, the name of the top-level input member that supplies it:
 
 #### File names
 
-In OpenAPI 3.x, `filename` in the native request names the files of a `multipart/form-data` body
+`filename` in the native request names the files of a `multipart/form-data` body
 (OA31-136). It is keyed by form member, so a member map takes a name from the input like this:
 
 ```json
@@ -614,7 +618,8 @@ In OpenAPI 3.x, `filename` in the native request names the files of a `multipart
 The input `{"file": "AAE=", "name": "usage.csv"}` then sends the part `file` with
 `filename="usage.csv"`. A name is a string, or for an array member an array of one string or
 `null` per item. Without a name, or with `null`, a binary part goes with `filename="blob"` and
-any other part with none.
+any other part with none. A Swagger 2.0 form takes the same slot for its `type: file`
+parameters, beside `formData` in place of `body` (OA20-029).
 
 A name is sent as given, in UTF-8. A quotation mark or a backslash in it must already have a
 backslash before it, and a control character cannot be sent. A name the form has no part for
@@ -623,9 +628,6 @@ refuses the call before any request, and so does one for a member serialized by 
 A pull that adds a binding says which members it sends as files, and gives the slot and the input
 member that would name each (`file-name-not-given`). It adds neither, since the description has
 no field for a file's name. A refresh of a binding you already have says nothing about names.
-
-Swagger 2.0 has the same member for its `file` parameters (OA20-029), which this adapter does
-not support yet.
 
 #### JSONata expressions
 
@@ -1059,7 +1061,7 @@ On refresh, for every method, a `media` that matches none of the request body's 
 keys, or ties between equally specific ones, is reported as `media-unmatched` without a
 proposal. Pull neither removes it nor chooses another type, and the binding's other repairs
 wait until the author settles it. When the target no longer takes a request body, a POST,
-PUT or Swagger 2.0 PATCH binding is reported the same way. For any other method, pull can
+PUT or Swagger 2.0 binding is reported the same way. For any other method, pull can
 propose removing `media` with the body slot.
 
 A PATCH body follows a stricter rule in every kind, since its media type names the patch
@@ -1662,23 +1664,41 @@ no full Swagger 2.0 conformance is claimed.
   from credential custody: credentials stay keyed by the destination's canonical origin
   ([embedding](#embedding)).
 - **Media.** Request and response media come from the effective `consumes` and
-  `produces`, where an operation's own list overrides the document's. The basic supported
-  body path is a `body` parameter sent as JSON under a declared media type.
-  The POST and PUT [request media](#request-media) convention applies to
-  `consumes: ["*/*"]` for every method but PATCH, and `type` may be a list there too
-  (OA20-048). For those methods the preview still cannot send a body under
-  absent or empty effective `consumes` or a sole `application/*`. It treats `text/json`
-  as JSON even outside PATCH, where the Swagger draft uses character media.
+  `produces`, where an operation's own list overrides the document's.
+- **Bodies.** A sole concrete type in `consumes` is the type a body goes under. Otherwise,
+  for every method but PATCH, the one JSON type listed is, or `application/json` where the
+  list is a sole `*/*` or `application/*`, is empty, or is missing. A body whose schema
+  declares a string needs the binding's `media` there when a type listed carries text, or
+  none is listed, and one with `format: binary` when a type listed is not JSON, or none is
+  listed (OA20-048). A JSON body is the value, a `text/*` body the string itself, and any
+  other the octets of a Base64 string. The types of forms count for nothing, and a body is
+  never written as a form (OA20-030). An operation that requires a body and lists no other
+  type is not offered (`request-body-form-excluded`). Where `consumes` leaves the type open, a
+  pull writes no `media`. It names the types listed, and offers the operation without an
+  optional body and not at all with a required one (OA20-045). A body or form beside a type
+  listed twice is refused, though the entry should count once.
   When a PATCH
   body's effective `consumes` offers only a range such as `application/*`, a supplied body
   needs a concrete `media`. Electing `application/merge-patch+json` serializes an ordinary JSON
   value. Electing `application/xml` uses the raw codec. The body is a Base64 string whose
   octets already are XML, and they are sent as they are. No JSON object is converted to
-  XML. Not every media type is covered.
+  XML.
+- **Forms.** `formData` in the native request holds the values of the `formData`
+  parameters by name, and in a member map their slots, or `*` for every other member. A
+  form goes as the form type `consumes` lists. Where it lists both, a call that gives a file
+  goes as `multipart/form-data`, and any other needs the binding's `media`. A pull writes none,
+  says so, and leaves out an operation whose every call would need it. Where `consumes` lists
+  nothing, the type is `multipart/form-data` if a parameter is a file, else URL-encoded
+  (OA20-029). Fields go in the order they are declared, each array under its
+  `collectionFormat`. A file is a Base64 string, sent as the part's octets with the name
+  its `filename` slot gives, else `blob`, and with the type its `partMedia` entry names, else
+  `application/octet-stream`. A line break in a URL-encoded value goes as CR LF. An optional form
+  given no field at all goes without content, and `{}` as an empty URL-encoded one. A
+  `multipart/form-data` entry with a charset other than UTF-8 is not sent.
 - **`Accept`.** The field lists the effective `produces` whether or not a response declares
   a `schema`, and on a HEAD request too. With `responseMedia` it lists that type, and
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
-  An entry that is no media type still refuses the operation, though it should count for
+  An entry that is no media type still refuses the operation by name, though it should count for
   nothing. A value supplied for an
   `Accept` header parameter is sent in its place until a redirect leaves the
   destination's origin. Later requests carry the field (OA20-032, OA20-041).
@@ -1691,35 +1711,21 @@ no full Swagger 2.0 conformance is claimed.
   without a value whatever its `Content-Type`, such as an empty `200` labelled
   `application/json`. Content that arrives anyway is read as usual. Where a `schema` is
   declared, or no response is, an empty reply is read by its `Content-Type` (OA20-043).
-- **Optional bodies.** When the preview cannot choose or encode an optional body, the
-  operation stays usable without it, and the call carries no body and no `Content-Type`.
-  A supplied body is refused before any request (`swagger-profile-unimplemented`). Pull
-  offers the operation without the body and says why, and a refresh leaves an authored
-  body slot for its author. When an optional body outside PATCH mixes a concrete JSON type
-  with any other type or range, nothing chooses for it. A supplied body is refused as
-  `request-media-unchosen` until the binding's `media` names a declared JSON type. An
-  optional body is not sent as `text/json` beside a type that is not JSON. A required body
-  in the same position still refuses every call, and so does an operation that declares
-  `formData` or whose `consumes` holds text that is not a media type.
+- **Optional bodies.** Where no type can be chosen for an optional body, or only a form's
+  type is listed, the operation stays usable without it, and the call carries no body and
+  no `Content-Type`. A supplied body is refused before any request. Pull offers the
+  operation without the body and says why, and a refresh leaves an authored body slot for
+  its author. A `consumes` entry that is not a media type refuses the operation.
 - **PATCH.** A supplied PATCH body needs a concrete `media` election when the effective
   `consumes` lists several patch algorithms, such as `application/json-patch+json` and
   `application/merge-patch+json`, or only a wildcard. An optional body left absent stays
   absent. When a pull refreshes the binding, it never silently substitutes another
-  algorithm for the elected one. When an optional PATCH body's effective `consumes` mixes a
-  concrete JSON type with `text/plain` or another concrete type that is not a form, in
-  either order, nothing elects an algorithm, and a pull writes no `media`. Left out, the
-  body is not sent and the request goes without content or `Content-Type`, with no `media`
-  or with the JSON one. Supplied, it is sent only when the binding's `media` names the JSON
-  type, as that `Content-Type`. Without `media`, or with one naming the other type, it is
-  refused. A required body under the same `consumes` still needs the JSON `media`.
-  This mixed `consumes` rule covers the Swagger 2.0 preview only. Within the preview's
-  media limits the other PATCH rules follow [request media](#request-media), so
-  `[application/json, text/json]` sends `application/json`, the two sharing the body
-  parameter's schema. When the effective `consumes` is absent or empty, a PATCH body
-  follows the rule for a sole `*/*`. A supplied body needs a concrete `media`, which is
-  sent as written, and an optional body can be left out. A pull explains the missing
-  media, and a refresh keeps an explicit `media`. For other methods the preview sends no
-  body there (`swagger-profile-unimplemented`).
+  algorithm for the elected one, and it writes no `media` of its own. The types of forms
+  count for nothing here too. `[application/json, text/json]` sends `application/json`, the
+  two sharing the body parameter's schema. When the effective `consumes` is absent or empty, a
+  PATCH body follows the rule for a sole `*/*`: it needs a concrete `media`, which is sent
+  as written, and an optional body can be left out. A pull explains the missing media, and a
+  refresh keeps an explicit `media`.
 - **`readOnly`.** Before any request, once the input is mapped, the call checks only the
   body properties supplied against the body schema's `readOnly`. A supplied property the
   schema proves `readOnly` refuses (`body-unsendable`) and is never silently discarded. A
@@ -1760,8 +1766,8 @@ no full Swagger 2.0 conformance is claimed.
   space, tab or `|` between items. A header carries both as they are. A number is written
   as the canonical numeral of its exact value. Swagger 2.0 defines no escape, so an item
   holding the character that joins the items refuses before any request
-  (`parameter-value-unsendable`), a single item included. So does anything but an array of
-  strings, numbers and booleans, a `null` included. An empty array is one empty value: an
+  (`parameter-value-unsendable`), a single item included. One string, number or boolean is
+  one item (OA20-023). Anything else but an array of them refuses, a `null` included. An empty array is one empty value: an
   empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
   empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
   the array with its items, and does not state the refused character in the schema. A
@@ -1776,8 +1782,11 @@ no full Swagger 2.0 conformance is claimed.
   asks which is meant (OA20-038, OA31-100). The preview cannot send it with a login that
   context `security` elects, or where the operation needs one, and never puts a credential in
   a required one.
-- **Outside this preview.** `formData` parameters, and arrays of arrays outside the body, are
-  outside this initial preview. Not every security definition is covered.
+- **A `Content-Type` header parameter.** It takes no value, a required one refuses the
+  operation, and the type a body or form is sent with must be one its `enum` lists, so an
+  `enum` of `multipart/form-data` alone refuses such a form.
+- **Outside this preview.** Arrays of arrays outside the body are outside this preview. Not
+  every security definition is covered.
 
 The `readOnly` check reads exactly this subset of the body schema. Schemas apply through
 `properties`, schema-valued `additionalProperties`, `items`, `allOf` and references. Where

@@ -1,8 +1,10 @@
-//! An optional Swagger 2.0 body the preview cannot choose or encode. The operation stays
-//! usable without it, with no body and no `Content-Type`, and only a supplied body is
-//! refused, before any request. Under mixed `consumes` a binding's JSON `media` elects a
-//! declared JSON entry. A required body under the same declarations keeps its refusals. Each
-//! case covers a fresh pull, a stored binding, a preflight and a call over a recording host.
+//! The media type a Swagger 2.0 body goes under, from the effective `consumes` and the body
+//! parameter's schema (OA20-027, OA20-048): a sole type, JSON beside other types or with none
+//! listed, and the binding's `media` where the schema leaves a choice open. The types of forms
+//! never carry a body (OA20-030). An optional body no type can carry leaves the operation
+//! usable without it, with no body and no `Content-Type`, and only a supplied one is refused.
+//! Each case covers a fresh pull, a stored binding, a preflight or a call over a recording
+//! host.
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
@@ -19,7 +21,8 @@ const TEXT_JSON: &str = "text/json";
 const TEXT: &str = "text/plain";
 const TAR: &str = "application/x-tar";
 const FORM: &str = "application/x-www-form-urlencoded";
-const UNIMPLEMENTED: &str = "swagger-profile-unimplemented";
+const MULTIPART: &str = "multipart/form-data";
+const UNSENDABLE: &str = "body-unsendable";
 const UNCHOSEN: &str = "request-media-unchosen";
 const BODY: &str = r#"{"n":1.50}"#;
 
@@ -70,7 +73,6 @@ fn stored(api: &Value, data: &Value) -> ConformantDocument {
 struct Call {
     completed: bool,
     refusal: Option<String>,
-    said: String,
     sent: Vec<Wire>,
 }
 impl Call {
@@ -96,7 +98,6 @@ async fn call_request(request: BindingRequest, input: &str) -> Call {
     Call {
         completed: result.is_ok(),
         refusal: refusal.map(|refusal| refusal.code().to_owned()),
-        said: refusal.map(ToString::to_string).unwrap_or_default(),
         sent,
     }
 }
@@ -146,189 +147,270 @@ async fn offered_without_its_body(api: &Value, method: &str, why: &str, case: &s
     assert_eq!(row["status"], "current", "{case}: {row}");
 }
 
-/// Declarations the preview can send no body under. The PATCH ones are lists that stay
-/// refused whatever `media` says.
-fn unsendable() -> Vec<(&'static str, Option<Vec<&'static str>>)> {
-    let mut cases = vec![];
-    for method in ["post", "put", "delete"] {
-        for consumes in [
+/// `api("post", ..)` with a required body of this `schema`, beside a `definitions` entry.
+fn typed(consumes: Option<&[&str]>, schema: Value) -> Value {
+    let mut api = api("post", consumes, true);
+    api["paths"]["/items"]["post"]["parameters"][1]["schema"] = schema;
+    api["definitions"] = json!({"Raw": {"type": "string", "format": "binary"}});
+    api
+}
+
+/// What a body gives: its `Content-Type` and content, or the refusal's code.
+type Outcome = Result<(&'static str, &'static str), &'static str>;
+
+async fn check(api: &Value, media: Option<&str>, body: &str, expected: Outcome) {
+    let case = format!("{} media={media:?} {body}", api["paths"]["/items"]["post"]);
+    let made = call(
+        api,
+        &data("post", media),
+        &format!(r#"{{"payload":{body}}}"#),
+    )
+    .await;
+    match expected {
+        Ok((media, content)) => made.sent(&case, Some(media), Some(content)),
+        Err(code) => made.refused(&case, code),
+    }
+}
+
+/// A sole concrete type is the type whatever the schema says, equal to its own row of the
+/// content table; one JSON type among several is chosen in any order; and with a range or
+/// nothing listed the body goes as `application/json`. Types of forms count for nothing.
+#[tokio::test]
+async fn the_declarations_choose_one_type() {
+    let object = || json!({"type": "object"});
+    let sent = |media| Ok((media, BODY));
+    for (consumes, schema, body, expected) in [
+        (Some(&[JSON, TEXT][..]), object(), BODY, sent(JSON)),
+        (Some(&[TEXT, JSON]), object(), BODY, sent(JSON)),
+        (Some(&[TAR, VENDOR]), object(), BODY, sent(VENDOR)),
+        (Some(&[TEXT_JSON, JSON, TEXT]), object(), BODY, sent(JSON)),
+        (Some(&[TEXT_JSON, TEXT]), object(), BODY, sent(TEXT_JSON)),
+        (Some(&[FORM, JSON, MULTIPART]), object(), BODY, sent(JSON)),
+        (Some(&[JSON, "*/*"]), object(), BODY, sent(JSON)),
+        (Some(&["application/*"]), object(), BODY, sent(JSON)),
+        (None, object(), BODY, sent(JSON)),
+        (Some(&[]), object(), BODY, sent(JSON)),
+        (None, json!({}), BODY, sent(JSON)),
+        // A sole type beside a form's is still the only one open to the body.
+        (Some(&[MULTIPART, VENDOR]), object(), BODY, sent(VENDOR)),
+        // Text is the string itself, and any type but JSON and text the octets of its Base64.
+        (
+            Some(&[TEXT]),
+            json!({"type": "string"}),
+            r#""hi""#,
+            Ok((TEXT, "hi")),
+        ),
+        (
+            Some(&["text/xml"]),
+            json!({}),
+            r#""<a/>""#,
+            Ok(("text/xml", "<a/>")),
+        ),
+        (
+            Some(&[TAR]),
+            json!({"$ref": "#/definitions/Raw"}),
+            r#""aGk=""#,
+            Ok((TAR, "hi")),
+        ),
+        (Some(&["application/xml"]), object(), BODY, Err(UNSENDABLE)),
+        (Some(&[TAR]), json!({}), r#""not Base64""#, Err(UNSENDABLE)),
+        // Nothing chooses between types none of which is JSON, or between two JSON types.
+        (Some(&[TEXT, TAR]), object(), BODY, Err(UNCHOSEN)),
+        (Some(&[JSON, VENDOR]), object(), BODY, Err(UNCHOSEN)),
+        (Some(&["text/*"]), json!({}), r#""hi""#, Err(UNCHOSEN)),
+    ] {
+        check(&typed(consumes, schema), None, body, expected).await;
+    }
+}
+
+/// A string or binary schema leaves the choice open where another type listed, or any type
+/// when none is, would carry the value as it is. `media` then chooses either.
+#[tokio::test]
+async fn a_string_or_binary_schema_beside_text_or_octets_needs_media() {
+    let string = || json!({"type": "string"});
+    let raw = || json!({"$ref": "#/definitions/Raw"});
+    let sent = Ok((JSON, r#""aGk=""#));
+    let held = Err(UNCHOSEN);
+    for (consumes, schema, expected) in [
+        (None, string(), held),
+        (None, json!({"type": ["null", "string"]}), held),
+        (None, json!({"allOf": [raw()]}), held),
+        (None, json!({"format": "binary"}), held),
+        (None, json!({"$ref": "#/definitions/Gone"}), held),
+        (Some(&[JSON, TEXT][..]), string(), held),
+        (Some(&[JSON, "text/*"]), string(), held),
+        (Some(&[JSON, TAR]), raw(), held),
+        (Some(&["application/*"]), raw(), held),
+        // Nothing listed carries the string itself, or another binary type.
+        (Some(&[JSON, TAR]), string(), sent),
+        (Some(&[JSON, TEXT_JSON]), raw(), sent),
+        (Some(&["application/*"]), string(), sent),
+        (Some(&[JSON, FORM]), raw(), sent),
+        (Some(&[JSON]), raw(), sent),
+        // The schema's own type rules a string out, whatever a reference beside it hides.
+        (
             None,
-            Some(vec![]),
-            Some(vec![TAR]),
-            Some(vec![TEXT, "application/octet-stream"]),
-            Some(vec![FORM]),
-            Some(vec!["application/*"]),
-            Some(vec![TEXT_JSON, TEXT]),
-        ] {
-            cases.push((method, consumes));
+            json!({"type": "array", "allOf": [{"$ref": "#/definitions/Gone"}]}),
+            Ok((JSON, r#""aGk=""#)),
+        ),
+    ] {
+        let api = typed(consumes, schema);
+        check(&api, None, r#""aGk=""#, expected).await;
+        check(&api, Some(JSON), r#""aGk=""#, sent).await;
+    }
+    check(
+        &typed(None, string()),
+        Some(TEXT),
+        r#""aGk=""#,
+        Ok((TEXT, "aGk=")),
+    )
+    .await;
+    check(&typed(None, raw()), Some(TAR), r#""aGk=""#, Ok((TAR, "hi"))).await;
+}
+
+/// `media` names a listed type, or any type but a form's when none is listed.
+#[tokio::test]
+async fn media_names_a_listed_type() {
+    let listed = typed(Some(&[JSON, TEXT, FORM]), json!({"type": "string"}));
+    check(&listed, Some(TEXT), r#""hi""#, Ok((TEXT, "hi"))).await;
+    check(&listed, Some(TAR), r#""aGk=""#, Err("media-unmatched")).await;
+    let range = typed(Some(&["application/*"]), json!({"type": "object"}));
+    check(&range, Some(VENDOR), BODY, Ok((VENDOR, BODY))).await;
+    let open = typed(None, json!({"type": "object"}));
+    check(&open, Some(VENDOR), BODY, Ok((VENDOR, BODY))).await;
+    for api in [&listed, &range, &open] {
+        check(api, Some(FORM), r#"{"a":"b"}"#, Err(UNSENDABLE)).await;
+    }
+    let wildcard = typed(Some(&["*/*"]), json!({"type": "object"}));
+    check(&wildcard, Some(MULTIPART), r#"{"a":"b"}"#, Err(UNSENDABLE)).await;
+}
+
+/// A pull offers the body under the type the declarations choose, and leaves one they leave
+/// open to the author, in the words of `consumes` (OA20-045).
+#[tokio::test]
+async fn a_pull_offers_what_the_declarations_choose() {
+    for (consumes, schema) in [
+        (Some(&[TEXT, JSON][..]), json!({"type": "object"})),
+        (Some(&[FORM, JSON]), json!({"type": "object"})),
+        (None, json!({"type": "object"})),
+        (Some(&[JSON]), json!({"type": "string"})),
+    ] {
+        let api = typed(consumes, schema);
+        let pulled = pull(&sdk::source_data(&api, None)).await;
+        let result = sdk::result_json(&pulled.result);
+        let key = sdk::binding_for(&pulled.result, "/items", "post")
+            .unwrap_or_else(|| panic!("{consumes:?}: {result}"));
+        let written = &result["additions"]["bindings"][key.as_str()]["data"]["media"];
+        assert!(written.is_null(), "{consumes:?}");
+        let request = BindingRequest::new(pulled.document.clone(), key.as_str());
+        let made = call_request(request, &supplied()).await;
+        made.sent(&format!("{consumes:?}"), Some(JSON), Some(BODY));
+        let (row, _) = repull(pulled.document, &key).await;
+        assert_eq!(row["status"], "current", "{consumes:?}: {row}");
+    }
+    for (consumes, schema) in [
+        (None, json!({"type": "string"})),
+        (Some(&[JSON, TEXT][..]), json!({"type": "string"})),
+        (Some(&[VENDOR, JSON]), json!({"type": "object"})),
+        (Some(&[TEXT, TAR]), json!({"type": "object"})),
+    ] {
+        let mut api = typed(consumes, schema);
+        let pulled = pull(&sdk::source_data(&api, None)).await;
+        let result = sdk::result_json(&pulled.result);
+        let omitted = &result["report"]["omitted"][0];
+        let code = format!("openbindings.openapi.{UNCHOSEN}");
+        assert_eq!(omitted["reasonCode"], code.as_str(), "{omitted}");
+        for entry in consumes.into_iter().flatten() {
+            assert!(omitted["message"].as_str().unwrap().contains(entry));
         }
-    }
-    for consumes in [vec![TAR, TEXT], vec![VENDOR, "*/*"], vec![VENDOR, FORM]] {
-        cases.push(("patch", Some(consumes)));
-    }
-    cases
-}
-
-#[tokio::test]
-async fn an_unsendable_optional_body_leaves_the_operation_usable_without_it() {
-    for (method, consumes) in unsendable() {
-        let case = format!("{method} {consumes:?}");
-        let api = api(method, consumes.as_deref(), false);
-        offered_without_its_body(&api, method, "preview cannot send", &case).await;
-        // A stored binding that places the body works without it, whatever its media.
-        for media in [None, Some(JSON), Some(TAR)] {
-            let case = format!("{case} media={media:?}");
-            let data = data(method, media);
-            let request = BindingRequest::new(stored(&api, &data), sdk::BINDING);
-            assert!(matches!(preflight(&request), Preflight::Ready), "{case}");
-            call_request(request, "{}").await.sent(&case, None, None);
-            let refused = call(&api, &data, &supplied()).await;
-            refused.refused(&case, UNIMPLEMENTED);
-            assert!(
-                refused.said.contains("preview cannot send"),
-                "{case}: {refused:?}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_constant_unsendable_body_is_refused_by_preflight_and_call() {
-    for (method, consumes) in unsendable() {
-        let case = format!("{method} {consumes:?}");
-        let api = api(method, consumes.as_deref(), false);
-        let data = json!({"path": "/items", "method": method, "input": {"body": {"const": {}}}});
-        let request = BindingRequest::new(stored(&api, &data), sdk::BINDING);
-        let Preflight::Refused(why) = preflight(&request) else {
-            panic!("{case}: the preflight does not refuse")
-        };
-        assert_eq!(why.code(), UNIMPLEMENTED, "{case}");
-        call_request(request, "{}")
-            .await
-            .refused(&case, UNIMPLEMENTED);
-    }
-}
-
-#[tokio::test]
-async fn a_refresh_keeps_an_authored_body_the_preview_cannot_send() {
-    for (method, consumes) in unsendable() {
-        for media in [None, Some(JSON)] {
-            let case = format!("{method} {consumes:?} media={media:?}");
-            let api = api(method, consumes.as_deref(), false);
-            let held = stored(&api, &data(method, media));
-            let (row, after) = repull(held.clone(), sdk::BINDING).await;
-            assert_eq!(row["status"], "unassessed", "{case}: {row}");
-            assert_eq!(
-                row["reasonCode"],
-                format!("openbindings.openapi.{UNIMPLEMENTED}"),
-                "{case}: {row}"
-            );
-            assert!(row.get("proposal").is_none(), "{case}: {row}");
-            assert_eq!(after.value().text(), held.value().text(), "{case}");
-        }
-    }
-}
-
-/// Mixed lists with a JSON entry, each with a JSON type it declares.
-const MIXED: [(&[&str], &str); 6] = [
-    (&[JSON, TEXT], JSON),
-    (&[TEXT, JSON], JSON),
-    (&[VENDOR, TAR], VENDOR),
-    (&[JSON, FORM, "multipart/form-data"], JSON),
-    (&[JSON, "*/*"], JSON),
-    (&[TEXT_JSON, JSON, TEXT], JSON),
-];
-
-#[tokio::test]
-async fn explicit_media_elects_a_declared_json_entry_for_an_optional_body() {
-    for method in ["post", "put"] {
-        for (consumes, media) in MIXED {
-            let case = format!("{method} {consumes:?}");
-            let api = api(method, Some(consumes), false);
-            // Pull offers the operation without the body and names the missing choice.
-            offered_without_its_body(&api, method, "Set the binding's media", &case).await;
-            // Without a choice only a supplied body is refused.
-            let open = data(method, None);
-            call(&api, &open, "{}").await.sent(&case, None, None);
-            call(&api, &open, &supplied())
-                .await
-                .refused(&case, UNCHOSEN);
-            let (row, _) = repull(stored(&api, &open), sdk::BINDING).await;
-            assert_eq!(row["status"], "unassessed", "{case}: {row}");
-            assert!(row.get("proposal").is_none(), "{case}: {row}");
-            // The JSON entry is sent as named, and a refresh keeps it.
-            let elected = data(method, Some(media));
-            let request = BindingRequest::new(stored(&api, &elected), sdk::BINDING);
-            assert!(matches!(preflight(&request), Preflight::Ready), "{case}");
-            call(&api, &elected, &supplied())
-                .await
-                .sent(&case, Some(media), Some(BODY));
-            call(&api, &elected, "{}").await.sent(&case, None, None);
-            let (row, after) = repull(stored(&api, &elected), sdk::BINDING).await;
-            assert_ne!(row["status"], "unassessed", "{case}: {row}");
-            let kept: Value = serde_json_compat::from_str(&after.value().text()).unwrap();
-            assert_eq!(
-                kept["bindings"][sdk::BINDING]["data"]["media"],
-                media,
-                "{case}: {row}"
-            );
-            // Any other declared type refuses only a supplied body, and names itself.
-            for other in consumes
-                .iter()
-                .filter(|other| !other.contains('*') && **other != media)
-            {
-                let case = format!("{case} media={other}");
-                let data = data(method, Some(other));
-                call(&api, &data, "{}").await.sent(&case, None, None);
-                let refused = call(&api, &data, &supplied()).await;
-                refused.refused(&case, UNIMPLEMENTED);
-                assert!(refused.said.contains(other), "{case}: {refused:?}");
+        // A refresh chooses none for a binding without `media` either, and keeps the author's.
+        for (media, status) in [(None, "unassessed"), (Some(JSON), "current")] {
+            if media.is_some() && consumes.is_some_and(|c| !c.contains(&JSON)) {
+                continue;
+            }
+            for required in [true, false] {
+                api["paths"]["/items"]["post"]["parameters"][1]["required"] = json!(required);
+                let (row, _) = repull(stored(&api, &data("post", media)), sdk::BINDING).await;
+                let written = &row["proposal"]["data"]["media"];
+                assert!(written.is_null() || written.as_str() == media, "{row}");
+                if media.is_none() {
+                    assert_eq!(row["status"], status, "{consumes:?}: {row}");
+                }
             }
         }
     }
-    // A type only the range beside the JSON entry admits is not a declared entry.
-    let api = api("post", Some(&[JSON, "*/*"]), false);
-    call(&api, &data("post", Some(VENDOR)), &supplied())
-        .await
-        .refused("a type under the range", UNIMPLEMENTED);
 }
 
+/// The client counts an entry listed twice as two, so a body beside one is refused, at the list.
 #[tokio::test]
-async fn a_required_body_keeps_its_refusals() {
-    for (method, consumes) in unsendable() {
-        let case = format!("{method} {consumes:?}");
-        let api = api(method, consumes.as_deref(), true);
-        let pulled = pull(&sdk::source_data(&api, None)).await;
-        assert!(sdk::added(&pulled.result).is_empty(), "{case}");
-        for input in ["{}", &supplied()] {
-            // A required body can still be sent as `text/json`, so it asks for the choice.
-            let code = match &consumes {
-                Some(consumes) if consumes.contains(&TEXT_JSON) => UNCHOSEN,
-                _ => UNIMPLEMENTED,
-            };
-            call(&api, &data(method, None), input)
-                .await
-                .refused(&case, code);
-        }
-    }
-    for (consumes, code) in [
-        (vec![JSON, TEXT], UNCHOSEN),
-        (vec![JSON, FORM], UNIMPLEMENTED),
-        (vec![JSON, "*/*"], UNIMPLEMENTED),
+async fn a_type_listed_twice_is_named_where_it_is_listed() {
+    let api = api("post", Some(&[JSON, JSON]), true);
+    let request = BindingRequest::new(stored(&api, &data("post", None)), sdk::BINDING);
+    let Preflight::Refused(why) = preflight(&request) else {
+        panic!("check must refuse");
+    };
+    assert!(why.message().unwrap().contains("lists a media type twice"));
+    assert_eq!(why.remedy().target(), "/paths/~1items/post/consumes");
+    let pulled = pull(&sdk::source_data(&api, None)).await;
+    let omitted = &sdk::result_json(&pulled.result)["report"]["omitted"][0];
+    assert_eq!(omitted["status"], "implementation-unsupported", "{omitted}");
+}
+
+/// An optional body that only a form's type could carry, or whose type stays open, leaves the
+/// operation usable without it.
+#[tokio::test]
+async fn an_unsendable_optional_body_leaves_the_operation_usable_without_it() {
+    for (method, consumes, why, code) in [
+        ("post", vec![FORM], "formData", UNSENDABLE),
+        ("delete", vec![FORM, MULTIPART], "formData", UNSENDABLE),
+        (
+            "patch",
+            vec![TAR, TEXT],
+            "the binding's media must name a concrete type",
+            UNCHOSEN,
+        ),
+        (
+            "patch",
+            vec![VENDOR, "*/*"],
+            "the binding's media must name a concrete type",
+            UNCHOSEN,
+        ),
     ] {
-        let api = api("post", Some(&consumes), true);
-        for input in ["{}", &supplied()] {
-            call(&api, &data("post", None), input)
-                .await
-                .refused(&format!("{consumes:?}"), code);
-        }
+        let case = format!("{method} {consumes:?}");
+        let optional = api(method, Some(&consumes), false);
+        offered_without_its_body(&optional, method, why, &case).await;
+        let data = data(method, None);
+        call(&optional, &data, "{}").await.sent(&case, None, None);
+        call(&optional, &data, &supplied())
+            .await
+            .refused(&case, code);
+        let required = api(method, Some(&consumes), true);
+        let pulled = pull(&sdk::source_data(&required, None)).await;
+        assert!(sdk::added(&pulled.result).is_empty(), "{case}");
+        let code = match code {
+            UNSENDABLE => "request-body-form-excluded",
+            code => code,
+        };
+        let omitted = &sdk::result_json(&pulled.result)["report"]["omitted"][0]["reasonCode"];
+        assert_eq!(omitted, &format!("openbindings.openapi.{code}"), "{case}");
+        call(&required, &data, &supplied())
+            .await
+            .refused(&case, code);
     }
+    // A PATCH whose one type stands beside a form's has only that format.
+    call(
+        &api("patch", Some(&[VENDOR, FORM]), true),
+        &data("patch", None),
+        &supplied(),
+    )
+    .await
+    .sent("patch beside a form", Some(VENDOR), Some(BODY));
 }
 
-/// Form fields are another feature, and an operation declaring them stays refused. So does
-/// one whose `consumes` holds text that is no media type, which the client does not describe.
+/// An operation whose `consumes` holds text that is no media type, which the client does not
+/// describe, stays refused.
 #[tokio::test]
-async fn form_fields_and_malformed_consumes_stay_refused() {
+async fn malformed_consumes_stays_refused() {
     let malformed = api("post", Some(&[JSON, "not a type"]), false);
     let pulled = pull(&sdk::source_data(&malformed, None)).await;
     assert!(sdk::added(&pulled.result).is_empty());
@@ -336,44 +418,51 @@ async fn form_fields_and_malformed_consumes_stay_refused() {
         let result = call(&malformed, &data("post", Some(JSON)), input).await;
         assert!(!result.completed && result.sent.is_empty(), "{result:?}");
     }
-    let mut api = api("post", Some(&[FORM]), false);
-    api["paths"]["/items"]["post"]["parameters"][1] =
-        json!({"name": "f", "in": "formData", "type": "string"});
-    let pulled = pull(&sdk::source_data(&api, None)).await;
-    assert!(sdk::added(&pulled.result).is_empty());
-    let data = json!({"path": "/items", "method": "post"});
-    call(&api, &data, "{}")
-        .await
-        .refused("optional formData", UNIMPLEMENTED);
 }
 
-/// The nine operations of the unmodified Moby v1.47 description whose optional body once
-/// refused every call: path, input for the required parameters, and whether JSON is offered.
-const MOBY: [(&str, &str, bool); 9] = [
-    ("/build", "{}", false),
-    ("/images/create", "{}", false),
-    ("/images/load", "{}", false),
-    ("/plugins/create", r#"{"query":{"name":"n"}}"#, false),
-    ("/plugins/pull", r#"{"query":{"remote":"r"}}"#, true),
+/// Nine operations of the unmodified Moby v1.47 description with an optional body: path,
+/// input for the required parameters, a body, and what a call giving that body sends without
+/// `media`, or the refusal. `/build` declares octets and a `Content-Type` parameter that
+/// admits only a tar.
+const MOBY: [(&str, &str, &str, Outcome); 9] = [
+    ("/build", "{}", r#""e30=""#, Err(UNSENDABLE)),
+    ("/images/create", "{}", r#""e30=""#, Err(UNCHOSEN)),
+    ("/images/load", "{}", r#""e30=""#, Ok((TAR, "{}"))),
+    (
+        "/plugins/create",
+        r#"{"query":{"name":"n"}}"#,
+        r#""e30=""#,
+        Ok((TAR, "{}")),
+    ),
+    (
+        "/plugins/pull",
+        r#"{"query":{"remote":"r"}}"#,
+        "[]",
+        Ok((JSON, "[]")),
+    ),
     (
         "/plugins/{name}/upgrade",
         r#"{"path":{"name":"n"},"query":{"remote":"r"}}"#,
-        true,
+        "[]",
+        Ok((JSON, "[]")),
     ),
     (
         "/nodes/{id}/update",
         r#"{"path":{"id":"i"},"query":{"version":7}}"#,
-        true,
+        "{}",
+        Ok((JSON, "{}")),
     ),
     (
         "/secrets/{id}/update",
         r#"{"path":{"id":"i"},"query":{"version":7}}"#,
-        true,
+        "{}",
+        Ok((JSON, "{}")),
     ),
     (
         "/configs/{id}/update",
         r#"{"path":{"id":"i"},"query":{"version":7}}"#,
-        true,
+        "{}",
+        Ok((JSON, "{}")),
     ),
 ];
 
@@ -385,12 +474,11 @@ fn original(name: &str) -> String {
 
 #[tokio::test]
 #[ignore = "requires the publisher original moby.yaml in ORIGINALS"]
-async fn moby_operations_work_without_their_optional_body() {
+async fn moby_operations_work_with_and_without_their_optional_body() {
     let source = json!({"document": original("moby.yaml")}).to_string();
     let pulled = pull(&source).await;
     let context = json!({"server": {"baseUrl": "https://chosen.example/v1.47"}});
-    let mut keys = vec![];
-    for (path, input, json_offered) in MOBY {
+    for (path, input, body, expected) in MOBY {
         let native = |media: Option<&str>| {
             let mut data = json!({"path": path, "method": "post"});
             if let Some(media) = media {
@@ -398,53 +486,27 @@ async fn moby_operations_work_without_their_optional_body() {
             }
             sdk::request(KIND_20, &source, &data, Some(&context))
         };
-        let key = sdk::binding_for(&pulled.result, path, "post");
-        let bodiless = call_request(native(None), input).await;
-        println!(
-            "{path}: proposed={} bodiless={} {}",
-            key.is_some(),
-            bodiless.completed,
-            bodiless.said
-        );
-        // Its comma-joined `changes` array is a separate limit of the preview.
-        if path == "/images/create" && !bodiless.completed {
-            bodiless.refused(path, UNIMPLEMENTED);
-            assert!(bodiless.said.contains("arrays"), "{bodiless:?}");
-            assert!(key.is_none());
-            continue;
-        }
         assert!(
             matches!(preflight(&native(None)), Preflight::Ready),
             "{path}"
         );
-        bodiless.sent(path, None, None);
-        let mut with_body: Value = serde_json_compat::from_str(input).unwrap();
-        with_body["body"] = if path.ends_with("/update") {
-            json!({"Name": "x"})
-        } else if json_offered {
-            json!([])
-        } else {
-            json!("e30=")
-        };
-        let body = with_body["body"].to_string();
-        let with_body = with_body.to_string();
-        let code = if json_offered {
-            UNCHOSEN
-        } else {
-            UNIMPLEMENTED
-        };
-        call_request(native(None), &with_body)
+        call_request(native(None), input)
             .await
-            .refused(path, code);
-        let elected = call_request(native(Some(JSON)), &with_body).await;
-        if json_offered {
-            elected.sent(path, Some(JSON), Some(&body));
-        } else {
-            elected.refused(path, UNIMPLEMENTED);
+            .sent(path, None, None);
+        let mut with_body: Value = serde_json_compat::from_str(input).unwrap();
+        with_body["body"] = serde_json_compat::from_str(body).unwrap();
+        let with_body = with_body.to_string();
+        let made = call_request(native(None), &with_body).await;
+        match expected {
+            Ok((media, content)) => made.sent(path, Some(media), Some(content)),
+            Err(code) => made.refused(path, code),
         }
-        keys.push(key.unwrap_or_else(|| panic!("{path} is proposed")));
-    }
-    for key in keys {
+        if expected == Err(UNCHOSEN) {
+            let elected = call_request(native(Some(TEXT)), &with_body).await;
+            elected.sent(path, Some(TEXT), Some("e30="));
+        }
+        let key = sdk::binding_for(&pulled.result, path, "post")
+            .unwrap_or_else(|| panic!("{path} is proposed"));
         let (row, _) = repull(pulled.document.clone(), &key).await;
         assert_eq!(row["status"], "current", "{row}");
     }

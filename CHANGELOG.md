@@ -58,6 +58,24 @@
   a text part without a name. A pull that adds a binding now says so for each member sent as a file,
   and gives the slot that would name it. A name that cannot be sent refuses the call as `file-name-unsendable`.
 
+- Send Swagger 2.0 forms. The native request takes `formData`, and a member map slots for it. A form
+  goes URL-encoded or as `multipart/form-data`, as `consumes` and its files decide. A file is
+  Base64 in the input and takes its name from `filename` and its type from `partMedia`. An operation
+  with a `formData` parameter was refused.
+
+- Take one string, number or boolean for a Swagger 2.0 array parameter as its one item. It was
+  refused.
+
+- Send a Swagger 2.0 body whatever `consumes` lists. JSON is chosen beside other types, and where
+  none is listed, unless the body's schema says a string or binary value that another type would
+  carry as it is; then the binding's `media` chooses. Text goes as the string and any other type as
+  the octets of its Base64. The preview sent only JSON, and needed `media` for an optional body
+  beside another type. A pull no longer writes a `media` that a Swagger 2.0 description leaves open.
+  It names the types listed.
+
+- Offer only the Swagger 2.0 servers that context `server.url` can name when the URL it gives is none
+  of them. With none left, the call asks for a base URL.
+
 - Follow a redirect that repeats at another origin an API key written in the binding's path. The
   description publishes that key, so it is no caller's credential. The 3xx was the final response.
   A 401 after a redirect that left the key out says so.
@@ -65,6 +83,10 @@
 - Name no possible rename in a pull that stopped looking for them. Past the limit on comparisons it
   could name one operation where a full search names two. The report now says that the search
   stopped.
+
+- Add `PreparedSource::request_line`, which gives the method and path of one binding's request
+  without input, context or network. A host can compare two versions and show that a `GET /orders`
+  became a `DELETE /orders`.
 
 - Answer `implicit_request_media` for a body under any method, so that a refresh can warn
   when its format comes open, such as that of a Swagger 2.0 DELETE. It answered for
