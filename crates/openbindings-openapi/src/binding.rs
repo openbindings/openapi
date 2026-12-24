@@ -189,8 +189,7 @@ impl BindingData<'_> {
         if self.media.is_none()
             && let Some(body) = profile.body.as_ref().filter(|b| {
                 b.sole_malformed && !b.by_format()
-                    || (b.explicit_swagger_json || b.unelected_before_input())
-                        && profile.body_required
+                    || b.unelected_before_input() && profile.body_required
             })
         {
             return Some((
@@ -223,9 +222,6 @@ impl BindingData<'_> {
                 Remedy::binding_data("/media"),
             )),
             // An optional body stays omissible, and only a call that supplies it is refused.
-            Some(body) if profile.body_required => body
-                .unimplemented(Some(media))
-                .map(|(said, remedy)| ("swagger-profile-unimplemented", said, remedy)),
             Some(_) => None,
         }
     }

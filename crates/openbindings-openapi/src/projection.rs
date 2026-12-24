@@ -2403,10 +2403,7 @@ impl<'a> Projector<'a> {
             let member = match (input_row, schema, projected) {
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
-                        let media = binding.and_then(|b| b.media.as_deref());
-                        if let Some((said, remedy)) = requested.unimplemented(media) {
-                            Some((said.to_string(), Some(remedy)))
-                        } else if non_object_forms {
+                        if non_object_forms {
                             let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
                             Some((said.to_owned(), None))
                         } else if requested.needs_election()
@@ -2420,6 +2417,15 @@ impl<'a> Projector<'a> {
                             requested
                                 .form_unprojected(written.as_deref(), parts)
                                 .map(|(why, remedy)| (why.into(), remedy))
+                                .or_else(|| {
+                                    // Swagger 2.0 excludes the types of forms (OA20-030).
+                                    let swagger = self.kind == Kind::Swagger20;
+                                    let chosen = binding.and_then(|b| b.media.as_deref());
+                                    let choice = swagger
+                                        .then(|| requested.excluded_choice(chosen))
+                                        .flatten()?;
+                                    Some((choice.cause.to_string(), Some(choice.remedy)))
+                                })
                         }
                     });
                     losses.insert(BODY_LOSS);

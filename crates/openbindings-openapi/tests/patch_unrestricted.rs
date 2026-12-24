@@ -4,9 +4,10 @@
 //! `media`, JSON Patch and Merge Patch among them, is sent as written. An omitted optional
 //! body is sent without `Content-Type`. The body parameter's schema still applies, and a
 //! refresh projects it as it does under a declared sole `*/*`. A form `media` is refused
-//! before any request, since no form reading of that schema is available. A pull
-//! explains the missing media, and a refresh keeps an explicit `media`. Other methods, a
-//! stray `content` object and a `consumes` that is not an array keep their refusals. Each
+//! before any request, since a body is never written as a form. A pull
+//! explains the missing media, and a refresh keeps an explicit `media`. Other methods send
+//! the body as JSON, a stray `content` object is ignored, and a `consumes` that is not an
+//! array keeps its refusal. Each
 //! call drives a real provider over the recording host, so what would reach the wire is
 //! observed and nothing leaves the process.
 #[path = "support/sdk.rs"]
@@ -32,7 +33,6 @@ const PATCH_DOC: &str = r#"[{"op":"remove","path":"/a"}]"#;
 /// A body that sets the property the body schema declares `readOnly`.
 const READ_ONLY_DOC: &str = r#"{"id":"x"}"#;
 const UNCHOSEN: &str = "request-media-unchosen";
-const UNIMPLEMENTED: &str = "swagger-profile-unimplemented";
 const UNCHOSEN_REASON: &str = "openbindings.openapi.request-media-unchosen";
 const UNMATCHED_REASON: &str = "openbindings.openapi.media-unmatched";
 /// What the adapter says of the missing media.
@@ -428,24 +428,26 @@ async fn a_form_media_is_refused_before_any_request() {
 }
 
 #[tokio::test]
-async fn other_methods_and_malformed_declarations_keep_their_refusals() {
+async fn other_methods_go_as_json_and_a_malformed_consumes_stays_refused() {
     for consumes in CONSUMES {
         for method in ["post", "put"] {
             let api = description(consumes, method, true);
-            for media in [None, Some(MERGE)] {
+            for (media, sent) in [(None, JSON), (Some(MERGE), MERGE)] {
                 let case = format!("{consumes:?} {method} {media:?}");
-                let result = call(&api, &binding(method, media), &input(MERGE_DOC)).await;
-                assert_eq!(result.refused(&case), UNIMPLEMENTED, "{case}");
+                call(&api, &binding(method, media), &input(MERGE_DOC))
+                    .await
+                    .sent(&case, method, Some(sent), Some(MERGE_DOC));
             }
         }
         // A stray content object on the body parameter is no consumes.
         let mut api = description(consumes, "patch", false);
         api["paths"]["/items"]["patch"]["parameters"][0]["content"] = json!({MERGE: {}});
-        for media in [None, Some(MERGE)] {
-            let case = format!("{consumes:?} content {media:?}");
-            let result = call(&api, &binding("patch", media), &input(MERGE_DOC)).await;
-            assert_eq!(result.refused(&case), UNIMPLEMENTED, "{case}");
-        }
+        let case = format!("{consumes:?} content");
+        let result = call(&api, &binding("patch", None), &input(MERGE_DOC)).await;
+        assert_eq!(result.refused(&case), UNCHOSEN, "{case}");
+        call(&api, &binding("patch", Some(JSON)), &input(MERGE_DOC))
+            .await
+            .sent(&case, "patch", Some(JSON), Some(MERGE_DOC));
     }
     // A consumes that is not an array declares nothing to read as `*/*`.
     let mut api = description(Consumes::Absent, "patch", false);

@@ -350,9 +350,8 @@ async fn a_json_body_outside_the_content_type_enum_is_refused_before_transport()
     conflicted("explicit media", &api, &mapped(Some(JSON)), &[&[PARAMETER]]).await;
 }
 
-/// Without any `consumes` this preview sends no POST body at all today, so a body beside an
-/// enum excluding JSON stays unsent whichever refusal stops it. The reason, and whether a
-/// call without a body is sent, are left to the support for this case.
+/// Without any `consumes` a body goes as JSON (OA20-048), so one beside an enum excluding
+/// JSON is refused, and a call without it is sent.
 #[tokio::test]
 async fn without_consumes_a_body_beside_an_enum_excluding_json_is_never_sent() {
     for content_type in [
@@ -362,13 +361,7 @@ async fn without_consumes_a_body_beside_an_enum_excluding_json_is_never_sent() {
         let api = swagger(false, None, Some(content_type));
         for binding in [native(), mapped(None), mapped(Some(JSON))] {
             let stage = format!("no consumes through {binding}");
-            attempt(
-                stage,
-                request(KIND_20, &api, &binding, None),
-                &with_body(&binding),
-            )
-            .await
-            .unsent();
+            conflicted(&stage, &api, &binding, &[&[PARAMETER]]).await;
         }
     }
 }
@@ -839,10 +832,9 @@ async fn a_pull_warns_of_a_content_type_enum_the_written_json_body_cannot_satisf
     }
 }
 
-/// An explicit `media` keeps the rules around it. A declared non-JSON alternative stays
-/// unimplemented even where the enum lists it, a required body under several types still
-/// needs `media`, and a type the declaration does not admit stays unmatched. JSON named
-/// explicitly among them is still written, so the enum still excludes it.
+/// An explicit `media` keeps the rules around it. A type the enum lists takes only a value
+/// it can carry, and a type the declaration does not admit stays unmatched. JSON is written
+/// among several types, named or not, so the enum still excludes it.
 #[tokio::test]
 async fn explicit_media_keeps_its_refusals_and_meets_the_enum() {
     let mixed = swagger(true, Some(json!([JSON, TAR])), Some(listed(&[TAR])));
@@ -850,10 +842,10 @@ async fn explicit_media_keeps_its_refusals_and_meets_the_enum() {
     let call = |api: &Value, media: Option<&str>| request(KIND_20, api, &mapped(media), None);
     attempt("a tar media", call(&mixed, Some(TAR)), &body)
         .await
-        .refused_with("swagger-profile-unimplemented");
+        .refused_with("body-unsendable");
     attempt("no media", call(&mixed, None), &body)
         .await
-        .refused_with("request-media-unchosen");
+        .conflict(&[&[PARAMETER], &[CONSUMES]]);
     attempt("a json media", call(&mixed, Some(JSON)), &body)
         .await
         .conflict(&[&[PARAMETER], &[CONSUMES]]);

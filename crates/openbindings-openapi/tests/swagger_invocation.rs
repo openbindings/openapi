@@ -460,17 +460,12 @@ async fn patch(data: &str) {
         predicted(&merge)
     );
     let input = format!(r#"{{"payload":{PAYLOAD},"namespace":"test","name":"local"}}"#);
-    // Without a choice, under an unimplemented profile, or under an undeclared type, the
-    // call is refused, with or without context, and nothing is sent.
+    // Without a choice, with a value the chosen type cannot carry, or under an undeclared
+    // type, the call is refused, with or without context, and nothing is sent.
     for (media, context, input, code) in [
         (None, None, input.as_str(), "request-media-unchosen"),
         (None, Some(&full), input.as_str(), "request-media-unchosen"),
-        (
-            Some(APPLY),
-            Some(&full),
-            r#"{"payload":"e30=","namespace":"test","name":"local"}"#,
-            "swagger-profile-unimplemented",
-        ),
+        (Some(APPLY), Some(&full), input.as_str(), "body-unsendable"),
         (
             Some("application/json"),
             Some(&full),

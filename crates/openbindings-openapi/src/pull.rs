@@ -2304,30 +2304,16 @@ impl<'a> Pull<'a> {
         };
         // A missing or withdrawn election is not authority to choose a replacement.
         let post_or_put = matches!(data.method.as_ref(), "post" | "put");
-        if (profile.body.as_ref().is_some_and(|body| {
-            body.explicit_swagger_json || body.by_format() || body.wildcard_unelected()
-        }) || post_or_put && data.media.is_some()
-            || profile.kind == crate::Kind::Swagger20 && data.method == "patch")
+        if (profile
+            .body
+            .as_ref()
+            .is_some_and(|body| body.by_format() || body.wildcard_unelected())
+            || post_or_put && data.media.is_some()
+            || profile.kind == crate::Kind::Swagger20
+                && (profile.body.is_some() || data.method == "patch"))
             && let Some((code, said, remedy)) = data.request_media_problem(profile)
         {
             return Ok(Err(unassessed(code, &said, &remedy)));
-        }
-        // An optional body the preview cannot send stays the author's to place or drop, as
-        // does a `media` it cannot send one under. Neither is a repair's to remove.
-        if !profile.body_required
-            && let Some((said, remedy)) = profile
-                .body
-                .as_ref()
-                .and_then(|body| body.unimplemented(data.media.as_deref()))
-            && (data.media.is_some()
-                || data.expressions.input.is_some()
-                || data.input.is_some_and(|map| map.get("body").is_some()))
-        {
-            return Ok(Err(unassessed(
-                "swagger-profile-unimplemented",
-                &said,
-                &remedy,
-            )));
         }
         // An election the target no longer declares, or declares twice alike, is the author's
         // to change, required body or optional, in every kind. Removing it, or writing pull's
@@ -5926,18 +5912,23 @@ fn wildcard_request_notice(
     {
         return None;
     }
-    let (range, _) = profile.body.as_ref()?.wildcard_json()?;
+    let body = profile.body.as_ref()?;
+    let (range, _) = body.wildcard_json()?;
+    let mut details = Row::from([("media", J::str("application/json"))]);
+    let declared = if body.unrestricted() {
+        "without consumes".to_owned()
+    } else {
+        details.insert("range", J::str(range));
+        format!("under the declared range {range:?}")
+    };
     Some(notice(
         field,
         "wildcard-request-json",
         &format!(
-            "The kind uses application/json for a supplied request body under the declared range {range:?} when the binding omits media."
+            "The kind uses application/json for a supplied request body {declared} when the binding omits media."
         ),
         None,
-        Row::from([
-            ("range", J::str(range)),
-            ("media", J::str("application/json")),
-        ]),
+        details,
     ))
 }
 

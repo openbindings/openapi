@@ -105,7 +105,9 @@ pub(super) fn match_bindings(
                         .ok()
                         .and_then(|profile| profile.body.as_ref())
                         .is_some_and(|body| {
-                            body.explicit_swagger_json || body.wildcard_unelected()
+                            body.wildcard_unelected()
+                                || prepared.kind == crate::Kind::Swagger20
+                                    && body.unelected_before_input()
                         }))
                 && unit.operation.id().as_deref() == Some(id)
             {

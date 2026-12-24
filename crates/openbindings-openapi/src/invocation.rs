@@ -2748,13 +2748,6 @@ fn content_media<'p>(
             choice.remedy,
         ));
     }
-    if let Some((cause, remedy)) = declared.unimplemented(media) {
-        return Err(refused_because(
-            "swagger-profile-unimplemented",
-            cause,
-            remedy,
-        ));
-    }
     declared.elect(media).ok_or_else(|| {
         // An invalid declaration or a mismatched binding selector is unusable.
         // Without a selector, a supplied body can require a choice (OA31-033).

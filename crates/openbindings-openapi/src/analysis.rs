@@ -2243,18 +2243,6 @@ fn profile(
         if d.responses.is_empty() {
             return Err(incomplete("Swagger 2.0 requires response declarations.").into());
         }
-        // A PATCH body without consumes is read as a sole `*/*`, and any other optional one
-        // is only left out ([`crate::media`]).
-        if form.is_none()
-            && let Some(body) = &d.request_body
-            && body.media.is_empty()
-            && body.required
-            && !(body.media_unrestricted
-                && operation.method() == Method::Patch
-                && body.declaration.target.get("content").is_none())
-        {
-            return Err(incomplete("The Swagger preview supports JSON body parameters. Other payloads remain available for inspection.").into());
-        }
         // The client refuses a collectionFormat Swagger 2.0 does not define, and multi outside
         // a query. The kind does not say how an array inside an array is written.
         let fields = form.iter().flat_map(|form| &form.fields);
