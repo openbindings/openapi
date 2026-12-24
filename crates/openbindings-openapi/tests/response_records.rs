@@ -291,6 +291,7 @@ async fn a_server_that_gives_no_value_is_bounded_in_what_is_held() {
 async fn small_pieces_that_are_always_ready_let_go_of_the_thread() {
     for (media, piece) in [
         (SSE, ": idle\n".to_owned()),
+        (SSE, String::new()),
         (NDJSON, "\n".into()),
         (NDJSON, "\n".repeat(512)),
         (SSE, ": idle\n".repeat(150)),
@@ -308,9 +309,10 @@ async fn small_pieces_that_are_always_ready_let_go_of_the_thread() {
         .await;
         assert_eq!((values, end), (0, Ok(())), "{media}");
         assert_eq!(feed.sent.get(), 20_000);
-        // At most one run of octets a poll, and the piece that waits for the next.
-        let octets = most * feed.chunk.len();
-        assert!(octets <= 8192 + 2 * feed.chunk.len(), "{media} {octets}");
+        // At most one run of octets a poll, begun and ended within a piece, and no empty piece
+        // with another.
+        let run = 8192_usize.checked_div(feed.chunk.len()).unwrap_or(0);
+        assert!(most <= run + 2, "{media} {} {most}", feed.chunk.len());
     }
 }
 

@@ -225,7 +225,8 @@ impl TransportReport {
     /// read no more: a record could not be read or mapped, the chunk was offered before an
     /// earlier one was acknowledged or under another status, or the report was asked about a
     /// second response. Octets of a response [`Self::retain_prefix`] did not admit are
-    /// ignored and acknowledged at once, as is an empty chunk. Offer one chunk at a time.
+    /// ignored and acknowledged at once. An empty chunk is acknowledged once the call has let go
+    /// of its thread. Offer one chunk at a time.
     ///
     /// The invocation keeps polling the host's future while it waits, so a deadline or
     /// failure of the host's own can end the exchange before the chunk is acknowledged: the
@@ -256,11 +257,24 @@ impl TransportReport {
                 return false;
             }
             if bytes.is_empty() {
-                return true;
+                None
+            } else {
+                relay.inbox = Some(bytes.to_vec());
+                relay.owed = true;
+                Some(relay.invocation.take())
             }
-            relay.inbox = Some(bytes.to_vec());
-            relay.owed = true;
-            relay.invocation.take()
+        };
+        let Some(waker) = waker else {
+            // The call never sees it, so a host with nothing but these would keep the thread.
+            let mut let_go = false;
+            return std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut let_go, true) {
+                    return Poll::Ready(!lock(&self.relay).stopped);
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
         };
         if let Some(waker) = waker {
             waker.wake();
