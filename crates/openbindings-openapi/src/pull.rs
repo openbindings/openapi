@@ -5092,12 +5092,13 @@ fn generated_but(
                 let Some(name) = slot.name.as_str() else {
                     return false;
                 };
-                // Pull never writes a slot for a Swagger 2.0 `Content-Type` parameter, so a
-                // map holding one is the author's, kept for review and not rewritten, whether
-                // or not the source still declares the parameter.
+                // Pull writes no slot for a Swagger 2.0 `Content-Type` parameter that a body
+                // fills, so a map holding one is the author's, kept for review and not
+                // rewritten, whether or not the source still declares the parameter.
                 if profile.kind == crate::Kind::Swagger20
                     && location == "header"
-                    && name.eq_ignore_ascii_case("content-type")
+                    && name.eq_ignore_ascii_case(crate::content_type::FIELD)
+                    && projected_slot(projected, &location, &name).is_none()
                 {
                     return false;
                 }
@@ -5844,8 +5845,8 @@ fn parameter_notice(
     // The kind leaves these out whatever the description says, so nothing in it is wrong.
     let ruled = matches!(
         parameter.rule,
-        Some("OA31-063" | "OA31-074" | "OA31-104" | "OA31-108" | "OA31-109")
-    ) || parameter.rule == Some(analysis::UNSENT_GENERATED_CONTENT_TYPE.rule);
+        Some("OA20-031" | "OA31-063" | "OA31-074" | "OA31-104" | "OA31-108" | "OA31-109")
+    );
     let code = if constant {
         projection::CONSTANT_LOSS
     } else {

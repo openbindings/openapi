@@ -344,14 +344,6 @@ pub(crate) const UNSENT_OWN_HEADER: Unsent = Unsent {
     rule: "OA31-104",
     why: "only the request itself sets that field (OA31-104)",
 };
-/// A Swagger 2.0 header parameter named `Content-Type`, ignoring case: the adapter alone
-/// generates that field for a body, so no present value, null, `[]` and `{}` included,
-/// supplies or satisfies it (openapi-2.0 §4.1, §5).
-pub(crate) const UNSENT_GENERATED_CONTENT_TYPE: Unsent = Unsent {
-    class: crate::RefusalClass::CannotBeSent,
-    rule: "OA20-031",
-    why: "this implementation takes no value for Content-Type, and sends the type that consumes or the binding's media gives a body (OA20-031)",
-};
 pub(crate) const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-071",
@@ -881,9 +873,9 @@ pub(crate) struct Profile {
     /// `allowEmptyValue: true`, so a value writing a pair with an empty value refuses
     /// (Swagger 2.0 §6.4.9).
     pub empty_refused: BTreeSet<(&'static str, String)>,
-    /// A Swagger 2.0 target's effective optional `Content-Type` header parameter, whose
-    /// constraints a field generated for a body must respect when it is omitted. `None`
-    /// under 3.x, which ignores such a parameter (OA31-032).
+    /// A Swagger 2.0 target's effective `Content-Type` header parameter, which a field
+    /// generated for a body satisfies and must respect (OA20-031). `None` under 3.x, which
+    /// ignores such a parameter (OA31-032).
     pub content_type: Option<crate::content_type::Declared>,
     /// A Swagger 2.0 target's form, when it declares `formData` parameters. They are also in
     /// `parameters`, under that location. Such a target has no `body`.
@@ -959,6 +951,10 @@ impl Profile {
             72 + kept(a.schemes.keys(), 64)
                 + kept(a.descriptions.keys(), 64)
                 + kept(a.descriptions.values(), 0)
+                + kept(a.unreadable.keys(), 64)
+                + (a.unreadable.values().flatten())
+                    .map(|flow| 48 + flow.cause.len() + flow.pointer.len())
+                    .sum::<usize>()
                 + oauth2.sum::<usize>()
         });
         body.map_or(0, crate::media::RequestMedia::retained_bytes)
@@ -2439,17 +2435,17 @@ fn profile(
         }
         let raw = param.resolved().target;
         // The client's effective list already applies the Operation's header over the Path
-        // Item's whatever its case. A required one is never satisfied by a generated field.
-        if kind == Kind::Swagger20
+        // Item's whatever its case.
+        let typed = kind == Kind::Swagger20
             && location == "header"
-            && compared == "content-type"
-            && !param.required()
-        {
+            && compared == crate::content_type::FIELD;
+        if typed {
             let consumes = consumes(document, operation).map(|list| list.location().pointer);
             content_type = Some(crate::content_type::Declared::read(
                 param.name(),
                 raw.clone(),
                 consumes,
+                param.required(),
             ));
         }
         // A Swagger 2.0 array is written under its `collectionFormat` alone. Swagger 2.0
@@ -2502,7 +2498,9 @@ fn profile(
         // The request itself supplies a required one of these headers (OA31-104).
         let supplied = location == "header"
             && matches!(compared.as_str(), "accept-encoding" | "content-length");
-        let required = param.required() && !supplied;
+        // The type of the content fills a `Content-Type` parameter, so a call lacks a required
+        // one only where it sends none (OA20-031).
+        let required = param.required() && !supplied && !(typed && d.request_body.is_some());
         // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
@@ -2523,28 +2521,11 @@ fn profile(
                     },
                 ));
             }
-            // Swagger 2.0's `Content-Type` is the adapter's to generate. A required one is not
-            // realized, and an optional one only constrains the generated field.
-            let generated = kind == Kind::Swagger20 && lower == "content-type";
-            if generated && required {
-                return Err(ProfileFailure::unsent(
-                    "header-parameter-unusable",
-                    UNSENT_GENERATED_CONTENT_TYPE,
-                    crate::RefusalClass::NotSupported,
-                    message!(
-                        "The required header parameter {:?} cannot be sent: ",
-                        param.name()
-                    ),
-                    raw.location().pointer,
-                ));
-            }
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
             }
             if supplied {
                 unsent(("header", lower.clone()), UNSENT_OWN_HEADER);
-            } else if generated {
-                unsent(("header", lower.clone()), UNSENT_GENERATED_CONTENT_TYPE);
             } else if unsendable_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
             } else if !token(&lower) {
@@ -3136,15 +3117,17 @@ fn alternatives(
                     == Some(true);
             let declared_here = r.declaration.target.source_context().id == source_id;
             let grant = match &r.scheme {
-                SecurityScheme::OAuth2 { flows } => Some(Grant {
+                SecurityScheme::OAuth2 { flows, unreadable } => Some(Grant {
                     name: &r.name,
                     flows: declared_here.then_some(&flows[..]),
+                    readable: unreadable.is_empty(),
                     metadata: None,
                     scopes: &r.scopes,
                 }),
                 SecurityScheme::OpenIdConnect { url } => Some(Grant {
                     name: &r.name,
                     flows: declared_here.then_some(&[][..]),
+                    readable: true,
                     metadata: Some(url),
                     scopes: &r.scopes,
                 }),
@@ -3294,7 +3277,14 @@ fn alternatives(
                 .as_ref()
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty());
-            if matches!(family, Family::Key(_)) || extra.is_some() {
+            let mut broken = Vec::new();
+            if let SecurityScheme::OAuth2 { unreadable, .. } = &r.scheme {
+                broken.extend(
+                    (unreadable.iter())
+                        .map(|error| UnreadableFlow::read(&r.declaration.target, error, swagger)),
+                );
+            }
+            if matches!(family, Family::Key(_)) || extra.is_some() || !broken.is_empty() {
                 let mut text = if let Family::Key(location) = family {
                     let label = if location == "query" {
                         "query parameter"
@@ -3312,7 +3302,17 @@ fn alternatives(
                     text.push_str("\n\n");
                     text.push_str(extra);
                 }
+                for flow in &broken {
+                    text.push_str("\n\n");
+                    text.push_str(&flow.cause);
+                }
+                if !broken.is_empty() {
+                    text.push_str(" Supply a token obtained another way.");
+                }
                 alternative.descriptions.insert(r.name.clone(), text);
+            }
+            if !broken.is_empty() {
+                alternative.unreadable.insert(r.name.clone(), broken);
             }
             alternative.schemes.insert(r.name.clone(), family);
         }
@@ -3521,12 +3521,83 @@ fn oauth2(
     let scopes = described(&requested, flows.iter());
     crate::security::OAuth2 { endpoints, scopes }
 }
+/// An OAuth flow the description declares and nobody can sign in through as written. A
+/// supplied token needs none of it (OA31-023, OA20-039).
+pub(crate) struct UnreadableFlow {
+    /// What is wrong, and where.
+    pub cause: String,
+    pub pointer: String,
+}
+impl UnreadableFlow {
+    fn read(scheme: &Value, error: &dynamic_openapi_client::Diagnostic, swagger: bool) -> Self {
+        let at = |value: &Value| value.location().pointer;
+        let pointer = (error.location()).map_or_else(|| at(scheme), |at| at.pointer.clone());
+        let within = |value: &Value| {
+            (pointer.strip_prefix(at(value).as_str()))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        // The flow at fault, and its name.
+        let (flow, name) = if swagger {
+            let name = scheme.get("flow");
+            let name = name.as_ref().and_then(|v| v.as_str().map(str::to_owned));
+            (Some(scheme.clone()), name)
+        } else {
+            let flows = scheme.get("flows");
+            let held = flows
+                .as_ref()
+                .and_then(|flows| flows.members()?.find(|(_, flow)| within(flow)));
+            match held {
+                Some((name, flow)) => (Some(flow), Some(name.to_owned())),
+                None => (None, None),
+            }
+        };
+        let mut lacking = Vec::new();
+        if let Some(flow) = &flow {
+            let known = match name.as_deref() {
+                Some("implicit") => &["authorizationUrl"][..],
+                Some("password") => &["tokenUrl"],
+                Some("application") if swagger => &["tokenUrl"],
+                Some("clientCredentials") if !swagger => &["tokenUrl"],
+                Some("accessCode") if swagger => &["authorizationUrl", "tokenUrl"],
+                Some("authorizationCode") if !swagger => &["authorizationUrl", "tokenUrl"],
+                Some("deviceAuthorization") if !swagger => &["deviceAuthorizationUrl", "tokenUrl"],
+                _ => &[],
+            };
+            if swagger && known.is_empty() {
+                lacking.push("flow");
+            }
+            let text = |key: &&str| flow.get(key).is_none_or(|v| v.as_str().is_none());
+            lacking.extend(known.iter().copied().filter(text));
+            if flow.get("scopes").is_none_or(|v| v.members().is_none()) {
+                lacking.push("scopes");
+            }
+        } else {
+            lacking.push("flows");
+        }
+        // A sound set of members leaves the value the reader stopped at.
+        let cause = if lacking.is_empty() {
+            format!(
+                "Nobody can sign in through the OAuth flow declared here: the value at {pointer} is not valid."
+            )
+        } else {
+            let place = flow.as_ref().map_or_else(|| at(scheme), at);
+            let lacking: Vec<_> = lacking.into_iter().map(crate::stop::quoted).collect();
+            format!(
+                "Nobody can sign in through the OAuth flow at {place}: it has no valid {}.",
+                lacking.join(" or ")
+            )
+        };
+        Self { cause, pointer }
+    }
+}
 /// One OAuth or OpenID Connect scheme a credential satisfies.
 struct Grant<'a> {
     name: &'a str,
     /// Its flows, none for OpenID Connect, and `None` for a scheme declared outside the
     /// entry document, whose URLs are never taken.
     flows: Option<&'a [dynamic_openapi_client::inspect::OAuthFlowDescription]>,
+    /// Whether `flows` holds every flow it declares.
+    readable: bool,
     /// An OpenID Connect scheme's discovery URL.
     metadata: Option<&'a str>,
     scopes: &'a [String],
@@ -3570,6 +3641,10 @@ fn acquisition(oauth2: &mut BTreeMap<String, crate::security::OAuth2>, grants: &
         );
         let mut seen = BTreeSet::new();
         for grant in grants {
+            // A flow that cannot be read may name another server.
+            if !grant.readable {
+                return None;
+            }
             let mut evidence = false;
             for f in grant.flows? {
                 for (key, url, own) in [

@@ -20,6 +20,8 @@ enum Kind {
     ObiDocument,
     Context,
     Input,
+    /// An input value that is missing, not wrong.
+    MissingInput,
     RuledLimit,
     ImplementationLimit,
     Implementation,
@@ -67,7 +69,7 @@ impl Remedy {
             Kind::BindingData => "bindingData",
             Kind::ObiDocument => "obiDocument",
             Kind::Context => "context",
-            Kind::Input => "input",
+            Kind::Input | Kind::MissingInput => "input",
             Kind::RuledLimit => "ruledLimit",
             Kind::ImplementationLimit => "implementationLimit",
             Kind::Implementation => "implementation",
@@ -104,6 +106,14 @@ impl Remedy {
         self
     }
 
+    /// The input gives no value here, so there is none to correct.
+    pub(crate) fn missing(mut self) -> Self {
+        if self.kind == Kind::Input {
+            self.kind = Kind::MissingInput;
+        }
+        self
+    }
+
     pub(crate) fn limit_setting(&self) -> Option<&'static str> {
         match (self.kind, &self.target) {
             (Kind::ImplementationLimit, Cow::Borrowed(setting)) => Some(*setting),
@@ -133,6 +143,7 @@ impl Remedy {
             Kind::ObiDocument => ("Correct the OBI document at ", "."),
             Kind::Context => ("Set context at ", "."),
             Kind::Input => ("Correct the invocation input at ", "."),
+            Kind::MissingInput => ("Give it a value in the invocation input at ", "."),
             Kind::RuledLimit => ("Keep the request within ", "."),
             Kind::ImplementationLimit => ("Reduce the work or raise ", "."),
             Kind::Implementation => ("Use an implementation that supports ", "."),

@@ -2235,6 +2235,16 @@ impl<'a> Projector<'a> {
                 ));
             }
         }
+        let mut told = BTreeSet::new();
+        for flow in (profile.security.iter()).flat_map(|a| a.unreadable.values().flatten()) {
+            if !told.insert((&flow.pointer, &flow.cause)) {
+                continue;
+            }
+            let message = format!("{} A call takes a token obtained another way.", flow.cause);
+            self.charge(message.len())?;
+            let remedy = crate::Remedy::description(flow.pointer.clone());
+            notes.push(("oauth-flow-unreadable", message, Some(remedy)));
+        }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(
                 "The server URL {} is relative (OA31-090). It starts with a host name, so it may be missing a scheme.",
@@ -3256,8 +3266,28 @@ impl<'a> Projector<'a> {
             };
             let slot = (location, compared);
             let unsent = profile.unsendable.get(&slot);
-            let supplied = (param.required() && unsent == Some(&analysis::UNSENT_OWN_HEADER))
-                .then_some("the request supplies it (OA31-104)");
+            // The type of a body fills a Swagger 2.0 `Content-Type` parameter (OA20-031). Only a
+            // required one beside a body that can be left out is the caller's to give.
+            let typed = profile.content_type.is_some()
+                && slot == ("header", crate::content_type::FIELD.into())
+                && d.request_body.is_some();
+            let always = profile.body_required
+                || (profile.form.iter().flat_map(|form| &form.fields)).any(|field| field.required);
+            if typed && !param.required() {
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA20-031"),
+                    why: "it goes with the media type of the body (OA20-031)".into(),
+                });
+                continue;
+            }
+            let supplied = if typed && always {
+                Some("the media type of the body supplies it (OA20-031)")
+            } else {
+                (param.required() && unsent == Some(&analysis::UNSENT_OWN_HEADER))
+                    .then_some("the request supplies it (OA31-104)")
+            };
             if let Some(why) = profile.unavailable.get(&slot).copied().or(supplied) {
                 let message = format!(
                     "Pull omits the {location} parameter {} because {why}.",
@@ -3466,7 +3496,7 @@ impl<'a> Projector<'a> {
                     nested: None,
                 });
             }
-            let required = param.required() && param.api_keys.is_empty();
+            let required = param.required() && param.api_keys.is_empty() && !typed;
             let constant = match (&description, required) {
                 (Some(description), true) => self.single_value(description)?,
                 _ => None,

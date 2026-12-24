@@ -1,0 +1,210 @@
+//! An OAuth flow the description leaves broken disables nothing: OAuth is a bearer token to
+//! a call (OA31-101), and what the call does not read is not judged (OA31-023, OA20-039).
+//! A given token is sent once. Without one nothing is sent, and the question for it, and a
+//! pull, name the flow and what it lacks.
+#[path = "support/sdk.rs"]
+mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi};
+use sdk::{alternatives, selected};
+use serde_json_compat::{Value, json};
+use wire::{Seen, call, challenge, host, source};
+
+const ORIGIN: &str = "https://api.example.test";
+const TOKEN: &str = "fixture-token";
+const NOTE: &str = "openbindings.openapi.oauth-flow-unreadable";
+
+/// One GET at `/things`, whose only alternatives are `security`.
+fn description(version: &str, schemes: Value, security: Value) -> Value {
+    let paths = json!({"/things": {"get": {"security": security,
+        "responses": {"204": {"description": "empty"}}}}});
+    let info = json!({"title": "Things", "version": "1"});
+    if version == "2.0" {
+        json!({"swagger": "2.0", "info": info, "host": "api.example.test",
+            "schemes": ["https"], "securityDefinitions": schemes, "paths": paths})
+    } else {
+        json!({"openapi": version, "info": info, "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": schemes}, "paths": paths})
+    }
+}
+
+/// Each edition's broken schemes, with the text that says what is wrong and where.
+fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
+    let mut cases = vec![
+        // A login as published, without `scopes`.
+        (
+            KIND_20,
+            "2.0",
+            json!({"type": "oauth2", "flow": "implicit",
+                "authorizationUrl": "https://login.example.test/authorize"}),
+            vec![r#"/securityDefinitions/Login: it has no valid "scopes"."#],
+        ),
+        (
+            KIND_20,
+            "2.0",
+            json!({"type": "oauth2"}),
+            vec![r#"/securityDefinitions/Login: it has no valid "flow" or "scopes"."#],
+        ),
+        (
+            KIND_20,
+            "2.0",
+            json!({"type": "oauth2", "flow": "authorizationCode", "scopes": {}}),
+            vec![r#"/securityDefinitions/Login: it has no valid "flow"."#],
+        ),
+    ];
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        cases.extend([
+            (
+                kind,
+                version,
+                json!({"type": "oauth2"}),
+                vec![r#"/components/securitySchemes/Login: it has no valid "flows"."#],
+            ),
+            (
+                kind,
+                version,
+                json!({"type": "oauth2", "flows": {
+                    "implicit": {"scopes": {}},
+                    "clientCredentials": {"tokenUrl": 5}
+                }}),
+                vec![
+                    r#"/components/securitySchemes/Login/flows/implicit: it has no valid "authorizationUrl"."#,
+                    r#"/components/securitySchemes/Login/flows/clientCredentials: it has no valid "tokenUrl" or "scopes"."#,
+                ],
+            ),
+            (
+                kind,
+                version,
+                json!({"type": "oauth2", "flows": {"password": {
+                    "tokenUrl": "https://login.example.test/token",
+                    "refreshUrl": 5, "scopes": {}
+                }}}),
+                vec!["the value at /components/securitySchemes/Login/flows/password/refreshUrl is not valid."],
+            ),
+        ]);
+    }
+    cases
+}
+
+fn token() -> Value {
+    json!({"credentials": {ORIGIN: {"Login": TOKEN}}})
+}
+
+#[tokio::test]
+async fn a_given_token_is_sent_once_and_none_asks_for_it() {
+    for (kind, version, scheme, said) in broken() {
+        let api = description(version, json!({"Login": scheme}), json!([{"Login": []}]));
+        let src = source(kind, &api, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let result = call(&provider, &src, "/things", "get", &["{}"], Some(&token())).await;
+        assert!(result.is_ok(), "{version} {scheme}: {result:?}");
+        {
+            let sent = seen.borrow();
+            assert_eq!(sent.len(), 1, "{version} {scheme}");
+            let tokens: Vec<_> = (sent[0].headers.iter())
+                .filter(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(tokens, [format!("Bearer {TOKEN}")], "{version} {scheme}");
+        }
+        for context in [None, Some(json!({"security": ["Login"]}))] {
+            seen.borrow_mut().clear();
+            let error = call(&provider, &src, "/things", "get", &["{}"], context.as_ref())
+                .await
+                .unwrap_err();
+            assert!(seen.borrow().is_empty(), "{version} {scheme}: sent");
+            assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version} {scheme}");
+            let question = challenge(&error);
+            let names: Vec<_> = alternatives(&question).iter().map(selected).collect();
+            assert_eq!(names, [vec!["Login".to_owned()]], "{version} {scheme}");
+            let text = strings(&question);
+            for said in &said {
+                assert!(text.contains(said), "{version} {said}: {text}");
+            }
+            assert!(
+                text.contains("Supply a token obtained another way."),
+                "{text}"
+            );
+            assert!(!text.contains("login.example.test"), "{text}");
+        }
+    }
+}
+
+/// Every string a value holds, one per line.
+fn strings(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("{text}\n"),
+        Value::Array(items) => items.iter().map(strings).collect(),
+        Value::Object(members) => members.values().map(strings).collect(),
+        _ => String::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_pull_offers_the_operation_and_names_the_flow() {
+    for (kind, version, scheme, said) in broken() {
+        let api = description(version, json!({"Login": scheme}), json!([{"Login": []}]));
+        let pulled = sdk::pull_new(&OpenApi::default(), kind, &sdk::source_data(&api, None))
+            .await
+            .ok()
+            .unwrap();
+        assert!(pulled.complete(), "{version} {scheme}");
+        assert!(sdk::binding_for(&pulled.result, "/things", "get").is_some());
+        let report = sdk::result_json(&pulled.result)["report"].clone();
+        assert!(
+            report["omitted"].as_array().is_none_or(Vec::is_empty),
+            "{report}"
+        );
+        let added = report["added"].as_array().unwrap();
+        assert_eq!(added.len(), 1, "{report}");
+        let notes: Vec<_> = added[0]["lossy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|note| note["reasonCode"] == NOTE)
+            .map(|note| note["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(notes.len(), said.len(), "{version} {scheme}: {report}");
+        for (note, said) in notes.iter().zip(said) {
+            assert!(note.contains(said), "{version}: {note}");
+        }
+    }
+}
+
+/// A sound flow beside a broken one still offers its sign-in, and another alternative, or
+/// none, needs no word of either.
+#[tokio::test]
+async fn a_broken_flow_leaves_a_sound_one_and_other_alternatives_alone() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let schemes = json!({
+            "Login": {"type": "oauth2", "flows": {
+                "implicit": {"scopes": {}},
+                "clientCredentials": {
+                    "tokenUrl": "https://login.example.test/token", "scopes": {}
+                }
+            }},
+            "Key": {"type": "apiKey", "in": "header", "name": "X-Key"}
+        });
+        let api = description(version, schemes, json!([{"Login": []}, {"Key": []}]));
+        let src = source(kind, &api, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let error = call(&provider, &src, "/things", "get", &["{}"], None)
+            .await
+            .unwrap_err();
+        assert!(seen.borrow().is_empty());
+        let text = strings(&challenge(&error));
+        assert!(text.contains("https://login.example.test/token"), "{text}");
+        assert!(text.contains("/flows/implicit"), "{text}");
+        let key = json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "fixture-key"}}});
+        call(&provider, &src, "/things", "get", &["{}"], Some(&key))
+            .await
+            .unwrap();
+        let sent = seen.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].header("x-key"), Some("fixture-key"));
+        assert_eq!(sent[0].header("authorization"), None);
+    }
+}

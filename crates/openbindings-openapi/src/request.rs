@@ -12,6 +12,7 @@ use crate::{Kind, Message, RefusalClass, Remedy};
 use crate::{
     analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
     binding::{FILE_NAMES, FORM_DATA, NATIVE, Slot},
+    content_type::FIELD,
     stop::{Stop, refused_because},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
@@ -519,8 +520,14 @@ impl<'a> Native<'a> {
 
     /// Whether the request gives a header parameter `name`, whatever its value.
     pub(crate) fn gives_header(&self, name: &str) -> bool {
+        self.header(name).is_some()
+    }
+
+    /// The value the request gives the header parameter `name`.
+    pub(crate) fn header(&self, name: &str) -> Option<JsonRef<'a>> {
         (self.parameters.iter())
-            .any(|(at, key, _, _)| *at == "header" && key.eq_ignore_ascii_case(name))
+            .find(|(at, key, _, _)| *at == "header" && key.eq_ignore_ascii_case(name))
+            .map(|(_, _, value, _)| *value)
     }
 
     /// Whether the binding gives this parameter a constant, and one that is sent.
@@ -1304,7 +1311,15 @@ pub(crate) fn parameter_fields(
         ));
     }
     let mut input = Some(input);
+    // The field that goes with content stands for the parameter, whose value only has to name
+    // the same type ([`crate::content_type`]).
+    let content = native.body.is_some() || native.form;
+    let typed =
+        |name: &str| content && profile.content_type.is_some() && name.eq_ignore_ascii_case(FIELD);
     let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
+        if location == ParameterLocation::Header && typed(name) {
+            return;
+        }
         input = input.take().map(|input| {
             if location == ParameterLocation::QueryString && profile.whole_query.is_some() {
                 let fields: Vec<_> = value
@@ -1349,7 +1364,10 @@ pub(crate) fn parameter_fields(
     })?;
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
-    for (location, name) in profile.required() {
+    let untyped = (profile.content_type.as_ref())
+        .filter(|declared| declared.required && !content)
+        .map(|_| ("header", FIELD));
+    for (location, name) in profile.required().chain(untyped) {
         #[cfg(test)]
         EXAMINED.with(|e| e.set(e.get() + 1));
         if profile
@@ -1378,6 +1396,8 @@ pub(crate) fn parameter_fields(
         {
             message.push_str(NONEMPTY_QUERY_EXAMPLE);
             remedy = remedy.stated();
+        } else if !values.contains_key(&(location, Cow::Borrowed(name))) {
+            remedy = remedy.missing();
         }
         return Err(refused_because(
             "parameter-required-absent",

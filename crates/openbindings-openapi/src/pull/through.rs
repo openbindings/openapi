@@ -287,10 +287,16 @@ pub(super) fn input(
             } else {
                 (*name).to_owned()
             };
-            if profile
-                .unsendable
-                .keys()
-                .any(|(l, n)| *l == location && *n == compared)
+            // Pull leaves a `Content-Type` parameter to the body, and its slot to the author.
+            let typed = profile.content_type.is_some()
+                && location == "header"
+                && compared == crate::content_type::FIELD
+                && projected_slot(projected, &location, &name).is_none();
+            if typed
+                || profile
+                    .unsendable
+                    .keys()
+                    .any(|(l, n)| *l == location && *n == compared)
             {
                 continue;
             }

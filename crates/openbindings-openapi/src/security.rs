@@ -223,6 +223,8 @@ pub(crate) struct Alternative {
     /// Facts for each OAuth or OpenID Connect credential, before server election.
     pub oauth2: BTreeMap<String, OAuth2>,
     pub descriptions: BTreeMap<String, String>,
+    /// Each OAuth scheme's flows that cannot be read. They disable nothing.
+    pub unreadable: BTreeMap<String, Vec<crate::analysis::UnreadableFlow>>,
     pub defective: bool,
     pub defects: Vec<crate::analysis::Defect>,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
@@ -395,7 +397,6 @@ fn may_serve(alternative: &Alternative, emitted: &SuppliedFields) -> bool {
 
 const QUERY_OCCUPIED: &str = "The JSON value occupies the entire query. No usable security alternative remains without appending a query API key (OA32-014, OA31-100).";
 const UNUSABLE: &str = "Every usable security alternative needs a bearer token, which requires HTTPS or a direct loopback connection (OA31-098, OA31-102).";
-const UNMATCHED: &str = "The supplied security set names no usable security alternative for ";
 const MISSING: &str = "Supply the credentials of one security alternative for ";
 const SELECT: &str = "The credentials satisfy several security alternatives. Choose one for ";
 const HELD: &str = "The credentials satisfy one of several security alternatives. Choose one for ";
@@ -543,7 +544,7 @@ pub(crate) fn select<'p>(
                         Message::from(*location),
                         name
                     ),
-                    absent.remedy.clone(),
+                    absent.remedy.clone().missing(),
                 ));
             }
             // The other alternatives are not offered, and only the input can make them so.
@@ -592,7 +593,15 @@ pub(crate) fn select<'p>(
                 .iter()
                 .find(|(names, _)| names.iter().copied().eq(set.iter().map(|name| &**name)))
             else {
-                return offer(UNMATCHED, None);
+                let named = match Message::list(set.iter().map(|name| &**name)) {
+                    names if names.is_empty() => "[]".into(),
+                    names => names,
+                };
+                let unmatched = message!(
+                    "The supplied security set, {}, names no usable security alternative for ",
+                    named
+                );
+                return offer(&unmatched.to_string(), None);
             };
             if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
@@ -628,20 +637,21 @@ pub(crate) fn select<'p>(
                     message!("the security alternative {}", Message::list(&chosen.0))
                 };
                 let mut message = message!(
-                    "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098). Give it a value",
+                    "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098).",
                     Message::from(absent.location),
                     &absent.name,
                     named
                 );
-                message.push_str(if alternatives.iter().any(|(_, index)| serves(*index)) {
-                    ", or name an alternative that can supply it."
-                } else {
-                    "."
-                });
+                if alternatives.iter().any(|(_, index)| serves(*index)) {
+                    message.push_str(" Context can name an alternative that supplies it instead.");
+                }
+                if absent.remedy.is_stated() {
+                    message.push_str(" Give it a value.");
+                }
                 return Err(refused_because(
                     "parameter-required-absent",
                     message,
-                    absent.remedy.clone(),
+                    absent.remedy.clone().missing(),
                 ));
             }
             chosen
@@ -933,7 +943,7 @@ fn challenge(
                 }
                 .unwrap_or(&group[0]);
                 let describe = |name: &String| {
-                    if unestablished {
+                    if unestablished && !alt.unreadable.contains_key(name) {
                         UNESTABLISHED
                     } else {
                         (alt.descriptions.get(name))

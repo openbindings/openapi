@@ -1396,10 +1396,9 @@ async fn a_mutual_tls_scheme_disables_its_alternative_only() {
         .await
         .unwrap_err();
     assert!(
-        challenge(&unknown)["message"]
-            .as_str()
-            .unwrap()
-            .contains("names no usable security alternative")
+        challenge(&unknown)["message"].as_str().unwrap().contains(
+            r#"The supplied security set, "unknown", names no usable security alternative"#
+        )
     );
     // Nothing satisfied, the anonymous alternative is used.
     let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();

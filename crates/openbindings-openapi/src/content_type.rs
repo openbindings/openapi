@@ -1,10 +1,10 @@
-//! A Swagger 2.0 target's optional `Content-Type` header parameter and the field this
-//! adapter generates for a request body. This implementation takes no value for such a
-//! parameter; when an optional one is omitted, a generated field of that name must respect
-//! its applicable constraints (OA20-031), and the parameter never chooses a format.
-//! So nothing here selects, rewrites or labels a media type: a generated field the
-//! declaration provably rules out refuses the request before any transport, and what this
-//! implementation cannot decide refuses nothing.
+//! A Swagger 2.0 target's `Content-Type` header parameter and the field this adapter
+//! generates for a request body (OA20-031). The generated field satisfies the parameter, a
+//! required one included, and must respect its applicable constraints. A value given for the
+//! parameter must name the generated type, and never chooses one. Without a body the value is
+//! an ordinary header's. So nothing here selects, rewrites or labels a media type: a generated
+//! field the declaration provably rules out refuses the request before any transport, and what
+//! this implementation cannot decide refuses nothing.
 //!
 //! The keywords decided are `type`, `enum`, `maxLength` and `minLength`, each in one bounded
 //! pass over the declaration. `default` constrains nothing. `pattern` and `format` are not
@@ -13,15 +13,17 @@
 //! declared `type` other than `string`.
 use crate::{
     Message, Remedy,
+    media::{Media, Row},
     stop::{Stop, classified},
 };
 use dynamic_openapi_client::exact::Value;
-use std::borrow::Cow;
 
 /// What a client-framed multipart field adds after the chosen media type.
 const BOUNDARY: &str = "; boundary=";
+/// The field, as a header parameter's name compares.
+pub(crate) const FIELD: &str = "content-type";
 
-/// The effective optional header parameter named `Content-Type`, compared ignoring ASCII
+/// The effective header parameter named `Content-Type`, compared ignoring ASCII
 /// case, of a Swagger 2.0 target, as the client's effective parameter list resolves it.
 pub(crate) struct Declared {
     /// Its declared spelling.
@@ -30,6 +32,28 @@ pub(crate) struct Declared {
     declaration: Value,
     /// Where the effective `consumes` is declared, when it is.
     consumes: Option<String>,
+    pub required: bool,
+}
+
+/// Whether `a` and `b` name one media type here: as declared keys compare (OA31-034,
+/// OA31-035), once a multipart `boundary`, the `charset` of a JSON type, and a `charset=utf-8`
+/// that the content could add are set aside (OA20-031).
+fn same(a: &str, b: &str) -> bool {
+    let named = |text: &str| Media::parse(text).filter(|m| m.concrete() && m.client_reads());
+    let (Some(a), Some(b)) = (named(a), named(b)) else {
+        return false;
+    };
+    let kept = |media: &Media| {
+        let (multipart, json) = (media.kind() == "multipart", media.row() == Row::Json);
+        let labelled = crate::content::labels_utf8(media);
+        let kept = media.parameters().filter(|(name, value)| match *name {
+            "boundary" => !multipart,
+            "charset" => !json && !(labelled && *value == "utf-8"),
+            _ => true,
+        });
+        (kept.map(|(name, value)| (name.to_owned(), value.to_owned()))).collect::<Vec<_>>()
+    };
+    a.essence() == b.essence() && kept(&a) == kept(&b)
 }
 
 /// The `Content-Type` a body goes with, as far as this adapter knows it.
@@ -64,12 +88,23 @@ pub(crate) struct Conflict {
     said: Message,
 }
 
+/// Whether a value given for the parameter names the type `sent`.
+fn names(given: openbindings::JsonRef<'_>, sent: &str) -> bool {
+    given.as_str().is_some_and(|given| same(&given, sent))
+}
+
 impl Declared {
-    pub(crate) fn read(name: &str, declaration: Value, consumes: Option<String>) -> Self {
+    pub(crate) fn read(
+        name: &str,
+        declaration: Value,
+        consumes: Option<String>,
+        required: bool,
+    ) -> Self {
         Self {
             name: name.to_owned(),
             declaration,
             consumes,
+            required,
         }
     }
 
@@ -84,15 +119,14 @@ impl Declared {
         let d = &self.declaration;
         let at = |keyword: &str| format!("{}/{keyword}", d.location().pointer);
         // An exact field is itself; a framed one is its prefix and at least one character.
-        let (spelled, shortest, longest) = match generated {
+        let (media, shortest, longest) = match generated {
             Generated::Exact(value) => {
                 let length = value.chars().count();
-                (Cow::Borrowed(value), length, Some(length))
+                (value, length, Some(length))
             }
             Generated::Framed(media) => {
-                let prefix = format!("{media}{BOUNDARY}");
-                let length = prefix.chars().count() + 1;
-                (Cow::Owned(prefix), length, None)
+                let length = media.chars().count() + BOUNDARY.len() + 1;
+                (media, length, None)
             }
         };
         // Every media type holds a `/`, which no number or boolean text holds. The string
@@ -110,29 +144,22 @@ impl Declared {
         }
         if let Some(listed) = d.get("enum")
             && let Some(mut entries) = listed.elements().filter(|entries| entries.len() > 0)
+            && !entries.any(|entry| entry.as_str().is_some_and(|entry| same(entry, media)))
         {
-            let admitted = entries.any(|entry| match (entry.as_str(), longest) {
-                (Some(entry), Some(_)) => entry == spelled,
-                // A boundary this adapter does not choose may still spell the entry.
-                (Some(entry), None) => entry.len() > spelled.len() && entry.starts_with(&*spelled),
-                (None, _) => false,
+            let strings = listed.elements().into_iter().flatten();
+            let mut strings = strings
+                .filter(|e| e.as_str().is_some())
+                .map(Entry)
+                .peekable();
+            let said = if strings.peek().is_none() {
+                Message::from("declares an enum that holds no string")
+            } else {
+                message!("admits only {}", Message::list(strings))
+            };
+            return Some(Conflict {
+                pointer: at("enum"),
+                said,
             });
-            if !admitted {
-                let strings = listed.elements().into_iter().flatten();
-                let mut strings = strings
-                    .filter(|e| e.as_str().is_some())
-                    .map(Entry)
-                    .peekable();
-                let said = if strings.peek().is_none() {
-                    Message::from("declares an enum that holds no string")
-                } else {
-                    message!("admits only {}", Message::list(strings))
-                };
-                return Some(Conflict {
-                    pointer: at("enum"),
-                    said,
-                });
-            }
         }
         let bound = |keyword: &str| {
             let n = d.get(keyword)?.number()?.to_u64().ok()?;
@@ -183,12 +210,26 @@ impl Declared {
             (None, None) => message!("which the request media {} give", keys),
         };
         message!(
-            "The request body would be sent with the Content-Type {:?}, {}, but the omitted optional header parameter {:?} at {:?} {}, so the two declarations cannot both be respected. The parameter chooses no format, and no other type is sent.",
+            "The request body would be sent with the Content-Type {:?}, {}, but the header parameter {:?} at {:?} {}, so the two declarations cannot both be respected. The parameter chooses no format, and no other type is sent.",
             generated.shown(),
             source,
             &self.name,
             self.declaration.location().pointer,
             &conflict.said
+        )
+    }
+
+    /// The refusal of a value given for the parameter that names another type than `sent`.
+    fn other(&self, sent: &str, remedy: Remedy) -> Stop {
+        classified(
+            "parameter-unsendable",
+            message!(
+                "The header parameter {:?} is given a value that does not name {:?}, the media type the request body is sent with. The parameter does not choose that type, and only one Content-Type is sent (OA20-031). Give it that type, or leave it out.",
+                &self.name,
+                sent
+            ),
+            crate::RefusalClass::CannotBeSent,
+            remedy.stated(),
         )
     }
 
@@ -245,20 +286,26 @@ pub(crate) fn foreseeable(sent: &str) -> Option<Generated<'_>> {
     }
 }
 
-/// Check the field a call generates for its body, `generated`, before any context is read.
-/// Nothing is checked when the target declares no optional `Content-Type` parameter, as no
-/// 3.x target does. A call that gives that parameter any present value, null included, never
-/// reaches this check: the parameter check has refused it, with or without a body. Returns
+/// Check the field a call generates for its body, `generated`, before any context is read:
+/// against the target's `Content-Type` parameter, when it declares one, as no 3.x target does,
+/// and against the value `native` gives it, which is not sent beside the field. Returns
 /// whether the client's framing leaves the exact field to be judged after preparation
 /// ([`after_framing`]).
 pub(crate) fn before_context(
     profile: &crate::analysis::Profile,
     generated: Generated<'_>,
     media: Option<&str>,
+    native: &crate::request::Native<'_>,
 ) -> Result<bool, Stop> {
     let Some(declared) = &profile.content_type else {
         return Ok(false);
     };
+    let (Generated::Exact(sent) | Generated::Framed(sent)) = generated;
+    if let Some(given) = native.header(FIELD)
+        && !names(given, sent)
+    {
+        return Err(declared.other(sent, native.parameter_remedy("header", Some(FIELD))));
+    }
     if let Some(conflict) = declared.judge(generated) {
         let keys = profile.body.as_ref().map(|b| b.keys()).unwrap_or_default();
         return Err(declared.refusal(&conflict, generated, media, keys, profile.body_required));
@@ -296,9 +343,9 @@ pub(crate) fn after_framing(
 }
 
 /// The refusal every call of a binding meets when the body every call sends, a required one
-/// or one the member map gives as a constant, has a field foreseen to conflict. No input
-/// helps: a call either leaves the field generated, or supplies the parameter, which is
-/// refused whatever the body. `None` whenever that is not known without input.
+/// or one the member map gives as a constant, has a field foreseen to conflict, or the map's
+/// constant for the parameter names another type. No input helps: a value given for the
+/// parameter changes no field. `None` whenever that is not known without input.
 pub(crate) fn foreseen(
     profile: &crate::analysis::Profile,
     data: &crate::binding::BindingData<'_>,
@@ -320,6 +367,19 @@ pub(crate) fn foreseen(
     }
     let (sent, _) = body.elect(media)?;
     crate::media::Media::parse(sent).filter(crate::media::Media::client_reads)?;
+    let mut slots = (data.input)
+        .and_then(|map| map.get("header")?.members())
+        .into_iter()
+        .flatten();
+    if let Some(slot) =
+        slots.find(|slot| (slot.name.as_str()).is_some_and(|name| name.eq_ignore_ascii_case(FIELD)))
+        && let Some(Slot::Const(given)) = Slot::read(slot.value, false)
+        && !names(given, sent)
+    {
+        let name = slot.name.as_str().unwrap_or_default();
+        let at = format!("/input/header/{}", crate::request::pointer_token(&name));
+        return Some(declared.other(sent, Remedy::binding_data(at)));
+    }
     let generated = foreseeable(sent)?;
     let conflict = declared.judge(generated)?;
     let required = profile.body_required;
@@ -334,7 +394,7 @@ mod tests {
 
     fn declared(parameter: &str) -> Declared {
         let value = Value::parse(parameter, dynamic_openapi_client::Limits::default()).unwrap();
-        Declared::read("Content-Type", value, Some("/consumes".into()))
+        Declared::read("Content-Type", value, Some("/consumes".into()), false)
     }
 
     fn keyword(declared: &Declared, generated: Generated<'_>) -> Option<String> {
@@ -348,9 +408,9 @@ mod tests {
         let tar = declared(r#"{"in":"header","type":"string","enum":["application/x-tar"]}"#);
         assert_eq!(keyword(&tar, json).as_deref(), Some("enum"));
         assert!(tar.judge(Generated::Exact("application/x-tar")).is_none());
-        // An enum compares exactly; a differently spelled type is not the listed value.
+        // Entries compare as media types (OA20-031).
         let spelled = declared(r#"{"type":"string","enum":["Application/JSON"]}"#);
-        assert_eq!(keyword(&spelled, json).as_deref(), Some("enum"));
+        assert!(spelled.judge(json).is_none());
         // A default alone is no enum, and pattern and format are not evaluated.
         for unproven in [
             r#"{"type":"string","default":"application/x-tar"}"#,
@@ -374,6 +434,35 @@ mod tests {
         let numbers = declared(r#"{"type":"string","enum":[1,null]}"#);
         let conflict = numbers.judge(json).unwrap();
         assert!(conflict.said.to_string().contains("no string"));
+    }
+
+    /// OA20-031: a multipart boundary, a JSON type's charset and a `charset=utf-8` the
+    /// content could add are set aside; everything else compares as declared keys do.
+    #[test]
+    fn a_type_is_compared_without_what_the_content_adds() {
+        for (a, b, expected) in [
+            ("application/json", "Application/JSON; charset=latin1", true),
+            ("application/json", "application/json; profile=x", false),
+            ("application/a+json; v=1", "application/a+json; v=1", true),
+            ("application/a+json; v=1", "application/a+json; v=2", false),
+            ("text/plain", "text/plain; charset=UTF-8", true),
+            ("text/plain", "text/plain; charset=latin1", false),
+            ("text/xml", "text/xml; charset=\"utf-8\"", true),
+            ("text/csv", "text/csv; charset=utf-8", false),
+            (
+                "multipart/form-data",
+                "multipart/form-data; boundary=x",
+                true,
+            ),
+            ("multipart/form-data", "multipart/mixed", false),
+            ("application/x; boundary=x", "application/x", false),
+            ("application/json", "application/*", false),
+            ("application/json", "", false),
+            ("application/json", "json", false),
+        ] {
+            assert_eq!(same(a, b), expected, "{a} and {b}");
+            assert_eq!(same(b, a), expected, "{b} and {a}");
+        }
     }
 
     #[test]
@@ -410,16 +499,17 @@ mod tests {
     }
 
     #[test]
-    fn a_client_boundary_is_judged_only_where_every_boundary_agrees() {
+    fn a_client_boundary_counts_for_lengths_alone() {
         let framed = Generated::Framed("multipart/form-data");
-        let listed = declared(r#"{"type":"string","enum":["multipart/form-data"]}"#);
-        assert_eq!(keyword(&listed, framed).as_deref(), Some("enum"));
-        let open = declared(r#"{"type":"string","enum":["multipart/form-data; boundary=x"]}"#);
-        assert!(open.judge(framed).is_none());
-        assert_eq!(
-            keyword(&open, Generated::Exact("multipart/form-data; boundary=y")).as_deref(),
-            Some("enum")
-        );
+        // A boundary, listed or written, is no part of the type compared (OA20-031).
+        for listed in ["multipart/form-data", "multipart/form-data; boundary=x"] {
+            let listed = declared(&format!(r#"{{"type":"string","enum":["{listed}"]}}"#));
+            assert!(listed.judge(framed).is_none());
+            let written = Generated::Exact("multipart/form-data; boundary=y");
+            assert!(listed.judge(written).is_none());
+        }
+        let mixed = declared(r#"{"type":"string","enum":["multipart/mixed"]}"#);
+        assert_eq!(keyword(&mixed, framed).as_deref(), Some("enum"));
         // The 30 characters before the boundary and one boundary character pass 30, and
         // a boundary may still fit 31.
         let short = declared(r#"{"type":"string","maxLength":30}"#);
@@ -558,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn the_effective_optional_declaration_is_read_whatever_its_case_or_level() {
+    fn the_effective_declaration_is_read_whatever_its_case_or_level() {
         use serde_json_compat::json;
         let body = json!({"in": "body", "name": "b", "required": false, "schema": {}});
         let header = |name: &str, extra: serde_json_compat::Value| {
@@ -573,16 +663,12 @@ mod tests {
         let own = header("Content-Type", json!({"enum": ["application/json"]}));
         let required = header("Content-Type", json!({"required": true}));
         let query = json!({"in": "query", "name": "Content-Type", "type": "string", "enum": ["x"]});
-        // A required one is neither supplied nor satisfied by a generated field, so its target
-        // is unsupported.
+        // The body fills a required one, so the target only lacks a value without a body.
         let prepared = swagger(json!([body.clone(), required]), json!([]));
         let (_, unit) = prepared.unit("/a", "post").unwrap();
-        let failure = unit.profile.as_ref().err().unwrap();
-        assert_eq!(failure.code, "header-parameter-unusable");
-        assert_eq!(
-            failure.rule,
-            Some(analysis::UNSENT_GENERATED_CONTENT_TYPE.rule)
-        );
+        let profile = unit.profile.as_ref().unwrap();
+        assert!(profile.content_type.as_ref().unwrap().required);
+        assert_eq!(profile.required().count(), 0);
         // The operation's parameters, the Path Item's, and the keyword a JSON body breaks.
         let cases = [
             // Inherited from the Path Item, in another case.
@@ -603,22 +689,17 @@ mod tests {
                 .as_ref()
                 .and_then(|d| keyword(d, generated));
             assert_eq!(found.as_deref(), expected, "case {index}");
-            // Only an omitted parameter reaches this check, which judges the generated field.
-            // A present one, null included, never chooses the format: the parameter check
-            // refuses it, with or without a body, before this check is reached.
+            let map = JsonValue::parse(r#"{"header":{}}"#).unwrap();
+            let limits = crate::Options::default().limits;
+            let native = crate::request::mapped(map.view(), None, &limits)
+                .ok()
+                .unwrap();
             assert_eq!(
-                before_context(profile, generated, None).is_err(),
+                before_context(profile, generated, None, &native).is_err(),
                 expected.is_some(),
                 "case {index}"
             );
-            let unsent = profile
-                .unsendable
-                .get(&("header", "content-type".to_owned()));
-            assert_eq!(
-                unsent == Some(&analysis::UNSENT_GENERATED_CONTENT_TYPE),
-                index < 2,
-                "case {index}"
-            );
+            assert!(profile.unsendable.is_empty(), "case {index}");
         }
     }
 
@@ -642,12 +723,22 @@ mod tests {
             let (_, unit) = prepared.unit("/a", "post").unwrap();
             assert!(unit.profile.is_err());
         }
-        // An operation's required one replaces a Path Item's optional one, and no generated
-        // field satisfies it, so the target is unsupported.
+        // An operation's required one replaces a Path Item's optional one and its enum.
         let prepared = swagger(json!([body, required]), json!([tar]));
         let (_, unit) = prepared.unit("/a", "post").unwrap();
-        let failure = unit.profile.as_ref().err().unwrap();
-        assert_eq!(failure.code, "header-parameter-unusable");
+        let declared = unit
+            .profile
+            .as_ref()
+            .unwrap()
+            .content_type
+            .as_ref()
+            .unwrap();
+        assert!(declared.required);
+        assert!(
+            declared
+                .judge(Generated::Exact("application/json"))
+                .is_none()
+        );
     }
 
     #[test]
