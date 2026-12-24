@@ -1095,20 +1095,24 @@ fn held(vector: JsonRef<'_>, origin: &str) -> BTreeSet<String> {
 }
 /// Whether the vector's input fills the parameter that shares the field of `scheme`: an API
 /// key's (OA31-098), or `Authorization` for a Swagger 2.0 `basic` or `oauth2` login (OA20-038).
+/// An undefined value fills nothing, unless Swagger 2.0 or the parameter's `content` makes it one
+/// (OA31-061).
 fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
     let place = || {
         let document = vector.at("/obi/sources/api/data/document")?;
         if let Some(schemes) = document.get("securityDefinitions") {
             let login = schemes.get(scheme)?;
             if string(login, "type")? != "apiKey" {
-                return Some(("header".into(), "Authorization".into()));
+                return Some(("header".into(), "Authorization".into(), true));
             }
-            return Some((string(login, "in")?, string(login, "name")?));
+            return Some((string(login, "in")?, string(login, "name")?, true));
         }
         let key = document.at("/components/securitySchemes")?.get(scheme)?;
-        Some((string(key, "in")?, string(key, "name")?))
+        let (location, name) = (string(key, "in")?, string(key, "name")?);
+        let written = has_content(vector, document, &location, &name);
+        Some((location, name, written))
     };
-    let Some((location, name)) = place() else {
+    let Some((location, name, any_value)) = place() else {
         return false;
     };
     let events = vector.get("inputEvents").and_then(|e| e.elements());
@@ -1117,11 +1121,44 @@ fn supplied(vector: JsonRef<'_>, scheme: &str) -> bool {
         .any(|input| {
             let fields = input.view().get(&location).and_then(|part| part.members());
             fields.into_iter().flatten().any(|field| {
-                field.name.as_str().is_some_and(|field| {
-                    field == name || location == "header" && field.eq_ignore_ascii_case(&name)
-                })
+                (any_value || !undefined(field.value))
+                    && (field.name.as_str())
+                        .is_some_and(|field| same_field(&location, &field, &name))
             })
         })
+}
+fn same_field(location: &str, one: &str, other: &str) -> bool {
+    one == other || location == "header" && one.eq_ignore_ascii_case(other)
+}
+/// Whether a style leaves the value out: `null`, or an array or object that holds nothing else.
+fn undefined(value: JsonRef<'_>) -> bool {
+    let null = |value: JsonRef<'_>| value.text() == "null";
+    null(value)
+        || value.elements().is_some_and(|mut items| items.all(null))
+        || (value.members()).is_some_and(|mut members| members.all(|m| null(m.value)))
+}
+/// Whether the parameter of the target at `location` and `name` declares `content`.
+fn has_content(vector: JsonRef<'_>, document: JsonRef<'_>, location: &str, name: &str) -> bool {
+    let declared = || {
+        let target = vector.at("/obi/bindings/call.api/data")?;
+        let item = document.get("paths")?.get(&string(target, "path")?)?;
+        let operation = string(target, "method").and_then(|method| item.get(&method));
+        [operation, Some(item)]
+            .into_iter()
+            .flatten()
+            .filter_map(|at| at.get("parameters")?.elements())
+            .flatten()
+            .map(|parameter| {
+                let to = string(parameter, "$ref");
+                to.and_then(|to| document.at(to.strip_prefix('#')?))
+                    .unwrap_or(parameter)
+            })
+            .find(|parameter| {
+                string(*parameter, "in").is_some_and(|at| at == location)
+                    && string(*parameter, "name").is_some_and(|n| same_field(location, &n, name))
+            })
+    };
+    declared().is_some_and(|parameter| parameter.get("content").is_some())
 }
 
 /// Why a challenge does not describe what `requires` says will proceed, or `None`.
@@ -1271,10 +1308,17 @@ fn requirement_differs(
         }
     }
     // Each choice by itself: it asks for one credential of every group of its own that the
-    // context does not hold and the input does not supply. What all choices ask for, below,
-    // would not show that one of them forgot its own.
+    // context does not hold and the input does not supply, and for none that the input does
+    // supply (OA31-130). What all choices ask for, below, would not show that one of them forgot
+    // its own.
     for alternative in &alternatives {
         let asked: BTreeSet<String> = sdk::credentials(alternative).into_iter().collect();
+        if let Some(scheme) = asked.iter().find(|scheme| supplied(vector, scheme)) {
+            return Some(format!(
+                "a choice of {:?} asks for {scheme:?}, whose field the input supplies",
+                sdk::selected(alternative)
+            ));
+        }
         for scheme in sdk::selected(alternative) {
             let group = (requires.get("credentialGroups").and_then(|g| g.elements()))
                 .into_iter()
@@ -2094,6 +2138,58 @@ fn each_login_choice_is_compared_by_itself() {
     assert_eq!(differs(&["b"], r#"{"a":"held"}"#), None);
     let why = differs(&["b"], "{}").expect("the first choice forgot its key");
     assert!(why.contains("does not ask for \"a\""), "{why}");
+
+    // A field that the input supplies is not asked for. An undefined value supplies one in
+    // Swagger 2.0 and under `content` alone (OA31-061, OA31-130).
+    let asks = |swagger: bool, asked: &[&str], declared: &str, value: &str| {
+        let key = |name: &str| format!(r#"{{"type":"apiKey","in":"header","name":"{name}"}}"#);
+        let (login, input) = if swagger {
+            (r#"{"type":"basic"}"#.to_owned(), "authorization")
+        } else {
+            (key("X-A"), "x-a")
+        };
+        let schemes = format!(r#"{{"a":{login},"b":{}}}"#, key("X-B"));
+        let name = if swagger { "Authorization" } else { "X-A" };
+        let schemes = if swagger {
+            format!(r#""securityDefinitions":{schemes}"#)
+        } else {
+            format!(r#""components":{{"securitySchemes":{schemes}}}"#)
+        };
+        let input = serde_json_compat::json!(format!(r#"{{"header":{{"{input}":{value}}}}}"#));
+        let vector = format!(
+            r##"{{"obi":{{"sources":{{"api":{{"data":{{"document":{{{schemes},
+                "shared":{{"in":"header","name":"{name}",{declared}}},
+                "paths":{{"/x":{{"get":{{"parameters":[{{"$ref":"#/shared"}}]}}}}}}}}}}}}}},
+            "bindings":{{"call.api":{{"data":{{"path":"/x","method":"get"}}}}}}}},
+            "inputEvents":[{{"valueJson":{input}}},{{"close":true}}]}}"##
+        );
+        let vector = JsonValue::parse(vector).unwrap();
+        requirement_differs(Some(requires.view()), &challenge(asked), vector.view())
+    };
+    let (schema, content) = (
+        r#""schema":{}"#,
+        r#""content":{"application/json":{"schema":{}}}"#,
+    );
+    for (swagger, declared, value, fills) in [
+        (true, r#""type":"string""#, r#""Custom x""#, true),
+        (true, r#""type":"string""#, "null", true),
+        (false, schema, r#""k""#, true),
+        (false, schema, "null", false),
+        (false, schema, "[]", false),
+        (false, content, "null", true),
+    ] {
+        let case = format!("{swagger} {declared} {value}");
+        let both = asks(swagger, &["a", "b"], declared, value);
+        let one = asks(swagger, &["b"], declared, value);
+        let (right, wrong, said) = if fills {
+            (one, both, "asks for \"a\", whose field the input supplies")
+        } else {
+            (both, one, "does not ask for \"a\"")
+        };
+        assert_eq!(right, None, "{case}");
+        let why = wrong.expect(&case);
+        assert!(why.contains(said), "{case}: {why}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
