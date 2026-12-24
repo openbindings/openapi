@@ -1582,9 +1582,9 @@ pub(super) fn scalar_text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, st
     }
 }
 
-/// Why a query value cannot be sent under its style before the client writes it. A value
-/// shape OAS's style table has no row for cannot be (OA31-059): a `deepObject` value that is
-/// not an object, and a `spaceDelimited` or `pipeDelimited` value that is a scalar. Nor can
+/// Why a query value cannot be sent under its style before the client writes it. A
+/// `spaceDelimited` or `pipeDelimited` scalar has no row in OAS's style table and cannot be.
+/// A `deepObject` scalar has none either, but the kinds send it as one pair (OA31-059). Nor can
 /// data whose written form holds the written form of its style's delimiter (OA31-067).
 /// So under `spaceDelimited` and `pipeDelimited` a name or value holding a space or `|`,
 /// which encode to the delimiter's `%20` or `%7C`, cannot be sent, nor, under

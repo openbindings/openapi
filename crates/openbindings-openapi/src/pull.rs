@@ -4173,13 +4173,45 @@ impl<'a> Pull<'a> {
             entry.insert("schema", J::Str(key));
             self.exists(entry)?;
         }
-        let paths = self.prepared.document.root().get("paths");
+        let root = self.prepared.document.root();
+        let paths = root.get("paths");
+        let bound = (self.interface.bindings().into_iter().flatten())
+            .any(|binding| binding.source_key() == self.source);
+        let mut unread = crate::unread::Unread::default();
+        unread.paths(paths.as_ref(), bound);
+        unread.root(&root);
         for (path, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
             check(self.control)?;
             if !path.starts_with('/') {
+                unread.key(path);
                 continue;
             }
             let Some(needs) = crate::needs::path_item(&self.prepared.document, &item) else {
+                if let Some(fault) =
+                    crate::needs::malformed_path_item(&self.prepared.document, &item)
+                {
+                    let message = message!(
+                        "Pull left out the path {:?} because its reference is malformed: {}",
+                        path,
+                        fault.cause
+                    );
+                    let pointer = item.location().pointer;
+                    let details = Row::from([
+                        ("path", J::str(path)),
+                        ("declaration", J::Str(format!("{pointer}/$ref"))),
+                        ("target", J::Str(pointer)),
+                        ("class", J::str("unusable")),
+                    ]);
+                    self.omitted(labelled(
+                        "invalid",
+                        "path-item-reference-malformed",
+                        &message,
+                        &fault.remedy,
+                        details,
+                    ))?;
+                } else {
+                    unread.path_item(&self.prepared.document, self.prepared.kind, path, &item);
+                }
                 continue;
             };
             let Some(uri) = needs.resources.first() else {
@@ -4300,11 +4332,12 @@ impl<'a> Pull<'a> {
         if additions.len() > limit {
             return Err(Error::over_results("pull-result-limit"));
         }
-        let exhaustive = self.prepared.exhaustive && self.round.missing_files.is_empty();
+        let exhaustive =
+            self.prepared.exhaustive && self.round.missing_files.is_empty() && unread.none();
         let limitation = if exhaustive {
             None
         } else {
-            let limitation = limitation(self.prepared, &self.round.missing_files);
+            let limitation = limitation(self.prepared, &self.round.missing_files, &unread);
             Some(self.charge(limitation)?)
         };
         let written = |entries: Vec<String>| J::Arr(entries.into_iter().map(J::Raw).collect());
@@ -4354,8 +4387,12 @@ pub(crate) fn explained(
 ) -> Result<(Message, Remedy, crate::needs::Needs), Error> {
     let caller_base =
         reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url;
-    // An unusable response media key is the declaration's own, whatever else is missing.
-    let needs = if reason == "response-media-key-unusable" {
+    // An unusable response media key or base path is the declaration's own, whatever else
+    // is missing.
+    let needs = if matches!(
+        reason,
+        "response-media-key-unusable" | crate::server::BASE_PATH_UNUSABLE
+    ) {
         Default::default()
     } else {
         crate::needs::of_target(&prepared.document, &unit.operation, prepared.kind, control)?
@@ -5551,8 +5588,13 @@ impl renames::Proof for Pull<'_> {
     }
 }
 
-/// Why the report is not exhaustive, naming the resources that would establish more.
-fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Row {
+/// Why the report is not exhaustive, naming the resources that would establish more and the
+/// places in the description pull did not read.
+fn limitation(
+    prepared: &analysis::Prepared,
+    missing: &BTreeSet<String>,
+    unread: &crate::unread::Unread,
+) -> Row {
     let resources: BTreeSet<_> = prepared
         .document
         .graph_issues()
@@ -5564,17 +5606,23 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Row 
         .chain(missing.iter().cloned())
         .map(|uri| crate::needs::without_userinfo(&uri))
         .collect();
-    let message = if prepared.exhaustive {
-        "The source references files that were not supplied (OA31-016)."
+    let message: Message = if !unread.none() {
+        message!(
+            "Pull could not read every place where an operation could be. {}",
+            unread.sentence()
+        )
+    } else if prepared.exhaustive {
+        "The source references files that were not supplied (OA31-016).".into()
     } else {
-        INVENTORY
+        INVENTORY.into()
     };
-    let remedy = resources.first().map_or_else(
-        || Remedy::description("/paths"),
-        |uri| Remedy::resource(crate::needs::without_userinfo(uri)),
-    );
+    let remedy = resources
+        .first()
+        .map(|uri| Remedy::resource(crate::needs::without_userinfo(uri)))
+        .or_else(|| unread.remedy())
+        .unwrap_or_else(|| Remedy::description("/paths"));
     let details = Row::from([("inventory", inventory(&resources))]);
-    notice("code", "inventory-incomplete", message, &remedy, details)
+    notice("code", "inventory-incomplete", &message, &remedy, details)
 }
 fn parameter_notice(
     field: &'static str,

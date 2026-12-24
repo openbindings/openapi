@@ -466,7 +466,13 @@ impl Lists {
                 if let Some(error) = crate::analysis::stopped(&issue, "description-limit") {
                     return Err(error);
                 }
-                let failure: Analyzed = Err("server-profile-unimplemented".into());
+                let failure: Analyzed = Err(match unusable_base_path(&root, &issue) {
+                    Some(failure) => {
+                        charge(budget, failure.message.as_ref().map_or(0, |m| m.len()))?;
+                        failure
+                    }
+                    None => "server-profile-unimplemented".into(),
+                });
                 self.analyzed.insert(key, failure.clone());
                 return Ok(failure);
             }
@@ -726,6 +732,52 @@ impl Lists {
     }
 }
 pub(crate) const URL_UNUSABLE: &str = "server-url-unusable";
+pub(crate) const BASE_PATH_UNUSABLE: &str = "base-path-unusable";
+
+/// The failure of every operation of a Swagger document whose `basePath` is the declaration
+/// the client refused, with what is wrong with it. One sentence serves them all, so a
+/// reader can report the shared cause once.
+fn unusable_base_path(
+    root: &Value,
+    issue: &crate::Diagnostic,
+) -> Option<crate::analysis::ProfileFailure> {
+    const POINTER: &str = "/basePath";
+    if issue.location()?.pointer != POINTER {
+        return None;
+    }
+    let declared = root.get("basePath")?;
+    let cause = match declared.as_str() {
+        None => "The description's basePath must be text.".into(),
+        Some(path) => {
+            let shown = crate::needs::display_uri(path);
+            if path.contains(['{', '}']) {
+                message!(
+                    "The description's basePath {:?} holds a brace, and Swagger 2.0 allows no template there. If this file is a template, use the finished description made from it.",
+                    shown
+                )
+            } else if let Some(c) = path.chars().find(|c| matches!(c, '?' | '#' | '\\')) {
+                message!(
+                    "The description's basePath {:?} holds {:?}, which a path cannot contain.",
+                    shown,
+                    c.to_string()
+                )
+            } else {
+                message!(
+                    "The description's basePath {:?} does not start with \"/\".",
+                    shown
+                )
+            }
+        }
+    };
+    Some(crate::analysis::ProfileFailure {
+        message: Some(Arc::new(cause.fixed(
+            " No operation has a usable address until it is a plain path such as \"/api/v1\".",
+        ))),
+        complete: true,
+        remedy: Some(Box::new(Remedy::description(POINTER))),
+        ..BASE_PATH_UNUSABLE.into()
+    })
+}
 const SCHEME_EXCLUDED: &str = "its scheme is neither http nor https (OA31-093)";
 /// One Server Object of an effective list: its URL as written, its `variables` and its
 /// `description`.

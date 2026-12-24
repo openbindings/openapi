@@ -61,6 +61,27 @@
   call sends nothing more: a redirect to follow or a 401 that asks for context
   still ends with `ERR_CANCELLED`, as does the caller's own cancellation.
 
+- Pull reports a path whose `$ref` is malformed, such as
+  `./paths/queries_{id}.yml`, as a fault in the document
+  (`path-item-reference-malformed`). It names the path and the character at
+  fault, and gives the corrected spelling where it can. Pull used to skip such a
+  path without saying so. The report stays non-exhaustive, as before.
+
+- A pull is no longer exhaustive when `paths` holds something it cannot read as a
+  path or a method: a key without its `/`, a `$ref` beside the paths, `GET` in
+  upper case, a field OpenAPI does not define that holds an object, or a path
+  whose `$ref` leads to something that is no Path Item. The same holds for a path
+  written beside `paths` instead of under it, and for a description without
+  `paths` when the source already has bindings. The limitation names the first
+  places and how to correct them. Such a pull used to report the bindings of
+  those operations as gone from a complete read. The operations it can read are
+  offered as before.
+
+- When a Swagger 2.0 `basePath` is not a plain path, as in an unrendered
+  template, pull and invocation name it as the cause (`base-path-unusable`).
+  Its operations are omitted as `invalid`, with one shared message. They used to
+  be reported as needing another implementation.
+
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against
   the constraints it can prove an optional `Content-Type` parameter places on
