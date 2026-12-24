@@ -62,7 +62,10 @@ pub(crate) struct Server {
     /// The same written URL has unequal variable declarations.
     ambiguous: bool,
     /// Whether Swagger 2.0's `schemes` declare it, which [`unasked`] elects among.
-    swagger: bool,
+    pub swagger: bool,
+    /// Whether the entry document's retrieval URI gives its scheme or host, so that context
+    /// cannot name its origin by `server.url` (OA20-035).
+    retrieved: bool,
 }
 struct Variable {
     default: String,
@@ -329,10 +332,29 @@ impl Server {
                 })
             })
     }
+    /// Whether a call may go to this server because `server.url` names it, when the kind
+    /// declares no variables, as Swagger 2.0 ([`Self::admits_live`]).
+    pub fn nameable(
+        &self,
+        location: Option<&str>,
+        retrieved_entry: bool,
+        target_bytes: usize,
+    ) -> bool {
+        let choice = Choice {
+            url: Some(Cow::Borrowed(&self.url)),
+            variables: None,
+        };
+        self.usable
+            && (self.target(&choice, target_bytes))
+                .is_ok_and(|to| self.admits_live(&choice, &to, location, retrieved_entry))
+    }
     /// The variables in the scheme and authority of an absolute URL template, `None` when
-    /// the template does not begin with a literal scheme, so its origin would come from a
-    /// base rather than the caller.
+    /// the template does not begin with a literal scheme, or a retrieval URI gives the
+    /// scheme or host, so its origin would come from a base rather than the caller.
     pub fn authority_variables(&self) -> Option<Vec<&str>> {
+        if self.retrieved {
+            return None;
+        }
         let (scheme, rest) = self.url.split_once("://")?;
         if scheme.is_empty()
             || !scheme
@@ -479,6 +501,9 @@ impl Lists {
                 return Ok(failure);
             }
         };
+        let schemes = operation.value().get("schemes");
+        let retrieved =
+            root.get("host").is_none() || schemes.or_else(|| root.get("schemes")).is_none();
         let mut declarations = Vec::new();
         for server in list {
             check(control)?;
@@ -492,6 +517,7 @@ impl Lists {
                 url_pointer: "/host".to_owned(),
                 variables: None,
                 description: None,
+                retrieved,
             });
         }
         // `schemes` in a resource obtained by reference are live input (OA20-035).
@@ -532,6 +558,7 @@ impl Lists {
                 url_pointer: "/servers".to_owned(),
                 variables: None,
                 description: None,
+                retrieved: false,
             }]),
             Some(list) => declared(&list),
         };
@@ -654,6 +681,7 @@ impl Lists {
                 }
             }
             server.description = declaration.description.clone();
+            server.retrieved = declaration.retrieved;
             server.swagger =
                 document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
@@ -791,6 +819,8 @@ struct Declaration {
     url_pointer: String,
     variables: Option<Value>,
     description: Option<String>,
+    /// Whether a retrieval URI gives the scheme or host of `url`.
+    retrieved: bool,
 }
 /// The Server Objects of a list: each needs a string `url`.
 fn declared(list: &Value) -> Result<Vec<Declaration>, crate::analysis::ProfileFailure> {
@@ -820,6 +850,7 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, crate::analysis::ProfileFa
                 description: server
                     .get("description")
                     .and_then(|said| said.as_str().map(str::to_owned)),
+                retrieved: false,
             })
         })
         .collect()
@@ -882,6 +913,7 @@ fn declare(
         live: false,
         ambiguous: false,
         swagger: false,
+        retrieved: false,
     };
     server.excluded = absolute(&server.url)
         && server.url.split_once(':').is_some_and(|(scheme, _)| {

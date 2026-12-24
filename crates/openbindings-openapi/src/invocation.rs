@@ -1704,6 +1704,26 @@ fn elect<'s, 'c>(
         p.location_origin.as_deref(),
         p.retrieved,
     ) {
+        // The caller may name any of Swagger 2.0's schemes that the rule then lets through,
+        // such as `http` at the origin of `location` (OA20-035, OA31-130).
+        if server.swagger {
+            let bytes = options.limits.target_bytes;
+            let offered: Vec<_> = (profile.servers.iter())
+                .filter(|s| s.nameable(p.location_origin.as_deref(), p.retrieved, bytes))
+                .map(server::Server::declared)
+                .collect();
+            if !offered.is_empty() {
+                return Err(challenge::server(
+                    LIVE,
+                    Remedy::context("/server/url").stated(),
+                    &offered,
+                    &[],
+                    &[],
+                    base_url,
+                    options.result_bytes,
+                ));
+            }
+        }
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
         let Some(names) = server.authority_variables() else {

@@ -210,8 +210,11 @@ async fn schemes_in_a_referenced_file_are_used_unasked_only_at_the_locations_ori
     let location = Some("https://api.example/spec/entry.json");
     for (schemes, declared) in [
         (json!(["http"]), &["http://api.example/v1"][..]),
-        // The elected https server is asked about. The http one does not take its place.
-        (json!(["http", "https"]), &["https://other.example/v1"]),
+        // The http server does not take the place of the elected https one.
+        (
+            json!(["http", "https"]),
+            &["http://other.example/v1", "https://other.example/v1"],
+        ),
     ] {
         let host = declared[0].split('/').nth(2);
         let (options, api) = elsewhere(host, schemes);
@@ -234,6 +237,67 @@ async fn schemes_in_a_referenced_file_are_used_unasked_only_at_the_locations_ori
             .unwrap(),
         "https://api.example/v1/items"
     );
+}
+
+#[tokio::test]
+async fn an_origin_taken_from_the_location_is_named_only_by_a_base_url() {
+    // The host is the location's, and the referenced file's scheme gives another origin.
+    let location = Some("https://api.example/spec/entry.json");
+    let (options, api) = elsewhere(None, json!(["http"]));
+    for context in [
+        None,
+        Some(json!({"server": {"url": "http://api.example/v1"}})),
+    ] {
+        let asked = call_with(options.clone(), KIND_20, &api, location, context.as_ref()).await;
+        let asked = asked.unwrap_err();
+        assert!(sdk::base_url_offered(&asked), "{asked}");
+        assert!(sdk::server_choices(&asked).is_empty(), "{asked}");
+    }
+    let context = json!({"server": {"baseUrl": "http://api.example/v1"}});
+    assert_eq!(
+        call_with(options, KIND_20, &api, location, Some(&context))
+            .await
+            .unwrap(),
+        "http://api.example/v1/items"
+    );
+}
+
+/// Of a fetched document's schemes only the one at the location's own origin can be named by
+/// `server.url`, and no call uses it unasked in place of `https`.
+#[tokio::test]
+async fn a_server_url_moves_no_fetched_document_to_another_scheme() {
+    let location = "http://docs.example/spec/entry.json";
+    let entry = api(None, Some(json!(["http", "https"]))).to_string();
+    let run = async |context: Option<Value>| {
+        let mut options = Options::default();
+        let bytes = entry.clone().into_bytes();
+        (options.location_documents).insert(location.into(), bytes.into());
+        let seen = Seen::default();
+        let provider = OpenApi::new(options)
+            .unwrap()
+            .with_transport(wire::host(seen.clone()));
+        let source = json!({"location": location}).to_string();
+        let binding = json!({"path": "/items", "method": "get"});
+        let request = sdk::request(KIND_20, &source, &binding, context.as_ref());
+        let (result, _) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        let sent: Vec<_> = seen.borrow().iter().map(|w| w.target.clone()).collect();
+        (result.map_err(|error| sdk::challenge(&error)), sent)
+    };
+    let named = json!({"server": {"url": "https://docs.example/v1"}});
+    for context in [None, Some(named)] {
+        let (result, sent) = run(context).await;
+        assert!(sent.is_empty(), "{sent:?}");
+        let asked = result.unwrap_err();
+        assert_eq!(sdk::server_choices(&asked), ["http://docs.example/v1"]);
+        assert!(sdk::base_url_offered(&asked), "{asked}");
+    }
+    for (member, base) in [
+        ("url", "http://docs.example/v1"),
+        ("baseUrl", "https://docs.example/v1"),
+    ] {
+        let (_, sent) = run(Some(json!({"server": {member: base}}))).await;
+        assert_eq!(sent, [format!("{base}/items")]);
+    }
 }
 
 #[tokio::test]

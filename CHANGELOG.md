@@ -109,7 +109,9 @@
 - Ask before a Swagger 2.0 call goes to a server that the `schemes` of an
   operation in a referenced file declare, unless it is at the origin of the
   source's `location`. The call went there unasked, so the file could move it
-  from `https` to `http`.
+  from `https` to `http`. Where the `location` gives the scheme or host of a server
+  at another origin, only `server.baseUrl` names it. Its URL at `server.url` was
+  accepted. The challenge offers every declared scheme that `server.url` can name.
 
 - Use `https` for a Swagger 2.0 operation that declares it, else `http`, when
   context names no server. A call to an operation declaring both asked which to
