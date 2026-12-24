@@ -528,12 +528,10 @@ pub(crate) fn select<'p>(
                 crate::Remedy::description("/security"),
             ));
         }
-        let first = usable.iter().find_map(|(_, index)| lacking(*index));
-        let offers: Vec<_> = (usable.into_iter())
-            .filter(|(_, index)| lacking(*index).is_none())
-            .collect();
+        let (offers, passed): (Vec<_>, Vec<_>) =
+            (usable.into_iter()).partition(|(_, index)| lacking(*index).is_none());
         let mut stated = String::new();
-        if let Some(absent) = first {
+        if let Some(absent) = passed.first().and_then(|(_, index)| lacking(*index)) {
             let Absent { location, name, .. } = absent;
             if offers.is_empty() {
                 if !emitted.open.is_empty() {
@@ -549,9 +547,21 @@ pub(crate) fn select<'p>(
                     absent.remedy.clone(),
                 ));
             }
-            stated = format!(
-                "Without a value of its own, the required {location} parameter {name:?} needs a credential. "
+            // The other alternatives are not offered, and only the input can make them so.
+            let empty = Message::list(
+                (emitted.absent.iter())
+                    .filter(|absent| {
+                        (passed.iter()).any(|(names, _)| {
+                            !(absent.schemes.iter()).any(|name| names.contains(&name.as_str()))
+                        })
+                    })
+                    .map(|absent| &absent.name),
             );
+            stated = message!(
+                "The operation requires a value for {}. Give it in the input to be able to choose another security alternative. ",
+                empty
+            )
+            .to_string();
         }
         check_totals(
             offers

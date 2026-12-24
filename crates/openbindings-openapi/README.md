@@ -998,8 +998,8 @@ keeps no choice between calls.
 A required parameter that shares a login's field, such as an `api_key` query parameter, says
 only that the field needs a value. It chooses no login, in any kind. Without a value of its own it
 takes a credential of the chosen alternative and never one held for another. So steps 2 to 4
-pass over an alternative that would leave it without a value, and a challenge does not offer
-one. Where context names such an alternative, or no other is left, the call is refused as
+pass over an alternative that would leave it without a value, which elects no other, not even the
+only one left. A challenge does not offer one either, and says that the input can give the value. Where context names such an alternative, or no other is left, the call is refused as
 `parameter-required-absent`, naming the parameter. A preflight does not know the input, so it
 does not predict that refusal.
 

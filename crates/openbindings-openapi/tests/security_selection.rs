@@ -1883,3 +1883,121 @@ async fn a_pull_says_when_the_input_must_give_a_required_key_parameter() {
         }
     }
 }
+
+/// Passing over a login that leaves the required parameter empty elects no other. The one login
+/// left is offered, with the reason that the others are not, and nothing is sent, whatever is
+/// held (OA31-100). A `null` or an empty array is no value for a parameter with a `schema`, so it
+/// changes nothing. It is one under `content`.
+#[tokio::test]
+async fn the_only_login_that_gives_the_value_is_offered_and_not_elected() {
+    for (kind, version) in [(KIND_32, "3.2.0"), KINDS[0], KINDS[1]] {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["Key"] =
+            json!({"type": "apiKey", "in": "query", "name": "k"});
+        let get = |security: Value, declared: Value| {
+            let mut parameter = json!({"name": "k", "in": "query", "required": true});
+            for (name, value) in declared.as_object().unwrap() {
+                parameter[name] = value.clone();
+            }
+            json!({"get": {"security": security, "parameters": [parameter],
+                "responses": {"204": {"description": "empty"}}}})
+        };
+        let plain = json!({"schema": {"type": ["string", "null"]}});
+        let plain = if kind == KIND_30 {
+            json!({"schema": {}})
+        } else {
+            plain
+        };
+        document["paths"]["/logins"] = get(json!([{"Key": []}, {"Second": []}]), plain.clone());
+        document["paths"]["/or-none"] = get(json!([{"Key": []}, {}]), plain);
+        let content = json!({"content": {"application/json": {"schema": {}}}});
+        document["paths"]["/content"] = get(json!([{"Key": []}, {}]), content);
+        let src = source(kind, &document, None);
+        let run = async |path: &str, input: &str, held: &[&str]| {
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let given = context(held);
+            let input = [input];
+            let result = call(&provider, &src, path, "get", &input, Some(&given)).await;
+            let targets: Vec<_> = seen.borrow().iter().map(|w| w.target.clone()).collect();
+            (result.map(drop), targets)
+        };
+        for input in ["{}", r#"{"query":{"k":null}}"#, r#"{"query":{"k":[]}}"#] {
+            for (path, held) in [
+                ("/logins", &["Key"][..]),
+                ("/logins", &[]),
+                ("/logins", &["Second"]),
+                ("/logins", &["Key", "Second"]),
+                ("/or-none", &[]),
+            ] {
+                let case = format!("{version} {path} {input} {held:?}");
+                let (result, sent) = run(path, input, held).await;
+                let error = result.expect_err(&case);
+                assert_eq!(error.code(), "CONTEXT_REQUIRED", "{case}");
+                assert_eq!(offered(&error), [["Key"]], "{case}");
+                assert!(sent.is_empty(), "{case}: {sent:?}");
+                let message = challenge(&error)["message"].as_str().unwrap().to_owned();
+                assert!(
+                    message.starts_with(
+                        "The operation requires a value for \"k\". Give it in the input"
+                    ),
+                    "{case}: {message}"
+                );
+            }
+            // Beside anonymous access alone, the one login is used when it is held.
+            let (result, sent) = run("/or-none", input, &["Key"]).await;
+            assert!(result.is_ok(), "{version} {input}");
+            assert_eq!(sent, [format!("{ORIGIN}/or-none?k=fixture-Key")]);
+        }
+        // Under `content` the value `null` is written as JSON.
+        let (result, sent) = run("/content", r#"{"query":{"k":null}}"#, &[]).await;
+        assert!(
+            result.is_err() || sent == [format!("{ORIGIN}/content?k=null")],
+            "{version}"
+        );
+        if let Err(error) = result {
+            // A key that the input gives leaves the choice of the login or none (OA31-100).
+            assert_eq!(
+                offered(&error),
+                [vec!["Key".to_owned()], vec![]],
+                "{version}"
+            );
+        }
+    }
+}
+
+/// Deprecated logins are never elected without a choice, and those offered are the ones that give
+/// the required parameter its value (OA32-023, OA31-130).
+#[tokio::test]
+async fn only_a_deprecated_login_that_gives_the_value_is_offered() {
+    let mut document = document("3.2.0");
+    let schemes = &mut document["components"]["securitySchemes"];
+    schemes["old1"] = json!({"type": "apiKey", "in": "query", "name": "k", "deprecated": true});
+    schemes["old2"] =
+        json!({"type": "apiKey", "in": "header", "name": "X-Old", "deprecated": true});
+    schemes["Digest"] = json!({"type": "http", "scheme": "digest"});
+    let get = |security: Value| {
+        json!({"get": {"security": security, "parameters": [{"name": "k", "in": "query",
+            "required": true, "schema": {"type": "string"}}],
+            "responses": {"204": {"description": "empty"}}}})
+    };
+    document["paths"]["/both"] = get(json!([{"old1": []}, {"old2": []}]));
+    document["paths"]["/or-none"] = get(json!([{"old1": []}, {"old2": []}, {}]));
+    document["paths"]["/none-left"] = get(json!([{"old1": [], "Digest": []}, {"old2": []}]));
+    let src = source(KIND_32, &document, None);
+    for held in [&[][..], &["old1"], &["old2"], &["old1", "old2"]] {
+        for path in ["/both", "/or-none", "/none-left"] {
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let given = context(held);
+            let result = call(&provider, &src, path, "get", &["{}"], Some(&given)).await;
+            let error = result.unwrap_err();
+            if path == "/none-left" {
+                assert_eq!(error.code(), "ERR_REFUSED", "{held:?}");
+            } else {
+                assert_eq!(offered(&error), [["old1"]], "{path} {held:?}");
+            }
+            assert!(seen.borrow().is_empty(), "{path} {held:?}");
+        }
+    }
+}
