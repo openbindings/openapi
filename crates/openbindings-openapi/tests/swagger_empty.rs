@@ -204,7 +204,7 @@ async fn a_native_request_sends_an_empty_query_value_only_where_its_declaration_
         let message = why.message().unwrap_or_default();
         let at = format!("/query/{name}");
         assert!(
-            message.contains(&format!("{at} is an empty array")),
+            message.contains(&format!("{at:?} is an empty array")),
             "{message}"
         );
         assert!(!message.contains("allowEmptyValue"), "{message}");

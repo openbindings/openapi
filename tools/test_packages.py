@@ -2,6 +2,8 @@
 """Package both crates without compiling them, and check the license and notices each carries."""
 from pathlib import Path
 import json
+import posixpath
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -26,8 +28,18 @@ class Packages(unittest.TestCase):
                         files = {path.split("/", 1)[1]: archive.extractfile(path).read() for path in archive.getnames()}
                     self.assertEqual(files.get("LICENSE"), (ROOT / "LICENSE").read_bytes())
                     self.assertIn(b"The OpenBindings Authors", files.get("NOTICE", b""))
+                    self.links(files)
                     if name == EVALUATOR:
                         self.embedded_module(files)
+
+    def links(self, files):
+        """A page in a crate is read without the repository: a link out of the crate has to be absolute."""
+        folders = {posixpath.dirname(path) for path in files}
+        for page in (path for path in files if path.endswith(".md")):
+            for target in re.findall(r"\]\(([^)\s#]+)", files[page].decode()):
+                if not re.match(r"[a-z][a-z0-9+.-]*:", target):
+                    path = posixpath.normpath(posixpath.join(posixpath.dirname(page), target))
+                    self.assertTrue(path in files or path in folders, f"{page} links to {target}")
 
     def embedded_module(self, files):
         """The notices name every package of the embedded module's inventory that comes from a registry."""

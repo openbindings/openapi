@@ -646,7 +646,7 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
                 loss["message"]
                     .as_str()
                     .unwrap()
-                    .contains(&format!("the item at /{mapped}/0 holds a space")),
+                    .contains(&format!("the item at \"/{mapped}/0\" holds a space")),
                 "{loss}"
             );
         }

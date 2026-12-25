@@ -305,6 +305,10 @@ impl Error {
     pub fn code(&self) -> &'static str {
         self.code
     }
+    /// The class a refusal with this cause has (OA31-135), when known.
+    pub fn class(&self) -> Option<RefusalClass> {
+        self.refusal_class
+    }
     /// The setting that stopped admission, when the budget is known.
     pub fn limit(&self) -> Option<&str> {
         self.remedy()?.limit_setting()
@@ -497,6 +501,10 @@ impl OpenApi<()> {
 }
 impl<T> OpenApi<T> {
     /// Bind application-owned HTTP execution. Native and local non-Send hosts are supported.
+    ///
+    /// `transport` must present no TLS client certificate to a service whose description offers a
+    /// `mutualTLS` login. The adapter cannot see one, counts none as held (OA31-100), and would
+    /// call under another login or none where the kind asks which login is meant.
     pub fn with_transport<H: Transport>(self, transport: H) -> OpenApi<H> {
         OpenApi {
             options: self.options,

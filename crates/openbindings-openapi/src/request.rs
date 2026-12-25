@@ -752,8 +752,8 @@ pub(crate) fn identity<'a>(
         };
         let Some(location) = NATIVE.iter().find(|n| known(n)).copied() else {
             return Err(not_native(message!(
-                "The input member /{} is none of {}",
-                pointer_token(&name),
+                "The input member {:?} is none of {}",
+                format!("/{}", pointer_token(&name)),
                 Message::from(if kind == crate::Kind::Swagger20 {
                     "path, query, header, formData, body and filename"
                 } else {
@@ -1998,7 +1998,7 @@ fn wrong_kind(
     needs: &'static str,
 ) -> ValueProblem {
     ValueProblem::from(message!(
-        "{}{} is {}, and {}",
+        "{}{:?} is {}, and {}",
         Message::from(if matches!(origin, ParameterInput::Constant) {
             "the binding's constant at "
         } else {
@@ -2086,7 +2086,7 @@ fn query_problem(
             (false, _, _) => "the item at ",
         };
         ValueProblem::from(message!(
-            "{}{} holds {}, which reads as a delimiter of {} (OA31-067)",
+            "{}{:?} holds {}, which reads as a delimiter of {} (OA31-067)",
             Message::from(lead),
             format!("{}/{}", origin.pointer("query", name), pointer_token(token)),
             Message::from(delimiter),
@@ -2146,7 +2146,7 @@ fn empty_pair(
     let array = array.filter(|_| value.kind() == JsonKind::Array);
     if array.is_some_and(|array| array.delimiter.is_none()) && value.elements()?.next().is_none() {
         return Some(ValueProblem::from(message!(
-            "{}{} is an empty array, which collectionFormat multi cannot tell from an absent parameter (OA20-024). To leave the parameter out, supply no value for it",
+            "{}{:?} is an empty array, which collectionFormat multi cannot tell from an absent parameter (OA20-024). To leave the parameter out, supply no value for it",
             Message::from(if constant {
                 "the binding's constant at "
             } else {
@@ -2181,7 +2181,7 @@ fn empty_pair(
         None => ("the value at ", String::new()),
     };
     Some(ValueProblem::from(message!(
-        "{}{} is {}, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9)",
+        "{}{:?} is {}, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9)",
         Message::from(lead),
         format!("{}{token}", origin.pointer(location, name)),
         Message::from(held)

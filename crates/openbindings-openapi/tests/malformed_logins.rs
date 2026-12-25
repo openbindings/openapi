@@ -5,7 +5,11 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi};
+use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+use openbindings_openapi::{
+    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, Preflight, RefusalClass, ResourceInput,
+    ResourceLayout,
+};
 use sdk::{alternatives, selected};
 use serde_json_compat::{Value, json};
 use wire::{Seen, call, challenge, host, source};
@@ -20,7 +24,8 @@ const KINDS: [(&str, &str); 4] = [
     (KIND_32, "3.2.0"),
 ];
 
-/// `/mixed` takes the broken scheme or a sound key, and `/alone` only the broken one.
+/// `/mixed` takes the broken scheme or a sound key, `/optional` the broken one or no login, and
+/// `/alone` only the broken one.
 fn description(version: &str, name: &str, scheme: &Value) -> Value {
     let key = json!({"type": "apiKey", "in": "header", "name": "X-Key"});
     let bad = json!({(name): []});
@@ -28,8 +33,8 @@ fn description(version: &str, name: &str, scheme: &Value) -> Value {
         json!({"get": {"security": security,
             "responses": {"204": {"description": "empty"}}}})
     };
-    let paths =
-        json!({"/mixed": get(json!([bad.clone(), {"Key": []}])), "/alone": get(json!([bad]))});
+    let paths = json!({"/mixed": get(json!([bad.clone(), {"Key": []}])), "/optional": get(json!([bad.clone(), {}])),
+        "/alone": get(json!([bad]))});
     let info = json!({"title": "Things", "version": "1"});
     let schemes = json!({(name): scheme, "Key": key});
     if version == "2.0" {
@@ -44,38 +49,56 @@ fn description(version: &str, name: &str, scheme: &Value) -> Value {
 /// Each edition's broken schemes, with what they lack.
 fn broken(version: &str) -> Vec<(Value, &'static str)> {
     let mut cases = vec![
-        (json!({}), r#""type""#),
-        (json!(42), r#""type""#),
-        (json!({"type": 5, "x": MISPLACED}), r#""type""#),
-        (json!({"type": "apiKey", "in": "header"}), r#""name""#),
+        (json!({}), r#"has no valid "type""#),
+        (json!(42), r#"has no valid "type""#),
+        (json!({"type": 5, "x": MISPLACED}), r#"has no valid "type""#),
+        (
+            json!({"type": "apiKey", "in": "header"}),
+            r#"has no valid "name""#,
+        ),
         (
             json!({"type": "apiKey", "in": "query", "name": [MISPLACED]}),
-            r#""name""#,
+            r#"has no valid "name""#,
         ),
-        (json!({"type": "apiKey", "name": MISPLACED}), r#""in""#),
+        (
+            json!({"type": "apiKey", "name": MISPLACED}),
+            r#"has no valid "in""#,
+        ),
         (
             json!({"type": "apiKey", "name": "X-Key", "in": MISPLACED}),
-            r#""in""#,
+            r#"has no valid "in""#,
         ),
         (
             json!({"type": "apiKey", "name": "X-Key", "in": "path"}),
-            r#""in""#,
+            r#"has no valid "in""#,
         ),
-        (json!({"type": "apiKey"}), r#""name" or "in""#),
+        (json!({"type": "apiKey"}), r#"has no valid "name" or "in""#),
     ];
+    let map = place(version, "");
+    for to in ["nowhere", "Key/name"] {
+        cases.push((
+            json!({"$ref": format!("#{map}{to}")}),
+            "is a reference that cannot be resolved to a security scheme",
+        ));
+    }
+    if version != "3.2.0" {
+        cases.push((json!({"type": MISPLACED}), r#"has no valid "type""#));
+    }
     if version == "2.0" {
         cases.extend([
-            (json!({"type": MISPLACED}), r#""type""#),
-            (json!({"type": "http", "scheme": MISPLACED}), r#""type""#),
+            (
+                json!({"type": "http", "scheme": MISPLACED}),
+                r#"has no valid "type""#,
+            ),
             (
                 json!({"type": "openIdConnect", "openIdConnectUrl": MISPLACED}),
-                r#""type""#,
+                r#"has no valid "type""#,
             ),
         ]);
     } else {
         cases.push((
             json!({"type": "http", "bearerFormat": MISPLACED}),
-            r#""scheme""#,
+            r#"has no valid "scheme""#,
         ));
     }
     cases
@@ -92,7 +115,7 @@ fn place(version: &str, name: &str) -> String {
 async fn a_malformed_scheme_leaves_the_other_alternatives_to_a_call() {
     for (kind, version) in KINDS {
         let mut cases = broken(version);
-        if version != "2.0" {
+        if version == "3.2.0" {
             cases.push((json!({"type": MISPLACED}), ""));
         }
         for (scheme, _) in cases {
@@ -159,12 +182,11 @@ async fn a_pull_offers_what_is_left_and_names_what_the_scheme_lacks() {
                         .unwrap();
                 assert!(pulled.complete(), "{case}");
                 let report = sdk::result_json(&pulled.result)["report"].clone();
-                let said =
-                    format!(r#"the security scheme "{shown}" has no valid {lacks} (OA31-023)"#);
+                let said = format!(r#"the security scheme "{shown}" {lacks} (OA31-023)"#);
                 let correct = format!(r#"Correct the description at "{}"."#, place(version, shown));
 
                 let added = report["added"].as_array().unwrap();
-                assert_eq!(added.len(), 1, "{case}: {report}");
+                assert_eq!(added.len(), 2, "{case}: {report}");
                 let notes: Vec<_> = (added[0]["lossy"].as_array().into_iter().flatten())
                     .filter(|note| {
                         note["reasonCode"]
@@ -177,6 +199,7 @@ async fn a_pull_offers_what_is_left_and_names_what_the_scheme_lacks() {
                 let omitted = &omitted[0];
                 assert_eq!(omitted["details"]["target"], "/paths/~1alone/get", "{case}");
                 assert_eq!(omitted["status"], "excluded", "{case}");
+                assert_eq!(omitted["details"]["class"], "unusable", "{case}");
                 assert_eq!(
                     omitted["reasonCode"], "openbindings.openapi.security-alternative-unusable",
                     "{case}"
@@ -193,11 +216,62 @@ async fn a_pull_offers_what_is_left_and_names_what_the_scheme_lacks() {
     }
 }
 
-/// A later 3.x can define a `type` this implementation does not know, so such a scheme is not
+/// Beside no login at all, a credential held for the broken scheme shows that one was meant, so the
+/// call asks and never goes out without it (OA31-100, step 4). With none held it goes out.
+#[tokio::test]
+async fn a_credential_held_for_a_malformed_scheme_stops_an_anonymous_call() {
+    for (kind, version) in KINDS {
+        let mut cases = broken(version);
+        if version == "3.2.0" {
+            cases.push((json!({"type": MISPLACED}), ""));
+        }
+        for (scheme, _) in cases {
+            let case = format!("{version} {scheme}");
+            let src = source(kind, &description(version, "Bad", &scheme), None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let held = json!({"credentials": {ORIGIN: {"Bad": "fixture-bad"}}});
+            let error = call(&provider, &src, "/optional", "get", &["{}"], Some(&held))
+                .await
+                .unwrap_err();
+            assert!(seen.borrow().is_empty(), "{case}: sent");
+            assert_eq!(error.code(), "CONTEXT_REQUIRED", "{case}");
+            let offered = alternatives(&challenge(&error))
+                .iter()
+                .map(selected)
+                .collect::<Vec<_>>();
+            assert_eq!(offered, [Vec::<String>::new()], "{case}");
+            assert!(
+                !format!("{error} {error:?}").contains("fixture-bad"),
+                "{case}"
+            );
+
+            let elsewhere =
+                json!({"credentials": {"https://other.example.test": {"Bad": "fixture-bad"}}});
+            for context in [None, Some(&elsewhere)] {
+                seen.borrow_mut().clear();
+                let sent = call(&provider, &src, "/optional", "get", &["{}"], context).await;
+                assert!(sent.is_ok(), "{case}: {sent:?}");
+                let seen = seen.borrow();
+                assert_eq!(seen.len(), 1, "{case}");
+                assert_eq!(seen[0].header("authorization"), None, "{case}");
+                assert!(
+                    !seen[0]
+                        .headers
+                        .iter()
+                        .any(|(_, value)| value.contains("fixture-bad")),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A later 3.2 can define a `type` this implementation does not know, so such a scheme is not
 /// called malformed.
 #[tokio::test]
 async fn an_unknown_type_is_this_implementations_limit() {
-    for (kind, version) in &KINDS[1..] {
+    for (kind, version) in &KINDS[3..] {
         let api = description(version, "Bad", &json!({"type": MISPLACED}));
         let pulled = sdk::pull_new(&OpenApi::default(), kind, &sdk::source_data(&api, None))
             .await
@@ -224,5 +298,294 @@ async fn an_unknown_type_is_this_implementations_limit() {
             "{report}"
         );
         assert!(!report.to_string().contains(MISPLACED), "{report}");
+    }
+}
+
+/// A description whose alternatives name the login `name` beside a sound key, beside no login and
+/// alone. `scheme` declares it, or nothing does.
+fn referring(version: &str, name: &str, scheme: Option<Value>) -> Value {
+    let mut api = description(version, name, &json!({}));
+    let schemes = &mut api["components"]["securitySchemes"];
+    match scheme {
+        Some(scheme) => schemes[name] = scheme,
+        None => drop(schemes.as_object_mut().unwrap().remove(name)),
+    }
+    api
+}
+
+/// OpenAPI 3.2 logins that a reference names without a base to resolve it, or with two targets,
+/// each with the start of what is said.
+fn undetermined() -> Vec<(&'static str, Value, &'static str)> {
+    let base = "needs a base URI, and its document has none";
+    let relative = || Some(json!({"$ref": "auth.json#/Key"}));
+    let mut through = referring(
+        "3.2.0",
+        "Bad",
+        Some(json!({"$ref": "#/components/securitySchemes/Via"})),
+    );
+    through["components"]["securitySchemes"]["Via"] = json!({"$ref": "auth.json#/Key"});
+    let mut own = referring("3.2.0", "Bad", relative());
+    own["$self"] = json!("descriptions/api.json");
+    let mut ambiguous = referring(
+        "3.2.0",
+        "Bad",
+        Some(json!({"$ref": "https://ids.example.test/auth.json#/Key"})),
+    );
+    // Two schemas claim the URI, which OA32-010 also looks for among schema identifiers, and a
+    // key could be read at that place in either.
+    let claim = |header: &str| {
+        json!({
+            "$id": "https://ids.example.test/auth.json",
+            "Key": {"type": "apiKey", "in": "header", "name": header}
+        })
+    };
+    ambiguous["components"]["schemas"] = json!({"One": claim("X-One"), "Two": claim("X-Two")});
+    vec![
+        ("Bad", referring("3.2.0", "Bad", relative()), base),
+        ("Bad", through, base),
+        ("Bad", own, base),
+        // A name that no scheme has is a reference in 3.2 (OA32-022).
+        (
+            "auth.json#/Key",
+            referring("3.2.0", "auth.json#/Key", None),
+            base,
+        ),
+        ("Keyy", referring("3.2.0", "Keyy", None), base),
+        ("Bad", ambiguous, "has more than one target"),
+    ]
+}
+
+/// Nothing says which login such a reference means, so no other one is used, whatever context
+/// holds or names (OA32-033).
+#[tokio::test]
+async fn a_login_without_a_base_or_with_two_targets_stops_the_whole_call_in_3_2() {
+    for (name, api, says) in undetermined() {
+        let src = source(KIND_32, &api, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let held = |names: &[&str]| {
+            let held = names
+                .iter()
+                .map(|name| ((*name).to_owned(), json!("fixture-secret")));
+            json!({"credentials": {ORIGIN: Value::Object(held.collect())}})
+        };
+        let chosen = |choice: Value| {
+            let mut context = held(&["Key", name]);
+            context["security"] = choice;
+            context
+        };
+        let contexts = [
+            None,
+            Some(held(&["Key"])),
+            Some(held(&["Key", name])),
+            Some(chosen(json!(["Key"]))),
+            Some(chosen(json!([name]))),
+            Some(chosen(json!([]))),
+        ];
+        for path in ["/mixed", "/optional", "/alone"] {
+            for context in &contexts {
+                let case = format!("{name} {path} {context:?}: {api}");
+                let binding = json!({"path": path, "method": "get"});
+                let request = || sdk::request(KIND_32, &src.data, &binding, context.as_ref());
+                assert!(
+                    matches!(
+                        sdk::checked_preflight(&provider, &request()).unwrap(),
+                        Preflight::Refused(_)
+                    ),
+                    "{case}"
+                );
+                let (result, why) = sdk::diagnosed(&provider, request(), &["{}"]).await;
+                assert!(seen.borrow().is_empty(), "{case}: sent");
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                let why = why.unwrap();
+                let why = sdk::openapi(&why);
+                assert_eq!(
+                    why.class().map(|c| c.as_str()),
+                    Some("unusable"),
+                    "{case}: {why}"
+                );
+                let said = why.to_string();
+                assert!(
+                    said.contains(says) && said.contains("(OA32-033)"),
+                    "{case}: {said}"
+                );
+                assert!(said.contains(&format!("{name:?}")), "{case}: {said}");
+                assert!(!said.contains("fixture-secret"), "{case}: {said}");
+            }
+        }
+        let pulled = sdk::pull_new(&OpenApi::default(), KIND_32, &src.data)
+            .await
+            .ok()
+            .unwrap();
+        let report = sdk::result_json(&pulled.result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 3, "{report}");
+        for entry in omitted {
+            assert_eq!(entry["status"], "excluded", "{entry}");
+            assert_eq!(entry["rule"], "OA32-033", "{entry}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.security-declaration-unusable",
+                "{entry}"
+            );
+        }
+    }
+}
+
+/// Two supplied documents give one identity in `$self`, each with a key at the place the login
+/// refers to, so nothing says which is meant (OA32-010, OA32-033). The adapter refuses them when
+/// it is made, before any call. With an identity each, the login context names is used.
+#[tokio::test]
+async fn two_documents_of_one_identity_are_refused_before_any_call() {
+    let at = |name: &str| format!("https://docs.example.test/{name}.json");
+    let part = |identity: &str, item: Value, header: &str| {
+        let key = json!({"type": "apiKey", "in": "header", "name": header});
+        json!({"openapi": "3.2.0", "$self": at(identity), "info": {"title": "Part", "version": "1"},
+            "components": {"pathItems": {"things": item}, "securitySchemes": {"key": key}}})
+    };
+    let item = |name: &str| json!({"$ref": format!("{}#/components/pathItems/things", at(name))});
+    let login = json!({"$ref": format!("{}#/components/securitySchemes/key", at("auth"))});
+    let mut api = referring("3.2.0", "Bad", Some(login));
+    let operation = api["paths"]["/mixed"].take();
+    api["paths"] = json!({"/things": item("one")});
+    let adapter = |second: &str| {
+        let mut options = Options::default();
+        options.resources = [
+            ("one", part("auth", item("two"), "X-One")),
+            ("two", part(second, operation.clone(), "X-Two")),
+        ]
+        .map(|(name, part)| ResourceInput::at(&at(name), part.to_string().into_bytes()).unwrap())
+        .into();
+        OpenApi::new(options)
+    };
+    let error = adapter("auth").err().unwrap();
+    assert_eq!(error.code(), "resource-admission", "{error}");
+    assert_eq!(error.class(), Some(RefusalClass::Unusable), "{error}");
+    let said = "uses a resource identity already assigned to different bytes";
+    assert!(error.to_string().contains(said), "{error}");
+
+    let seen = Seen::default();
+    let provider = adapter("other").unwrap().with_transport(host(seen.clone()));
+    let src = source(KIND_32, &api, None);
+    let context = json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "fixture-key"}}});
+    let sent = call(&provider, &src, "/things", "get", &["{}"], Some(&context)).await;
+    assert!(sent.is_ok(), "{sent:?}");
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("x-key"), Some("fixture-key"));
+}
+
+/// The rule is OpenAPI 3.2's own, and only for those two causes: elsewhere such a login disables
+/// its own alternatives (OA31-023), and one whose document is only missing leaves a choice.
+#[tokio::test]
+async fn another_unresolved_login_leaves_the_call_to_the_login_context_names() {
+    let relative = || Some(json!({"$ref": "auth.json#/Key"}));
+    let mut own = referring("3.2.0", "Bad", Some(json!({"$ref": "api.json#/nowhere"})));
+    own["$self"] = json!("api.json");
+    let located = Some("https://docs.example.test/api.json");
+    let cases = [
+        (KIND_30, referring("3.0.4", "Bad", relative()), None),
+        (KIND_31, referring("3.1.2", "Bad", relative()), None),
+        // The private base serves references into the document itself (OA32-009).
+        (KIND_32, own, None),
+        (KIND_32, referring("3.2.0", "Bad", relative()), located),
+        (KIND_32, referring("3.2.0", "#/nowhere", None), None),
+    ];
+    let context = json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "fixture-key"}}});
+    for (kind, api, location) in cases {
+        let src = source(kind, &api, location);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let sent = call(&provider, &src, "/mixed", "get", &["{}"], Some(&context)).await;
+        assert!(sent.is_ok(), "{api}: {sent:?}");
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1, "{api}");
+        assert_eq!(seen[0].header("x-key"), Some("fixture-key"), "{api}");
+    }
+}
+
+/// A name of OpenAPI 3.2 that no scheme has, and that leads nowhere as a reference, is not called
+/// a scheme.
+#[tokio::test]
+async fn an_unresolved_name_is_said_to_name_no_scheme() {
+    let api = referring("3.2.0", "#/nowhere", None);
+    let data = sdk::source_data(&api, None);
+    let pulled = sdk::pull_new(&OpenApi::default(), KIND_32, &data)
+        .await
+        .ok()
+        .unwrap();
+    let report = sdk::result_json(&pulled.result)["report"].clone();
+    let omitted = &report["omitted"][0];
+    let said = r##""#/nowhere" names no security scheme the document declares, and cannot be resolved as a reference (OA32-022, OA31-023)"##;
+    assert!(
+        omitted["message"].as_str().unwrap().contains(said),
+        "{report}"
+    );
+}
+
+/// An object that nothing says is a security scheme is not read as one, which is this adapter's
+/// own limit and never a defect of the description. That is so in a separate file whose layout the
+/// host does not give, and in the description itself once `result_bytes` leaves no room.
+#[tokio::test]
+async fn a_login_in_an_object_nothing_typed_is_this_implementations_limit() {
+    let file = "https://docs.example.test/auth.json";
+    let editions = [
+        (KIND_30, "3.0.4", Edition::OpenApi30),
+        (KIND_31, "3.1.2", Edition::OpenApi31),
+        (KIND_32, "3.2.0", Edition::OpenApi32),
+    ];
+    for (kind, version, edition) in editions {
+        let key = json!({"type": "apiKey", "in": "header", "name": "X-Other"});
+        let outside = |layout: Option<ResourceLayout>| {
+            let bytes = json!({ "Key": key }).to_string().into_bytes();
+            let input = ResourceInput::at(file, bytes).unwrap();
+            let mut options = Options::default();
+            options.resources = vec![match layout {
+                Some(layout) => input.layout(layout),
+                None => input,
+            }];
+            options
+        };
+        let typed = ResourceLayout::new().protocol("/Key", ReferenceKind::SecurityScheme, edition);
+        let within = |result_bytes: usize| {
+            let mut options = Options::default();
+            options.result_bytes = result_bytes;
+            options
+        };
+        let refers = |to: String| referring(version, "Bad", Some(json!({"$ref": to})));
+        let elsewhere = refers(format!("{file}#/Key"));
+        let mut here = refers("#/x-logins/Key".into());
+        here["x-logins"] = json!({"Key": key, "pad": "p".repeat(1 << 16)});
+        // Each step of a chain is read in a pass of its own, which costs the document's bytes.
+        let mut chain = here.clone();
+        chain["x-logins"]["Key"] = json!({"$ref": "#/x-logins/Next"});
+        chain["x-logins"]["Next"] = key.clone();
+        let pass = chain.to_string().len();
+        for (api, options, read) in [
+            (&elsewhere, outside(None), false),
+            (&elsewhere, outside(Some(typed)), true),
+            (&here, within(1 << 16), false),
+            (&here, within(8 << 20), true),
+            (&chain, within(pass), false),
+            (&chain, within(2 * pass), true),
+        ] {
+            let provider = OpenApi::new(options).unwrap();
+            let data = sdk::source_data(api, None);
+            let pulled = sdk::pull_new(&provider, kind, &data).await.ok().unwrap();
+            let report = sdk::result_json(&pulled.result)["report"].clone();
+            let omitted = report["omitted"].as_array().map_or(&[][..], Vec::as_slice);
+            if read {
+                assert!(omitted.is_empty(), "{version}: {report}");
+                continue;
+            }
+            assert_eq!(omitted.len(), 1, "{version}: {report}");
+            let omitted = &omitted[0];
+            assert_eq!(omitted["status"], "implementation-unsupported", "{report}");
+            assert_eq!(omitted["details"]["class"], "notSupported", "{report}");
+            let said = "is a reference to an object that this implementation did not read";
+            assert!(
+                omitted["message"].as_str().unwrap().contains(said),
+                "{report}"
+            );
+        }
     }
 }

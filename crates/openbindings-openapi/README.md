@@ -111,12 +111,12 @@ can also pass through the original JSON or YAML text as `document`.
 **Hosts.** [`examples/native_host.rs`](examples/native_host.rs) runs the reqwest companion
 behind a destination check, records each request's status and the diagnostics of a 503
 nothing maps, and answers the credential challenge its first call meets (`cargo run -p openbindings-openapi --example
-native_host`). [`worker_host.rs`](../../examples/openapi-workerd-harness/examples/worker_host.rs)
+native_host`). [`worker_host.rs`](https://github.com/openbindings/openapi/blob/main/examples/openapi-workerd-harness/examples/worker_host.rs)
 runs the Fetch companion on the Worker profile. Workers Fetch may resend a request on its
 own, so strict replay admission refuses every request there; a Worker host uses
 `ReplayPolicy::AllowHostManaged`, and then a 401 to a method that is not safe completes
 with `openbindings.openapi.status`, while GET, HEAD and OPTIONS still ask for credentials.
-The [workerd harness](../../examples/openapi-workerd-harness/) ran its 148 checks on
+The [workerd harness](https://github.com/openbindings/openapi/tree/main/examples/openapi-workerd-harness) ran its 148 checks on
 workerd at adapter revision `4649da5` with the client at `90b9724`; it is qualification
 code CI does not run.
 
@@ -419,7 +419,7 @@ SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds'
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 741 vectors give 726 passes and 10 refusals, with 5 known differences,
-the 3.2 delta corpus's 392 vectors give 311 passes and 62 refusals, with 19 known differences,
+the 3.2 delta corpus's 394 vectors give 312 passes and 62 refusals, with 20 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
 and the 2.0 delta corpus's 318 vectors give 311 passes and 4 refusals, with 3 known differences.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
@@ -507,7 +507,9 @@ The adapter's own inference is narrower. When a resource's local references name
 object outside the usual places, the adapter gives that object the kind those references
 give it (OA31-020). Only the entry document's reference names `item`, so `part.json`
 carries no such evidence. Without the
-layout above, a call through that reference is refused before any request.
+layout above, a call through that reference is refused before any request. Each pass of this
+inference costs the size of all documents, counted against `result_bytes`. A login in an
+object that no pass reached disables only its alternatives (`security-unimplemented`).
 
 A host that followed redirects to read a description resource supplies the final
 response's bytes at the URI it finally retrieved, with the URI it requested and any hops
@@ -654,7 +656,7 @@ the request's JSON body is:
 ```
 
 There is nothing to set up. The evaluator comes with the adapter on every target, and the
-[`openbindings-jsonata`](../openbindings-jsonata/README.md) crate holds it.
+[`openbindings-jsonata`](https://github.com/openbindings/openapi/blob/main/crates/openbindings-jsonata/README.md) crate holds it.
 
 | Member | The expression sees | Its result | An undefined result |
 | --- | --- | --- | --- |
@@ -1009,7 +1011,8 @@ Alternatives with the same schemes count once, whatever scope
 or role names they list, which never change the request. A defect disables only the
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
-([fields the kinds set](#fields-the-kinds-set)), a name no
+([fields the kinds set](#fields-the-kinds-set)), a malformed scheme, such as one without a valid
+`type` or an API key without a valid `name` or `in` (OA31-023), a name no
 security scheme of the entry document answers to in 3.0 or 3.1 (OA31-022), or a `mutualTLS` scheme, for
 which this implementation holds no client certificate. An alternative naming an undefined
 scheme is never the anonymous one, even when it names nothing else. When no
@@ -1546,7 +1549,7 @@ The adapter checks URL validity and scheme downgrades before the redirect limit.
   would skip the credential and downgrade rules above, so a host that cannot observe a
   redirect makes the call unsuccessful: a limitation of browser hosts, not a setting.
   Native and custom hosts deliver the real 3xx, and so does the client's Fetch companion
-  on the Worker profile: the [workerd harness](../../examples/openapi-workerd-harness/)
+  on the Worker profile: the [workerd harness](https://github.com/openbindings/openapi/tree/main/examples/openapi-workerd-harness)
   shows this adapter receiving a 307 there and sending the next hop itself.
 
 ### Context
@@ -2145,7 +2148,8 @@ This implementation holds no client certificate, so an alternative naming a `mut
 scheme is unusable (OA31-098) and disables only that alternative; an operation whose
 every alternative is unusable, one of them only for that reason, is reported
 implementation-unsupported (`openbindings.openapi.security-unimplemented`), since an
-implementation holding a certificate could call it. In 3.0 and 3.1, a name no security scheme of the entry
+implementation holding a certificate could call it. A host's own transport must not present
+one either, since the adapter cannot see it (OA31-100). In 3.0 and 3.1, a name no security scheme of the entry
 document answers to (OA31-022), which the client lists as the alternative's undefined
 schemes, likewise makes only its alternative unusable (OA31-023, OA31-098). An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
@@ -2155,8 +2159,8 @@ At invocation, `security-scheme-excluded` has class `unusable` because the opera
 has no usable security alternative (OA31-100, OA31-135, Q176). A
 defect a kind rule names disables only its alternative: two credentials at one name of a
 location (header names compared ignoring case), an API key whose name is not a token, a
-header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
-a credential sharing a declared parameter's name. An operation whose every alternative
+header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), a scheme
+that is malformed (OA31-023), or a credential sharing a declared parameter's name. An operation whose every alternative
 has such a defect is not offered: OA31-098 leaves it out, so a pull reports it `excluded`
 under `OA31-098` (`openbindings.openapi.security-alternative-unusable`), its message naming each
 alternative by its schemes, in document order, with the scheme, header or field at fault.
@@ -2616,8 +2620,9 @@ the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. So is a scheme without
 a valid `type`, an `apiKey` scheme without a valid `name` or `in`, and an `http` scheme without
 a `scheme` (`OA31-023`); the message says which of them it lacks, and never what stands there
-instead. A `type` that a later 3.x may define is this implementation's limit
-(`security-unimplemented`). A usable target
+instead. A reference that cannot be resolved to a scheme is malformed as well, and so is a
+`type` that the edition does not define. Only in 3.2 a later version
+may still define it, and it is this implementation's limit (`security-unimplemented`). A usable target
 with such a scheme in another alternative carries `security-alternative-unavailable`. A reason several rules decide names the rule that
 applies and identifies the required parameter:
 `header-parameter-unusable` under `OA31-108` for a
@@ -2626,7 +2631,10 @@ that is not a token; and `content-parameter-unusable` under `OA31-063` for a for
 type or `OA31-074` for a charset other than UTF-8 or US-ASCII. A malformed Response Object, its content map or a Media Type Object is
 excluded under OA31-023 with `response-declaration-unusable` and its declaration pointer.
 An effective `security` value of a type other than array is excluded under OA31-023
-with `security-declaration-unusable` and the deciding declaration's pointer. An
+with `security-declaration-unusable` and the deciding declaration's pointer. The same code
+reports, under `OA32-033`, a 3.2 target whose security names a scheme by a reference that needs
+a base URI its document lacks, or that has more than one target. No call is then sent, whatever
+other login the target has. Giving the document's `location` supplies the base. An
 Authorization collision points to the Security Requirement Object combining the schemes.
 Excluded targets do not keep a pull from being complete. An implementation-unsupported omission says what this
 implementation could not represent: `operation-description-unavailable` identifies a declaration the implementation could not read, with its JSON Pointer
@@ -2936,7 +2944,7 @@ targets unusable. The client encodes literal Unicode and spaces and preserves en
 A TRACE request can send path and query parameters. Pull omits its optional header, cookie and body
 slots. Selecting a credentialed alternative refuses the call. A malformed response key is disclosed
 and skipped when forming `Accept`. The
-[CRUD consumer](../../examples/openapi-json-path-consumer/src/crud.rs) exercises both
+[CRUD consumer](https://github.com/openbindings/openapi/blob/main/examples/openapi-json-path-consumer/src/crud.rs) exercises both
 manually authored and pulled documents through binding and operation invocation,
 including an authenticated PATCH.
 
@@ -2975,7 +2983,7 @@ The consumer verification entry point is `python3 tools/verify-openapi-json-path
 from the repository root. Archive qualification additionally requires
 `--archives --sdk-source <cached-sdk-checkout>` at the pinned revision.
 
-The maintained [external consumer](../../examples/openapi-json-path-consumer) shows
+The maintained [external consumer](https://github.com/openbindings/openapi/tree/main/examples/openapi-json-path-consumer) shows
 pull, save/reload, explicit evaluator setup, received responses and followed redirects,
 and a finite call helper that preserves the actual terminal even if `send` reports
 closed admission, and ends the call unsent when `send` refuses a value it does not
@@ -2985,5 +2993,5 @@ qualification code, not a published first-class TypeScript adapter API.
 The Wasm probes run in Node, not in a browser or a Worker runtime. Native HTTP and the
 Node/Wasm seam qualification do not establish browser network support, package
 publication, or full OpenAPI coverage. Worker evidence comes from the
-[workerd harness](../../examples/openapi-workerd-harness/), run by
+[workerd harness](https://github.com/openbindings/openapi/tree/main/examples/openapi-workerd-harness), run by
 `python3 tools/verify-openapi-workerd.py`, which CI does not run.

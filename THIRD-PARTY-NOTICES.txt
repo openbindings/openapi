@@ -7006,7 +7006,7 @@ AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
 OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-===== dynamic-openapi-client-reqwest 0.0.0: repository/LICENSE =====
+===== dynamic-openapi-client-reqwest 0.0.0: LICENSE =====
 
                                  Apache License
                            Version 2.0, January 2004

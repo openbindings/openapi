@@ -1400,27 +1400,27 @@ async fn a_swagger_discriminated_definition_whose_inheritance_does_not_resolve_i
         (
             "/pets",
             json!({"petType": "Dog"}),
-            undecided("/body/petType "),
+            undecided(r#"at "/body/petType" "#),
         ),
         (
             "/held",
             json!({"pet": {"petType": "Dog"}}),
-            undecided("/body/pet "),
+            undecided(r#"at "/body/pet" "#),
         ),
         (
             "/open",
             json!({"x": {"petType": "Pup"}}),
-            undecided("/body/x/petType "),
+            undecided(r#"at "/body/x/petType" "#),
         ),
         (
             "/slashed",
             json!({"pet/type": "Dog"}),
-            undecided("/body/pet~1type "),
+            undecided(r#"at "/body/pet~1type" "#),
         ),
         (
             "/pets",
             json!({"petType": "Hound", "packSize": 3}),
-            Some(("body-unsendable", "/body/packSize ")),
+            Some(("body-unsendable", r#"at "/body/packSize" "#)),
         ),
         ("/pets", json!({"petType": "Cat", "packSize": 3}), None),
         ("/pets", json!({"petType": "Pet", "packSize": 3}), None),
@@ -1481,7 +1481,7 @@ async fn check_post(
     let sent = seen.borrow().to_vec();
     let ok = match refused {
         Some((definition, property)) => {
-            let place = format!("/body/{property} ");
+            let place = format!(r#"at "/body/{property}" "#);
             let declared = format!("/definitions/{definition}/allOf/1/properties/{property}");
             result.is_err()
                 && reason.as_deref() == Some("body-unsendable")
