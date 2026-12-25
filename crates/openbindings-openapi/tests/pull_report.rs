@@ -165,7 +165,7 @@ async fn only_authored_maps_get_one_notice_for_unmapped_parameters() {
         &json!({
             "binding":"searchStock.api", "status":"current", "notices":[{
                 "code":"openbindings.openapi.parameters-not-mapped",
-                "message":"The member map leaves out the declared parameters query \"q\", query \"tag\". Correct binding data at /input.",
+                "message":"The member map leaves out the declared parameters query \"q\", query \"tag\". Correct binding data at \"/input\".",
                 "details":{"parameters":[{"in":"query","name":"q"},{"in":"query","name":"tag"}],"remedy":{"kind":"bindingData","target":"/input"}}
             }]
         })
@@ -1163,7 +1163,7 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
     // The report names the binding that holds the key, and its source.
     assert_eq!(
         omitted["message"],
-        "The generated binding key health.api is already held by a binding of source other. Correct the OBI document at /bindings/health.api."
+        "The generated binding key health.api is already held by a binding of source other. Correct the OBI document at \"/bindings/health.api\"."
     );
     assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(sdk::added(&pulled.result).len(), 2);

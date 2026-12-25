@@ -2086,7 +2086,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     assert_eq!(notices[0]["details"]["header"], "Set-Cookie");
     assert_eq!(
         notices[0]["message"],
-        r#"The response view always omits the header "Set-Cookie", so it cannot supply the output member "cookie" (OA31-123). No declared cookie API key can send the cookie back. Correct binding data at /output/header/Set-Cookie."#
+        r#"The response view always omits the header "Set-Cookie", so it cannot supply the output member "cookie" (OA31-123). No declared cookie API key can send the cookie back. Correct binding data at "/output/header/Set-Cookie"."#
     );
     assert_eq!(
         entry(&result, "spread.api")["notices"][0]["code"],
@@ -3434,7 +3434,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             "/fallback":get(json!({"200":content("string"),"default":{"description":"fallback","content":{"application/*+json; profile=v2":{"schema":{"type":"object"}}}}}))
         }});
         let pulled = pulled(kind, &api.to_string()).await;
-        let undeclared = "The description does not declare this media type for this status (OA31-105). Correct the description at ";
+        let undeclared = "The description does not declare this media type for this status (OA31-105). Correct the description at \"";
         let charset = "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.";
         let (json, text, latin) = (
             "application/json",
@@ -3513,7 +3513,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                         "(OA31-117). To accept this response, set responseMedia to {accepted:?}."
                     )
                 }
-                Err(why) if why == undeclared => format!("{why}/paths/~1{path}/get/responses."),
+                Err(why) if why == undeclared => format!("{why}/paths/~1{path}/get/responses\"."),
                 Err(why) => why.to_owned(),
             };
             assert!(message.ends_with(&ending), "{message}");

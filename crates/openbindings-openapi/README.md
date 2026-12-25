@@ -2112,8 +2112,9 @@ nor a pull needs or stores secrets.
   through OA31-091). A relative server URL first resolves against its document base.
   Server election must succeed before a credential challenge can supply endpoints.
   A flow that lacks a member its edition requires gives no URL. The question for the token
-  then says where the flow is and what it lacks, and a pull adds `oauth-flow-unreadable`. A
-  given token is sent all the same.
+  then says where the flow is and what it lacks, and a pull adds `oauth-flow-unreadable`. The
+  same holds for an OpenID Connect scheme without a valid `openIdConnectUrl`, for which a pull
+  adds `openid-url-unreadable`. A given token is sent all the same.
   A credential challenge carries absolute HTTPS URLs and HTTP
   URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A lone scheme declared in a
   resource obtained by reference, which is live input, still gets no annotation.
@@ -2612,8 +2613,12 @@ and `form-part-unsendable` for a member the body
 requires whose transfer coding declarations conflict (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
-malformed (`OA30-024`) and disables only the alternatives naming it. A usable target
-with that scheme in another alternative carries `security-alternative-unavailable`. A reason several rules decide names the rule that
+malformed (`OA30-024`) and disables only the alternatives naming it. So is a scheme without
+a valid `type`, an `apiKey` scheme without a valid `name` or `in`, and an `http` scheme without
+a `scheme` (`OA31-023`); the message says which of them it lacks, and never what stands there
+instead. A `type` that a later 3.x may define is this implementation's limit
+(`security-unimplemented`). A usable target
+with such a scheme in another alternative carries `security-alternative-unavailable`. A reason several rules decide names the rule that
 applies and identifies the required parameter:
 `header-parameter-unusable` under `OA31-108` for a
 required field a header parameter cannot be sent as, or `OA31-071` for a required name

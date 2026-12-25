@@ -791,22 +791,22 @@ async fn invoke_with(
         // These vectors distinguish the declaration or election at fault as well as its class.
         if let Some(expected) = match string(vector, "id").as_deref() {
             Some("Q32-010") => Some(
-                r##"target-absent: The Path Item reference for "/items" names "parts.json#/components/pathItems/items", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref."##,
+                r##"target-absent: The Path Item reference for "/items" names "parts.json#/components/pathItems/items", which does not resolve to a supplied Path Item. Correct the description at "/paths/~1items/$ref"."##,
             ),
             Some("Q32-016") => Some(
-                r#"target-absent: The Path Item at "/items" declares no additional method named "manage". It declares "Manage" (OA32-013). Correct binding data at /additionalMethod."#,
+                r#"target-absent: The Path Item at "/items" declares no additional method named "manage". It declares "Manage" (OA32-013). Correct binding data at "/additionalMethod"."#,
             ),
             Some("Q32-017") => Some(
-                r##"additional-method-reserved: The method "GET" belongs to the Path Item field "get", not to additionalOperations (OA32-013). Correct binding data at /additionalMethod."##,
+                r##"additional-method-reserved: The method "GET" belongs to the Path Item field "get", not to additionalOperations (OA32-013). Correct binding data at "/additionalMethod"."##,
             ),
             Some("Q32-018") => Some(
-                r##"additional-method-excluded: The kind excludes the CONNECT method (OA32-013). Correct binding data at /additionalMethod."##,
+                r##"additional-method-excluded: The kind excludes the CONNECT method (OA32-013). Correct binding data at "/additionalMethod"."##,
             ),
             Some("Q32-019") => Some(
-                r##"ambiguous-path-item-merge: Referenced Path Items both declare the additional method "REPORT" at "/paths/~1items/additionalOperations/REPORT" and "/components/pathItems/extra/additionalOperations/REPORT" (OA32-013). Correct the description at /components/pathItems/extra/additionalOperations/REPORT."##,
+                r##"ambiguous-path-item-merge: Referenced Path Items both declare the additional method "REPORT" at "/paths/~1items/additionalOperations/REPORT" and "/components/pathItems/extra/additionalOperations/REPORT" (OA32-013). Correct the description at "/components/pathItems/extra/additionalOperations/REPORT"."##,
             ),
             Some("Q32-088") => Some(
-                r##"body-unsendable: The body member at /body/a cannot be sent as application/x-www-form-urlencoded. The schema identifier "https://docs.example/type" referenced at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref" is declared at both "/components/schemas/One" and "/components/schemas/Two" (OA32-010). Correct the description at /paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref."##,
+                r##"body-unsendable: The body member at /body/a cannot be sent as application/x-www-form-urlencoded. The schema identifier "https://docs.example/type" referenced at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref" is declared at both "/components/schemas/One" and "/components/schemas/Two" (OA32-010). Correct the description at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref"."##,
             ),
             _ => None,
         } {

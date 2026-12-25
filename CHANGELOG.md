@@ -6,6 +6,16 @@
   one without `scopes`. A call reads none of the flow (OA31-101, OA31-023, OA20-039). Without a
   token nothing is sent, and the question for it says where the flow is and what it lacks. A pull
   offers the operation and says so (`oauth-flow-unreadable`). It was refused and left out.
+  The same holds for an OpenID Connect login without its URL (`openid-url-unreadable`).
+
+- Disable only the alternatives that name a malformed security scheme, such as an API key without
+  `name` or `in` (OA31-023, OA31-098, OA20-037). The operation's other alternatives can be called,
+  and the message says what the scheme lacks. Every operation naming one was refused.
+
+- Quote the place a message asks to correct, as in `Correct the description at "/paths/~1a"`, so
+  that no line break in a name reaches the message.
+
+- End a cancelled pull or call inside the description of one operation that it cannot represent.
 
 - Let the type of a body fill a Swagger 2.0 `Content-Type` header parameter, a required one too
   (OA20-031). A value given for it beside a body must name the same type, and one field is sent.

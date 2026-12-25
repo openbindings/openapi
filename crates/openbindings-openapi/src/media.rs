@@ -1636,13 +1636,13 @@ impl RequestMedia {
             let place = &self.content_pointer;
             return if self.sole_malformed {
                 message!(
-                    "The effective consumes at {} lists only {}, which is no media type, so a binding's media must name the type (OA20-027, OA31-033). Correcting that entry also settles it.",
+                    "The effective consumes at {:?} lists only {}, which is no media type, so a binding's media must name the type (OA20-027, OA31-033). Correcting that entry also settles it.",
                     place,
                     keys
                 )
             } else {
                 message!(
-                    "The effective consumes at {} lists {}, of which no body's type can be chosen: an entry is no media type or has a boundary parameter (OA20-027, OA31-035).",
+                    "The effective consumes at {:?} lists {}, of which no body's type can be chosen: an entry is no media type or has a boundary parameter (OA20-027, OA31-035).",
                     place,
                     keys
                 )

@@ -387,7 +387,7 @@ async fn an_unrecognized_description_failure_reports_an_implementation_limit() {
     assert!(row.get("rule").is_none());
     assert_eq!(
         row["message"],
-        "This implementation could not read a declaration the operation depends on. Correct the description at /paths/~1input/post/requestBody."
+        "This implementation could not read a declaration the operation depends on. Correct the description at \"/paths/~1input/post/requestBody\"."
     );
     assert_eq!(
         row["details"]["declaration"],
@@ -1815,7 +1815,7 @@ async fn a_host_like_relative_server_is_named() {
             notes[0]["message"]
                 .as_str()
                 .unwrap()
-                .ends_with(" Set context at /server/baseUrl."),
+                .ends_with(" Set context at \"/server/baseUrl\"."),
             caller_base_url
         );
     }
@@ -1873,7 +1873,7 @@ async fn only_an_effective_optional_parameter_without_a_representation_can_be_om
         );
         assert_eq!(
             note["message"],
-            r#"The operation's input leaves out the optional query parameter "q": it declares neither schema nor content (OA31-023). Correct the description at /paths/~1a/get/parameters/0."#
+            r#"The operation's input leaves out the optional query parameter "q": it declares neither schema nor content (OA31-023). Correct the description at "/paths/~1a/get/parameters/0"."#
         );
         for path in ["/paths/~1b/get", "/paths/~1c/get"] {
             assert_eq!(omitted(&rows, path)["status"], "excluded");
@@ -2179,7 +2179,7 @@ async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
             assert_eq!(
                 row["message"],
                 format!(
-                    "The Operation Object {shown}, which OpenAPI does not define there. It declares no parameters, request body or responses beside it, so this implementation does not call it (OA31-006). Correct the description at {target}/$ref."
+                    "The Operation Object {shown}, which OpenAPI does not define there. It declares no parameters, request body or responses beside it, so this implementation does not call it (OA31-006). Correct the description at \"{target}/$ref\"."
                 ),
                 "{version}"
             );
@@ -2215,7 +2215,7 @@ async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
             assert_eq!(
                 note["message"],
                 format!(
-                    "The Operation Object {shown}, which OpenAPI does not define there. A call ignores it and what it points to (OA31-023). Correct the description at /paths/~1{name}/get/$ref."
+                    "The Operation Object {shown}, which OpenAPI does not define there. A call ignores it and what it points to (OA31-023). Correct the description at \"/paths/~1{name}/get/$ref\"."
                 )
             );
         }
@@ -2685,7 +2685,7 @@ async fn a_pull_offers_a_30_form_whose_member_has_a_type_list() {
     let note = note.unwrap_or_else(|| panic!("{bare}"));
     assert_eq!(
         note["message"],
-        "The form member \"meta\" was omitted. Its schema gives no default media type, and its Encoding Object no contentType (OA30-017). Correct the description at /components/schemas/Listed."
+        "The form member \"meta\" was omitted. Its schema gives no default media type, and its Encoding Object no contentType (OA30-017). Correct the description at \"/components/schemas/Listed\"."
     );
     assert_eq!(
         note["details"]["remedy"],
@@ -2738,12 +2738,12 @@ async fn an_absent_additional_method_is_named_as_the_binding_wrote_it() {
     for (path, message, target) in [
         (
             "/a",
-            r#"The Path Item at "/a" declares no additional method named "select". It declares "SELECT" (OA32-013). Correct binding data at /additionalMethod."#,
+            r#"The Path Item at "/a" declares no additional method named "select". It declares "SELECT" (OA32-013). Correct binding data at "/additionalMethod"."#,
             "/additionalMethod",
         ),
         (
             "/b",
-            r#"The source has no operation at path "/b" and additional method "select". Correct binding data at /path."#,
+            r#"The source has no operation at path "/b" and additional method "select". Correct binding data at "/path"."#,
             "/path",
         ),
     ] {
@@ -2768,12 +2768,12 @@ async fn an_unreadable_path_item_is_not_a_missing_additional_method() {
     for (path, message, target) in [
         (
             "/bad",
-            r#"The Path Item at "/bad" could not be read. Correct the description at /paths/~1bad."#,
+            r#"The Path Item at "/bad" could not be read. Correct the description at "/paths/~1bad"."#,
             "/paths/~1bad",
         ),
         (
             "/ref",
-            r#"The Path Item reference for "/ref" must be a string (OA31-023). Correct the description at /paths/~1ref/$ref."#,
+            r#"The Path Item reference for "/ref" must be a string (OA31-023). Correct the description at "/paths/~1ref/$ref"."#,
             "/paths/~1ref/$ref",
         ),
     ] {
@@ -2840,7 +2840,7 @@ async fn a_malformed_servers_declaration_is_named_with_its_place() {
         ),
     ] {
         let message = format!(
-            r#"The servers declaration at "{at}" {why} (OA31-023). Correct the description at {at}."#
+            r#"The servers declaration at "{at}" {why} (OA31-023). Correct the description at "{at}"."#
         );
         let row = omitted(&rows, &format!("/paths/~1{}/get", &path[1..]));
         assert_eq!(row["message"], message);

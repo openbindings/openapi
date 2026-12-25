@@ -2269,7 +2269,7 @@ fn profile(
                 return Err(ProfileFailure::explained(
                     "security-declaration-unusable",
                     message!(
-                        "The effective security declaration at {} is {}, not an array of Security Requirement Objects (OA31-096, OA31-023).",
+                        "The effective security declaration at {:?} is {}, not an array of Security Requirement Objects (OA31-096, OA31-023).",
                         &pointer,
                         Message::from(received)
                     ),
@@ -2372,7 +2372,7 @@ fn profile(
             }
         }
     }
-    let security = alternatives(&d, document)?;
+    let security = alternatives(&d, document);
     let analyzed_servers = if kind == Kind::Swagger20 {
         servers.swagger(document, operation, budget, stop.control, stop.cancellation)
     } else {
@@ -2789,10 +2789,18 @@ fn profile(
             return Err(failure.into());
         }
         // No alternative is usable at this destination, including when all need a
-        // certificate this host lacks (OA31-100, Q121 and Q176).
+        // certificate this host lacks (OA31-100, Q121 and Q176). A `type` this implementation
+        // does not know is its own limit.
         let (said, pointer) = unusable_security(&d, &security);
+        let unknown = security.iter().any(|(alternative, defects)| {
+            !alternative.defective && defects.iter().any(|d| matches!(d, Defect::UnknownType(..)))
+        });
         return Err(ProfileFailure {
-            class: Some(crate::RefusalClass::Unusable),
+            class: Some(if unknown {
+                crate::RefusalClass::NotSupported
+            } else {
+                crate::RefusalClass::Unusable
+            }),
             remedy: (code != "security-unimplemented")
                 .then(|| Box::new(Remedy::description(pointer))),
             ..ProfileFailure::with(code, said)
@@ -2802,7 +2810,7 @@ fn profile(
     let security: Vec<_> = security
         .into_iter()
         .map(|(mut alternative, defects)| {
-            alternative.defective |= alternative.certificate;
+            alternative.defective |= alternative.unimplemented;
             alternative.defects = defects;
             alternative
         })
@@ -2969,6 +2977,10 @@ pub(crate) enum Defect {
     Unavailable(String),
     /// An API key in a place Swagger 2.0 does not define for one: the scheme and the place.
     KeyPlace(String, String),
+    /// A scheme that lacks what a request needs of it.
+    Malformed(Malformed),
+    /// A scheme of a `type` this implementation does not know, and where it is named.
+    UnknownType(String, String),
     /// An API key whose name is not a token.
     KeyName(String),
     /// A header API key with a name that is not a token: the scheme and its name.
@@ -2978,6 +2990,45 @@ pub(crate) enum Defect {
     /// Two credentials at one name of a location: the location and the name.
     Shared(&'static str, String),
     QueryOccupied(String, String),
+}
+/// A security scheme without a member the kinds read, or with one of no meaning to them. What
+/// the member holds instead is never said, since it can be a misplaced secret.
+#[derive(Clone, Debug)]
+pub(crate) struct Malformed {
+    scheme: String,
+    lacking: Vec<&'static str>,
+    /// Where the entry document names the scheme.
+    pub pointer: String,
+}
+impl Malformed {
+    fn read(
+        requirement: &dynamic_openapi_client::inspect::SecurityRequirement,
+        swagger: bool,
+    ) -> Self {
+        let declared = &requirement.declaration.target;
+        let text = |key: &str| Some(declared.get(key)?.as_str()?.to_owned());
+        let lacking = match text("type").as_deref() {
+            Some("apiKey") => {
+                let place = text("in");
+                let known = match place.as_deref() {
+                    Some("query" | "header") => true,
+                    Some("cookie") => !swagger,
+                    _ => false,
+                };
+                [("name", text("name").is_none()), ("in", !known)]
+                    .into_iter()
+                    .filter_map(|(key, lacks)| lacks.then_some(key))
+                    .collect()
+            }
+            Some("http") if !swagger => vec!["scheme"],
+            _ => vec!["type"],
+        };
+        Self {
+            scheme: requirement.name.clone(),
+            lacking,
+            pointer: requirement.declaration.authored.location().pointer,
+        }
+    }
 }
 impl Defect {
     /// What a report says of it.
@@ -3008,6 +3059,17 @@ impl Defect {
                 "the API key {:?} is in {:?}, and Swagger 2.0 defines only query and header (OA20-037)",
                 scheme,
                 place
+            ),
+            Self::Malformed(Malformed {
+                scheme, lacking, ..
+            }) => message!(
+                "the security scheme {:?} has no valid {} (OA31-023)",
+                scheme,
+                Message::join(lacking.iter().map(|key| message!("{:?}", *key)), " or ")
+            ),
+            Self::UnknownType(scheme, _) => message!(
+                "the security scheme {:?} has a type this implementation does not know",
+                scheme
             ),
             Self::KeyName(scheme) => {
                 message!(
@@ -3047,12 +3109,12 @@ impl Defect {
 /// annotation, unless the scheme was declared outside the entry document, `entry`: its URLs
 /// would choose where an application sends the user to sign in, and such a resource is
 /// live input. Several such schemes one credential satisfies share facts ([`acquisition`]),
-/// which carry none of an external scheme's URLs. `Err` for a scheme this implementation
-/// does not implement. A defect disables only the alternative that has it.
+/// which carry none of an external scheme's URLs. A defect disables only the alternative that
+/// has it.
 fn alternatives(
     d: &dynamic_openapi_client::inspect::NegotiationDescription,
     document: &Document,
-) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
+) -> Vec<(crate::security::Alternative, Vec<Defect>)> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
     let (_, query) = dynamic_openapi_client::inspect::path_components(&d.path);
@@ -3127,8 +3189,8 @@ fn alternatives(
                 SecurityScheme::OpenIdConnect { url } => Some(Grant {
                     name: &r.name,
                     flows: declared_here.then_some(&[][..]),
-                    readable: true,
-                    metadata: Some(url),
+                    readable: url.is_ok(),
+                    metadata: url.as_deref().ok(),
                     scopes: &r.scopes,
                 }),
                 _ => None,
@@ -3147,10 +3209,7 @@ fn alternatives(
                 }
                 SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
                 SecurityScheme::ApiKey { name, location } => {
-                    let location = match crate::projection::place(*location) {
-                        "path" | "querystring" => return Err("security-unimplemented"),
-                        location => location,
-                    };
+                    let location = crate::projection::place(*location);
                     (Family::Key(location), location, name.as_str())
                 }
                 // An `http` scheme other than `basic` and `bearer` makes its alternative
@@ -3159,10 +3218,11 @@ fn alternatives(
                 // passes any other `type` it does not know through as written, which may
                 // read the same.
                 SecurityScheme::Unsupported { .. }
-                    if r.declaration
-                        .target
-                        .get("type")
-                        .is_some_and(|t| t.as_str() == Some("http")) =>
+                    if !swagger
+                        && r.declaration
+                            .target
+                            .get("type")
+                            .is_some_and(|t| t.as_str() == Some("http")) =>
                 {
                     alternative.defective = true;
                     alternative.excluded = true;
@@ -3195,8 +3255,11 @@ fn alternatives(
                     let place = target.get("in");
                     let place = place.as_ref().and_then(Value::as_str).unwrap_or_default();
                     let header = place == "header";
-                    defects.push(if swagger && !header && place != "query" {
+                    // The place another edition defines is said; any other text is not.
+                    defects.push(if swagger && place == "cookie" {
                         Defect::KeyPlace(r.name.clone(), place.to_owned())
+                    } else if swagger && !header && place != "query" {
+                        Defect::Malformed(Malformed::read(r, swagger))
                     } else if header && token(&name) {
                         Defect::KeyHeader(r.name.clone(), name)
                     } else if header {
@@ -3211,10 +3274,11 @@ fn alternatives(
                 // OA31-023, OA31-098). The client passes it through as a type it does not
                 // know; under 3.1 it describes such a scheme as `MutualTls`.
                 SecurityScheme::Unsupported { .. }
-                    if r.declaration
-                        .target
-                        .get("type")
-                        .is_some_and(|t| t.as_str() == Some("mutualTLS")) =>
+                    if !swagger
+                        && r.declaration
+                            .target
+                            .get("type")
+                            .is_some_and(|t| t.as_str() == Some("mutualTLS")) =>
                 {
                     alternative.defective = true;
                     alternative
@@ -3227,14 +3291,30 @@ fn alternatives(
                 // this implementation holds none, which makes its alternative unusable
                 // (OA31-098).
                 SecurityScheme::MutualTls => {
-                    alternative.certificate = true;
+                    alternative.unimplemented = true;
                     alternative
                         .schemes
                         .insert(r.name.clone(), Family::Certificate);
                     defects.push(Defect::Certificate(r.name.clone()));
                     continue;
                 }
-                _ => return Err("security-unimplemented"),
+                // Neither has a credential of a known form and place. Swagger 2.0 defines every
+                // `type` it has (OA20-037), and a later 3.x may define more.
+                scheme => {
+                    let known = swagger || !matches!(scheme, SecurityScheme::Unsupported { .. });
+                    alternative.defective |= known;
+                    alternative.unimplemented |= !known;
+                    alternative
+                        .schemes
+                        .insert(r.name.clone(), Family::Undefined);
+                    let malformed = Malformed::read(r, swagger);
+                    defects.push(if known {
+                        Defect::Malformed(malformed)
+                    } else {
+                        Defect::UnknownType(malformed.scheme, malformed.pointer)
+                    });
+                    continue;
+                }
             };
             // An API key whose name is not a token, a header API key at a field that cannot
             // be sent or that the kinds own, and two credentials at one name of a location,
@@ -3277,8 +3357,17 @@ fn alternatives(
                 .as_ref()
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty());
-            let broken = match &r.scheme {
-                SecurityScheme::OAuth2 { flows, unreadable } if !unreadable.is_empty() => {
+            let unreadable = match &r.scheme {
+                SecurityScheme::OAuth2 { flows, unreadable } => {
+                    Some((&unreadable[..], flows.is_empty()))
+                }
+                SecurityScheme::OpenIdConnect { url: Err(error) } => {
+                    Some((std::slice::from_ref(error), true))
+                }
+                _ => None,
+            };
+            let broken = match unreadable {
+                Some((unreadable, alone)) if !unreadable.is_empty() => {
                     let scheme = &r.declaration.target;
                     let edition = if swagger {
                         Kind::Swagger20
@@ -3288,11 +3377,7 @@ fn alternatives(
                         Kind::OpenApi31
                     };
                     Some(UnreadableFlows::read(
-                        scheme,
-                        unreadable,
-                        flows.is_empty(),
-                        edition,
-                        document,
+                        scheme, unreadable, alone, edition, document,
                     ))
                 }
                 _ => None,
@@ -3345,24 +3430,24 @@ fn alternatives(
                 grants => acquisition(&mut alternative.oauth2, grants),
             }
         }
-        // A `mutualTLS` scheme alone leaves `certificate` to say so.
+        // A scheme that only this implementation cannot use leaves `unimplemented` to say so.
         alternative.defective |= defects
             .iter()
-            .any(|defect| !matches!(defect, Defect::Certificate(_)));
+            .any(|defect| !matches!(defect, Defect::Certificate(_) | Defect::UnknownType(..)));
         alternative.unavailable = !defects.is_empty()
             && defects
                 .iter()
                 .all(|defect| matches!(defect, Defect::Unavailable(_)));
         security.push((alternative, defects));
     }
-    Ok(security)
+    security
 }
 
 /// Why no alternative of `security` is usable, `None` when one is or none is declared: every
 /// one names a scheme the kinds exclude (`security-scheme-excluded`); one is unusable only
-/// for the client certificate this implementation does not hold, so an implementation
-/// holding one could call the target (`security-unimplemented`); or a kind rule makes each
-/// one unusable (`security-alternative-unusable`).
+/// for the client certificate this implementation does not hold or a scheme `type` it does not
+/// know, so another implementation could call the target (`security-unimplemented`); or a kind
+/// rule makes each one unusable (`security-alternative-unusable`).
 fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<&'static str> {
     if security.is_empty() || security.iter().any(|(_, defects)| defects.is_empty()) {
         return None;
@@ -3419,6 +3504,8 @@ fn unusable_security(
                             requirement.declaration.target.location().pointer
                         ));
                     }
+                    Defect::Malformed(Malformed { pointer, .. })
+                    | Defect::UnknownType(_, pointer) => return Some(pointer.clone()),
                     Defect::Undefined(_)
                     | Defect::Unavailable(_)
                     | Defect::Shared(_, _)
@@ -3539,8 +3626,8 @@ thread_local! {
     static FLOWS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The flows of one OAuth scheme that nobody can sign in through as written. A supplied token
-/// needs none of them (OA31-023, OA20-039).
+/// The flows of one OAuth scheme, or the one of an OpenID Connect scheme, that nobody can sign
+/// in through as written. A supplied token needs none of them (OA31-023, OA20-039).
 pub(crate) struct UnreadableFlows {
     /// The first of them, more than any edition defines.
     pub flows: Vec<UnreadableFlow>,
@@ -3558,6 +3645,8 @@ pub(crate) struct UnreadableFlow {
     /// Where the flow is, and what is wrong with it.
     place: String,
     fault: String,
+    /// Whether it is an OpenID Connect scheme without its discovery URL.
+    pub openid: bool,
     /// Where the reader stopped.
     pub pointer: String,
 }
@@ -3612,6 +3701,17 @@ impl UnreadableFlow {
         #[cfg(test)]
         FLOWS_EXAMINED.with(|n| n.set(n.get() + 1));
         let place = scheme.location().pointer;
+        if scheme
+            .get("type")
+            .is_some_and(|t| t.as_str() == Some("openIdConnect"))
+        {
+            return Self {
+                pointer: place.clone(),
+                place,
+                fault: "it has no valid \"openIdConnectUrl\"".to_owned(),
+                openid: true,
+            };
+        }
         let pointer = (error.location()).map_or_else(|| place.clone(), |at| at.pointer.clone());
         let swagger = edition == Kind::Swagger20;
         // The error is at the scheme, at its `flows`, or at one flow or inside it.
@@ -3671,6 +3771,7 @@ impl UnreadableFlow {
         Self {
             place: flow.map_or(place, |flow| flow.location().pointer),
             fault: faults.join(", and "),
+            openid: false,
             pointer,
         }
     }
@@ -3678,7 +3779,12 @@ impl UnreadableFlow {
     /// What is wrong, and where: at a place in `file`, or in the entry document.
     pub fn cause(&self, file: Option<&str>) -> String {
         format!(
-            "Nobody can sign in through the OAuth flow at {}{}: {}.",
+            "Nobody can sign in through the {} at {}{}: {}.",
+            if self.openid {
+                "OpenID Connect login"
+            } else {
+                "OAuth flow"
+            },
             crate::stop::quoted(&self.place),
             file.map_or_else(String::new, |file| format!(" in {file}")),
             self.fault

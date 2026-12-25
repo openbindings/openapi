@@ -229,10 +229,10 @@ pub(crate) struct Alternative {
     pub defects: Vec<crate::analysis::Defect>,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
-    /// Whether it names a `mutualTLS` scheme, which makes it unusable here, since this
-    /// implementation holds no client certificate (OA31-098). Once the source is analyzed,
-    /// such an alternative is also [`Self::defective`].
-    pub certificate: bool,
+    /// Whether it names a scheme that only this implementation cannot use: a `mutualTLS` one,
+    /// since it holds no client certificate (OA31-098), or one of a `type` it does not know.
+    /// Once the source is analyzed, such an alternative is also [`Self::defective`].
+    pub unimplemented: bool,
     /// Whether unsupplied documents alone make it unusable (OA31-100): with them it might
     /// be the login that is meant.
     pub unavailable: bool,
@@ -1034,7 +1034,7 @@ mod tests {
         assert_eq!(why.code(), "credential-absent");
         assert_eq!(
             crate::test_reason::refusal_values(&why),
-            [r#""clé""#, "/credentials/https:~1~1example.test/clé"]
+            [r#""clé""#, r#""/credentials/https:~1~1example.test/clé""#]
         );
     }
 

@@ -2205,8 +2205,13 @@ impl<'a> Projector<'a> {
         }
         for &index in &profile.distinct {
             let alternative = &profile.security[index];
-            if let Some(scheme) = alternative.defects.iter().find_map(|defect| match defect {
-                analysis::Defect::Undefined30(scheme) => Some(scheme),
+            if let Some(pointer) = alternative.defects.iter().find_map(|defect| match defect {
+                analysis::Defect::Undefined30(scheme) => Some(format!(
+                    "/components/securitySchemes/{}",
+                    crate::request::pointer_token(scheme)
+                )),
+                analysis::Defect::Malformed(malformed) => Some(malformed.pointer.clone()),
+                analysis::Defect::UnknownType(_, pointer) => Some(pointer.clone()),
                 _ => None,
             }) {
                 let names = alternative
@@ -2224,10 +2229,6 @@ impl<'a> Projector<'a> {
                 let message =
                     format!("The security alternative {names} is unavailable because {defects}.");
                 self.charge(message.len())?;
-                let pointer = format!(
-                    "/components/securitySchemes/{}",
-                    crate::request::pointer_token(scheme)
-                );
                 notes.push((
                     "security-alternative-unavailable",
                     message,
@@ -2259,7 +2260,12 @@ impl<'a> Projector<'a> {
                 message.push('.');
                 let remedy = crate::Remedy::description(flow.pointer.clone()).stated();
                 self.charge(message.len())?;
-                notes.push(("oauth-flow-unreadable", message, Some(remedy)));
+                let code = if flow.openid {
+                    "openid-url-unreadable"
+                } else {
+                    "oauth-flow-unreadable"
+                };
+                notes.push((code, message, Some(remedy)));
             }
         }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {

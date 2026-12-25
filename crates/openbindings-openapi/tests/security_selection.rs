@@ -1582,7 +1582,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
             assert_eq!(entry["details"]["remedy"]["target"], pointer);
             assert_eq!(
                 entry["message"],
-                format!("{base} {said} Correct the description at {pointer}."),
+                format!("{base} {said} Correct the description at \"{pointer}\"."),
                 "{version} {path}"
             );
             assert_eq!(
@@ -1651,7 +1651,7 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
         assert_eq!(entry["rule"], "OA31-098", "{version}");
         assert_eq!(
             entry["message"],
-            r#"No security alternative can be used: "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Correct the description at /paths/~1missing/get/security/0/Missing."#,
+            r#"No security alternative can be used: "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Correct the description at "/paths/~1missing/get/security/0/Missing"."#,
             "{version}"
         );
         assert_eq!(

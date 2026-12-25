@@ -1,5 +1,5 @@
-//! An OAuth flow the description leaves broken disables nothing: OAuth is a bearer token to
-//! a call (OA31-101), and what the call does not read is not judged (OA31-023, OA20-039).
+//! An OAuth flow the description leaves broken, or an OpenID Connect login without its URL,
+//! disables nothing: either is a bearer token to a call (OA31-101), and what the call does not read is not judged (OA31-023, OA20-039).
 //! A given token is sent once. Without one nothing is sent, and the question for it, and a
 //! pull, name the flow and what it lacks.
 #[path = "support/sdk.rs"]
@@ -14,6 +14,7 @@ use wire::{Seen, call, challenge, host, source};
 const ORIGIN: &str = "https://api.example.test";
 const TOKEN: &str = "fixture-token";
 const NOTE: &str = "openbindings.openapi.oauth-flow-unreadable";
+const OPENID_NOTE: &str = "openbindings.openapi.openid-url-unreadable";
 
 /// One GET at `/things`, whose only alternatives are `security`.
 fn description(version: &str, schemes: Value, security: Value) -> Value {
@@ -77,6 +78,19 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
                     "tokenUrl": "https://login.example.test/token", "scopes": {}
                 }}}),
                 vec![r#"/flows/deviceAuthorization": "deviceAuthorization" is no flow that"#],
+            ));
+        }
+        for scheme in [
+            json!({"type": "openIdConnect"}),
+            json!({"type": "openIdConnect", "openIdConnectUrl": 5}),
+        ] {
+            cases.push((
+                kind,
+                version,
+                scheme,
+                vec![
+                    r#"OpenID Connect login at "/components/securitySchemes/Login": it has no valid "openIdConnectUrl"."#,
+                ],
             ));
         }
         cases.extend([
@@ -182,13 +196,17 @@ async fn a_pull_offers_the_operation_and_names_the_flow() {
             report["omitted"].as_array().is_none_or(Vec::is_empty),
             "{report}"
         );
+        let code = match scheme["type"].as_str() {
+            Some("openIdConnect") => OPENID_NOTE,
+            _ => NOTE,
+        };
         let added = report["added"].as_array().unwrap();
         assert_eq!(added.len(), 1, "{report}");
         let notes: Vec<_> = added[0]["lossy"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|note| note["reasonCode"] == NOTE)
+            .filter(|note| note["reasonCode"] == code)
             .map(|note| note["message"].as_str().unwrap())
             .collect();
         assert_eq!(notes.len(), said.len(), "{version} {scheme}: {report}");

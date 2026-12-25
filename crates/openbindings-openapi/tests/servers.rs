@@ -920,7 +920,7 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
             assert_eq!(
                 why.message(),
                 Some(
-                    "No effective server is http or https (OA31-093). Set context at /server/baseUrl."
+                    "No effective server is http or https (OA31-093). Set context at \"/server/baseUrl\"."
                 )
             );
             assert_eq!(why.remedy().target(), "/server/baseUrl");
@@ -2013,7 +2013,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             let pointer = entry["details"]["remedy"]["target"].as_str().unwrap();
             assert!(pointer.starts_with("/servers/0/"), "{pointer}");
             assert!(
-                message.ends_with(&format!("Correct the description at {pointer}.")),
+                message.ends_with(&format!("Correct the description at \"{pointer}\".")),
                 "{message}"
             );
 
@@ -2025,7 +2025,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.code(), "server-url-unusable");
             let message = refusal.message().unwrap();
             assert!(
-                message.contains(" /server/baseUrl.") && message.contains(cause),
+                message.contains(" \"/server/baseUrl\".") && message.contains(cause),
                 "{message}"
             );
             let pull = sdk::pull_document(&provider, request.interface, sdk::SOURCE)
@@ -2038,7 +2038,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
                 existing["message"]
                     .as_str()
                     .unwrap()
-                    .contains(" /server/baseUrl."),
+                    .contains(" \"/server/baseUrl\"."),
                 "{existing}"
             );
 
@@ -2057,7 +2057,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.remedy().kind(), "context");
             assert_eq!(refusal.remedy().target(), "/server/baseUrl");
             assert!(
-                message.contains(cause) && message.contains(" /server/baseUrl."),
+                message.contains(cause) && message.contains(" \"/server/baseUrl\"."),
                 "{message}"
             );
 

@@ -195,7 +195,7 @@ async fn a_renamed_path_still_gains_each_new_optional_input() {
                 assert_eq!(
                     row["notices"],
                     json!([{"code":"openbindings.openapi.parameters-not-mapped",
-                        "message":"The member map leaves out the declared query \"pot\" parameter. An input member has the name pull would use. Free names are \"query_pot\" for query \"pot\". Correct binding data at /input.",
+                        "message":"The member map leaves out the declared query \"pot\" parameter. An input member has the name pull would use. Free names are \"query_pot\" for query \"pot\". Correct binding data at \"/input\".",
                         "details":{"parameters":[{"in":"query","name":"pot","member":"query_pot"}],
                             "remedy":{"kind":"bindingData","target":"/input"}}}])
                 );
@@ -707,7 +707,7 @@ fn assert_unstable_repair(result: &Value) {
     );
     assert_eq!(
         row["message"],
-        "The next pull would take the repaired member map for its own and change its input members. Correct binding data at /input/path."
+        "The next pull would take the repaired member map for its own and change its input members. Correct binding data at \"/input/path\"."
     );
     assert!(row.get("proposal").is_none());
     assert_eq!(result["additions"], json!({}));
@@ -964,7 +964,7 @@ async fn a_renumbered_operation_leaves_the_old_binding_key_occupied() {
         assert_eq!(row["status"], "implementation-unsupported");
         assert_eq!(
             row["message"],
-            "The generated binding key list_1.api is already held by a binding of source api. Correct the OBI document at /bindings/list_1.api."
+            "The generated binding key list_1.api is already held by a binding of source api. Correct the OBI document at \"/bindings/list_1.api\"."
         );
         let (prefixed, _, _) = pull(&doc, Some("new_")).await;
         assert!(
