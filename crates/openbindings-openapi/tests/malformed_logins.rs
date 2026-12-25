@@ -591,13 +591,13 @@ async fn a_login_in_an_object_nothing_typed_is_this_implementations_limit() {
 }
 
 /// The same limit reached through a parameter, a request body or a response is this adapter's
-/// own too, at a call and in a pull, whether `result_bytes` or `limits.reference_steps` ends the
-/// reading. An object that was read, but as something else, stays the description's defect.
+/// own too, at a call and in a pull. It leaves out that operation alone: the pull still offers the
+/// others. An object that was read, but as something else, stays the description's defect.
 #[tokio::test]
 async fn a_declaration_nothing_typed_is_this_implementations_limit() {
-    let within = |set: &dyn Fn(&mut Options)| {
+    let within = |result_bytes| {
         let mut options = Options::default();
-        set(&mut options);
+        options.result_bytes = result_bytes;
         OpenApi::new(options).unwrap()
     };
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
@@ -632,12 +632,12 @@ async fn a_declaration_nothing_typed_is_this_implementations_limit() {
                     post["security"] = json!([{"Bad": []}]);
                 }
             }
-            api["paths"] = json!({"/x": {"post": post}});
+            api["paths"] = json!({"/x": {"post": post}, "/other": {"get":
+                {"operationId": "other", "responses": {"204": {"description": "ok"}}}}});
             let pass = api.to_string().len();
             for (provider, read) in [
-                (within(&|options| options.result_bytes = pass), false),
-                (within(&|options| options.result_bytes = 2 * pass), true),
-                (within(&|options| options.limits.reference_steps = 1), false),
+                (within(pass), false),
+                (within(2 * pass), true),
                 (OpenApi::default(), true),
             ] {
                 let case = format!("{version} {what}");
@@ -646,6 +646,9 @@ async fn a_declaration_nothing_typed_is_this_implementations_limit() {
                 let omitted = pulled["report"]["omitted"]
                     .as_array()
                     .map_or(&[][..], Vec::as_slice);
+                let added = &pulled["additions"]["operations"];
+                assert!(added.get("other").is_some(), "{case}: {pulled}");
+                assert_eq!(added.get("send").is_some(), read, "{case}: {pulled}");
                 let seen = Seen::default();
                 let provider = provider.with_transport(host(seen.clone()));
                 let binding = json!({"path": "/x", "method": "post"});

@@ -34,8 +34,8 @@
 - Write a parameter number of up to 327 characters by default, the longest numeral of a number an
   expression can compute (OA31-050). The limit was 256.
 
-- Report a parameter, request body or response that `result_bytes` or `limits.reference_steps`
-  left unread as this implementation's limit. It was called a defect of the description.
+- Report a parameter, request body or response that `result_bytes` left unread as this
+  implementation's limit. It was called a defect of the description.
 
 - Call an operation with a given token when the description leaves its OAuth flow broken, such as
   one without `scopes`. A call reads none of the flow (OA31-101, OA31-023, OA20-039). Without a

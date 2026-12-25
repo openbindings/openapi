@@ -280,10 +280,17 @@ fn names(list: &Value) -> Vec<String> {
 }
 
 /// The result of pulling a source of `kind` with `data` into a document holding only it.
-pub async fn pulled<P: SourcePuller>(provider: &P, kind: &str, data: &str) -> PullResult {
+pub async fn pulled<P: SourcePuller>(provider: &P, kind: &str, data: &str) -> PullResult
+where
+    P::Error: std::fmt::Display,
+{
+    use openbindings_source_pull::PullFailure;
     match pull(provider, empty(kind, data), SOURCE).await {
         Ok((result, _)) => result,
-        Err(_) => panic!("the pull fails"),
+        Err(PullError::Provider(PullFailure::Operational(error))) => {
+            panic!("the pull fails: {error}")
+        }
+        Err(error) => panic!("the pull fails: {error:?}"),
     }
 }
 
