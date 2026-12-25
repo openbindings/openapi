@@ -399,20 +399,32 @@ async fn an_unusable_host_is_refused_and_a_base_url_replaces_it() {
         let data = sdk::source_data(&api, None);
         let binding = json!({"path": "/items", "method": "get"});
         let seen = Seen::default();
-        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
-        let request = sdk::request(KIND_20, &data, &binding, None);
-        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
-        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{bad}");
-        assert!(seen.borrow().is_empty(), "{bad}");
-        let why = why.unwrap();
-        let refusal = sdk::openapi(&why).refusal().unwrap();
-        assert_eq!(refusal.class(), Some(RefusalClass::Unusable), "{refusal}");
-        assert_eq!(refusal.code(), "server-url-unusable", "{refusal}");
-        assert_eq!(
-            (refusal.remedy().kind(), refusal.remedy().target()),
-            ("description", "/host"),
-            "{refusal}"
-        );
+        // The message names the host. The remedy is what the caller can do, as for an unusable
+        // server of a 3.x description: a base URL of its own where the provider takes one.
+        for (caller_base_url, remedy) in [
+            (true, ("context", "/server/baseUrl")),
+            (false, ("description", "/host")),
+        ] {
+            let mut options = Options::default();
+            options.caller_base_url = caller_base_url;
+            let provider = OpenApi::new(options).unwrap();
+            let provider = provider.with_transport(wire::host(seen.clone()));
+            let request = sdk::request(KIND_20, &data, &binding, None);
+            let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{bad}");
+            assert!(seen.borrow().is_empty(), "{bad}");
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(refusal.class(), Some(RefusalClass::Unusable), "{refusal}");
+            assert_eq!(refusal.code(), "server-url-unusable", "{refusal}");
+            let message = refusal.message().unwrap();
+            assert!(message.contains("The description's host"), "{refusal}");
+            assert_eq!(
+                (refusal.remedy().kind(), refusal.remedy().target()),
+                remedy,
+                "{refusal}"
+            );
+        }
 
         let own = json!({"server": {"baseUrl": "https://mine.example/v3"}});
         assert_eq!(

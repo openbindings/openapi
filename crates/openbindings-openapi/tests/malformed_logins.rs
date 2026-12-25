@@ -726,10 +726,11 @@ async fn an_unread_parameter_is_no_unread_login() {
     }
 }
 
-/// A binding that exists already is judged alike: a login `type` that 3.1 does not define is the
-/// description's defect (OA31-023) and no limit of this implementation.
+/// A login `type` that 3.1 does not define is the description's defect (OA31-023) for a binding
+/// that exists already too. A report can only leave such an entry `unassessed`, and its reason and
+/// remedy say whose defect it is.
 #[tokio::test]
-async fn an_existing_binding_with_an_undefined_login_type_is_excluded() {
+async fn an_existing_binding_with_an_undefined_login_type_names_the_descriptions_defect() {
     let mut api = description(
         "3.1.2",
         "Bad",
@@ -753,7 +754,16 @@ async fn an_existing_binding_with_an_undefined_login_type_is_excluded() {
         .unwrap();
     let report = sdk::result_json(&next.result)["report"].clone();
     let entry = &report["existing"][0];
-    assert_eq!(entry["status"], "excluded", "{report}");
+    assert_eq!(entry["status"], "unassessed", "{report}");
+    assert_eq!(
+        entry["reasonCode"], "openbindings.openapi.security-alternative-unusable",
+        "{report}"
+    );
+    assert_eq!(
+        entry["details"]["remedy"],
+        json!({"kind": "description", "target": "/components/securitySchemes/Bad"}),
+        "{report}"
+    );
     assert!(
         entry["message"].as_str().unwrap().contains("OA31-023"),
         "{report}"

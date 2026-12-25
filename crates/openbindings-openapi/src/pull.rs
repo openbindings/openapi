@@ -4560,15 +4560,18 @@ pub(crate) fn explained(
         (None, None) if caller_base => Remedy::context("/server/baseUrl"),
         (None, None) => profile_remedy(unit, reason, control)?,
     };
-    if reason == "operation-description-unavailable"
-        && let Some(cause) = needs.sentence()
-    {
-        return Ok((cause, remedy, needs));
-    }
     let failure = unit
         .pull_profile()
         .err()
         .filter(|failure| failure.code == reason);
+    // What the profile says in full is the cause, unless a file that was not supplied comes first.
+    let told = needs.resources.is_empty() && failure.is_some_and(|failure| failure.complete);
+    if reason == "operation-description-unavailable"
+        && !told
+        && let Some(cause) = needs.sentence()
+    {
+        return Ok((cause, remedy, needs));
+    }
     let mut message = failure
         .and_then(|failure| failure.message.as_deref())
         .cloned()

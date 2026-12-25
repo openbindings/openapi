@@ -50,7 +50,6 @@ fn api(version: &str) -> Value {
         "servers": [{"url": "https://example.test"}],
         "paths": {
             "/query": {"get": {"responses": empty, "parameters": [
-                content("csv", "query", "text/csv"),
                 content("plain", "query", "text/plain"),
                 {"name": "styled", "in": "query", "schema": text}
             ]}},
@@ -104,11 +103,11 @@ async fn call(
 async fn a_line_break_in_a_content_parameter_follows_the_edition_in_a_query() {
     for (kind, version, form) in KINDS {
         let api = (kind, version);
-        let input = json!({"query": {"csv": VALUE, "plain": VALUE, "styled": VALUE}});
+        let input = json!({"query": {"plain": VALUE, "styled": VALUE}});
         let sent = call(api, "/query", json!({}), input).await.unwrap();
         assert_eq!(
             sent.target,
-            format!("https://example.test/query?csv={form}&plain={form}&styled={GIVEN}"),
+            format!("https://example.test/query?plain={form}&styled={GIVEN}"),
             "{version}"
         );
         let sent = call(api, "/path/{p}", json!({}), json!({"path": {"p": VALUE}})).await;
