@@ -85,7 +85,7 @@ async fn a_malformed_path_reference_is_reported_as_a_fault_in_the_document() {
             assert!(message.contains(cause), "{message}");
             assert!(message.contains(r#""/queries/{id}""#), "{message}");
             assert!(
-                message.ends_with("Correct the description at /paths/~1queries~1{id}/$ref."),
+                message.ends_with("Correct the description at \"/paths/~1queries~1{id}/$ref\"."),
                 "{message}"
             );
         }
@@ -214,7 +214,7 @@ async fn an_unusable_base_path_is_the_one_cause_named_for_every_operation() {
         let message = omitted[0]["message"].as_str().unwrap();
         assert!(message.starts_with(cause), "{message}");
         assert!(
-            message.ends_with("Correct the description at /basePath."),
+            message.ends_with("Correct the description at \"/basePath\"."),
             "{message}"
         );
         // A saved binding gets the same cause, and no request is attempted.
@@ -393,7 +393,7 @@ async fn a_place_that_could_hold_an_operation_keeps_the_pull_from_being_exhausti
             let message = limitation["message"].as_str().unwrap();
             assert!(message.contains(cause), "{kind}: {message}");
             assert!(
-                message.ends_with(&format!("Correct the description at {pointer}.")),
+                message.ends_with(&format!("Correct the description at \"{pointer}\".")),
                 "{kind}: {message}"
             );
             assert_eq!(
@@ -442,7 +442,7 @@ async fn a_path_beside_paths_keeps_the_pull_from_being_exhaustive() {
         let message = report["limitation"]["message"].as_str().unwrap();
         assert!(
             message.ends_with(
-                r#"The description holds "/pots/{id}" beside "paths". A path belongs under "paths". Correct the description at /~1pots~1{id}."#
+                r#"The description holds "/pots/{id}" beside "paths". A path belongs under "paths". Correct the description at "/~1pots~1{id}"."#
             ),
             "{kind}: {message}"
         );

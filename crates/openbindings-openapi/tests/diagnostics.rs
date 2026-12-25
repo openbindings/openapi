@@ -682,7 +682,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives the variable "stage" of the server "https://{stage}.named.example.test" a value outside its enum (OA31-089). It allows "preview", "stable". Set context at /server/variables."#
+        r#"Context gives the variable "stage" of the server "https://{stage}.named.example.test" a value outside its enum (OA31-089). It allows "preview", "stable". Set context at "/server/variables"."#
     );
     assert!(!message.contains("nightly"));
     // A name the server does not declare is never repeated; the declared ones are listed.
@@ -698,7 +698,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare (OA31-089). It declares "stage". Set context at /server/variables."#
+        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare (OA31-089). It declares "stage". Set context at "/server/variables"."#
     );
     // Several servers, none admitting the values: the first one's reason.
     let message = refusal_message(
@@ -713,7 +713,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives the variable "stage" of the server "https://{stage}.one.example.test" a value outside its enum (OA31-089). It allows "preview", "stable". Set context at /server/variables."#
+        r#"Context gives the variable "stage" of the server "https://{stage}.one.example.test" a value outside its enum (OA31-089). It allows "preview", "stable". Set context at "/server/variables"."#
     );
     // A text subtype other than text/plain carries no non-ASCII text without a charset;
     // bare text/plain sends it as UTF-8, labelled (OA31-074).
@@ -793,7 +793,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body must be an object (OA31-073). Correct the invocation input at /body."
+        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body must be an object (OA31-073). Correct the invocation input at \"/body\"."
     );
     // A member names its input pointer, wherever a member map takes the body from.
     for (binding, at) in [
@@ -819,7 +819,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         assert_eq!(
             message,
             format!(
-                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at {at}."
+                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at \"{at}\"."
             )
         );
         assert!(!message.contains("not base64!"));
@@ -1063,7 +1063,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert_eq!(
         message,
-        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization" (OA31-098); the API key "HostKey" goes in the header "Host", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
+        r#"No security alternative can be used: "Login" and "Token": two of its credentials go in the header "authorization" (OA31-098); the API key "HostKey" goes in the header "Host", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at "/paths/~1two/get/security/0"."#
     );
     assert!(!message.contains("secret-token"));
 }
@@ -1132,7 +1132,7 @@ async fn a_refused_schema_cookie_names_its_input_member() {
             panic!("a form cookie cannot send two repeated pairs");
         };
         let message = refusal.message().unwrap();
-        assert!(message.ends_with("input at /session."), "{message}");
+        assert!(message.ends_with("input at \"/session\"."), "{message}");
         // Leaving the member out is a correction only where the cookie is optional.
         let call = OpenApi::default()
             .call_result(&request, Some(&sdk::value(&json!({}))))

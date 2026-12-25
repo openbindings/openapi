@@ -197,7 +197,7 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                 (
                     Some(json!({"body":{"const":{}}})),
                     "{}",
-                    "Correct binding data at /input/body/const.",
+                    "Correct binding data at \"/input/body/const\".",
                 ),
             ] {
                 let mut data = json!({"path":"/upload","method":"post"});
@@ -215,7 +215,7 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                     Some(openbindings_openapi::RefusalClass::CannotBeSent)
                 );
                 let remedy = match remedy.starts_with('/') {
-                    true => format!("Correct the invocation input at {remedy}."),
+                    true => format!("Correct the invocation input at \"{remedy}\"."),
                     false => remedy.to_owned(),
                 };
                 assert!(

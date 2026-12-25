@@ -256,7 +256,7 @@ impl FormData {
                 "request-media-unchosen",
                 RefusalClass::Unusable,
                 message!(
-                    "The effective consumes at {} lists only {}, which is no media type, so the binding's media must name {} or {} (OA20-027, OA20-029, OA31-033). Correcting that entry also settles it.",
+                    "The effective consumes at {:?} lists only {}, which is no media type, so the binding's media must name {} or {} (OA20-027, OA20-029, OA31-033). Correcting that entry also settles it.",
                     &self.consumes,
                     self.entries(),
                     Message::from(URLENCODED),

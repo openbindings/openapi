@@ -480,7 +480,7 @@ async fn a_quoted_json_cookie_names_its_input_member() {
             };
             let message = why.message().unwrap();
             assert!(message.contains(cause), "{message}");
-            assert!(message.ends_with("input at /choice."), "{message}");
+            assert!(message.ends_with("input at \"/choice\"."), "{message}");
             assert!(!message.contains("private"));
         }
         let omitted = provider

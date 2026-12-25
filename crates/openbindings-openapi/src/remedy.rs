@@ -154,9 +154,21 @@ impl Remedy {
             cause.push_str(if ".!?".contains(last) { " " } else { ". " });
         }
         let cause = cause.fixed(prefix);
+        let pointer = !matches!(
+            self.kind,
+            Kind::Resource
+                | Kind::RuledLimit
+                | Kind::ImplementationLimit
+                | Kind::Implementation
+                | Kind::Service
+                | Kind::Retry
+        );
         match &self.target {
             target if target.is_empty() => cause.fixed("the root value"),
             target if self.kind == Kind::Resource => cause.value(crate::needs::display_uri(target)),
+            // Whoever wrote the description or the context chose the names in a pointer.
+            Cow::Owned(target) if pointer => cause.part(&message!("{:?}", target)),
+            Cow::Borrowed(target) if pointer => cause.fixed("\"").fixed(target).fixed("\""),
             Cow::Borrowed(target) => cause.fixed(target),
             Cow::Owned(target) => cause.value(target),
         }

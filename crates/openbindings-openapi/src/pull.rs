@@ -1528,7 +1528,13 @@ impl<'a> Pull<'a> {
                             notices.push(self.ignored_members(&ignored)?);
                         }
                         for parameter in &projection.dropped {
-                            notices.push(parameter_notice("code", unit, parameter, false));
+                            notices.push(parameter_notice(
+                                "code",
+                                unit,
+                                parameter,
+                                false,
+                                self.control,
+                            )?);
                         }
                         if let Some(data) = binding.data() {
                             for note in &projection.input_notes {
@@ -3675,12 +3681,24 @@ impl<'a> Pull<'a> {
                 // disclosed by itself, naming the parameter and its location.
                 projection::PARAMETER_LOSS => {
                     for parameter in &projection.dropped {
-                        entries.push(parameter_notice(FIELD, unit, parameter, false));
+                        entries.push(parameter_notice(
+                            FIELD,
+                            unit,
+                            parameter,
+                            false,
+                            self.control,
+                        )?);
                     }
                 }
                 projection::CONSTANT_LOSS => {
                     for parameter in &projection.unsent_constants {
-                        entries.push(parameter_notice(FIELD, unit, parameter, true));
+                        entries.push(parameter_notice(
+                            FIELD,
+                            unit,
+                            parameter,
+                            true,
+                            self.control,
+                        )?);
                     }
                 }
                 projection::OCTETS_LOSS => {
@@ -3882,7 +3900,7 @@ impl<'a> Pull<'a> {
                 | "response-declaration-unusable"
                 | analysis::DECLARATION_UNUSABLE
         ) {
-            let at = match unit.operation.describe() {
+            let at = match described(unit, self.control)? {
                 Err(cause) => cause.location().map(|at| at.pointer.clone()),
                 Ok(_) => (unit.operation.value().get("$ref")).map(|r| r.location().pointer),
             };
@@ -4501,7 +4519,7 @@ pub(crate) fn explained(
     reason: &str,
     given: Option<&Remedy>,
     omitting: bool,
-    control: &dyn WorkControl,
+    control: &CancellationToken,
 ) -> Result<(Message, Remedy, crate::needs::Needs), Error> {
     let caller_base =
         reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url;
@@ -4519,7 +4537,7 @@ pub(crate) fn explained(
         (Some(uri), _) => Remedy::resource(uri),
         (None, Some(given)) => given.clone(),
         (None, None) if caller_base => Remedy::context("/server/baseUrl"),
-        (None, None) => profile_remedy(unit, reason),
+        (None, None) => profile_remedy(unit, reason, control)?,
     };
     if reason == "operation-description-unavailable"
         && let Some(cause) = needs.sentence()
@@ -4582,8 +4600,33 @@ pub(crate) fn explained(
 /// incorporates it.
 const WEBHOOK_RULE: &str = "OA31-025";
 
+/// The client's description of a target, or why it has none. A cancelled call ends inside it.
+fn described(
+    unit: &analysis::Unit,
+    control: &CancellationToken,
+) -> Result<
+    Result<
+        dynamic_openapi_client::inspect::EffectiveOperationDescription,
+        dynamic_openapi_client::Diagnostic,
+    >,
+    Error,
+> {
+    let (cancellation, _relay) = crate::relay(control);
+    match (unit.operation).describe_with_cancellation(&cancellation) {
+        Err(error) if error.code() == dynamic_openapi_client::diagnostics::Code::Cancelled => {
+            Err(Error::cancelled())
+        }
+        described => Ok(described),
+    }
+}
+
 /// The declaration or setting that a refusal about this target asks the reader to change.
-pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
+/// `Err` only when the call is cancelled.
+pub(crate) fn profile_remedy(
+    unit: &analysis::Unit,
+    reason: &str,
+    control: &CancellationToken,
+) -> Result<Remedy, Error> {
     if let Ok(profile) = unit.pull_profile()
         && let Some(body) = &profile.body
     {
@@ -4591,14 +4634,14 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
             .form_schema_issue(None)
             .filter(|issue| issue.reason == reason)
         {
-            return issue.remedy.clone();
+            return Ok(issue.remedy.clone());
         }
         if matches!(
             reason,
             FORM_CONTENT_TYPE | FORM_PART | FORM_ENCODING | BODY_DIALECT
         ) && let Some(defect) = body.form_defect(None, None)
         {
-            return defect.remedy;
+            return Ok(defect.remedy);
         }
     }
     if let Some(remedy) = unit
@@ -4607,10 +4650,10 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         .filter(|failure| failure.code == reason)
         .and_then(|failure| failure.remedy.as_deref())
     {
-        return remedy.clone();
+        return Ok(remedy.clone());
     }
     use reason::Place::{Description, Implementation};
-    match (reason, &reason::of(reason).at) {
+    Ok(match (reason, &reason::of(reason).at) {
         (analysis::QUERY_BODY_EXCLUDED, _) => Remedy::description(format!(
             "{}/requestBody",
             unit.operation.value().location().pointer
@@ -4624,11 +4667,11 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         }
         (_, Some(Description(at))) => Remedy::description(format!("{}{at}", unit.source_ref)),
         (_, None) => {
-            let described = unit.operation.describe().err();
+            let described = described(unit, control)?.err();
             let at = described.as_ref().and_then(|cause| cause.location());
             Remedy::description(at.map_or(&unit.source_ref, |at| &at.pointer).clone())
         }
-    }
+    })
 }
 
 /// What a stale binding's entry says changed, naming each part the proposal carries: the
@@ -5809,10 +5852,9 @@ fn parameter_notice(
     unit: &analysis::Unit,
     parameter: &projection::Dropped,
     constant: bool,
-) -> Row {
-    let pointer = unit
-        .operation
-        .describe()
+    control: &CancellationToken,
+) -> Result<Row, Error> {
+    let pointer = described(unit, control)?
         .ok()
         .and_then(|description| {
             description
@@ -5852,13 +5894,13 @@ fn parameter_notice(
     } else {
         projection::PARAMETER_LOSS
     };
-    notice(
+    Ok(notice(
         field,
         code,
         &parameter.sentence(constant),
         &(!ruled).then(|| Remedy::description(pointer)),
         details,
-    )
+    ))
 }
 
 /// The context that can hold the cookie, which `context` already says.
@@ -6041,6 +6083,31 @@ mod tests {
         }
         assert!(found > 0 && left.into_inner() == 0);
         assert!(!control.is_cancelled());
+    }
+
+    /// What a report says of a target is read from the client's description, which can be long.
+    #[test]
+    fn a_cancelled_call_ends_inside_the_description_of_a_target() {
+        let source = JsonValue::parse(
+            r#"{"document":{"openapi":"3.1.2","info":{"title":"T","version":"1"},"servers":[{"url":"https://a.test"}],"paths":{"/a":{"get":{"responses":{"204":{"description":"empty"}}}}}}}"#,
+        )
+        .unwrap();
+        let prepared = analysis::prepare(
+            crate::Kind::OpenApi31,
+            &source,
+            &crate::Options::default(),
+            &openbindings::NeverCancelled,
+            &crate::Cancellation::default(),
+        )
+        .unwrap();
+        let unit = &prepared.units[0];
+        let control = CancellationToken::new();
+        let code = "operation-description-unavailable";
+        assert!(described(unit, &control).unwrap().is_ok());
+        assert!(profile_remedy(unit, code, &control).is_ok());
+        control.cancel();
+        assert!(described(unit, &control).is_err());
+        assert!(profile_remedy(unit, code, &control).is_err());
     }
 
     /// A search cut off after one of two equal operations must not present it as the only one.

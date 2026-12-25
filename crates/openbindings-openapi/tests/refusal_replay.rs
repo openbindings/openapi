@@ -514,11 +514,17 @@ fn required_context(
 // A case with a centrally rendered repair must end with the same action
 // as its structured remedy, including the exact pointer or setting.
 fn rendered_action(remedy: &Value) -> String {
+    let kind = remedy["kind"].as_str().unwrap();
+    let pointer = !matches!(
+        kind,
+        "resource" | "implementationLimit" | "implementation" | "service"
+    );
     let target = match remedy["target"].as_str().unwrap() {
-        "" => "the root value",
-        target => target,
+        "" => "the root value".to_owned(),
+        target if pointer => Value::from(target).to_string(),
+        target => target.to_owned(),
     };
-    let prefix = match remedy["kind"].as_str().unwrap() {
+    let prefix = match kind {
         "description" => "Correct the description at",
         "sourceData" => "Correct source data at",
         "bindingData" => "Correct binding data at",

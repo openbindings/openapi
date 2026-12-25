@@ -1918,10 +1918,10 @@ fn unprofiled(
     let (message, remedy) = match crate::pull::explained(p, unit, code, None, false, control) {
         Ok((message, remedy, _)) => (message, remedy),
         Err(_) if control.is_cancelled() => return InvocationError::cancelled().into(),
-        Err(_) => (
-            crate::reason::of(code).said().into(),
-            crate::pull::profile_remedy(unit, code),
-        ),
+        Err(_) => match crate::pull::profile_remedy(unit, code, control) {
+            Ok(remedy) => (crate::reason::of(code).said().into(), remedy),
+            Err(_) => return InvocationError::cancelled().into(),
+        },
     };
     classified(code, message, failure.class, remedy)
 }
@@ -4051,7 +4051,7 @@ mod tests {
             (why.remedy().kind(), why.remedy().target()),
             ("input", "/path")
         );
-        assert_eq!(crate::test_reason::refusal_values(&why), ["/path"]);
+        assert_eq!(crate::test_reason::refusal_values(&why), [r#""/path""#]);
     }
 
     #[test]
@@ -4097,7 +4097,10 @@ mod tests {
         );
         assert_eq!(
             crate::test_reason::refusal_values(&why),
-            [diagnostic.to_string().as_str(), "/server/variables/zone"]
+            [
+                diagnostic.to_string().as_str(),
+                r#""/server/variables/zone""#
+            ]
         );
     }
 }

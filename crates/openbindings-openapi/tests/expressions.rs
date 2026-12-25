@@ -246,7 +246,7 @@ async fn a_text_that_is_no_expression_refuses_before_the_input_is_read() {
                 panic!("a preflight refuses the binding")
             };
             let sentence = format!(
-                "The binding data is not valid: {member} is not a JSONata expression (OA31-024). Correct binding data at /{member}."
+                "The binding data is not valid: {member} is not a JSONata expression (OA31-024). Correct binding data at \"/{member}\"."
             );
             assert_eq!(refusal.code(), "binding-data-invalid");
             assert_eq!(refusal.message(), Some(sentence.as_str()));
