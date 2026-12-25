@@ -7,49 +7,13 @@
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 # Q32-157 passes without unsupportedSchemaDialects. The implementation's own dialects are fixed, and it does not know these either.
 # Q32-159 passes without unsupportedSchemaDialects. The implementation's own dialects are fixed, and it does not know these either.
-Q32-033 profile body-unsendable -- This implementation sends no form whose parts may be a list.
-Q32-099 profile body-unsendable -- This implementation sends no form whose parts may be a list.
 Q32-210 profile body-unsendable -- This implementation sends no sequence of items in a member of a form.
-Q32-220 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-221 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-222 known OA31-135 refusal class excluded differs from unusable (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-223 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-224 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-225 profile request-media-unchosen -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-226 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-227 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-228 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-229 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-230 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-233 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-234 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-235 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-236 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-237 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-239 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-240 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-241 profile binding-data-invalid -- This implementation does not read this member of the binding data.
-Q32-242 profile binding-data-invalid -- This implementation does not read this member of the binding data.
-Q32-244 known OA31-135 refusal class notValid differs from unusable (binding-data-invalid) -- Nothing is sent, as the vector expects. This implementation does not read this member of the binding data, so it refuses before it reaches the vector's reason.
-Q32-246 known OA31-135 refusal class notValid differs from cannotBeSent (binding-data-invalid) -- Nothing is sent, as the vector expects. This implementation does not read this member of the binding data, so it refuses before it reaches the vector's reason.
-Q32-247 known OA31-135 refusal class notValid differs from unusable (binding-data-invalid) -- Nothing is sent, as the vector expects. This implementation does not read this member of the binding data, so it refuses before it reaches the vector's reason.
-Q32-248 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-251 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-256 profile binding-data-invalid -- This implementation does not read this member of the binding data.
-Q32-257 profile binding-data-invalid -- This implementation does not read this member of the binding data.
-Q32-258 profile binding-data-invalid -- This implementation does not read this member of the binding data.
-Q32-259 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-267 profile request-media-unchosen -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-268 profile binding-data-invalid -- This implementation does not read this member of the binding data.
-Q32-269 profile input-not-native -- This implementation takes no headers for the parts of a multipart body from the input.
-Q32-270 profile input-not-native -- This implementation takes no headers for the parts of a multipart body from the input.
-Q32-274 known OA31-135 refusal class notValid differs from unusable (binding-data-invalid) -- Nothing is sent, as the vector expects. This implementation does not read this member of the binding data, so it refuses before it reaches the vector's reason.
-Q32-276 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-277 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-278 known OA31-135 refusal class notValid differs from unusable (binding-data-invalid) -- Nothing is sent, as the vector expects. This implementation does not read this member of the binding data, so it refuses before it reaches the vector's reason.
-Q32-284 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
-Q32-285 known OA31-135 refusal class excluded differs from cannotBeSent (body-unsendable) -- Nothing is sent, as the vector expects. This implementation does not send such a body, so it refuses before it reaches the vector's reason.
-Q32-291 profile binding-data-invalid -- This implementation sends no unnamed parts at the top level of a multipart request, so it has no partHeaders.
-Q32-292 profile input-not-native -- This implementation sends no unnamed parts at the top level of a multipart request, so it has no partHeaders.
-Q32-293 profile body-unsendable -- This implementation sends no form nested in a field of a form body.
-Q32-294 profile body-unsendable -- This implementation sends no form nested in a field of a form body.
+Q32-225 profile request-media-unchosen -- The key is `multipart/related; type=text/html`, as in the OAS example. Its parameter value holds a `/` without quotes, which RFC 9110 section 5.6.6 does not allow, and the client does not read it. With quotes the call is sent (tests/part_lists.rs).
+Q32-248 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.
+Q32-256 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.
+Q32-257 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.
+Q32-258 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.
+Q32-259 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.
+Q32-267 profile request-media-unchosen -- The key is `multipart/related; type=text/html`, as in the OAS example. Its parameter value holds a `/` without quotes, which RFC 9110 section 5.6.6 does not allow, and the client does not read it. With quotes the call is sent (tests/part_lists.rs).
+Q32-293 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.
+Q32-294 profile body-unsendable -- This implementation sends no form nested in a field of a URL-encoded form.

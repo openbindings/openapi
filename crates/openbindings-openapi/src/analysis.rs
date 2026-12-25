@@ -1,5 +1,9 @@
 use crate::Message;
-use crate::{Error, ErrorKind, Kind, Options, Remedy, binding::FORM_DATA, check, json};
+use crate::{
+    Error, ErrorKind, Kind, Options, Remedy,
+    binding::{FORM_DATA, MediaChoice},
+    check, json,
+};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::{Code, DiagnosticReason},
@@ -1031,7 +1035,12 @@ impl Profile {
     /// Whether a `partMedia` choice fits the body's form, or names a file of a Swagger 2.0
     /// form sent as `multipart/form-data` (OA20-029). It makes no whole query's
     /// (OA32-014).
-    pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
+    pub(crate) fn matches_part_media(
+        &self,
+        media: Option<&str>,
+        name: &str,
+        choice: &MediaChoice<'_>,
+    ) -> bool {
         match &self.form {
             Some(form) => {
                 form.file(name) && form.elect(media, true).is_ok_and(|sent| sent.multipart)
@@ -3108,7 +3117,7 @@ fn profile(
 /// `application/jsonpath` as text (OA32-014). In a query the client form-serializes the
 /// name with the value, one pair in one spelling, as the kinds do (R3-6). `None` for a key
 /// that this implementation does not read as a media type.
-fn representation(
+pub(crate) fn representation(
     declared: &dynamic_openapi_client::exact::Value,
     kind: Kind,
     location: &str,

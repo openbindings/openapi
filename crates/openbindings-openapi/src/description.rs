@@ -291,11 +291,28 @@ fn binding_data(kind: Kind) -> Value {
             .as_array_mut()
             .unwrap()
             .push(json!("query"));
+        let media = json!({"type": "string", "pattern": "^[^*\\r\\n]*$"});
+        let choices = json!({"oneOf": [media, {
+            "title": "Nested content",
+            "description": "The choices inside a member or part that holds a form or multipart content of its own. media chooses the outer type and stands only where its contentType is a list or range. partMedia and arrayFormat hold for the nested content what the binding's own hold for a body.",
+            "type": "object",
+            "properties": {
+                "media": media,
+                "partMedia": {"type": "object", "additionalProperties": media},
+                "arrayFormat": formats
+            },
+            "anyOf": [{"required": ["partMedia"]}, {"required": ["arrayFormat"]}],
+            "additionalProperties": false
+        }]});
+        data["properties"]["partMedia"]["description"] = json!(
+            "Concrete media types keyed by exact multipart or URL-encoded member name or, where the declaration gives prefixEncoding or itemEncoding, by a part's position from \"0\", with \"*\" for every later part under itemEncoding. A choice matches a type or range in that entry's contentType list or range. Nested content takes an object of choices."
+        );
+        data["properties"]["partMedia"]["additionalProperties"] = choices.clone();
         data["properties"]["querystringPartMedia"] = json!({
             "title": "Whole-query member media",
-            "description": "Concrete media types keyed by exact member name of a form that is the whole query. A choice matches a type or range in that member's contentType list or range.",
+            "description": "Concrete media types keyed by exact member name of a form that is the whole query. A choice matches a type or range in that member's contentType list or range. A nested form takes an object of choices.",
             "type": "object",
-            "additionalProperties": {"type": "string", "pattern": "^[^*\\r\\n]*$"}
+            "additionalProperties": choices
         });
         data["properties"]["querystringEncoded"] = json!({
             "title": "Whole query already encoded",
@@ -303,7 +320,17 @@ fn binding_data(kind: Kind) -> Value {
             "const": true
         });
         places["querystring"] = formats;
-        data["properties"]["input"]["oneOf"][0]["properties"]["querystring"] = slots;
+        let mut part_headers = slots.clone();
+        part_headers["title"] = json!("Part headers");
+        part_headers["description"] = json!(
+            "The headers of a multipart body's parts without names, as in {\"partHeaders\": {\"/0\": \"links\"}, \"body\": \"parts\"}. A key is a JSON Pointer into the body: /0 is its first part, and /file/0/1 the second part inside the first item of the member file. The value is an object from the name of a header that the part's Encoding Object declares to its value."
+        );
+        let map = &mut data["properties"]["input"]["oneOf"][0]["properties"];
+        map["partHeaders"] = part_headers;
+        map["filename"]["description"] = json!(
+            "The file names of a multipart/form-data body, keyed by form member or, where the body is an array, by an item's position from \"0\": each part's filename in Content-Disposition, as in {\"filename\": {\"photo\": \"photoName\"}, \"body\": \"*\"}. The value is a string, or for an array member an array of one string or null per item. It is sent as given, so a quotation mark or backslash in it is written \\\" or \\\\. A part without one is sent as blob when it is binary, and without a file name otherwise."
+        );
+        map["querystring"] = slots;
     }
     data["properties"]["arrayFormat"] =
         json!({"type":"object","properties":places,"additionalProperties":false});

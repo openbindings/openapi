@@ -20,8 +20,8 @@ mod through;
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{
-        BindingData, FILE_NAMES, FORM_DATA, QUERY_ENCODED, QUERY_PART_MEDIA, Slot, part_entries,
-        rest_form,
+        BindingData, FILE_NAMES, FORM_DATA, MediaChoice, PART_HEADERS, QUERY_ENCODED,
+        QUERY_PART_MEDIA, Slot, part_choice, part_entries, rest_form,
     },
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
@@ -2420,9 +2420,14 @@ impl<'a> Pull<'a> {
         {
             // Another choice or implementation is a step. A description that declares no
             // other media type is not wrong.
-            let code = choice.unsupported.unwrap_or(MEDIA_EXCLUDED);
             let remedy = Some(&choice.remedy).filter(|remedy| remedy.kind() != "description");
-            notices.push(notice("code", code, &choice.cause, remedy, Row::new()));
+            notices.push(notice(
+                "code",
+                MEDIA_EXCLUDED,
+                &choice.cause,
+                remedy,
+                Row::new(),
+            ));
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
@@ -4734,16 +4739,14 @@ fn stale_said(
         said.push(data_changes(raw, new.view(), identity));
         for place in ["partMedia", QUERY_PART_MEDIA] {
             for (name, choice) in part_entries(raw.get(place)) {
-                if new
-                    .get(place)
-                    .and_then(|p| p.get(&name)?.as_str())
-                    .as_deref()
-                    != Some(choice.as_ref())
-                {
+                if part_choice(new.get(place), &name) != Some(choice) {
+                    let was = match choice.media().filter(|_| !choice.nested()) {
+                        Some(media) => crate::stop::quoted(&media),
+                        None => choice.text().into_owned(),
+                    };
                     said.push(format!(
-                        "The previous {place} choice for {} was {}.",
+                        "The previous {place} choice for {} was {was}.",
                         crate::stop::quoted(&name),
-                        crate::stop::quoted(&choice)
                     ));
                 }
             }
@@ -4832,7 +4835,15 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
     let mut added = Vec::new();
     let mut dropped = Vec::new();
     let mut changed = Vec::new();
-    for location in ["path", "query", "header", "cookie", FORM_DATA, FILE_NAMES] {
+    for location in [
+        "path",
+        "query",
+        "header",
+        "cookie",
+        FORM_DATA,
+        FILE_NAMES,
+        PART_HEADERS,
+    ] {
         let slots = |map: Option<JsonRef<'_>>| -> Vec<(String, JsonValue)> {
             map.and_then(|m| m.get(location))
                 .and_then(|l| l.members())
@@ -5172,8 +5183,9 @@ fn generated_but(
         if location == "body" {
             return member.value.as_str().as_deref() == Some(PAYLOAD_MEMBER);
         }
-        // Pull never writes a file name's slot, so a map holding one is the author's.
-        if location == FILE_NAMES {
+        // Pull writes no slot for a file name or a part's headers, so a map holding one is the
+        // author's.
+        if location == FILE_NAMES || location == PART_HEADERS {
             return false;
         }
         member.value.members().is_some_and(|mut slots| {
@@ -5295,7 +5307,7 @@ fn with_authored(
     JsonValue::parse_with_limits(out, crate::admitted_json_limits()).map_err(limit)
 }
 
-type PartMedia<'a> = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
+type PartMedia<'a> = BTreeMap<Cow<'a, str>, MediaChoice<'a>>;
 
 /// Pull's choices for a whole-query form, with the matching authored ones in their place.
 fn query_part_media_for_pull<'a>(
@@ -5345,7 +5357,7 @@ fn part_media_data(parts: &PartMedia<'_>) -> J {
     J::Obj(
         parts
             .iter()
-            .map(|(name, media)| (name.to_string(), J::str(media)))
+            .map(|(name, media)| (name.to_string(), J::from(*media)))
             .collect(),
     )
 }
@@ -5460,8 +5472,9 @@ fn wire(
                 }
                 continue;
             }
-            if location == FILE_NAMES || location == FORM_DATA && rest_form(member.value) {
-                if location == FILE_NAMES || profile.form.is_some() {
+            let of_body = location == FILE_NAMES || location == PART_HEADERS;
+            if of_body || location == FORM_DATA && rest_form(member.value) {
+                if of_body || profile.form.is_some() {
                     locations.push((location, J::Raw(member.value.text().into_owned())));
                 } else {
                     changed = true;
@@ -5561,11 +5574,15 @@ fn wire(
         }),
         _ => crate::binding::file_name_media(profile, media).is_err(),
     };
+    // So do the headers of parts with a body that has parts.
+    let headless = crate::binding::part_headers_media(profile, media).is_err();
     if let Some(J::Obj(locations)) = &mut map_written
-        && unnamed
+        && (unnamed || headless)
     {
         let kept = locations.len();
-        locations.retain(|(location, _)| location != FILE_NAMES);
+        locations.retain(|(location, _)| {
+            !(unnamed && location == FILE_NAMES || headless && location == PART_HEADERS)
+        });
         changed |= locations.len() != kept;
     }
     let formats =

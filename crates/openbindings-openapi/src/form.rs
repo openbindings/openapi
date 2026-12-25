@@ -73,11 +73,12 @@
 //! `format: byte` cannot be sent (OA30-019, OA30-020, rulings R3-12 and R3-13), an array
 //! value's items again taking their coding from `items` alone; and `contentEncoding`,
 //! `jsonSchemaDialect` and `$schema` carry no meaning.
+pub(crate) mod lists;
 pub(crate) mod swagger;
 
 use crate::{Message, RefusalClass};
 use crate::{
-    binding::QUERY_PART_MEDIA,
+    binding::{MediaChoice, QUERY_PART_MEDIA, part_choice, part_entries},
     content::{Unsendable, ValueProblem, past},
     media::{self, Form, Media},
     request::{FileNames, Names},
@@ -184,7 +185,9 @@ impl WholeQuery {
             .and_then(Value::members)
             .into_iter()
             .flatten()
-            .filter(move |(name, _)| parts.and_then(|parts| parts.get(name)).is_none())
+            .filter(move |(name, _)| {
+                part_choice(parts, name).is_none_or(|choice| choice.media().is_none())
+            })
             .filter_map(move |(name, entry)| {
                 let choice = first_part_media(name, Some(&entry), rules);
                 (choice.is_some() || range_only_encoding(name, &entry, rules))
@@ -509,11 +512,8 @@ pub(crate) fn multipart(
         Some(charset) if charset.eq_ignore_ascii_case("utf-8") => false,
         Some(charset) if charset.eq_ignore_ascii_case("us-ascii") => true,
         Some(_) => {
-            return Err(Unsendable::member(
-                "_charset_",
-                "the default charset of a multipart form must be UTF-8 or US-ASCII (OA31-074)",
-            )
-            .classified(crate::RefusalClass::CannotBeSent));
+            return Err(Unsendable::member("_charset_", DEFAULT_CHARSET)
+                .classified(crate::RefusalClass::CannotBeSent));
         }
     };
     let mut budget = Budget::new(limits);
@@ -600,7 +600,7 @@ pub(crate) fn multipart(
             )
             .map_err(|reason| Unsendable::member(name, reason))?;
             check_text(&piece, name, ascii_default)?;
-            if !piece.binary() && !client_charset(&piece.media) {
+            if !piece.binary() && !client_part_charset(&piece.media) {
                 return Err(Unsendable::member(
                     name,
                     "its media type names a charset other than UTF-8, which the client does not write",
@@ -1060,12 +1060,21 @@ pub(crate) fn client_fields<'a>(
 }
 
 /// Whether the client takes a part, or a `multipart/form-data` body, under this media type:
-/// one that names no `charset`, or `charset=utf-8`. The kinds send ASCII text under
-/// `charset=us-ascii` (OA31-074), which the client refuses in a part and in a body's media
-/// type, so such a part or body waits on the client and is refused here, before any
-/// challenge.
+/// one that names no `charset`, or `charset=utf-8`. Another waits on the client and is refused
+/// here, before any challenge. [`client_part_charset`] adds text parts in US-ASCII.
 pub(crate) fn client_charset(media: &str) -> bool {
     Media::parse(media).is_some_and(|m| m.parameter("charset").is_none_or(|c| c == "utf-8"))
+}
+
+/// Whether the client writes a part under this media type: [`client_charset`], or `text/*` in
+/// US-ASCII, whose text [`crate::content::charset`] has checked (OA31-074).
+fn client_part_charset(media: &str) -> bool {
+    client_charset(media) || Media::parse(media).is_some_and(|m| ascii_text(&m))
+}
+fn ascii_text(media: &Media) -> bool {
+    media.row() == media::Row::Text
+        && media.kind() == "text"
+        && media.parameter("charset") == Some("us-ascii")
 }
 
 /// Whether a part name can be sent: ASCII, with no `"`, `\` or control character (OA31-082).
@@ -1084,6 +1093,8 @@ fn part_name_problem(name: &str) -> ValueProblem {
     }
 }
 
+const DEFAULT_CHARSET: &str =
+    "the default charset of a multipart form must be UTF-8 or US-ASCII (OA31-074)";
 const MULTIPART_ASCII: &str =
     "it holds non-ASCII text without a charset, and the form's _charset_ is US-ASCII (OA31-074)";
 
@@ -1370,14 +1381,15 @@ fn plan<'a>(
                 },
             ));
         }
+        let choice = part_choice(form.part_media, &name);
         let plan = member(
             property.as_ref(),
             encoding,
             value.kind() == JsonKind::Array,
             rules,
             conflict,
-            form.part_media
-                .and_then(|parts| parts.get(&name)?.as_str())
+            choice
+                .and_then(|choice| choice.media())
                 .filter(|_| form.takes_choice(&name, multipart))
                 .as_deref(),
             || selected(schema, property.as_ref(), rules),
@@ -1524,6 +1536,10 @@ const MALFORMED_ENCODING: FormProblem = FormProblem::new(
 const MALFORMED_CONTENT_TYPE: FormProblem = FormProblem::new(
     RefusalClass::Unusable,
     "an Encoding Object has a malformed contentType (OA31-078)",
+);
+const MALFORMED_HEADERS: FormProblem = FormProblem::new(
+    RefusalClass::Unusable,
+    "an Encoding Object's headers field is not an object (OA31-023)",
 );
 const PART_SCHEMA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
@@ -1829,34 +1845,14 @@ fn member(
                 if rules.openapi32
                     && multipart
                     && !coded_member
-                    && types.len() == 1
-                    && Media::parse(text).is_some_and(|m| {
-                        m.is("multipart", "mixed")
-                            && m.client_reads()
-                            && m.parameter("boundary").is_none()
-                    })
-                    && encoding.as_ref().is_some_and(|entry| {
-                        entry.get("encoding").is_none()
-                            && (entry.get("prefixEncoding").is_some()
-                                || entry.get("itemEncoding").is_some())
-                    })
+                    && let Some(media) = Media::parse(text)
+                    && lists::holds_content(&media, multipart)
+                    && media.concrete()
+                    && media.client_reads()
                 {
-                    return Ok(Plan::NestedForm);
-                }
-                if rules.openapi32
-                    && multipart
-                    && !coded_member
-                    && types.len() == 1
-                    && Media::parse(text)
-                        .is_some_and(|m| m.row() == media::Row::Form && m.client_reads())
-                    && encoding.as_ref().is_some_and(|entry| {
-                        entry
-                            .get("encoding")
-                            .is_some_and(|e| e.kind() == ValueKind::Object)
-                            && entry.get("prefixEncoding").is_none()
-                            && entry.get("itemEncoding").is_none()
-                    })
-                {
+                    if media.parameter("boundary").is_some() {
+                        return Err(lists::NESTED_BOUNDARY);
+                    }
                     return Ok(Plan::NestedForm);
                 }
                 let kind = content_type(text)?;
@@ -2065,9 +2061,17 @@ pub(crate) enum Projected {
     },
 }
 
+/// Whether the body schema rules out every value that content of this type takes: an object, or
+/// under 3.2 an array of parts, which alone gives parts without names (OA32-042).
+pub(crate) fn excludes_body(form: Form<'_>, multipart: bool) -> bool {
+    let list = multipart && form.openapi32;
+    (form.unnamed || excludes(form, ValueKind::Object))
+        && !(list && !excludes(form, ValueKind::Array))
+}
+
 /// Whether the resolved body schema admits an object and no array, by its `type` or, without
 /// one, by its `properties`.
-pub(crate) fn describes_object(schema: &Value) -> bool {
+fn describes_object(schema: &Value) -> bool {
     let Some(ty) = schema.get("type") else {
         return schema.get("properties").is_some();
     };
@@ -2082,32 +2086,34 @@ pub(crate) fn describes_object(schema: &Value) -> bool {
 
 /// Whether the resolved body schema rules out the object OA31-073 needs.
 pub(crate) fn excludes_object(form: Form<'_>) -> bool {
+    excludes(form, ValueKind::Object)
+}
+
+/// Whether the resolved body schema rules out every value of this kind, an object or an array.
+fn excludes(form: Form<'_>, kind: ValueKind) -> bool {
     let Some(schema) = form.schema else {
         return false;
     };
     if !form.openapi30
         && (schema.as_bool() == Some(false)
-            || schema
-                .get("const")
-                .is_some_and(|v| v.kind() != ValueKind::Object))
+            || schema.get("const").is_some_and(|v| v.kind() != kind))
     {
         return true;
     }
     if schema.get("enum").is_some_and(|v| {
-        v.elements().is_some_and(|mut items| {
-            items.len() > 0 && items.all(|v| v.kind() != ValueKind::Object)
-        })
+        v.elements()
+            .is_some_and(|mut items| items.len() > 0 && items.all(|v| v.kind() != kind))
     }) {
         return true;
     }
     let Some(ty) = schema.get("type") else {
         return false;
     };
-    let non_object = |v: &Value| {
-        matches!(
-            v.as_str(),
-            Some("string" | "array" | "integer" | "number" | "boolean" | "null")
-        )
+    let non_object = |v: &Value| match v.as_str() {
+        Some("object") => kind != ValueKind::Object,
+        Some("array") => kind != ValueKind::Array,
+        Some("string" | "integer" | "number" | "boolean" | "null") => true,
+        _ => false,
     };
     non_object(&ty)
         || !form.openapi30
@@ -2132,6 +2138,8 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 
 #[derive(Default)]
 pub(crate) struct FormProjection {
+    /// Whether the body is an array of parts (OA32-042).
+    pub list: bool,
     pub transfer: Vec<(String, String)>,
     /// Each part header that a declared member's part may go without, after the member, with
     /// its Header Object or the reference to one (OA31-083).
@@ -2288,6 +2296,9 @@ impl ProjectionProblem {
 
 /// [`projected`], or the member at fault, when one is, and why no body is offered.
 fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, ProjectionProblem> {
+    if form.takes_list(multipart) {
+        return lists::projection(form);
+    }
     if excludes_object(form) {
         return Err(ProjectionProblem::Body(
             "its schema admits no object (OA31-073)".into(),
@@ -2452,7 +2463,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 if multipart
                     && kind != Kind::Octets
                     && let Some((media, _)) = &declared
-                    && !client_charset(media)
+                    && !client_part_charset(media)
                 {
                     let text = Media::parse(media).filter(|m| m.row() == crate::media::Row::Text);
                     return Err(text
@@ -2636,28 +2647,26 @@ pub(crate) fn malformed_content_type(
     multipart: bool,
 ) -> Option<(Message, crate::Remedy)> {
     let rules = form.rules(multipart);
-    form.encoding
-        .and_then(Value::members)?
-        .find_map(|(name, entry)| {
-            let declared = entry
-                .get("contentType")
-                .filter(|_| !rules.styled(Some(&entry)))?;
-            (!valid_content_type(&declared)).then(|| {
-                let cause = match declared.as_str() {
-                    None => "must be a string",
-                    Some(text) if text.contains(['\r', '\n']) => "contains CR or LF",
-                    Some(_) => "contains a malformed media type",
-                };
-                (
-                    message!(
-                        "The form member {:?} has a contentType that {} (OA31-078).",
-                        name,
-                        Message::from(cause)
-                    ),
-                    crate::Remedy::description(declared.location().pointer),
-                )
-            })
+    (form.encoding.and_then(Value::members)?).find_map(|(name, entry)| {
+        let declared = entry
+            .get("contentType")
+            .filter(|_| !rules.styled(Some(&entry)))?;
+        (!valid_content_type(&declared)).then(|| {
+            let cause = match declared.as_str() {
+                None => "must be a string",
+                Some(text) if text.contains(['\r', '\n']) => "contains CR or LF",
+                Some(_) => "contains a malformed media type",
+            };
+            (
+                message!(
+                    "The form member {:?} has a contentType that {} (OA31-078).",
+                    name,
+                    Message::from(cause)
+                ),
+                crate::Remedy::description(declared.location().pointer),
+            )
         })
+    })
 }
 
 /// Check all entries, including those of absent members.
@@ -2666,17 +2675,15 @@ pub(crate) fn check_choices(
     multipart: bool,
     parts: JsonRef<'_>,
 ) -> Result<(), crate::stop::Stop> {
-    for part in parts.members().into_iter().flatten() {
-        let name: &str = &part.name.as_str().expect("validated partMedia name");
-        let choice: &str = &part.value.as_str().expect("validated partMedia value");
-        if let Err(why) = check_part_media(form, multipart, name, choice) {
+    for (name, choice) in part_entries(Some(parts)) {
+        if let Err(why) = check_part_media(form, multipart, &name, &choice) {
             return Err(crate::stop::refused_because(
                 "part-media-unmatched",
                 why,
                 crate::Remedy::binding_data(format!(
                     "/{}/{}",
                     choices_place(form.whole_query),
-                    crate::request::pointer_token(name)
+                    crate::request::pointer_token(&name)
                 )),
             ));
         }
@@ -2698,15 +2705,23 @@ impl Form<'_> {
 }
 
 /// Check a well-formed binding choice against the selected Media Type Object, including
-/// when that member is absent from the request's value.
+/// when that member is absent from the request's value. A choice names a position where that
+/// object declares positions (OA32-042).
 pub(crate) fn check_part_media(
     form: Form<'_>,
     multipart: bool,
     name: &str,
-    choice: &str,
+    choice: &MediaChoice<'_>,
 ) -> Result<(), Message> {
     let rules = form.rules(multipart);
-    let encoding = form.encoding.and_then(|e| e.get(name));
+    let positions = form.positional();
+    let place = choices_place(form.whole_query);
+    let rule = if positions {
+        "OA32-042"
+    } else {
+        choices_rule(form.whole_query)
+    };
+    let encoding = form.keyed(name);
     let declared = encoding
         .as_ref()
         .filter(|e| !rules.styled(Some(e)))
@@ -2716,15 +2731,29 @@ pub(crate) fn check_part_media(
         .and_then(Value::as_str)
         .map(media::list)
         .unwrap_or_default();
-    if !needs_part_media(&types) {
+    if choice.nested() {
+        lists::check_nested(encoding.as_ref(), choice, &types, rules).map_err(|why| {
+            message!(
+                "The binding's {} choice for {:?} {}",
+                Message::from(place),
+                name,
+                why
+            )
+        })?;
+    } else if !needs_part_media(&types) {
         return Err(message!(
-            "The binding's {} names {:?}, which is no form member with a contentType list or range ({}).",
-            Message::from(choices_place(form.whole_query)),
+            "The binding's {} names {:?}, which is no {} with a contentType list or range ({}).",
+            Message::from(place),
             name,
-            Message::from(choices_rule(form.whole_query))
+            Message::from(if positions { "position" } else { "form member" }),
+            Message::from(rule)
         ));
     }
-    let chosen = Media::parse(choice).expect("validated partMedia");
+    // Without a type that a list or range needs, the choice is not made (OA32-030).
+    let Some(media) = choice.media() else {
+        return Ok(());
+    };
+    let chosen = Media::parse(&media).expect("validated partMedia");
     if types
         .iter()
         .filter_map(|text| Media::parse(text))
@@ -2734,11 +2763,25 @@ pub(crate) fn check_part_media(
     }
     Err(message!(
         "The binding's {} choice {:?} matches no declared contentType of {:?} ({}).",
-        Message::from(choices_place(form.whole_query)),
-        choice,
+        Message::from(place),
+        &*media,
         name,
-        Message::from(choices_rule(form.whole_query))
+        Message::from(rule)
     ))
+}
+
+/// Why a whole-query member whose nested content needs choices is not sent.
+pub(crate) fn query_nested_form(name: &str) -> Stop {
+    crate::stop::classified(
+        "body-unsendable",
+        message!(
+            "The whole-query member {:?} cannot be sent: {}.",
+            name,
+            Message::from(NESTED_FORM.message)
+        ),
+        NESTED_FORM.class,
+        crate::Remedy::implementation("nested form content"),
+    )
 }
 
 /// The member of the binding data that chooses the types of a form's members, for a form that
@@ -2768,6 +2811,7 @@ struct Rules {
     binary_format_default: bool,
     openapi32: bool,
     whole_query: bool,
+    unnamed: bool,
 }
 impl Form<'_> {
     fn rules(self, multipart: bool) -> Rules {
@@ -2777,6 +2821,7 @@ impl Form<'_> {
             binary_format_default: self.binary_format_default,
             openapi32: self.openapi32,
             whole_query: self.whole_query,
+            unnamed: self.unnamed,
         }
     }
 }
@@ -2799,9 +2844,10 @@ impl Rules {
     }
     /// Whether an Encoding Object puts its member in the style branch: it sets `style`,
     /// `explode` or `allowReserved` (OA31-076, OA30-014), except in a 3.0 multipart body,
-    /// where all three are ignored and every member takes the media branch (OA30-015).
+    /// where all three are ignored and every member takes the media branch (OA30-015), and in
+    /// a part without a name (OA32-042).
     fn styled(self, encoding: Option<&Value>) -> bool {
-        !(self.openapi30 && self.multipart)
+        !(self.openapi30 && self.multipart || self.unnamed)
             && encoding.is_some_and(|e| {
                 e.get("style").is_some()
                     || e.get("explode").is_some()
@@ -2914,6 +2960,13 @@ pub(crate) fn chosen<'c>(
     Some(choice)
 }
 
+/// What a request says of a form's parts beside their values.
+#[derive(Default)]
+pub(crate) struct Details<'n> {
+    pub names: Option<&'n FileNames>,
+    pub nested: lists::Nested,
+}
+
 /// OA32-014 uses the same form fields as a body, including one chosen
 /// representation per array item. The builder copies the parts before return.
 pub(crate) fn send_fields<'a>(
@@ -2921,10 +2974,11 @@ pub(crate) fn send_fields<'a>(
     query: Option<&str>,
     fields: &[(String, Value)],
     choices: impl Fn(&str) -> Option<&'a str>,
-    names: Option<&FileNames>,
+    details: Details<'_>,
     formats: Option<JsonRef<'_>>,
     openapi32: bool,
 ) -> dynamic_openapi_client::RequestBuilder {
+    let Details { names, mut nested } = details;
     let location = if query.is_some() {
         "querystring"
     } else {
@@ -2959,6 +3013,9 @@ pub(crate) fn send_fields<'a>(
             _ => None,
         };
         let field = match (parts, choices(name)) {
+            _ if let Some(parts) = nested.remove(name) => {
+                nested_field(name, value, parts, names.and_then(|names| names.get(name)))
+            }
             (Some(items), _) => FormField::parts(name.as_str(), items),
             // OA32-030 retains OA31-080's null omission even for an explicit
             // media choice. Leave a null as a plain field for the encoder.
@@ -2984,6 +3041,28 @@ pub(crate) fn send_fields<'a>(
     match query {
         Some(name) => input.querystring_fields(name, fields),
         None => input.form_fields(fields),
+    }
+}
+
+/// A field whose parts hold nested content, each with the file name given for it.
+fn nested_field<'a>(
+    name: &'a str,
+    value: &Value,
+    parts: Vec<Part<'static>>,
+    given: Option<&crate::request::FileName>,
+) -> FormField<'a> {
+    let filename = |index: usize| match given.map(|name| &name.given) {
+        Some(Names::One(name)) => Some(name.to_owned()),
+        Some(Names::Items(names)) => names.get(index)?.to_owned(),
+        None => None,
+    };
+    let mut parts = (parts.into_iter().enumerate()).map(|(index, part)| match filename(index) {
+        Some(filename) => part.filename(filename),
+        None => part,
+    });
+    match parts.next() {
+        Some(part) if value.kind() != ValueKind::Array => FormField::part(name, part),
+        first => FormField::owned_parts(name, first.into_iter().chain(parts).collect()),
     }
 }
 
@@ -3017,6 +3096,9 @@ fn part_names<'n>(
     one.into_iter().chain(items)
 }
 
+const ASCII_NAME: &str = "it is not ASCII, and the form's _charset_ is US-ASCII (OA31-074)";
+const STYLED_NAME: &str = "the member's Encoding Object sets style, explode or allowReserved, so it is sent as a form value and not as a file";
+
 /// Refuse a file name the form cannot carry (OA31-136): one whose member gives no part or is
 /// serialized by style, one string for an array member or an array for any other, or an array
 /// that does not match the member's items. A US-ASCII form takes ASCII names (OA31-074).
@@ -3025,6 +3107,9 @@ pub(crate) fn check_file_names(
     body: JsonRef<'_>,
     form: Form<'_>,
 ) -> Result<(), Stop> {
+    if form.openapi32 && body.kind() == JsonKind::Array {
+        return lists::check_item_names(names, body, form);
+    }
     // The form's own reader refuses a body that is not an object.
     if body.kind() != JsonKind::Object {
         return Ok(());
@@ -3034,10 +3119,7 @@ pub(crate) fn check_file_names(
         .is_some_and(|charset| charset.eq_ignore_ascii_case("us-ascii"));
     for (member, name) in names.iter() {
         if ascii && !name.ascii() {
-            return Err(name.refused(
-                member,
-                "it is not ASCII, and the form's _charset_ is US-ASCII (OA31-074)",
-            ));
+            return Err(name.refused(member, ASCII_NAME));
         }
         let encoding = form.encoding.and_then(|e| e.get(member));
         let value = body.get(member).filter(|v| v.kind() != JsonKind::Null);
@@ -3045,9 +3127,7 @@ pub(crate) fn check_file_names(
         let why = match (&name.given, value) {
             (Names::Items(names), None) if names.iter().all(Option::is_none) => continue,
             (_, None) => "the body has no value for that member",
-            (_, Some(_)) if rules.styled(encoding.as_ref()) => {
-                "the member's Encoding Object sets style, explode or allowReserved, so it is sent as a form value and not as a file"
-            }
+            (_, Some(_)) if rules.styled(encoding.as_ref()) => STYLED_NAME,
             (Names::One(_), Some(_)) if items.is_some() => {
                 "the member is an array, which takes an array of one name or null per item"
             }
@@ -3226,6 +3306,10 @@ pub(crate) struct Defect {
 
 /// A multipart declaration for which pull cannot supply a concrete choice.
 pub(crate) fn range_only_part(form: Form<'_>, multipart: bool) -> Option<Defect> {
+    // No position of a list is required.
+    if form.takes_list(multipart) {
+        return None;
+    }
     let rules = form.rules(multipart);
     let (name, _) = form
         .encoding
@@ -3255,7 +3339,7 @@ pub(crate) fn range_only_part(form: Form<'_>, multipart: bool) -> Option<Defect>
 
 /// Whether a call with a value for this member is refused until the binding chooses its type.
 fn lacks_choice(form: Form<'_>, name: &str, entry: &Value, rules: Rules) -> bool {
-    form.part_media.and_then(|parts| parts.get(name)).is_none()
+    part_choice(form.part_media, name).is_none_or(|choice| choice.media().is_none())
         && range_only_encoding(name, entry, rules)
 }
 
@@ -3274,11 +3358,18 @@ fn range_only_encoding(name: &str, entry: &Value, rules: Rules) -> bool {
 /// Whether a valid authored choice fills a part's range-only declaration.
 pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>, multipart: bool) -> bool {
     let rules = form.rules(multipart);
+    if form.takes_list(multipart) {
+        return form.entries().iter().any(|(key, entry)| {
+            part_choice(Some(parts), key).is_some_and(|choice| choice.media().is_some())
+                && range_only_encoding(key, entry, rules)
+        });
+    }
     form.encoding
         .and_then(Value::members)
         .is_some_and(|mut entries| {
             entries.any(|(name, entry)| {
-                parts.get(name).is_some() && range_only_encoding(name, &entry, rules)
+                part_choice(Some(parts), name).is_some_and(|choice| choice.media().is_some())
+                    && range_only_encoding(name, &entry, rules)
             })
         })
 }
@@ -3307,6 +3398,15 @@ fn part_media_remedy(place: &str, name: &str) -> crate::Remedy {
 /// member's defect makes the body unusable only when the body schema requires the member.
 /// What is read through a reference is not judged here. `None` when no such defect is found.
 pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
+    if form.takes_list(multipart) {
+        let problem = lists::check_entries(form).err()?;
+        return Some(Defect {
+            rule: "OA31-023",
+            sentence: message!("The multipart body cannot be sent: {}.", problem.message),
+            body_unusable: true,
+            remedy: *problem.remedy?,
+        });
+    }
     if let Some((sentence, remedy)) = malformed_content_type(form, multipart) {
         return Some(Defect {
             rule: "OA31-078",
@@ -3357,62 +3457,66 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValuePr
         .with_remedy(crate::Remedy::description(encoding.location().pointer))
     })?;
     for (_, entry) in entries {
-        if entry.kind() != ValueKind::Object {
-            return Err(ValueProblem::from(MALFORMED_ENCODING)
-                .with_remedy(crate::Remedy::description(entry.location().pointer)));
-        }
-        if rules.styled(Some(&entry)) {
-            use dynamic_openapi_client::inspect::Edition;
-            let edition = if rules.openapi32 {
-                Edition::OpenApi32
-            } else {
-                Edition::OpenApi31
-            };
-            if let Err(problem) =
-                dynamic_openapi_client::form::check_encoding_style(&entry, edition, rules.multipart)
-            {
-                for (name, label) in [
-                    ("explode", "its Encoding Object's explode"),
-                    ("allowReserved", "its Encoding Object's allowReserved"),
-                ] {
-                    if let Some(flag) = entry.get(name)
-                        && flag.as_bool().is_none()
-                    {
-                        return Err(boolean_field(label, &flag));
-                    }
+        check_entry(&entry, rules)?;
+    }
+    Ok(())
+}
+
+/// Why one Encoding Object prevents writing the body.
+fn check_entry(entry: &Value, rules: Rules) -> Result<(), ValueProblem> {
+    if entry.kind() != ValueKind::Object {
+        return Err(ValueProblem::from(MALFORMED_ENCODING)
+            .with_remedy(crate::Remedy::description(entry.location().pointer)));
+    }
+    if rules.styled(Some(entry)) {
+        use dynamic_openapi_client::inspect::Edition;
+        let edition = if rules.openapi32 {
+            Edition::OpenApi32
+        } else {
+            Edition::OpenApi31
+        };
+        if let Err(problem) =
+            dynamic_openapi_client::form::check_encoding_style(entry, edition, rules.multipart)
+        {
+            for (name, label) in [
+                ("explode", "its Encoding Object's explode"),
+                ("allowReserved", "its Encoding Object's allowReserved"),
+            ] {
+                if let Some(flag) = entry.get(name)
+                    && flag.as_bool().is_none()
+                {
+                    return Err(boolean_field(label, &flag));
                 }
-                let target = entry
-                    .get("style")
-                    .map(|v| v.location().pointer)
-                    .or_else(|| problem.location().map(|location| location.pointer.clone()))
-                    .unwrap_or_else(|| entry.location().pointer);
-                let why = if entry.get("style").is_some_and(|v| v.as_str().is_none()) {
-                    "its Encoding Object's style must be a string (OA31-023)"
-                } else {
-                    "its Encoding Object names a style not defined for a query parameter (OA31-023)"
-                };
-                return Err(
-                    ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why))
-                        .with_remedy(crate::Remedy::description(target)),
-                );
             }
+            let target = entry
+                .get("style")
+                .map(|v| v.location().pointer)
+                .or_else(|| problem.location().map(|location| location.pointer.clone()))
+                .unwrap_or_else(|| entry.location().pointer);
+            let why = if entry.get("style").is_some_and(|v| v.as_str().is_none()) {
+                "its Encoding Object's style must be a string (OA31-023)"
+            } else {
+                "its Encoding Object names a style not defined for a query parameter (OA31-023)"
+            };
+            return Err(
+                ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why))
+                    .with_remedy(crate::Remedy::description(target)),
+            );
         }
-        if !rules.styled(Some(&entry))
-            && let Some(declared) = entry.get("contentType")
-            && !valid_content_type(&declared)
-        {
-            return Err(MALFORMED_CONTENT_TYPE.into());
-        }
-        if rules.multipart
-            && let Some(headers) = entry.get("headers")
-            && headers.members().is_none()
-        {
-            return Err(ValueProblem::from(FormProblem::new(
-                RefusalClass::Unusable,
-                "an Encoding Object's headers field is not an object (OA31-023)",
-            ))
+    }
+    if !rules.styled(Some(entry))
+        && let Some(declared) = entry.get("contentType")
+        && !valid_content_type(&declared)
+    {
+        return Err(ValueProblem::from(MALFORMED_CONTENT_TYPE)
+            .with_remedy(crate::Remedy::description(declared.location().pointer)));
+    }
+    if rules.multipart
+        && let Some(headers) = entry.get("headers")
+        && headers.members().is_none()
+    {
+        return Err(ValueProblem::from(MALFORMED_HEADERS)
             .with_remedy(crate::Remedy::description(headers.location().pointer)));
-        }
     }
     Ok(())
 }

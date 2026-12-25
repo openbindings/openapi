@@ -4983,12 +4983,8 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
     let remedy = json!({"kind":"description","target":pointer});
     for body in [
         None,
-        Some(
-            json!({"content":{"multipart/mixed":{},"multipart/form-data":{"schema":{"type":"array"}}}}),
-        ),
-        Some(json!({"required":true,"content":{"multipart/mixed":{}}})),
-        Some(json!({"required":true,"content":{"multipart/*+json":{}}})),
-        Some(json!({"content":{"multipart/related":{},"text/plain; charset=iso-8859-1":{}}})),
+        Some(json!({"required":true,"content":{"multipart/mixed":{"schema":{"type":"object"}}}})),
+        Some(json!({"content":{"text/plain; charset=iso-8859-1":{}}})),
     ] {
         let op = api["paths"]["/q"]["query"].as_object_mut().unwrap();
         if let Some(body) = body {
@@ -5046,6 +5042,13 @@ async fn query_requires_a_declared_body_representation_before_any_binding_or_con
     // The excluded key counts, since a QUERY's type is part of what it asks (OA32-021).
     let fresh = pulled(KIND_32, &api.to_string()).await;
     assert!(Offer::new(&fresh).data("find").is_null());
+    // A list of parts is content that the kind sends (OA32-042).
+    api["paths"]["/q"]["query"]["requestBody"] =
+        json!({"required":true,"content":{"multipart/mixed":{}}});
+    let fresh = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&fresh);
+    let payload = &offer.operation("find")["input"]["properties"]["payload"];
+    assert_eq!(payload["type"], "array");
     api["paths"]["/q"]["query"]["requestBody"] =
         json!({"required":false,"content":{"text/plain":{}}});
     let fresh = pulled(KIND_32, &api.to_string()).await;

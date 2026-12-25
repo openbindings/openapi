@@ -11,7 +11,7 @@ use crate::content::ValueProblem;
 use crate::{Kind, Message, RefusalClass, Remedy};
 use crate::{
     analysis::{Profile, QueryKind, QueryStyle, Representation, Style, SwaggerArray},
-    binding::{FILE_NAMES, FORM_DATA, NATIVE, Slot},
+    binding::{FILE_NAMES, FORM_DATA, NATIVE, PART_HEADERS, Slot},
     content_type::FIELD,
     stop::{Stop, refused_because},
 };
@@ -317,6 +317,8 @@ pub(crate) struct Native<'a> {
     pub form: bool,
     /// The value given as the file name of each form member ([`Self::file_names`]).
     files: Vec<(Cow<'a, str>, JsonRef<'a>, ParameterInput<'a>)>,
+    /// The value given as the headers of each unnamed part, by JSON Pointer into the body.
+    headers: Vec<(Cow<'a, str>, JsonRef<'a>, ParameterInput<'a>)>,
 }
 
 /// A body to send, with where it is in the input value ([`Native::body_at`]) and the names of
@@ -325,6 +327,92 @@ pub(crate) struct GivenBody<'n> {
     pub body: &'n Body<'n>,
     pub at: Option<&'n str>,
     pub names: FileNames,
+    pub headers: PartHeaders<'n>,
+}
+
+/// The headers a request gives unnamed parts (OA32-043).
+pub(crate) type PartHeaders<'n> = Vec<PartHeader<'n>>;
+pub(crate) struct PartHeader<'n> {
+    /// The JSON Pointer into the body that names the part.
+    pub at: Cow<'n, str>,
+    /// An object from header name to value.
+    pub value: JsonRef<'n>,
+    /// Where the object comes from.
+    pub remedy: Remedy,
+    /// Whether the binding gives it as a constant.
+    pub constant: bool,
+}
+impl PartHeader<'_> {
+    /// Why this gives a part no headers, or not the header `name`.
+    pub fn refused(&self, name: Option<&str>, why: &'static str) -> ValueProblem {
+        let (message, remedy) = match name {
+            Some(name) => (
+                message!(
+                    "partHeaders gives it the header {:?}, {} (OA32-043)",
+                    name,
+                    Message::from(why)
+                ),
+                self.remedy.clone().member(&pointer_token(name)),
+            ),
+            None => (
+                message!("its partHeaders value {} (OA32-043)", Message::from(why)),
+                self.remedy.clone(),
+            ),
+        };
+        ValueProblem::from(message).with_remedy(remedy)
+    }
+    /// Why headers for something other than an unnamed part of the body cannot be sent.
+    pub fn unplaced(&self) -> ValueProblem {
+        ValueProblem::from(message!(
+            "partHeaders names {:?}, which is no part of it without a name (OA32-043)",
+            &*self.at
+        ))
+        .with_remedy(self.remedy.clone())
+    }
+}
+
+/// The value of a header that a part's Encoding Object declares as `declared`, as the client
+/// takes it, or `None` for one that is undefined (OA31-061). It is written like a header
+/// parameter with that `schema` or `content` (OA31-070, OA31-071).
+pub(crate) fn part_header(
+    value: JsonRef<'_>,
+    declared: &Value,
+    limits: &Limits,
+) -> Result<Option<Value>, ValueProblem> {
+    let mut budget = limits.document_bytes;
+    let limit = ("limits.document_bytes", limits.document_bytes);
+    if !decodes(value) {
+        return Err(SURROGATE.into());
+    }
+    let text = match declared.get("content") {
+        Some(content) => {
+            let kind = Kind::OpenApi32;
+            match crate::analysis::representation(&content, kind, "header") {
+                Some(Ok(content)) if content.written => {
+                    let content = content.representation;
+                    representation(value, content, "header", kind, limits, &mut budget, limit)?
+                        .json()?
+                }
+                Some(Err(unsent)) => {
+                    return Err(ValueProblem {
+                        class: Some(unsent.class),
+                        ..unsent.why.into()
+                    });
+                }
+                _ => {
+                    return Err(ValueProblem {
+                        class: Some(RefusalClass::NotSupported),
+                        ..ValueProblem::from(
+                            "the client does not write the media type of its content",
+                        )
+                    });
+                }
+            }
+        }
+        None if undefined(value, None) => return Ok(None),
+        None => canonical(value, "header", None, limits, &mut budget, limit)?,
+    };
+    client_value(&text, limits).map(Some)
 }
 
 /// The names a request gives the files of its form, by form member (OA31-136).
@@ -417,7 +505,24 @@ impl Default for StandIns {
 
 impl<'a> Native<'a> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.parameters.is_empty() && self.body.is_none() && !self.form && self.files.is_empty()
+        self.parameters.is_empty()
+            && self.body.is_none()
+            && !self.form
+            && self.files.is_empty()
+            && self.headers.is_empty()
+    }
+
+    /// The headers given to unnamed parts.
+    pub(crate) fn part_headers(&self) -> PartHeaders<'_> {
+        let given = self.headers.iter();
+        given
+            .map(|(at, value, origin)| PartHeader {
+                at: Cow::Borrowed(&**at),
+                value: *value,
+                remedy: origin.remedy(PART_HEADERS, at),
+                constant: matches!(origin, ParameterInput::Constant),
+            })
+            .collect()
     }
 
     /// The file names given, each a string, or an array of one string or `null` for each item
@@ -469,7 +574,13 @@ impl<'a> Native<'a> {
             return Ok(None);
         };
         let at = self.body_at.as_deref();
-        Ok(Some(GivenBody { body, at, names }))
+        let headers = self.part_headers();
+        Ok(Some(GivenBody {
+            body,
+            at,
+            names,
+            headers,
+        }))
     }
 
     /// Give the header parameter `Accept` the value `line` when the request gives it none.
@@ -659,6 +770,7 @@ impl<'a> Native<'a> {
             accept: None,
             form: false,
             files: Vec::new(),
+            headers: Vec::new(),
         }
     }
 }
@@ -740,6 +852,7 @@ pub(crate) fn identity<'a>(
         accept: None,
         form: false,
         files: Vec::new(),
+        headers: Vec::new(),
     };
     let Some(value) = value else {
         return Ok(native);
@@ -761,6 +874,7 @@ pub(crate) fn identity<'a>(
             n == name
                 && (n != "querystring" || kind == crate::Kind::OpenApi32)
                 && (n != FORM_DATA || kind == crate::Kind::Swagger20)
+                && (n != PART_HEADERS || kind == crate::Kind::OpenApi32)
         };
         let Some(location) = NATIVE.iter().find(|n| known(n)).copied() else {
             return Err(not_native(message!(
@@ -768,6 +882,8 @@ pub(crate) fn identity<'a>(
                 format!("/{}", pointer_token(&name)),
                 Message::from(if kind == crate::Kind::Swagger20 {
                     "path, query, header, formData, body and filename"
+                } else if kind == crate::Kind::OpenApi32 {
+                    "path, query, querystring, header, cookie, body, filename and partHeaders"
                 } else {
                     "path, query, header, cookie, body and filename"
                 })
@@ -794,6 +910,10 @@ pub(crate) fn identity<'a>(
             };
             if location == FILE_NAMES {
                 (native.files).push((parameter_name, parameter.value, ParameterInput::Native));
+                continue;
+            }
+            if location == PART_HEADERS {
+                (native.headers).push((parameter_name, parameter.value, ParameterInput::Native));
                 continue;
             }
             native.parameters.push((
@@ -947,6 +1067,7 @@ pub(crate) fn mapped<'a>(
         accept: None,
         form: false,
         files: Vec::new(),
+        headers: Vec::new(),
     };
     let mut rest_form = false;
     for location in map.members().ok_or_else(refused)? {
@@ -985,6 +1106,9 @@ pub(crate) fn mapped<'a>(
             match supplied {
                 Some(supplied) if location_name == FILE_NAMES => {
                     native.files.push((parameter, supplied, origin));
+                }
+                Some(supplied) if location_name == PART_HEADERS => {
+                    native.headers.push((parameter, supplied, origin));
                 }
                 Some(supplied) => {
                     native.form |= location_name == FORM_DATA;
@@ -1120,8 +1244,9 @@ pub(crate) fn unusable(
                     });
                 }
             }
-            // `BindingData::misplaced_file_name` judges these against the request media.
-            Some(FILE_NAMES) => {}
+            // `BindingData::misplaced_file_name` and `BindingData::misplaced_part_headers`
+            // judge these against the request media.
+            Some(FILE_NAMES | PART_HEADERS) => {}
             _ => return shape(),
         }
     }
@@ -1342,7 +1467,15 @@ pub(crate) fn parameter_fields(
             ));
         }
     }
-    let choices: Vec<_> = crate::binding::part_entries(query_parts).collect();
+    if profile.whole_query.is_some()
+        && let Some((_, _, value, _)) = native.parameters.iter().find(|p| p.0 == "querystring")
+        && let Some((name, _)) = crate::binding::part_entries(query_parts).find(|(name, choice)| {
+            choice.nested() && value.get(name).is_some_and(|v| v.kind() != JsonKind::Null)
+        })
+    {
+        return Err(crate::form::query_nested_form(&name));
+    }
+    let choices: Vec<_> = crate::binding::part_types(query_parts).collect();
     let mut input = Some(input);
     // The field that goes with content stands for the parameter, whose value only has to name
     // the same type ([`crate::content_type`]).
@@ -1387,7 +1520,7 @@ pub(crate) fn parameter_fields(
                         Some(name),
                         &fields,
                         |name| crate::form::chosen(&choices, name),
-                        None,
+                        Default::default(),
                         formats,
                         true,
                     );

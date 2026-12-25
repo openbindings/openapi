@@ -148,6 +148,14 @@ impl<K: Into<String>> From<BTreeMap<K, J>> for J {
         Self::Obj(members.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 }
+impl From<crate::binding::MediaChoice<'_>> for J {
+    fn from(choice: crate::binding::MediaChoice<'_>) -> Self {
+        match choice.media().filter(|_| !choice.nested()) {
+            Some(media) => Self::str(&media),
+            None => Self::Shared(choice.text().into()),
+        }
+    }
+}
 impl J {
     fn obj(members: Vec<(&str, J)>) -> Self {
         Self::Obj(
@@ -2296,9 +2304,7 @@ impl<'a> Projector<'a> {
                     requested.excluded_choice(binding.and_then(|b| b.media.as_deref()))
             {
                 return Ok(Err(Omission {
-                    code: choice
-                        .unsupported
-                        .unwrap_or("request-representation-excluded"),
+                    code: "request-representation-excluded",
                     message: Some(choice.cause.into()),
                     remedy: choice.remedy,
                 }));
@@ -2451,6 +2457,22 @@ impl<'a> Projector<'a> {
                         .and_then(|at| declared.media.get(at)?.item_schema.as_ref());
                     let item = item.map(|schema| &schema.value);
                     Some(self.sequence(schema, item, framing, &mut own)?)
+                }
+                (Row::Multipart, schema, Some(form)) if form.list => {
+                    for name in &form.missing_part_media {
+                        let (message, remedy) = crate::form::part_media_required(name);
+                        self.charge(message.len())?;
+                        notes.push(("part-media-required", message.into(), Some(remedy)));
+                    }
+                    let item = (requested.described(index))
+                        .and_then(|at| declared.media.get(at)?.item_schema.as_ref());
+                    let item = item.map(|schema| &schema.value);
+                    let mut parts = self.array(schema, item, None, &mut own)?;
+                    if let J::Obj(keywords) = &mut parts {
+                        // One item for each part, and at least one (OA32-042).
+                        at_least_one(keywords, "minItems");
+                    }
+                    Some(parts)
                 }
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
@@ -2749,7 +2771,7 @@ impl<'a> Projector<'a> {
                 .filter(|(name, media)| {
                     crate::form::check_part_media(query.view(), false, name, media).is_ok()
                 })
-                .map(|(name, media)| (name.into_owned(), J::str(&media)))
+                .map(|(name, media)| (name.into_owned(), J::from(media)))
                 .collect();
             let made = parts.len();
             for (name, choice) in query.open_members(None) {
@@ -2784,11 +2806,11 @@ impl<'a> Projector<'a> {
                 .iter()
                 .map(|part| (part.name.clone(), J::str(&part.media)))
                 .collect();
-            if let Some(authored) = binding.and_then(|b| b.part_media).and_then(|p| p.members()) {
-                parts.extend(authored.filter_map(|p| {
-                    Some((p.name.as_str()?.into_owned(), J::str(&p.value.as_str()?)))
-                }));
-            }
+            let authored = binding.and_then(|b| b.part_media);
+            parts.extend(
+                crate::binding::part_entries(authored)
+                    .map(|(name, choice)| (name.into_owned(), J::from(choice))),
+            );
             data.push(("partMedia", J::Obj(parts)));
         }
         part_choices.extend(query_choices);
@@ -4075,14 +4097,27 @@ impl<'a> Projector<'a> {
                 .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
     }
-    /// The array that request content in a sequence format is given as (OA32-041). `schema`
-    /// says what holds of the whole array and `item` of each item in it (OA32-036). A `schema`
-    /// that admits no array says nothing of it.
+    /// The array that request content in a sequence format is given as (OA32-041). An event
+    /// without a schema is the object a caller gives for it.
     fn sequence(
         &mut self,
         schema: Option<&Value>,
         item: Option<&Value>,
         framing: crate::sequence::Framing,
+        own: &mut Emit,
+    ) -> Result<J, Error> {
+        let event = (framing == crate::sequence::Framing::Events).then_some(event_object as _);
+        self.array(schema, item, event, own)
+    }
+    /// The array that request content in a sequence format, or a list of parts, is given as
+    /// (OA32-041, OA32-042). `schema` says what holds of the whole array and `item` of each item
+    /// in it (OA32-036), which is `otherwise` without it. A `schema` that admits no array says
+    /// nothing of it.
+    fn array(
+        &mut self,
+        schema: Option<&Value>,
+        item: Option<&Value>,
+        otherwise: Option<fn() -> J>,
         own: &mut Emit,
     ) -> Result<J, Error> {
         let whole = match schema {
@@ -4095,7 +4130,7 @@ impl<'a> Projector<'a> {
         };
         let items = match item {
             Some(item) => Some(self.root(item, Side::Request, own)?),
-            None => (framing == crate::sequence::Framing::Events).then(event_object),
+            None => otherwise.map(|item| item()),
         };
         Ok(array_of(whole, items))
     }

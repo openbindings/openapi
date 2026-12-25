@@ -2843,19 +2843,19 @@ async fn equal_item_schemas_leave_two_json_keys_one_representation() {
 }
 
 #[tokio::test]
-async fn fields_for_items_leave_a_form_described_as_an_object() {
-    // OA32-042: an object ignores them. A form given as an array is not sent here.
+async fn fields_for_items_say_nothing_of_a_form_given_as_an_object() {
+    // OA32-042: the JSON type of the body decides, whatever the schema describes.
     for fields in [
         json!({"prefixEncoding": [{"contentType": "application/json"}]}),
         json!({"itemEncoding": {"contentType": "application/json"}}),
         json!({"itemSchema": {"type": "object"}}),
     ] {
-        for (schema, sent) in [
-            (Some(json!({"type": "object"})), true),
-            (Some(json!({"properties": {"a": {"type": "string"}}})), true),
-            (Some(json!({"type": "array"})), false),
-            (Some(json!({"type": ["object", "array"]})), false),
-            (None, false),
+        for schema in [
+            Some(json!({"type": "object"})),
+            Some(json!({"properties": {"a": {"type": "string"}}})),
+            Some(json!({"type": "array"})),
+            Some(json!({"type": ["object", "array"]})),
+            None,
         ] {
             let mut media = fields.clone();
             if let Some(schema) = &schema {
@@ -2868,30 +2868,11 @@ async fn fields_for_items_leave_a_form_described_as_an_object() {
             }}});
             let src = source(KIND_32, &api, None);
             let result = send(&src, "/x", "post", None, r#"{"body":{"a":"b"}}"#).await;
-            assert_eq!(result.is_ok(), sent, "{fields} {schema:?}: {result:?}");
-            if !sent {
-                // OA32-042 admits such a form, so only this implementation stands in the way.
-                let provider = OpenApi::default().with_transport(host(Seen::default()));
-                let data = json!({"path": "/x", "method": "post"});
-                let request = sdk::request(KIND_32, &src.data, &data, None);
-                let (_, why) = sdk::diagnosed(&provider, request, &[r#"{"body":{"a":"b"}}"#]).await;
-                let why = why.unwrap();
-                let refusal = sdk::openapi(&why).refusal().unwrap();
-                assert_eq!(
-                    refusal.class(),
-                    Some(openbindings_openapi::RefusalClass::NotSupported)
-                );
-                assert_eq!(refusal.remedy().kind(), "implementation");
-                let why = why.to_string();
-                assert!(why.contains("whose parts may be a list"), "{why}");
-            }
-            if let Ok(wire) = result {
-                let body = wire.body.unwrap();
-                assert!(
-                    body.contains("Content-Type: text/plain\r\n\r\nb\r\n"),
-                    "{body}"
-                );
-            }
+            let body = result.expect("a sent form").body.unwrap();
+            assert!(
+                body.contains("Content-Type: text/plain\r\n\r\nb\r\n"),
+                "{fields} {schema:?}: {body}"
+            );
         }
     }
 }

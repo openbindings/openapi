@@ -3056,7 +3056,7 @@ async fn a_form_member_the_kind_rules_out_states_its_rule_and_no_other_implement
             false,
         ),
         (
-            form("pic", "text/plain; charset=us-ascii"),
+            form("pic", "application/json; charset=us-ascii"),
             "its contentType names a charset other than UTF-8, which the client does not write",
             true,
         ),

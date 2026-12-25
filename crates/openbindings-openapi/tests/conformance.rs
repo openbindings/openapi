@@ -931,7 +931,7 @@ fn compared_headers(headers: &[(String, Vec<u8>)], agent_supplied: bool) -> Vec<
         .map(|(n, v)| {
             // A multipart `Content-Type` compares without its boundary.
             if n == "content-type"
-                && media(&v).is_some_and(|(essence, _)| essence == "multipart/form-data")
+                && media(&v).is_some_and(|(essence, _)| essence.starts_with("multipart/"))
             {
                 (n, without_boundary(&v))
             } else {
@@ -1086,7 +1086,7 @@ fn differs(sent: &Sent, expected: JsonRef<'_>) -> Option<String> {
                 _ => content == body,
             }
         }
-        Some((essence, Some(boundary))) if essence == "multipart/form-data" => {
+        Some((essence, Some(boundary))) if essence.starts_with("multipart/") => {
             let actual = sent
                 .headers
                 .iter()
@@ -3232,6 +3232,11 @@ fn request_equality_ignores_escape_case_and_header_order() {
     assert_eq!(
         compared_headers(&sent(&[("B", "2"), ("a", "1"), ("Host", "x")]), false),
         compared_headers(&sent(&[("A", "1"), ("b", "2")]), false)
+    );
+    let mixed = |boundary| sent(&[("Content-Type", &format!("multipart/mixed; {boundary}"))]);
+    assert_eq!(
+        compared_headers(&mixed("boundary=X"), false),
+        compared_headers(&mixed("boundary=Y"), false)
     );
     let body = b"--X\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--X--\r\n";
     let other = b"--Y\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--Y--\r\n";

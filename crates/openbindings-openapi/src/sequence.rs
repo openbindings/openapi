@@ -146,3 +146,27 @@ fn line(out: &mut String, name: &str, value: &str) {
         out.push_str(part);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_stop_past_the_bytes_that_remain() {
+        let events = openbindings::JsonValue::parse(r#"[{"data":"a"}]"#).unwrap();
+        let write = |remaining| {
+            let limit = ("limits.body_bytes", remaining);
+            let limits = Limits::default();
+            write(
+                events.view(),
+                Framing::Events,
+                None,
+                &limits,
+                remaining,
+                limit,
+            )
+        };
+        assert_eq!(write(9).ok().as_deref(), Some("data: a\n\n"));
+        assert!(write(8).is_err());
+    }
+}

@@ -209,6 +209,31 @@ fn same_site(a: &Value, b: &Value) -> bool {
     site(a) == site(b)
 }
 
+/// One step from a value into it.
+#[derive(Clone)]
+pub(crate) enum Step {
+    Member(String),
+    Item(usize),
+}
+
+/// What an object schema says of the member `name`. One that `patternProperties` could declare
+/// too is not looked up there.
+fn declared_member(schema: &Value, name: &str) -> Option<Value> {
+    let own = schema.get("properties").and_then(|p| p.get(name));
+    own.or_else(|| {
+        schema
+            .get("additionalProperties")
+            .filter(|_| schema.get("patternProperties").is_none())
+    })
+}
+
+/// A schema that admits no array says nothing of an array's items (OA32-020).
+fn admits_array(schema: &Value) -> bool {
+    let array = |ty: &Value| ty.as_str() == Some("array");
+    (schema.get("type"))
+        .is_none_or(|ty| array(&ty) || ty.elements().is_some_and(|mut t| t.any(|t| array(&t))))
+}
+
 /// No coding where the schemas cannot be read, except for a limit or a cancellation.
 fn undeclared(read: Result<(bool, bool), Issue>) -> Result<(bool, bool), Error> {
     match read {
@@ -446,14 +471,62 @@ impl Reader<'_> {
             Ok(roots) => roots,
             Err(issue) => return undeclared(Err(issue)),
         };
-        let declared = roots.iter().filter_map(|root| {
-            let own = root.get("properties").and_then(|p| p.get(name));
-            own.or_else(|| {
-                root.get("additionalProperties")
-                    .filter(|_| root.get("patternProperties").is_none())
-            })
-        });
+        let declared = roots.iter().filter_map(|root| declared_member(root, name));
         self.declares_coding(declared.collect(), work)
+    }
+
+    /// Whether a schema of the value at `steps` declares a `contentEncoding`. `whole` describes the
+    /// value that the steps start from, and `each` every item of it.
+    pub fn codes(
+        &self,
+        whole: Option<&Value>,
+        each: Option<&Value>,
+        steps: &[Step],
+        work: &mut usize,
+    ) -> Result<bool, Error> {
+        let mut found: Vec<_> = whole.cloned().into_iter().collect();
+        let mut each = each.cloned();
+        for step in steps {
+            // It describes the items of the body alone, and none further in.
+            let each = each.take();
+            let parts = match self.alternatives(found, Position::Body, work) {
+                Ok(parts) => parts,
+                Err(issue) => return undeclared(Err(issue)).map(|(own, _)| own),
+            };
+            found = match step {
+                Step::Member(name) => {
+                    (parts.iter().filter_map(|part| declared_member(part, name))).collect()
+                }
+                Step::Item(index) => (parts.iter().filter(|part| admits_array(part)))
+                    .filter_map(|list| {
+                        let own = list.get("prefixItems").and_then(|items| items.at(*index));
+                        own.or_else(|| list.get("items"))
+                    })
+                    .chain(each)
+                    .collect(),
+            };
+        }
+        Ok(self.declares_coding(found, work)?.0)
+    }
+
+    /// Whether the `schema` of a `Content-Transfer-Encoding` header lists several codings and not
+    /// `7bit`, which a part without the header has. One that cannot be read lists none.
+    pub fn lists_codings(&self, schema: Value, work: &mut usize) -> Result<bool, Error> {
+        let parts = match self.alternatives(vec![schema], Position::Property, work) {
+            Err(Issue::Stopped(error)) => return Err(error),
+            parts => parts.unwrap_or_default(),
+        };
+        let mut codings = BTreeSet::new();
+        for part in parts {
+            let listed = part.get("enum");
+            let listed = listed.as_ref().and_then(Value::elements);
+            let all = part
+                .get("const")
+                .into_iter()
+                .chain(listed.into_iter().flatten());
+            codings.extend(all.filter_map(|c| c.as_str().map(str::to_ascii_lowercase)));
+        }
+        Ok(codings.len() > 1 && !codings.contains("7bit"))
     }
 
     /// A Swagger 2.0 body schema's root and those reached through `$ref` and `allOf`, and
