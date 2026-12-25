@@ -1190,6 +1190,7 @@ dependencies = [
  "openbindings-schema-comparison",
  "openbindings-source-pull",
  "oxilangtag",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

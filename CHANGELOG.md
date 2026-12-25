@@ -13,7 +13,7 @@
 
 - Refuse a string for a nested form in a field of an OpenAPI 3.2 whole-query form, unless its schema
   declares a `contentEncoding` (OA32-030). A nested form is written from an object. The string was
-  sent as its own text, as if it were encoded content. A field of such a query whose schemas have no
+  sent as its own text, as if it were encoded content, and still is where the coding is declared. A field of such a query whose schemas have no
   type in common is refused too (OA32-020).
 
 - Send a `content` parameter of any media type in a path, query, header or cookie: other text as
@@ -40,22 +40,38 @@
   native request and in a member map gives the headers that the description declares for parts
   without names (OA32-043), such as `{"partHeaders": {"/0": "links"}, "body": "parts"}`. A part can
   hold `multipart/*` content with choices and headers of its own (OA32-030), or the items of a
-  sequence such as `application/jsonl` (OA32-041). A string for such a part goes out as its own text
-  where its schema declares a `contentEncoding`, and cannot be sent otherwise. Pull describes these
-  bodies as arrays. They were refused.
+  sequence such as `application/jsonl` (OA32-041). A string for such a part is sent where a coding is
+  declared for it, and cannot be sent otherwise. Pull describes these bodies as arrays. They were
+  refused.
 
 - Send a nested URL-encoded form in an OpenAPI 3.2 form part that declares no `encoding` for it
   (OA32-030). It was refused as not supported.
 
-- Refuse a string for a field inside a nested URL-encoded form of an OpenAPI 3.2 form part, where
-  that field has a sequence type, such as `text/event-stream`, or holds a form itself (OA32-030,
-  OA32-041). The string was sent as its own text.
+- Refuse a string without a declared coding inside a nested form or nested `multipart/*` content of an
+  OpenAPI 3.2 form part, where its media type is a sequence, such as `text/event-stream`, or a form
+  (OA32-030, OA32-041). A field of a nested URL-encoded form was sent as its own text. A part of
+  nested `multipart/*` content was sent as text under a `text/*` type and otherwise as the octets of
+  its Base64, so `[["YWI="]]` under `application/jsonl` went out as `ab`. A number or a boolean under
+  `text/event-stream` was sent as text in both, and an array of such values in a field was sent as
+  one field for each. These are refused too.
 
 - Refuse any value but an array for a named field of an OpenAPI 3.2 form or whole-query form whose
   media type is a sequence of items (OA32-041). `application/jsonl` sent a string as the octets of its
   Base64, or as its own text in a URL-encoded form, and `text/event-stream` sent a string, a number or
-  a boolean as text. A string whose schema declares a `contentEncoding` still goes out as its own
-  text. Pull leaves such a field out of a request body, and the operation where the form requires it.
+  a boolean as text. Pull leaves such a field out of a request body, and the operation where the form
+  requires it.
+
+- In each of these OpenAPI 3.2 places, send a string for which a coding is declared as before
+  (OA31-084, OA31-085). It goes out as its own text, or in a multipart part under `7bit`, `8bit` or
+  `binary` as the octets of its Base64. Its schema declares the coding with `contentEncoding`,
+  wherever OA32-020 finds the schema, or, for a multipart part, a `Content-Transfer-Encoding` header
+  whose schema requires one coding does. An `anyOf` or `oneOf` declares none unless each entry states
+  types (OA32-020). A string that was sent there by such a coding is refused now.
+
+- Refuse an OpenAPI 3.0 multipart part with `format: byte` and no `contentType`, where the `type` of
+  its schema contradicts an `anyOf` or `oneOf` beside it. The client does not write such a part. The
+  kind reads neither keyword (OA30-017), so this is a limit of the implementation, with class
+  `notSupported`. The part was sent as `application/octet-stream`.
 
 - Send a form part whose `text/*` type names `charset=us-ascii` when its text is US-ASCII (OA31-074).
   It was refused as not supported. Text with another character still cannot be sent.

@@ -80,12 +80,13 @@ use crate::{Message, RefusalClass};
 use crate::{
     binding::{MediaChoice, QUERY_PART_MEDIA, part_choice, part_entries},
     content::{Unsendable, ValueProblem, past},
+    form_schema::coding::{SchemaWork, Step},
     media::{self, Form, Media},
     request::{FileNames, Names},
     stop::{Stop, quoted},
 };
 use dynamic_openapi_client::{
-    Limits, PairEvent,
+    Document, Limits, PairEvent,
     exact::{Value, ValueKind},
     form::{FormField, Part, UrlEncoding},
     schema::SchemaProfile,
@@ -101,36 +102,52 @@ use std::{
 pub(crate) struct WholeQuery {
     pub schema: Option<Value>,
     pub encoding: Option<Value>,
-    /// The members whose `contentType` can be a form's or a sequence's, each with whether its
-    /// schema and the one of its items declare a `contentEncoding`.
-    pub codings: BTreeMap<String, (bool, bool)>,
+}
+
+/// Whether a pull may take a member with a sequence type for encoded text: by the schemas of the
+/// member and of its first item, and by the Encoding Object of its part.
+#[derive(Clone, Copy)]
+pub(crate) struct Coded {
+    own: bool,
+    items: bool,
+    part: bool,
+}
+impl Coded {
+    fn says(self, array: bool, multipart: bool) -> bool {
+        multipart && self.part || if array { self.items } else { self.own }
+    }
+}
+pub(crate) type Codings = BTreeMap<String, Coded>;
+
+/// The members of a 3.2 form whose `contentType` can be a sequence's.
+pub(crate) fn codings(
+    schema: Option<&Value>,
+    encoding: Option<&Value>,
+    reader: &crate::form_schema::Reader<'_>,
+) -> Result<Codings, crate::Error> {
+    let mut work = SchemaWork::new(reader.limits);
+    let mut codings = Codings::new();
+    for (name, entry) in encoding.and_then(Value::members).into_iter().flatten() {
+        let declared = entry.get("contentType");
+        let sequence = (declared.as_ref().and_then(Value::as_str)).is_some_and(|declared| {
+            (media::list(declared).into_iter().filter_map(Media::parse))
+                .any(|media| media.range() || sequence(&media))
+        });
+        if !sequence {
+            continue;
+        }
+        let steps = [Step::Member(name.to_owned()), Step::Item(0)];
+        let coding = Coded {
+            own: reader.coded([schema, None], &steps[..1], None, &mut work)?,
+            items: reader.coded([schema, None], &steps, None, &mut work)?,
+            part: reader.declares_transfer(&entry, &mut work)?,
+        };
+        codings.insert(name.to_owned(), coding);
+    }
+    Ok(codings)
 }
 
 impl WholeQuery {
-    pub fn read_codings(
-        &mut self,
-        reader: &crate::form_schema::Reader<'_>,
-    ) -> Result<(), crate::Error> {
-        let rules = self.view().rules(false);
-        let mut work = reader.limits.schema_fact_work;
-        let mut codings = BTreeMap::new();
-        for (name, entry) in (self.encoding.iter()).filter_map(Value::members).flatten() {
-            let declared = entry
-                .get("contentType")
-                .filter(|_| !rules.styled(Some(&entry)));
-            let nests = (declared.as_ref().and_then(Value::as_str)).is_some_and(|declared| {
-                (media::list(declared).into_iter().filter_map(Media::parse))
-                    .any(|media| media.range() || url_form(&media) || sequence(&media))
-            });
-            if nests && let Some(schema) = &self.schema {
-                let coding = reader.member_coding(schema, name, &mut work)?;
-                codings.insert(name.to_owned(), coding);
-            }
-        }
-        self.codings = codings;
-        Ok(())
-    }
-
     /// The first member of `value` whose value its media type does not take, and why: a nested form
     /// is written from an object (OA32-030) and a sequence from an array (OA32-041). Only a string
     /// whose schema declares a `contentEncoding` is its own text.
@@ -138,7 +155,12 @@ impl WholeQuery {
         &self,
         value: JsonRef<'a>,
         parts: Option<JsonRef<'_>>,
-    ) -> Option<(Cow<'a, str>, &'static str)> {
+        document: &Document,
+        limits: &Limits,
+    ) -> Option<(Cow<'a, str>, ValueProblem)> {
+        let cancellation = Default::default();
+        let reader = lists::reader(document, limits, &cancellation);
+        let mut work = SchemaWork::new(limits);
         value.members()?.find_map(|member| {
             let name = member.name.as_str()?;
             let entry = self.encoding.as_ref()?.get(&name)?;
@@ -152,30 +174,37 @@ impl WholeQuery {
             if !sequence && !url_form(&sent) {
                 return None;
             }
-            let (own, items) = self.codings.get(&*name).copied().unwrap_or_default();
-            let refused = |value: JsonRef<'_>, coded: bool| match value.kind() {
-                JsonKind::String => !coded,
-                JsonKind::Array | JsonKind::Null => false,
-                _ => sequence,
+            let mut refused = |value: JsonRef<'_>, item: Option<usize>| -> Option<ValueProblem> {
+                match value.kind() {
+                    JsonKind::String => {
+                        let steps: Vec<_> = [Step::Member(name.to_string())]
+                            .into_iter()
+                            .chain(item.map(Step::Item))
+                            .collect();
+                        let whole = [self.schema.as_ref(), None];
+                        match reader.coded(whole, &steps, None, &mut work) {
+                            Ok(true) => None,
+                            Ok(false) if sequence => Some(SEQUENCE_FIELD.into()),
+                            Ok(false) => Some(FORM_STRING.into()),
+                            Err(_) => Some(lists::UNREAD_CODING.into()),
+                        }
+                    }
+                    JsonKind::Array | JsonKind::Null => None,
+                    _ => sequence.then(|| SEQUENCE_FIELD.into()),
+                }
             };
-            let refused = match member.value.elements() {
-                Some(mut given) => given.any(|item| refused(item, items)),
-                None => refused(member.value, own),
+            let why = match member.value.elements() {
+                Some(given) => (given.enumerate()).find_map(|(at, item)| refused(item, Some(at))),
+                None => refused(member.value, None),
             };
-            refused.then_some((
-                name,
-                if sequence {
-                    SEQUENCE_FIELD
-                } else {
-                    FORM_STRING
-                },
-            ))
+            Some((name.clone(), why?))
         })
     }
 
     pub fn view(&self) -> Form<'_> {
         Form {
             schema: self.schema.as_ref(),
+            authored: self.schema.as_ref(),
             encoding: self.encoding.as_ref(),
             openapi32: true,
             whole_query: true,
@@ -2432,6 +2461,17 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 coded_media = Some(media.unwrap_or_else(|| "application/octet-stream".into()));
             }
         }
+        // A field of a sequence type is written from an array (OA32-041), which this
+        // implementation does not send in a named one. Encoded text is its own.
+        let coding = form.codings.and_then(|codings| codings.get(name));
+        let own = coding.is_some_and(|coding| coding.says(array, multipart));
+        let sequence = (rules.openapi32 && !own && !rules.styled(encoding.as_ref()))
+            .then(|| {
+                let declared = encoding.as_ref()?.get("contentType")?;
+                let media = chosen.or(declared.as_str())?;
+                sequence(&Media::parse(media)?).then(|| media.to_owned())
+            })
+            .flatten();
         let plan = member(
             Some(&property),
             encoding,
@@ -2480,21 +2520,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 style_octets,
                 ..
             }) => {
-                // A field of a sequence type is written from an array (OA32-041), which this
-                // implementation does not send in a named one. Encoded text is its own.
-                if rules.openapi32
-                    && let Some((media, _)) = &declared
-                    && Media::parse(media).is_some_and(|media| sequence(&media))
-                    && !coded(
-                        if array {
-                            property.get("items")
-                        } else {
-                            Some(property.clone())
-                        }
-                        .as_ref(),
-                        false,
-                    )
-                {
+                if let Some(media) = sequence {
                     let why = message!(
                         "The form member {:?} has the media type {}, a sequence of items, which this implementation does not send in a named field (OA32-041).",
                         name,

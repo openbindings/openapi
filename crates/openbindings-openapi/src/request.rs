@@ -15,7 +15,7 @@ use crate::{
     content_type::FIELD,
     stop::{Stop, refused_because},
 };
-use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
+use dynamic_openapi_client::{Document, Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
@@ -1395,13 +1395,14 @@ pub(crate) fn emitted(
 /// builder, what the client counts of the parameters ([`Totals`]).
 pub(crate) fn parameters(
     native: &Native<'_>,
+    document: &Document,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
     input: RequestBuilder,
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
-    let prepared = parameter_fields(native, profile, limits, control, input, data)?;
+    let prepared = parameter_fields(native, document, profile, limits, control, input, data)?;
     if native.form && profile.form.is_none() {
         return Err(refused_because(
             "body-undeclared",
@@ -1425,6 +1426,7 @@ pub(crate) fn parameters(
 /// cannot provide a body that the operation input will supply.
 pub(crate) fn parameter_fields(
     native: &Native<'_>,
+    document: &Document,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
@@ -1453,15 +1455,15 @@ pub(crate) fn parameter_fields(
                 remedy,
             ));
         }
-        if let Some((member, why)) = query.misgiven(*value, query_parts) {
+        if let Some((member, why)) = query.misgiven(*value, query_parts, document, limits) {
             return Err(crate::stop::classified(
                 "body-unsendable",
                 message!(
                     "The form member {:?} cannot be sent: {}.",
                     member,
-                    Message::from(why)
+                    why.message
                 ),
-                crate::RefusalClass::CannotBeSent,
+                why.class,
                 origin
                     .remedy("querystring", name)
                     .member(&pointer_token(&member)),
@@ -2089,10 +2091,7 @@ fn checked<'n>(
                     items.next().and_then(|i| i.as_str()).as_deref() == Some("")
                         && items.next().is_none()
                 })
-                || array.is_some()
-                    && value
-                        .elements()
-                        .is_some_and(|mut items| items.next().is_none()))
+                || array.is_some() && empty_item(*value))
         {
             return Err(refused_because(
                 "path-segment-empty",
@@ -2366,7 +2365,8 @@ fn empty_string(value: JsonRef<'_>) -> bool {
     value.kind() == JsonKind::String && value.as_str().is_some_and(|text| text.is_empty())
 }
 
-/// Whether an item of a Swagger 2.0 array has the empty string as its text (OA20-024).
+/// Whether a Swagger 2.0 array, or an item of one, has the empty string as its text at whatever
+/// depth it holds nothing else (OA20-024).
 fn empty_item(item: JsonRef<'_>) -> bool {
     let mut items = item.elements().into_iter().flatten();
     empty_string(item)
@@ -3055,6 +3055,7 @@ mod tests {
         assert!(
             parameters(
                 &native,
+                &prepared.document,
                 profile,
                 &limits,
                 &control,

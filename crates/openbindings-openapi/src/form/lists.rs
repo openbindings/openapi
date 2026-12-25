@@ -4,7 +4,6 @@
 //! The client writes this content. Here each part gets what the binding and the request say of
 //! it, and a value that the kind does not send is refused.
 use super::*;
-use crate::form_schema::Step;
 use crate::request::{PartHeader, PartHeaders, Totals, pointer_token};
 use crate::sequence::{self, Framing};
 use dynamic_openapi_client::{Document, graph::ReferenceKind};
@@ -232,8 +231,8 @@ pub(crate) struct Maker<'a> {
     parts: usize,
     /// The parts among them whose content is a sequence, which only the adapter writes.
     sequences: usize,
-    /// The steps left for reading schemas.
-    work: usize,
+    /// What is left for reading schemas.
+    work: SchemaWork,
     /// The request's body, in which a pointer names the value of a part.
     body: JsonRef<'a>,
     document: &'a Document,
@@ -281,10 +280,10 @@ const UNREAD_TEXT: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
     "its media type is text by its charset, which the client does not write for a part",
 );
-const UNCODED: &str = "its media type holds nested content or a sequence of items, for which a string is sent only where its schema declares a contentEncoding (OA32-030, OA32-041)";
+const UNCODED: &str = "its media type holds nested content or a sequence of items, for which a string is sent only where its schema or its transfer header declares a coding (OA32-030, OA32-041, OA31-084)";
 const TRANSFER: &str = "content-transfer-encoding";
 const OPEN_CODING: &str = "its Encoding Object requires a Content-Transfer-Encoding and lists several codings for it without 7bit (OA32-026)";
-const UNREAD_CODING: FormProblem = FormProblem::new(
+pub(super) const UNREAD_CODING: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
     "which coding its schemas declare takes more reading than this implementation's limits allow",
 );
@@ -326,7 +325,7 @@ impl<'a> Maker<'a> {
             used: BTreeSet::new(),
             parts: 0,
             sequences: 0,
-            work: limits.schema_fact_work,
+            work: SchemaWork::new(limits),
             body,
             document,
             limits,
@@ -368,7 +367,7 @@ impl<'a> Maker<'a> {
             multipart: true,
             nested: false,
             choices: format!("/{PART_MEDIA}"),
-            described: [form.schema, form.item_schema],
+            described: [form.authored, form.item_schema],
             steps: Vec::new(),
         };
         let failed =
@@ -452,11 +451,11 @@ impl<'a> Maker<'a> {
             multipart,
             nested: false,
             choices: format!("/{PART_MEDIA}"),
-            described: [form.schema, form.item_schema],
+            described: [form.authored, form.item_schema],
             steps: Vec::new(),
         };
         if sequence {
-            self.sequence_field(name, value, &level)?;
+            self.sequence_field(name, value, entry.as_ref(), &level)?;
             return Ok(None);
         }
         // Content that needs no more than its value is checked here and goes as that value.
@@ -477,11 +476,12 @@ impl<'a> Maker<'a> {
         &mut self,
         name: &str,
         value: &Value,
+        entry: Option<&Value>,
         level: &Level<'_>,
     ) -> Result<(), ValueProblem> {
         let mut check = |value: &Value, item| match value.kind() {
             ValueKind::Array | ValueKind::Null => Ok(()),
-            ValueKind::String if self.coded(level, Place::Member(name, item))? => Ok(()),
+            ValueKind::String if self.coded(level, Place::Member(name, item), entry)? => Ok(()),
             _ => Err(SEQUENCE_FIELD.into()),
         };
         match value.elements() {
@@ -534,13 +534,19 @@ impl<'a> Maker<'a> {
             .collect()
     }
 
-    /// Whether a schema of the value at `place` declares a `contentEncoding`, so that a string is
-    /// its own text.
-    fn coded(&mut self, level: &Level<'_>, place: Place<'_>) -> Result<bool, ValueProblem> {
+    /// Whether a string at `place`, which `entry` describes, is encoded text.
+    fn coded(
+        &mut self,
+        level: &Level<'_>,
+        place: Place<'_>,
+        entry: Option<&Value>,
+    ) -> Result<bool, ValueProblem> {
         let cancellation = Default::default();
         let reader = reader(self.document, self.limits, &cancellation);
-        let [whole, each] = level.described;
-        let read = reader.codes(whole, each, &place.steps(&level.steps), &mut self.work);
+        // A URL-encoded field has no header to name a coding.
+        let part = entry.filter(|_| level.multipart);
+        let steps = place.steps(&level.steps);
+        let read = reader.coded(level.described, &steps, part, &mut self.work);
         read.map_err(|_| UNREAD_CODING.into())
     }
 
@@ -584,7 +590,7 @@ impl<'a> Maker<'a> {
         let string = value.kind() == ValueKind::String;
         // Only a string whose schema says that it is encoded is not read, but sent as its own
         // text, which the client does.
-        let coded = string && (nests || framing.is_some()) && self.coded(level, place)?;
+        let coded = string && (nests || framing.is_some()) && self.coded(level, place, entry)?;
         if string && (nests || framing.is_some()) && !coded {
             return Err(UNCODED.into());
         }
@@ -725,21 +731,12 @@ impl<'a> Maker<'a> {
     /// Refuse a part whose Encoding Object requires a transfer coding and leaves open which one
     /// (OA32-026), whatever its schemas declare.
     fn check_transfer(&mut self, declaration: &Value) -> Result<(), ValueProblem> {
-        let object = crate::analysis::resolved(self.document, declaration, ReferenceKind::Header);
-        // One that does not resolve requires nothing.
-        let Ok(object) = object else { return Ok(()) };
-        if object.get("required").and_then(|r| r.as_bool()) != Some(true) {
-            return Ok(());
-        }
-        let Some(schema) = object.get("schema") else {
-            return Ok(());
-        };
         let cancellation = Default::default();
         let reader = reader(self.document, self.limits, &cancellation);
-        match reader.lists_codings(schema, &mut self.work) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(ValueProblem::excluded(OPEN_CODING)
+        match reader.transfer(declaration, &mut self.work) {
+            Ok(transfer) if transfer.open() => Err(ValueProblem::excluded(OPEN_CODING)
                 .with_remedy(crate::Remedy::description(declaration.location().pointer))),
+            Ok(_) => Ok(()),
             Err(_) => Err(UNREAD_CODING.into()),
         }
     }
@@ -881,7 +878,7 @@ fn settled(name: &str) -> bool {
 
 /// A reader of the few schemas that say whether text is encoded. Its steps are bounded by the
 /// work given to it.
-fn reader<'r>(
+pub(super) fn reader<'r>(
     document: &'r Document,
     limits: &'r Limits,
     cancellation: &'r dynamic_openapi_client::Cancellation,

@@ -2262,8 +2262,16 @@ fn refused_constant(
     let exact = !native.stand_in(profile, &stand_ins) && profile.shared_keys.is_empty();
     let (cancel, _relay) = crate::relay(control);
     let input = unit.operation.request().cancellation(cancel.clone());
-    let (mut input, _) =
-        request::parameter_fields(&native, profile, limits, control, input, Some(data)).ok()?;
+    let (mut input, _) = request::parameter_fields(
+        &native,
+        &p.document,
+        profile,
+        limits,
+        control,
+        input,
+        Some(data),
+    )
+    .ok()?;
     if let Some(body) = native.given_body().ok()? {
         // Headers from the input can refuse the constant body, and can complete it.
         if data.input.is_some_and(crate::binding::headers_from_input) {
@@ -2546,6 +2554,7 @@ fn prepare_request<T>(
         let input = unit.operation.request().cancellation(cancellation.clone());
         let (mut input, mut totals) = request::parameters(
             &native,
+            &p.document,
             profile,
             &options.limits,
             control,
@@ -3395,6 +3404,24 @@ fn unpreparable(
     data: &BindingData<'_>,
     profile: &analysis::Profile,
 ) -> Stop {
+    use crate::diagnostics::{DiagnosticContext, DiagnosticReason};
+    // OA30-017 reads no `anyOf` or `oneOf` for a type, and the client does.
+    if profile.kind == Kind::OpenApi30
+        && let Some(DiagnosticContext::FormField { name, .. }) = diagnostic.context()
+        && let Some(DiagnosticReason::Schema(
+            dynamic_openapi_client::schema::SchemaReason::ConflictingFacts,
+        )) = diagnostic.reason()
+    {
+        return classified(
+            "body-unsendable",
+            message!(
+                "The schemas of the form member {:?} have no type in common, and this client writes no encoded part without a contentType for them.",
+                name
+            ),
+            crate::RefusalClass::NotSupported,
+            Remedy::implementation("encoded parts whose schemas have no type in common"),
+        );
+    }
     unbuildable_where(diagnostic, native, &data.path, |location, field| {
         profile.kind != Kind::OpenApi32
             || location == "query"
@@ -3556,12 +3583,12 @@ fn unbuildable_where(
                 Remedy::implementation_limit(setting),
             )
         }
-        // Nested content is checked before it goes to the client, but for its schema's coding.
+        // The client alone sees multipart content under a coding, or as a field of a nested form.
         (
             Some(at @ (At::Part { .. } | At::FormField { .. })),
             Some(Why::Form(FormReason::StructuredMultipart)),
         ) => {
-            let coded = "holds multipart content whose schema declares a contentEncoding, which this client does not write (OA31-084, RFC 2045 §6.4).";
+            let coded = "holds multipart content that is encoded or lies in a form, which this client does not write (OA31-084, OA32-030).";
             let message = match at {
                 At::FormField { name, .. } => {
                     message!("The form member {:?} {}", name, Message::from(coded))
@@ -3576,7 +3603,7 @@ fn unbuildable_where(
                 "body-unsendable",
                 message,
                 NotSupported,
-                Remedy::implementation("multipart content under a contentEncoding"),
+                Remedy::implementation("multipart content that is encoded or lies in a form"),
             )
         }
         (Some(At::Part { index }), Some(Why::Form(reason)))

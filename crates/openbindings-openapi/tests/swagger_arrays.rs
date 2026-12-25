@@ -446,6 +446,43 @@ async fn a_constant_array_meets_the_same_rules_before_any_input() {
     }
 }
 
+/// An array whose text is empty names another resource, at whatever depth it holds nothing
+/// (OA31-068), and so does a constant of the binding.
+#[tokio::test]
+async fn an_array_without_text_is_no_path_segment_at_any_depth() {
+    let deep = json!({"items": {"type": "array", "collectionFormat": "pipes",
+        "items": {"type": "array", "items": {"type": "string"}}}});
+    let empty = Err((EMPTY_SEGMENT, "expands to an empty segment"));
+    let mut failures = Vec::new();
+    for (keys, value, expected) in [
+        (json!({}), "[]", empty),
+        (json!({}), r#"[""]"#, empty),
+        (nested(None), "[]", empty),
+        (nested(None), "[[]]", empty),
+        (nested(None), r#"[[""]]"#, empty),
+        (nested(Some("pipes")), r#"[""]"#, empty),
+        (deep.clone(), "[[[]]]", empty),
+        (deep, r#"[[["a"],[]]]"#, Ok("/items/a%7C")),
+        (nested(None), r#"[["a"],[]]"#, Ok("/items/a,")),
+        (nested(None), "[[],[]]", Ok("/items/,")),
+    ] {
+        check(("path", None, keys), value, expected, &mut failures).await;
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for constant in [json!([[]]), json!([[""]])] {
+        let binding = json!({"path": path("path"), "method": "get",
+            "input": {"path": {"v": {"const": constant}}}});
+        let data = sdk::source_data(&single("path", None, &nested(None)), None);
+        let request = sdk::request(KIND_20, &data, &binding, None);
+        let Ok(Preflight::Refused(why)) = sdk::checked_preflight(&OpenApi::default(), &request)
+        else {
+            panic!("{constant} must be refused before input");
+        };
+        assert_eq!(why.code(), EMPTY_SEGMENT, "{why}");
+        assert_eq!(why.remedy().target(), "/input/path/v/const", "{why}");
+    }
+}
+
 /// The format of items that are no arrays is never read, so a wrong one costs nothing.
 #[tokio::test]
 async fn multi_in_items_that_are_no_arrays_is_ignored() {

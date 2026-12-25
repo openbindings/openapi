@@ -1,0 +1,469 @@
+//! Whether a value in a 3.2 form or list of parts is encoded text, as its own schemas and its
+//! Encoding Object say it (OA32-020, OA31-084). The original schemas are read, since the reduced
+//! copy of a form's schema leaves out what lies further in.
+use super::{DEFECT, Issue, Position, Reader, type_bit, type_index};
+use crate::{Error, analysis};
+use dynamic_openapi_client::{Limits, exact::Value, graph::ReferenceKind};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One step from a value into it.
+#[derive(Clone)]
+pub(crate) enum Step {
+    Member(String),
+    Item(usize),
+}
+
+/// What is left of the work for one request, and the patterns compiled for it.
+pub(crate) struct SchemaWork {
+    work: usize,
+    patterns: BTreeMap<Site, Option<regex::Regex>>,
+}
+impl SchemaWork {
+    pub fn new(limits: &Limits) -> Self {
+        Self {
+            work: limits.schema_fact_work,
+            patterns: BTreeMap::new(),
+        }
+    }
+}
+
+/// A `Content-Transfer-Encoding` header of an Encoding Object, with the codings its schema lists.
+#[derive(Default)]
+pub(crate) struct Transfer {
+    required: bool,
+    codings: Vec<String>,
+}
+impl Transfer {
+    /// Whether the part needs a coding that the header leaves open. A part without the header has
+    /// `7bit` (OA32-026).
+    pub fn open(&self) -> bool {
+        let codings = self
+            .codings
+            .iter()
+            .map(|coding| coding.to_ascii_lowercase());
+        let codings = codings.collect::<BTreeSet<_>>();
+        self.required && codings.len() > 1 && !codings.contains("7bit")
+    }
+}
+
+type Site = (usize, usize);
+
+/// The schemas that describe one value: every one of `all`, and of each group in `any` the
+/// entries of one `anyOf`.
+#[derive(Clone, Default)]
+struct Found {
+    all: Vec<Value>,
+    any: Vec<Vec<Found>>,
+}
+impl Found {
+    fn is_empty(&self) -> bool {
+        self.all.is_empty() && self.any.is_empty()
+    }
+}
+
+/// What schemas say of a value: the types they leave it, where they constrain them, and whether
+/// they declare a `contentEncoding`.
+#[derive(Clone, Copy, Default)]
+struct Says {
+    types: Option<u8>,
+    coded: bool,
+}
+impl Says {
+    fn and(&mut self, types: Option<u8>, coded: bool) {
+        if let Some(types) = types {
+            self.types = Some(self.types.map_or(types, |own| own & types));
+        }
+        self.coded |= coded;
+    }
+}
+
+impl Reader<'_> {
+    /// Whether a string at `steps` is encoded text. `whole` describes the value that the steps
+    /// start from, `each` every item of it, and `part` is the Encoding Object of the multipart part
+    /// that the string is. A schema that cannot be read declares no coding, so that what depends on
+    /// one is refused.
+    pub fn coded(
+        &self,
+        [whole, each]: [Option<&Value>; 2],
+        steps: &[Step],
+        part: Option<&Value>,
+        shared: &mut SchemaWork,
+    ) -> Result<bool, Error> {
+        if let Some(part) = part
+            && self.declares_transfer(part, shared)?
+        {
+            return Ok(true);
+        }
+        let mut search = Search {
+            reader: self,
+            shared,
+            position: Position::Body,
+            reading: BTreeSet::new(),
+            depth: 0,
+            unevaluated: false,
+        };
+        let coded = search.coded(whole, each, steps);
+        match coded {
+            Err(Issue::Stopped(error)) => Err(error),
+            // The client refuses the member, and says which kind of pattern it does not read.
+            _ if search.unevaluated => Ok(true),
+            coded => Ok(coded.unwrap_or(false)),
+        }
+    }
+
+    /// Whether the Encoding Object of a multipart part has a `Content-Transfer-Encoding` header
+    /// whose schema requires one coding, which declares it (OA31-084).
+    pub fn declares_transfer(&self, part: &Value, shared: &mut SchemaWork) -> Result<bool, Error> {
+        let headers = part.get("headers");
+        let named = (headers
+            .as_ref()
+            .and_then(Value::members)
+            .into_iter()
+            .flatten())
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-transfer-encoding"))
+        .last();
+        let Some((_, header)) = named else {
+            return Ok(false);
+        };
+        Ok(self.transfer(&header, shared)?.codings.len() == 1)
+    }
+
+    /// What a `Content-Transfer-Encoding` header says. One that cannot be read says nothing.
+    pub fn transfer(&self, header: &Value, shared: &mut SchemaWork) -> Result<Transfer, Error> {
+        let Ok(header) = analysis::resolved(self.document, header, ReferenceKind::Header) else {
+            return Ok(Transfer::default());
+        };
+        let schemas = match self.header_schemas(header.get("schema"), &mut shared.work) {
+            Err(Issue::Stopped(error)) => return Err(error),
+            schemas => schemas.unwrap_or_default(),
+        };
+        let mut codings = Vec::new();
+        for schema in schemas {
+            let listed = match schema.get("const") {
+                Some(only) => vec![only],
+                None => (schema.get("enum").as_ref().and_then(Value::elements))
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            };
+            codings.extend(
+                listed
+                    .iter()
+                    .filter_map(|coding| coding.as_str().map(str::to_owned)),
+            );
+        }
+        Ok(Transfer {
+            required: header.get("required").and_then(|r| r.as_bool()) == Some(true),
+            codings,
+        })
+    }
+
+    /// The schemas that `$ref`, `allOf`, `anyOf` and `oneOf` reach from a header's.
+    fn header_schemas(&self, schema: Option<Value>, work: &mut usize) -> Result<Vec<Value>, Issue> {
+        let (mut out, mut pending, mut seen) =
+            (Vec::new(), Vec::from_iter(schema), BTreeSet::new());
+        while let Some(next) = pending.pop() {
+            for part in self.chain(&next, Position::Property, work)? {
+                if !seen.insert(site(&part)) {
+                    continue;
+                }
+                for group in ["allOf", "anyOf", "oneOf"] {
+                    if let Some(group) = part.get(group) {
+                        pending.extend(group.elements().ok_or(DEFECT)?);
+                    }
+                }
+                out.push(part);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn site(schema: &Value) -> Site {
+    (schema.source_context().id, schema.location().start)
+}
+
+/// The types that one schema's own keywords leave a value.
+fn own_types(schema: &Value) -> Result<Option<u8>, Issue> {
+    if schema.as_bool() == Some(false) {
+        return Ok(Some(0));
+    }
+    let Some(ty) = schema.get("type") else {
+        return Ok(None);
+    };
+    match ty.elements() {
+        Some(names) => names
+            .map(|name| type_bit(&name))
+            .try_fold(0, |all, bit| Ok(all | bit?)),
+        None => type_bit(&ty),
+    }
+    .map(Some)
+}
+
+struct Search<'a> {
+    reader: &'a Reader<'a>,
+    shared: &'a mut SchemaWork,
+    position: Position,
+    /// The schemas being read, which say nothing more where a cycle reaches them again.
+    reading: BTreeSet<Site>,
+    depth: usize,
+    /// Whether a pattern was needed that cannot be evaluated here.
+    unevaluated: bool,
+}
+impl Search<'_> {
+    fn coded(
+        &mut self,
+        whole: Option<&Value>,
+        each: Option<&Value>,
+        steps: &[Step],
+    ) -> Result<bool, Issue> {
+        let mut found = Found {
+            all: whole.cloned().into_iter().collect(),
+            any: Vec::new(),
+        };
+        let mut each = each.cloned();
+        for step in steps {
+            found = match step {
+                Step::Member(name) => self.member(&found, name)?,
+                Step::Item(index) => self.item(&found, *index)?,
+            };
+            self.position = Position::Property;
+            // It describes the items of the body alone, and none further in.
+            found.all.extend(each.take());
+        }
+        Ok(self.says(&found)?.is_some_and(|says| says.coded))
+    }
+
+    /// The schemas that `$ref` and `allOf` reach, and the groups of alternatives beside them.
+    fn read(&mut self, found: &Found) -> Result<Found, Issue> {
+        let (mut all, mut any) = (Vec::new(), found.any.clone());
+        let (mut pending, mut seen) = (found.all.clone(), BTreeSet::new());
+        while let Some(next) = pending.pop() {
+            for part in (self.reader).chain(&next, self.position, &mut self.shared.work)? {
+                let site = site(&part);
+                if self.reading.contains(&site) || !seen.insert(site) {
+                    continue;
+                }
+                if let Some(entries) = part.get("allOf") {
+                    pending.extend(entries.elements().ok_or(DEFECT)?);
+                }
+                for keyword in ["anyOf", "oneOf"] {
+                    if let Some(entries) = part.get(keyword) {
+                        let entry = |entry| Found {
+                            all: vec![entry],
+                            any: Vec::new(),
+                        };
+                        any.push(entries.elements().ok_or(DEFECT)?.map(entry).collect());
+                    }
+                }
+                all.push(part);
+            }
+        }
+        Ok(Found { all, any })
+    }
+
+    /// Go on to the alternatives beside the schemas of `read`, which a cycle leaves out there.
+    fn within<T>(
+        &mut self,
+        read: &Found,
+        go: impl FnOnce(&mut Self) -> Result<T, Issue>,
+    ) -> Result<T, Issue> {
+        if self.depth >= self.reader.limits.schema_fact_depth {
+            return Err(Error::limited(
+                "description-limit",
+                "limits.schema_fact_depth",
+                "form schema alternatives in depth",
+                self.reader.limits.schema_fact_depth,
+                self.depth + 1,
+            )
+            .into());
+        }
+        let sites: Vec<_> = read.all.iter().map(site).collect();
+        self.reading.extend(sites.iter().copied());
+        self.depth += 1;
+        let result = go(self);
+        self.depth -= 1;
+        for site in &sites {
+            self.reading.remove(site);
+        }
+        result
+    }
+
+    /// What the schemas say of their value. `None` where a cycle leaves nothing to read.
+    fn says(&mut self, found: &Found) -> Result<Option<Says>, Issue> {
+        let read = self.read(found)?;
+        if read.is_empty() {
+            return Ok(None);
+        }
+        let mut says = Says::default();
+        for schema in &read.all {
+            says.and(own_types(schema)?, schema.get("contentEncoding").is_some());
+        }
+        self.within(&read, |search| {
+            for entries in &read.any {
+                if let Some(union) = search.alternatives(entries)? {
+                    says.and(union.types, union.coded);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Some(says))
+    }
+
+    /// What `anyOf` or `oneOf` says. One with an entry that leaves its value every type is
+    /// ambiguous and says nothing (OA32-020).
+    fn alternatives(&mut self, entries: &[Found]) -> Result<Option<Says>, Issue> {
+        let mut union: Option<Says> = None;
+        for entry in entries {
+            let Some(says) = self.says(entry)? else {
+                continue;
+            };
+            let Some(types) = says.types else {
+                return Ok(None);
+            };
+            let union = union.get_or_insert_default();
+            union.types = Some(union.types.unwrap_or(0) | types);
+            // An entry that no value satisfies supplies none.
+            union.coded |= says.coded && types != 0;
+        }
+        Ok(union)
+    }
+
+    /// The schemas of the item at `index`.
+    fn item(&mut self, found: &Found, index: usize) -> Result<Found, Issue> {
+        let read = self.read(found)?;
+        let own = |list: &Value| {
+            let prefix = list.get("prefixItems").and_then(|items| items.at(index));
+            prefix.or_else(|| list.get("items"))
+        };
+        let mut items = Found {
+            all: read.all.iter().filter_map(own).collect(),
+            any: Vec::new(),
+        };
+        self.within(&read, |search| {
+            for entries in &read.any {
+                if search.alternatives(entries)?.is_some() {
+                    items.any.extend(search.entries_items(entries, index)?);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(items)
+    }
+
+    /// The item schemas that the entries of an unambiguous keyword supply, itself the entries of
+    /// an `anyOf`: those of every entry that admits an array, or none where one of them has none.
+    fn entries_items(
+        &mut self,
+        entries: &[Found],
+        index: usize,
+    ) -> Result<Option<Vec<Found>>, Issue> {
+        let array = 1 << type_index("array").expect("a type name");
+        let mut supplied = Vec::new();
+        for entry in entries {
+            let types = self.says(entry)?.and_then(|says| says.types);
+            if types.is_none_or(|types| types & array == 0) {
+                continue;
+            }
+            let items = self.item(entry, index)?;
+            if items.is_empty() {
+                return Ok(None);
+            }
+            supplied.push(items);
+        }
+        Ok((!supplied.is_empty()).then_some(supplied))
+    }
+
+    /// The schemas of the member `name`. A form's schema is not read through `anyOf` and `oneOf`,
+    /// but where one entry alone supplied a list's items, it is the schema of the item.
+    fn member(&mut self, found: &Found, name: &str) -> Result<Found, Issue> {
+        let mut member = Found::default();
+        let direct = Found {
+            all: found.all.clone(),
+            any: Vec::new(),
+        };
+        for schema in self.read(&direct)?.all {
+            self.declared(&schema, name, &mut member.all)?;
+        }
+        for entries in &found.any {
+            if let [only] = entries.as_slice() {
+                let only = self.member(only, name)?;
+                member.all.extend(only.all);
+                member.any.extend(only.any);
+            }
+        }
+        Ok(member)
+    }
+
+    /// What one object schema says of the member `name`: `properties` and every matching pattern
+    /// or, where it has neither, `additionalProperties`.
+    fn declared(&mut self, schema: &Value, name: &str, out: &mut Vec<Value>) -> Result<(), Issue> {
+        let own = schema.get("properties").and_then(|p| p.get(name));
+        let mut declared = own.is_some();
+        out.extend(own);
+        // A boolean or an empty schema says nothing in the other two keywords.
+        let says = |schema: &Value| schema.members().is_some_and(|mut m| m.next().is_some());
+        if let Some(patterns) = schema.get("patternProperties") {
+            for (pattern, schema) in patterns.members().ok_or(DEFECT)? {
+                match self.matches(pattern, &schema, name)? {
+                    None => self.unevaluated = true,
+                    Some(false) => {}
+                    Some(true) => {
+                        declared = true;
+                        out.extend(Some(schema).filter(says));
+                    }
+                }
+            }
+        }
+        if !declared {
+            out.extend(schema.get("additionalProperties").filter(says));
+        }
+        Ok(())
+    }
+
+    /// Whether `name` matches a pattern, by the engine and the translation that the client uses.
+    /// `None` when it is no pattern that this engine evaluates.
+    fn matches(
+        &mut self,
+        pattern: &str,
+        schema: &Value,
+        name: &str,
+    ) -> Result<Option<bool>, Issue> {
+        let site = site(schema);
+        if !self.shared.patterns.contains_key(&site) {
+            let compiled = self.compile(pattern)?;
+            self.shared.patterns.insert(site, compiled);
+        }
+        Ok(self.shared.patterns[&site]
+            .as_ref()
+            .map(|regex| regex.is_match(name)))
+    }
+
+    /// Only compiling tells how large a pattern gets, so the size it may take grows until it fits
+    /// or the work is spent.
+    fn compile(&mut self, pattern: &str) -> Result<Option<regex::Regex>, Issue> {
+        let mut size: usize = 1 << 12;
+        loop {
+            // Translating takes quadratic time.
+            let work = (pattern.len().saturating_mul(pattern.len() / 2)).saturating_add(size / 128);
+            self.shared.work = self.shared.work.checked_sub(work).ok_or_else(|| {
+                let maximum = self.reader.limits.schema_fact_work;
+                Error::limited(
+                    "description-limit",
+                    "limits.schema_fact_work",
+                    "form schema analysis in steps",
+                    maximum,
+                    maximum.saturating_add(1),
+                )
+            })?;
+            let Ok(translated) = jsonschema_regex::to_rust_regex(pattern) else {
+                return Ok(None);
+            };
+            match (regex::RegexBuilder::new(&translated).size_limit(size)).build() {
+                Ok(regex) => return Ok(Some(regex)),
+                Err(regex::Error::CompiledTooBig(_)) => size = size.saturating_mul(4),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+}

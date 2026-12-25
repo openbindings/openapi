@@ -2783,7 +2783,6 @@ fn profile(
             let form = crate::form::WholeQuery {
                 schema: media.get("schema"),
                 encoding: media.get("encoding"),
-                codings: BTreeMap::new(),
             };
             if form.encoding.is_some()
                 && (media.get("prefixEncoding").is_some() || media.get("itemEncoding").is_some())
@@ -3063,9 +3062,6 @@ fn profile(
         openapi32: kind == Kind::OpenApi32,
         openapi30: kind == Kind::OpenApi30,
     };
-    if let Some(query) = &mut whole_query {
-        query.read_codings(&reader).map_err(NoProfile::Stopped)?;
-    }
     let body = request_body
         .map(|body| crate::media::RequestMedia::declared(operation, body, query, &reader, budget))
         .transpose()

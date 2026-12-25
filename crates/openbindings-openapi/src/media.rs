@@ -551,6 +551,9 @@ struct Key {
     prefix: Option<Value>,
     item: Option<Value>,
     item_schema: Option<Value>,
+    /// The `schema` as authored under 3.2.
+    authored: Option<Value>,
+    codings: crate::form::Codings,
     described: Option<usize>,
     formats: crate::formats::Choices,
     /// Why the kind has no content for this key.
@@ -575,6 +578,10 @@ fn form_read(media: &Media) -> bool {
 pub(crate) struct Form<'a> {
     /// The `schema`, when one is declared that this implementation reads.
     pub schema: Option<&'a Value>,
+    /// The same as authored, under 3.2, with everything that `schema` leaves out.
+    pub authored: Option<&'a Value>,
+    /// What a pull asks of the members with a sequence type.
+    pub codings: Option<&'a crate::form::Codings>,
     /// The refusal class when the declared schema could not be read for a form.
     pub unreadable: Option<crate::form::FormProblem>,
     pub schema_issue: Option<&'a crate::form_schema::SchemaIssue>,
@@ -871,6 +878,8 @@ impl RequestMedia {
                 prefix: None,
                 item: None,
                 item_schema: None,
+                authored: None,
+                codings: Default::default(),
                 described: None,
                 formats: Default::default(),
                 excluded: None,
@@ -907,6 +916,11 @@ impl RequestMedia {
                 key.prefix = declared.prefix_encoding.clone();
                 key.item = declared.item_encoding.clone();
                 key.item_schema = declared.item_schema.as_ref().map(|s| s.value.clone());
+                key.authored = declared.schema.as_ref().map(|s| s.value.clone());
+                if form_read(&key.media) || key.media.kind() == "multipart" {
+                    let (schema, encoding) = (key.authored.as_ref(), key.encoding.as_ref());
+                    key.codings = crate::form::codings(schema, encoding, reader)?;
+                }
             }
             if edition32
                 && key.media.concrete()
@@ -1149,6 +1163,8 @@ impl RequestMedia {
                 prefix: None,
                 item: None,
                 item_schema: None,
+                authored: None,
+                codings: Default::default(),
                 described: None,
                 formats: Default::default(),
                 excluded: None,
@@ -1879,6 +1895,8 @@ impl RequestMedia {
         };
         Form {
             schema,
+            authored: key.authored.as_ref(),
+            codings: Some(&key.codings),
             unreadable,
             schema_issue,
             encoding: key.encoding.as_ref(),

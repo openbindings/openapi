@@ -1691,7 +1691,12 @@ A part declared under a sequence format, such as JSON Lines, holds the items of 
 in a body of that type (OA32-041).
 
 A string is no form, no list and no sequence. It is sent for such a part only where the part's
-schema declares a `contentEncoding`, as its own text.
+schema declares a `contentEncoding`, or its `Content-Transfer-Encoding` header has a schema that
+requires one coding (OA31-084). It then goes out as its own text with that header. Under `7bit`,
+`8bit` or `binary` it is Base64, and its octets go out without the header. A field of a URL-encoded
+form has no such header: its schema alone declares the coding, and it goes out as its own text
+whatever the coding (OA31-085). An `anyOf` or `oneOf` in which an entry states no type declares no
+coding (OA32-020).
 
 A named field declared under a sequence format takes no other value than an array either, in a
 multipart form, a URL-encoded one and a whole query. This implementation does not send such an array
@@ -2302,6 +2307,14 @@ serialization, without the fragment, as the kinds do (OA31-114).
   is not a string as an invalid declaration of any part; such parts refuse here before any
   challenge as well. One refusal here goes beyond the client's, which the kinds allow: a
   3.0 part schema with a `nullable` that is not a boolean and no `type`.
+- **Encoded strings in a multipart part.** The client writes no string under a coding such as `base64`
+  in a part whose media type names `charset=us-ascii`, although the encoded text is US-ASCII. It
+  writes no 3.0 part with `format: byte` and no `contentType` where the `type` of the schema
+  contradicts an `anyOf` or `oneOf` beside it, which 3.0 does not read (OA30-017). Both are refused
+  as `notSupported`.
+  In a 3.2 form it still applies a coding that one entry of an `anyOf` or `oneOf` declares beside an
+  entry that states no type, where OA32-020 takes none. Only a string for nested content or a sequence
+  is refused there.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
   holding `*` other than a range's own, which RFC 9110 admits. A declared request key or a
   part `contentType` such as `application/x*y` is ineligible as a concrete type (OA31-033),
