@@ -737,6 +737,29 @@ async fn a_login_declared_under_a_uri_shows_no_userinfo() {
             assert!(!text.contains(SECRET), "{version}: {text}");
         }
         assert!(held.to_string().contains(&place), "{version}: {asks}");
+        if version == "2.0" {
+            continue;
+        }
+
+        // The scheme can also refer to a file nobody supplied, which the message names with its place.
+        let file = "https://files.example.test/absent.json#/Key";
+        let src = source(
+            kind,
+            &description(version, &name, &json!({"$ref": file})),
+            None,
+        );
+        let pulled = sdk::pull_new(&OpenApi::default(), kind, &src.data).await;
+        let report = sdk::result_json(&pulled.ok().unwrap().result)["report"].to_string();
+        let binding = json!({"path": "/alone", "method": "get"});
+        let request = sdk::request(kind, &src.data, &binding, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        assert!(result.is_err(), "{version}");
+        let refused = why.unwrap().to_string();
+        for said in [report, refused] {
+            assert!(said.contains(file), "{version}: {said}");
+            assert!(said.contains(&place), "{version}: {said}");
+            assert!(!said.contains(SECRET), "{version}: {said}");
+        }
     }
 }
 

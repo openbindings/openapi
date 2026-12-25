@@ -2980,6 +2980,8 @@ async fn a_form_field_is_sent_when_one_combination_of_its_types_is_left() {
             let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
             if !possible {
                 assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                let why = why.unwrap().to_string();
+                assert!(why.contains("(OA32-020)"), "{case}: {why}");
                 assert!(seen.borrow().is_empty(), "{case}");
                 continue;
             }

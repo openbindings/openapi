@@ -31,9 +31,17 @@ async fn q32_034_distinguishes_outer_values_from_inner_parts() {
         assert!(seen.borrow().is_empty());
     }
     // An item with no entry takes the defaults: a number without a schema is text (OA32-042, OA31-078).
+    // Text beyond US-ASCII names its charset, as in a request body (OA31-036, OA31-074).
     for (value, parts) in [
         ("[[1]]", &[("application/json", "1")][..]),
         ("[[1,2]]", &[("application/json", "1"), ("text/plain", "2")]),
+        (
+            r#"[[1,"é"]]"#,
+            &[
+                ("application/json", "1"),
+                ("text/plain; charset=utf-8", "é"),
+            ],
+        ),
     ] {
         let input = format!(r#"{{"body":{{"file":{value}}}}}"#);
         wire::call_bound(&provider, &source, &data, &[&input], None)

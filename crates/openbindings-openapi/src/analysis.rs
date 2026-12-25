@@ -1051,10 +1051,7 @@ impl Prepared {
 
     /// Diagnose a 3.2 additional method against the resolved Path Item.
     pub(crate) fn additional_method(&self, path: &str, token: &str) -> crate::stop::Stop {
-        use crate::{
-            Remedy,
-            stop::{quoted, refused_because},
-        };
+        use crate::{Remedy, stop::refused_because};
         let pointer = format!("/paths/{}", crate::request::pointer_token(path));
         let binding = Remedy::binding_data("/additionalMethod");
         let resolved = self
@@ -1089,7 +1086,7 @@ impl Prepared {
                 .chain
                 .iter()
                 .filter_map(|v| v.get("additionalOperations")?.get(method))
-                .map(|v| quoted(&v.location().pointer))
+                .map(|v| crate::needs::quoted_pointer(&v.location().pointer))
                 .collect::<Vec<_>>();
             return refused_because(
                 "ambiguous-path-item-merge",
@@ -1988,9 +1985,7 @@ fn admission_cause(
         if !pointer.is_empty() {
             cause = cause
                 .fixed(" at ")
-                .value(crate::stop::quoted(&crate::needs::display_pointer(
-                    &pointer,
-                )));
+                .value(crate::needs::quoted_pointer(&pointer));
         }
         if diagnostic.reason()
             == Some(&DiagnosticReason::Yaml(
@@ -2016,9 +2011,7 @@ fn admission_cause(
     } else if !pointer.is_empty() {
         cause = cause
             .fixed(" at ")
-            .value(crate::stop::quoted(&crate::needs::display_pointer(
-                &pointer,
-            )));
+            .value(crate::needs::quoted_pointer(&pointer));
     }
     (cause, pointer)
 }
@@ -4038,7 +4031,7 @@ impl UnreadableFlow {
         if faults.is_empty() {
             faults.push(format!(
                 "the value at {} is not valid",
-                crate::stop::quoted(&crate::needs::display_pointer(&pointer))
+                crate::needs::quoted_pointer(&pointer)
             ));
         }
         Self {
@@ -4058,7 +4051,7 @@ impl UnreadableFlow {
             } else {
                 "OAuth flow"
             },
-            crate::stop::quoted(&crate::needs::display_pointer(&self.place)),
+            crate::needs::quoted_pointer(&self.place),
             file.map_or_else(String::new, |file| format!(" in {file}")),
             self.fault
         )

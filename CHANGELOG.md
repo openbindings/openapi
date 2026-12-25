@@ -26,6 +26,8 @@
 - Send a nested `multipart/mixed` list in a field of an OpenAPI 3.2 form-data body, and a nested
   form in a field of a whole-query form, with the client this version uses (OA32-030). Such calls
   were refused. A media type range inside nested content is refused as `cannotBeSent`.
+  Text beyond US-ASCII in a `text/plain` part of nested content is now sent as
+  `text/plain; charset=utf-8`, where it was sent as `text/plain` (OA32-042).
 
 - Send the braces of a Swagger 2.0 `basePath` as text (OA20-033). Such a description was refused.
 

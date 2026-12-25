@@ -170,7 +170,7 @@ impl Needs {
             return;
         };
         let at = reference.location().pointer;
-        let pointer = crate::stop::quoted(&at);
+        let pointer = quoted_pointer(&at);
         self.first_pointer.get_or_insert(at);
         let reason = if let Some(uri) = diagnostic
             .resource_need()
@@ -250,7 +250,7 @@ impl Needs {
         let spelling = reference.as_str().unwrap_or_default();
         let root = schema.schema_resource_root();
         let at = reference.location().pointer;
-        let pointer = crate::stop::quoted(&at);
+        let pointer = quoted_pointer(&at);
         self.first_pointer.get_or_insert(at);
         // A private schema base has no URI the client can give the host in a
         // Bytes need. Keep the fragment-free name from the authored reference.
@@ -434,6 +434,11 @@ pub(crate) fn display_pointer(pointer: &str) -> std::borrow::Cow<'_, str> {
         }
     });
     tokens.collect::<Vec<_>>().join("/").into()
+}
+
+/// A pointer for a message, quoted. A pointer that is quoted before it is cleaned is one no more.
+pub(crate) fn quoted_pointer(pointer: &str) -> String {
+    crate::stop::quoted(&display_pointer(pointer))
 }
 
 /// A value for a message, whatever it is: a pointer as [`display_pointer`] writes it, and no URI

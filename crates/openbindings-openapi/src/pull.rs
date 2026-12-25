@@ -5017,7 +5017,7 @@ fn schema_differences(
                     if let Some(name) = m.name.as_str() {
                         changes.push(format!(
                             "adds {}",
-                            crate::stop::quoted(&format!(
+                            crate::needs::quoted_pointer(&format!(
                                 "{path}/{}",
                                 name.replace('~', "~0").replace('/', "~1")
                             ))
@@ -5067,7 +5067,7 @@ fn schema_differences(
                         changes.push(format!(
                             "{verb} {} at {}",
                             listed(&names),
-                            crate::stop::quoted(&path)
+                            crate::needs::quoted_pointer(&path)
                         ));
                     }
                 }
@@ -5109,7 +5109,7 @@ fn schema_differences(
                     if path.is_empty() {
                         "the root schema".into()
                     } else {
-                        crate::stop::quoted(&path)
+                        crate::needs::quoted_pointer(&path)
                     }
                 ));
             }

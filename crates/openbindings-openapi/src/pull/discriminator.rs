@@ -41,7 +41,7 @@ pub(super) fn notices(
     };
     let mut rows = Vec::new();
     for unlisted in found.unlisted {
-        let at = quoted(&unlisted.at);
+        let at = crate::needs::quoted_pointer(&unlisted.at);
         let property = quoted(&unlisted.property);
         let place = if unlisted.entry {
             ""
