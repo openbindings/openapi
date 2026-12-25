@@ -5,6 +5,9 @@
 - Add the optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
   crate. From one statement of where operations stand it writes an OpenAPI 3.1 description with
   bindings for callers, and reads their requests. The adapter does not depend on it.
+- Use the SDK at `8ff289d1`, whose names follow the specification's words. A host that uses the
+  SDK beside the adapter changes them too; the SDK's changelog lists each one. The adapter's own
+  API and its answers are unchanged.
 
 - Call an operation with a given token when the description leaves its OAuth flow broken, such as
   one without `scopes`. A call reads none of the flow (OA31-101, OA31-023, OA20-039). Without a
