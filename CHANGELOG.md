@@ -827,7 +827,8 @@
 
 - Pin openapi-client to `add4b6be` for its exact parser with `serde_json` 1.0.157 (openapi-client#110).
 
-- Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- Require `serde_json` 1.0.157 or later in the 1.x line, and lock it there, for
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The packages accepted 1.0.151.
 
 - Pull uses the native request's `body` member to repair a multipart choice when the binding has no input map.
 
