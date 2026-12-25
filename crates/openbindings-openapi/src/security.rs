@@ -593,15 +593,23 @@ pub(crate) fn select<'p>(
                 .iter()
                 .find(|(names, _)| names.iter().copied().eq(set.iter().map(|name| &**name)))
             else {
-                let named = match Message::list(set.iter().map(|name| &**name)) {
-                    names if names.is_empty() => "[]".into(),
-                    names => names,
+                // A name the operation has no login for can be a credential put in the wrong
+                // place, and hosts show this message, so such names are only counted.
+                let login = |name: &str| {
+                    (profile.security.iter()).any(|alternative| {
+                        (alternative.schemes.get(name)).is_some_and(|f| *f != Family::Undefined)
+                    })
                 };
-                let unmatched = message!(
-                    "The supplied security set, {}, names no usable security alternative for ",
-                    named
+                let said = match set.iter().filter(|name| !login(name)).count() {
+                    0 if set.is_empty() => ", [], names".to_owned(),
+                    0 => format!(", {}, names", Message::list(set.iter().map(|name| &**name))),
+                    1 => " holds 1 name this operation has no login for, and names".to_owned(),
+                    n => format!(" holds {n} names this operation has no login for, and names"),
+                };
+                return offer(
+                    &format!("The supplied security set{said} no usable security alternative for "),
+                    None,
                 );
-                return offer(&unmatched.to_string(), None);
             };
             if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];

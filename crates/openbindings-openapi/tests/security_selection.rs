@@ -1359,6 +1359,57 @@ async fn an_http_scheme_other_than_basic_or_bearer_disables_its_alternative() {
     }
 }
 
+/// A supplied security set that matches no alternative is named only by the operation's own
+/// logins. Any other name can be a credential put in the wrong place, so it is only counted.
+#[tokio::test]
+async fn a_supplied_set_never_repeats_a_name_that_is_no_login() {
+    const STRAY: &str = "stray-key-5f1c";
+    let mut api = document("3.1.2");
+    // The description requires this name too, and declares no login for it.
+    api["paths"] = json!({"/things": {"get": {
+        "security": [{"Token": []}, {"Key": []}, {"Missing": [], "Key": []}],
+        "responses": {"204": {"description": "empty"}}
+    }}});
+    let src = source(KIND_31, &api, None);
+    for (set, said) in [
+        (
+            json!(["Key", "Token"]),
+            r#"set, "Key", "Token", names no usable"#,
+        ),
+        (json!([]), "set, [], names no usable"),
+        (
+            json!([STRAY]),
+            "set holds 1 name this operation has no login for, and names no usable",
+        ),
+        (
+            json!(["Key", STRAY]),
+            "set holds 1 name this operation has no login for",
+        ),
+        (
+            json!(["Missing"]),
+            "set holds 1 name this operation has no login for",
+        ),
+        (
+            json!([STRAY, "Missing"]),
+            "set holds 2 names this operation has no login for",
+        ),
+    ] {
+        let error = send(&src, "/things", Some(&json!({"security": set})))
+            .await
+            .unwrap_err();
+        let question = challenge(&error);
+        let message = question["message"].as_str().unwrap();
+        assert!(message.contains(said), "{set}: {message}");
+        for shown in [
+            question.to_string(),
+            format!("{error:?}"),
+            error.to_string(),
+        ] {
+            assert!(!shown.contains(STRAY), "{set}: {shown}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_mutual_tls_scheme_disables_its_alternative_only() {
     // OA31-098: an alternative naming `mutualTLS` is unusable when the host holds no client
@@ -1391,14 +1442,6 @@ async fn a_mutual_tls_scheme_disables_its_alternative_only() {
     assert!(
         message.contains("a client certificate this implementation does not hold (OA31-098)"),
         "{message}"
-    );
-    let unknown = send(&src, "/mtls-or-key", Some(&json!({"security":["unknown"]})))
-        .await
-        .unwrap_err();
-    assert!(
-        challenge(&unknown)["message"].as_str().unwrap().contains(
-            r#"The supplied security set, "unknown", names no usable security alternative"#
-        )
     );
     // Nothing satisfied, the anonymous alternative is used.
     let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();

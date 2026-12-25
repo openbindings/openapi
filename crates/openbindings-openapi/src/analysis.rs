@@ -953,7 +953,7 @@ impl Profile {
                 + kept(a.descriptions.values(), 0)
                 + kept(a.unreadable.keys(), 64)
                 + (a.unreadable.values().flat_map(|broken| &broken.flows))
-                    .map(|flow| 48 + flow.cause.len() + flow.pointer.len())
+                    .map(|flow| 72 + flow.place.len() + flow.fault.len() + flow.pointer.len())
                     .sum::<usize>()
                 + oauth2.sum::<usize>()
         });
@@ -3550,16 +3550,20 @@ pub(crate) struct UnreadableFlows {
     pub alone: bool,
     /// The document the scheme is in. Two can hold a scheme at the same pointer.
     pub source: usize,
-    /// That document's name when it is not the entry document.
+    /// That document's name when it is not the entry document. It can be a private address, so
+    /// only a pull, whose reader supplied the document, says it.
     pub file: Option<String>,
 }
 pub(crate) struct UnreadableFlow {
-    /// What is wrong, and where.
-    pub cause: String,
+    /// Where the flow is, and what is wrong with it.
+    place: String,
+    fault: String,
+    /// Where the reader stopped.
     pub pointer: String,
 }
 impl UnreadableFlows {
     const NAMED: usize = 8;
+    const ELSEWHERE: &str = "another supplied document";
 
     fn read(
         scheme: &Value,
@@ -3577,12 +3581,12 @@ impl UnreadableFlows {
                     let uri = resource.retrieval_uri()?;
                     Some(crate::stop::quoted(&crate::needs::display_uri(uri)))
                 })
-                .unwrap_or_else(|| "another supplied file".to_owned())
+                .unwrap_or_else(|| Self::ELSEWHERE.to_owned())
         });
         let flows = errors.iter().take(Self::NAMED);
         Self {
             flows: flows
-                .map(|error| UnreadableFlow::read(scheme, error, edition, file.as_deref()))
+                .map(|error| UnreadableFlow::read(scheme, error, edition))
                 .collect(),
             more: errors.len().saturating_sub(Self::NAMED),
             alone,
@@ -3591,9 +3595,10 @@ impl UnreadableFlows {
         }
     }
 
-    /// What is wrong with each, for the question for a token.
+    /// What is wrong with each, for the question for a token, which can reach a remote caller.
     pub fn said(&self) -> String {
-        let causes: Vec<_> = self.flows.iter().map(|flow| flow.cause.as_str()).collect();
+        let file = self.file.as_ref().map(|_| Self::ELSEWHERE);
+        let causes: Vec<_> = self.flows.iter().map(|flow| flow.cause(file)).collect();
         let mut said = causes.join("\n\n");
         if self.more > 0 {
             said.push_str(&format!(" {} more of its flows cannot be read.", self.more));
@@ -3603,12 +3608,7 @@ impl UnreadableFlows {
 }
 impl UnreadableFlow {
     /// Only OpenAPI 3.2 of the 3.x `edition`s defines a flow of its own.
-    fn read(
-        scheme: &Value,
-        error: &dynamic_openapi_client::Diagnostic,
-        edition: Kind,
-        file: Option<&str>,
-    ) -> Self {
+    fn read(scheme: &Value, error: &dynamic_openapi_client::Diagnostic, edition: Kind) -> Self {
         #[cfg(test)]
         FLOWS_EXAMINED.with(|n| n.set(n.get() + 1));
         let place = scheme.location().pointer;
@@ -3663,18 +3663,26 @@ impl UnreadableFlow {
         }
         // Sound members leave the value the reader stopped at.
         if faults.is_empty() {
-            faults.push(format!("the value at {pointer} is not valid"));
+            faults.push(format!(
+                "the value at {} is not valid",
+                crate::stop::quoted(&pointer)
+            ));
         }
-        let mut place = flow.map_or(place, |flow| flow.location().pointer);
-        if let Some(file) = file {
-            place.push_str(" in ");
-            place.push_str(file);
+        Self {
+            place: flow.map_or(place, |flow| flow.location().pointer),
+            fault: faults.join(", and "),
+            pointer,
         }
-        let cause = format!(
-            "Nobody can sign in through the OAuth flow at {place}: {}.",
-            faults.join(", and ")
-        );
-        Self { cause, pointer }
+    }
+
+    /// What is wrong, and where: at a place in `file`, or in the entry document.
+    pub fn cause(&self, file: Option<&str>) -> String {
+        format!(
+            "Nobody can sign in through the OAuth flow at {}{}: {}.",
+            crate::stop::quoted(&self.place),
+            file.map_or_else(String::new, |file| format!(" in {file}")),
+            self.fault
+        )
     }
 }
 /// One OAuth or OpenID Connect scheme a credential satisfies.
@@ -3892,7 +3900,7 @@ mod tests {
                 broken
                     .flows
                     .iter()
-                    .all(|flow| flow.cause.contains("is no flow"))
+                    .all(|flow| flow.fault.contains("is no flow"))
             );
             assert_eq!(broken.said().contains("4992 more"), unknown == 5_000);
         }

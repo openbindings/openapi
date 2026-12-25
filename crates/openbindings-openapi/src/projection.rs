@@ -2241,7 +2241,7 @@ impl<'a> Projector<'a> {
                 if !told.insert((broken.source, &flow.pointer)) {
                     continue;
                 }
-                let mut message = flow.cause.clone();
+                let mut message = flow.cause(broken.file.as_deref());
                 if broken.more > 0 && index + 1 == broken.flows.len() {
                     let more = format!(" {} more of its flows cannot be read.", broken.more);
                     message.push_str(&more);
@@ -2249,11 +2249,15 @@ impl<'a> Projector<'a> {
                 if broken.alone {
                     message.push_str(" A call takes a token obtained another way.");
                 }
-                let mut remedy = crate::Remedy::description(flow.pointer.clone());
+                // The author chooses the names in the pointer, so it is said here in quotes.
+                message.push_str(" Correct the description at ");
+                message.push_str(&crate::stop::quoted(&flow.pointer));
                 if let Some(file) = &broken.file {
-                    message.push_str(&format!(" Correct {} in {file}.", flow.pointer));
-                    remedy = remedy.stated();
+                    message.push_str(" in ");
+                    message.push_str(file);
                 }
+                message.push('.');
+                let remedy = crate::Remedy::description(flow.pointer.clone()).stated();
                 self.charge(message.len())?;
                 notes.push(("oauth-flow-unreadable", message, Some(remedy)));
             }

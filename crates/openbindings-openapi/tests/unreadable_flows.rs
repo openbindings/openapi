@@ -38,20 +38,20 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
             "2.0",
             json!({"type": "oauth2", "flow": "implicit",
                 "authorizationUrl": "https://login.example.test/authorize"}),
-            vec![r#"/securityDefinitions/Login: it has no valid "scopes"."#],
+            vec![r#"/securityDefinitions/Login": it has no valid "scopes"."#],
         ),
         (
             KIND_20,
             "2.0",
             json!({"type": "oauth2"}),
-            vec![r#"/securityDefinitions/Login: it has no valid "flow" or "scopes"."#],
+            vec![r#"/securityDefinitions/Login": it has no valid "flow" or "scopes"."#],
         ),
         (
             KIND_20,
             "2.0",
             json!({"type": "oauth2", "flow": "authorizationCode", "scopes": {}}),
             vec![
-                r#"/securityDefinitions/Login: "authorizationCode" is no flow that the version of this description defines."#,
+                r#"/securityDefinitions/Login": "authorizationCode" is no flow that the version of this description defines."#,
             ],
         ),
     ];
@@ -64,8 +64,8 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
                 "accessCode": {"scopes": {}}, "application": {"tokenUrl": "x"}
             }}),
             vec![
-                r#"/components/securitySchemes/Login/flows/accessCode: "accessCode" is no flow that the version of this description defines."#,
-                r#"/components/securitySchemes/Login/flows/application: "application" is no flow that the version of this description defines, and it has no valid "scopes"."#,
+                r#"/components/securitySchemes/Login/flows/accessCode": "accessCode" is no flow that the version of this description defines."#,
+                r#"/components/securitySchemes/Login/flows/application": "application" is no flow that the version of this description defines, and it has no valid "scopes"."#,
             ],
         ));
         if kind != KIND_32 {
@@ -76,7 +76,7 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
                     "deviceAuthorizationUrl": "https://login.example.test/device",
                     "tokenUrl": "https://login.example.test/token", "scopes": {}
                 }}}),
-                vec![r#"/flows/deviceAuthorization: "deviceAuthorization" is no flow that"#],
+                vec![r#"/flows/deviceAuthorization": "deviceAuthorization" is no flow that"#],
             ));
         }
         cases.extend([
@@ -84,7 +84,7 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
                 kind,
                 version,
                 json!({"type": "oauth2"}),
-                vec![r#"/components/securitySchemes/Login: it has no valid "flows"."#],
+                vec![r#"/components/securitySchemes/Login": it has no valid "flows"."#],
             ),
             (
                 kind,
@@ -94,8 +94,8 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
                     "clientCredentials": {"tokenUrl": 5}
                 }}),
                 vec![
-                    r#"/components/securitySchemes/Login/flows/implicit: it has no valid "authorizationUrl"."#,
-                    r#"/components/securitySchemes/Login/flows/clientCredentials: it has no valid "tokenUrl" or "scopes"."#,
+                    r#"/components/securitySchemes/Login/flows/implicit": it has no valid "authorizationUrl"."#,
+                    r#"/components/securitySchemes/Login/flows/clientCredentials": it has no valid "tokenUrl" or "scopes"."#,
                 ],
             ),
             (
@@ -105,7 +105,7 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
                     "tokenUrl": "https://login.example.test/token",
                     "refreshUrl": 5, "scopes": {}
                 }}}),
-                vec!["the value at /components/securitySchemes/Login/flows/password/refreshUrl is not valid."],
+                vec![r#"the value at "/components/securitySchemes/Login/flows/password/refreshUrl" is not valid."#],
             ),
         ]);
     }
@@ -380,6 +380,95 @@ async fn a_pull_tells_two_documents_with_the_same_place_apart() {
         assert!(there.iter().all(|note| note.contains(place)), "{report}");
         if let Some(more) = more {
             assert!(there.iter().any(|note| note.contains(more)), "{report}");
+        }
+    }
+}
+
+/// The author chooses the names in a place, so a line break in one stays inside its quotes. The
+/// question for a token can reach a remote caller, so it says that the login stands in another
+/// document, and never that document's address, which only the pull's note says.
+#[tokio::test]
+async fn a_place_is_quoted_and_the_question_keeps_the_address_of_a_document() {
+    const SHARED: &str = "https://internal.example.test/private/shared.json";
+    let place = r#""/components/securitySchemes/Lo\ngin""#;
+    let broken = json!({"Lo\ngin": {"type": "oauth2"}});
+    let shared = json!({"openapi": "3.1.2", "info": {"title": "Shared", "version": "1"},
+        "paths": {}, "components": {"securitySchemes": broken.clone()}});
+    let mut options = Options::default();
+    options
+        .resources
+        .push(ResourceInput::at(SHARED, shared.to_string().into_bytes()).unwrap());
+    let provider = OpenApi::new(options).unwrap();
+    let elsewhere = json!({"Login": {
+        "$ref": format!("{SHARED}#/components/securitySchemes/Lo%0Agin")
+    }});
+    for (name, schemes, outside) in [("Lo\ngin", broken, false), ("Login", elsewhere, true)] {
+        let mut requirement = serde_json_compat::Map::new();
+        requirement.insert(name.to_owned(), json!([]));
+        let api = description("3.1.2", schemes, json!([requirement]));
+
+        let pulled = sdk::pull_new(&provider, KIND_31, &sdk::source_data(&api, None))
+            .await
+            .ok()
+            .unwrap();
+        let report = sdk::result_json(&pulled.result)["report"].clone();
+        let notes = report["added"][0]["lossy"].as_array().unwrap();
+        let note = notes
+            .iter()
+            .find(|note| note["reasonCode"] == NOTE)
+            .unwrap();
+        let note = note["message"].as_str().unwrap();
+        assert!(note.contains(place), "{note}");
+        assert!(!note.contains('\n'), "{note}");
+        assert_eq!(note.contains(SHARED), outside, "{note}");
+        let whose = if outside {
+            format!(" in \"{SHARED}\".")
+        } else {
+            ".".to_owned()
+        };
+        let correct = format!("Correct the description at {place}{whose}");
+        assert!(note.ends_with(&correct), "{note}");
+
+        let seen = Seen::default();
+        let host = OpenApi::new({
+            let mut options = Options::default();
+            let bytes = shared.to_string().into_bytes();
+            options
+                .resources
+                .push(ResourceInput::at(SHARED, bytes).unwrap());
+            options
+        })
+        .unwrap()
+        .with_transport(host(seen.clone()));
+        let error = call(
+            &host,
+            &source(KIND_31, &api, None),
+            "/things",
+            "get",
+            &["{}"],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(seen.borrow().is_empty());
+        let question = challenge(&error);
+        let text = strings(&question);
+        let line = text
+            .lines()
+            .find(|line| line.contains("Nobody can sign in"))
+            .unwrap();
+        assert!(line.contains(place), "{line}");
+        assert_eq!(
+            line.contains("in another supplied document: "),
+            outside,
+            "{line}"
+        );
+        for shown in [
+            question.to_string(),
+            format!("{error:?}"),
+            error.to_string(),
+        ] {
+            assert!(!shown.contains("internal.example.test"), "{shown}");
         }
     }
 }
