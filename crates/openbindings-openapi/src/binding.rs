@@ -306,7 +306,13 @@ impl BindingData<'_> {
         }
         let body = profile.body.as_ref()?;
         let (sent, _) = body.elect(self.media.as_deref())?;
-        let takes = match crate::media::Media::parse(sent)?.row() {
+        let sent_as = crate::media::Media::parse(sent)?;
+        let takes = match sent_as.row() {
+            _ if profile.kind == crate::Kind::OpenApi32
+                && crate::sequence::Framing::of(&sent_as).is_some() =>
+            {
+                "an array"
+            }
             crate::media::Row::Text => "a string",
             crate::media::Row::Other => "a Base64 string",
             _ => return None,

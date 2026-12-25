@@ -2044,8 +2044,27 @@ const HEADER_DELIMITER: &str =
 /// Why a header value that is not a field value cannot be sent.
 pub(crate) const FIELD_VALUE: &str =
     "it holds a character a header cannot carry, or begins or ends with space or tab (OA31-071)";
+/// Why JSON text within `limit` was not written.
+pub(crate) fn unwritten(
+    stopped: crate::form::Unwritten,
+    limits: &Limits,
+    limit: (&'static str, usize),
+) -> ValueProblem {
+    match stopped {
+        crate::form::Unwritten::Depth => ValueProblem::limited(
+            "limits.depth",
+            message!(
+                "its JSON representation is deeper than limits.depth, {}",
+                limits.depth
+            ),
+        ),
+        crate::form::Unwritten::Length => crate::content::past(limit.0, limit.1),
+        crate::form::Unwritten::Numeral => numeral(limits),
+        crate::form::Unwritten::Undecoded => SURROGATE.into(),
+    }
+}
 /// Why a number whose numeral is too long cannot be sent.
-fn numeral(limits: &Limits) -> ValueProblem {
+pub(crate) fn numeral(limits: &Limits) -> ValueProblem {
     ValueProblem::limited(
         "limits.number_conversion_chars",
         message!(
@@ -2719,21 +2738,12 @@ fn representation<'v>(
             Written::Text(Cow::Owned(crate::linkset::write(value, *budget, limit)?))
         }
         Representation::Json => Written::Json(
-            crate::form::compact(value, chars, limits.depth, *budget).map_err(|stopped| {
-                match stopped {
-                    crate::form::Unwritten::Depth => ValueProblem::limited(
-                        "limits.depth",
-                        message!(
-                            "its JSON representation is deeper than limits.depth, {}",
-                            limits.depth
-                        ),
-                    ),
-                    crate::form::Unwritten::Length => crate::content::past(limit.0, limit.1),
-                    crate::form::Unwritten::Numeral => numeral(limits),
-                    crate::form::Unwritten::Undecoded => SURROGATE.into(),
-                }
-            })?,
+            crate::form::compact(value, chars, limits.depth, *budget)
+                .map_err(|stopped| unwritten(stopped, limits, limit))?,
         ),
+        Representation::Sequence { framing, charset } => Written::Text(Cow::Owned(
+            crate::sequence::write(value, framing, charset, limits, *budget, limit)?,
+        )),
         Representation::Text { charset } => {
             let text = scalar_text(value, chars).ok_or_else(|| match value.kind() {
                 JsonKind::Number => numeral(limits),

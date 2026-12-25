@@ -2956,12 +2956,15 @@ fn content<'p>(
         ));
     }
     // A binary-backed string is canonical Base64, ASCII text, which neither advice below
-    // concerns; reading it as text would build that Base64 whatever its size.
-    let native = body.view().native_octets().is_some();
+    // concerns; reading it as text would build that Base64 whatever its size. Nor does either
+    // concern a sequence, whose value is an array.
+    let sequence =
+        profile.kind == Kind::OpenApi32 && crate::sequence::Framing::of(&parsed).is_some();
+    let unadvised = body.view().native_octets().is_some() || sequence;
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
         let mut message = unsendable_message(sent, at, &why);
-        if !native
+        if !unadvised
             && body
                 .view()
                 .as_str()
@@ -2976,7 +2979,7 @@ fn content<'p>(
             ));
         }
         if parsed.row() == crate::media::Row::Text
-            && !native
+            && !unadvised
             && body.view().as_str().is_none()
             && let Some(request) = invocation
             && let Some(binding) = request.interface.binding(&request.binding)

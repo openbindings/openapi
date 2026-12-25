@@ -560,8 +560,6 @@ enum Exclusion {
     Kind(&'static str),
     /// A 3.2 form whose parts may be a list, which this implementation does not write.
     ListForm,
-    /// A 3.2 sequence of items, which this implementation does not write.
-    Sequence,
 }
 /// A selection that is not sent: why, what to do, and a pull's code for it where the kind
 /// admits it, so that only this implementation stands in the way.
@@ -889,17 +887,9 @@ impl RequestMedia {
                 {
                     media.unusable = true;
                 }
-                // An `itemSchema` describes the items of a sequential type alone (OA32-041).
-                key.excluded =
-                    key.media
-                        .sequential()
-                        .then_some(if key.media.is("multipart", "mixed") {
-                            Exclusion::Kind(
-                                "sequential content has no single input value mapping (OA32-021)",
-                            )
-                        } else {
-                            Exclusion::Sequence
-                        });
+                key.excluded = (key.media.is("multipart", "mixed")).then_some(Exclusion::Kind(
+                    "sequential content has no single input value mapping (OA32-021)",
+                ));
             }
             use dynamic_openapi_client::inspect::BodyFields;
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
@@ -986,15 +976,12 @@ impl RequestMedia {
                 key.media.excluded_multipart()
                     || swagger && key.excluded.is_some()
                     || (query
-                        && (matches!(key.excluded, Some(Exclusion::Kind(_) | Exclusion::Sequence))
+                        && (matches!(key.excluded, Some(Exclusion::Kind(_)))
                             || key.media.concrete() && key.media.charset_unsendable()
                             || media.non_object_form_key(index, key)))
             })
         {
-            let sequence = |key: &Key| key.excluded == Some(Exclusion::Sequence);
-            return Ok(Err(if media.keys.iter().any(sequence) {
-                MEDIA_UNIMPLEMENTED
-            } else if query {
+            return Ok(Err(if query {
                 crate::analysis::QUERY_BODY_EXCLUDED
             } else if swagger && media.keys.iter().any(|key| key.media.form()) {
                 "request-body-form-excluded"
@@ -1458,16 +1445,6 @@ impl RequestMedia {
                     Message::from(reason)
                 ),
                 None,
-            ),
-            Exclusion::Sequence => (
-                message!(
-                    "This implementation does not send {:?}, whose content is a sequence of items (OA32-041).",
-                    sent
-                ),
-                Some((
-                    MEDIA_UNIMPLEMENTED,
-                    "request content that is a sequence of items",
-                )),
             ),
             Exclusion::ListForm => (
                 message!(

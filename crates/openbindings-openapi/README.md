@@ -420,9 +420,9 @@ SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds'
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 320 passes and 58 refusals, with 16 known differences,
+the 3.2 delta corpus's 394 vectors give 348 passes and 33 refusals, with 13 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors all pass.
+and the 2.0 delta corpus's 318 vectors give 318 passes and 0 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -808,8 +808,11 @@ What the request carries:
   (`cannotBeSent`, OA31-063). Text in a charset other than UTF-8 or US-ASCII is
   `excluded` (OA31-074, OA31-132). Both refusals use `content-parameter-unusable`
   when the parameter is required. An optional parameter can be left out.
-- Refused for now, before any request: in 3.2, `content` that is a sequence of items, such
-  as JSON Lines (`parameter-representation-unimplemented`); and a duplicate member name
+- In 3.2, `content` that is a sequence of items, such as JSON Lines, takes an array as a body
+  does (OA32-041). A path or query carries its line breaks, and a header or cookie cannot, so
+  only an empty array is sent there.
+- Refused for now, before any request: a `content` media type with a `*` inside a name, such as
+  `application/x*y` (`parameter-representation-unimplemented`); and a duplicate member name
   anywhere in the value.
   The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
@@ -1115,8 +1118,8 @@ document type (`application/json-patch+json`, `application/json-patch-query+json
 JSON Patch can mean a new resource or a list of changes. A POST declaring JSON Patch alone
 still sends it. In 3.2 the rule also holds for every QUERY body and for a body of a method
 under `additionalOperations`, whose type decides what the request asks, so a sole `*/*`
-there needs `media` too. A 3.2 key this implementation cannot write, such as
-`application/jsonl`, counts among the declared keys. It is never passed over to send
+there needs `media` too. A 3.2 key under which nothing can be sent, such as
+`multipart/mixed`, counts among the declared keys. It is never passed over to send
 another type.
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
@@ -1156,8 +1159,19 @@ media type chosen:
 | JSON: `application/json`, `text/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
 | `application/x-www-form-urlencoded` | An object | Form fields, below |
 | `multipart/form-data` | An object | Form parts, below |
+| In 3.2, `application/jsonl`, `application/x-ndjson`, `application/json-seq` or a `+json-seq` subtype, and `text/event-stream` | An array of the items | Each item as its format frames it, below (OA32-041) |
 | Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets. The rules below determine the accepted charsets. |
 | Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
+
+In 3.2 a sequence of items is one array. `[{"n":1},null]` under `application/jsonl` sends the
+lines `{"n":1}` and `null`, and an empty array sends no octets. An item of an event stream is an
+object with a string `data` and any `event`, `id` and `retry`. An event that a reader would not
+give back as supplied is refused with class `cannotBeSent`: one without `data`, with another
+member, a negative `retry`, a CR in a value, an LF in `event` or `id`, or U+0000 in `id`. All of
+it is written before the request is sent. The operation takes one input value, so nothing is
+uploaded as it arises (OA32-035). A pull offers an array under the declared `schema`, with
+`itemSchema` for each item (OA32-036). A member of a form in one of these formats is not sent
+yet. The other kinds take such content as text or Base64.
 
 Under `text/plain` with no `charset`, text is sent as UTF-8, and a string holding a
 non-ASCII character is labelled: `Content-Type` is the media type chosen followed by

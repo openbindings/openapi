@@ -274,6 +274,11 @@ pub(crate) enum Representation {
     Text {
         charset: Option<&'static str>,
     },
+    /// The items of an array, framed as a 3.2 sequential type says (OA32-041).
+    Sequence {
+        framing: crate::sequence::Framing,
+        charset: Option<&'static str>,
+    },
     Base64,
 }
 /// A path parameter's style (OAS's `simple`, `label` or `matrix`) and its `explode`.
@@ -3101,8 +3106,8 @@ fn profile(
 /// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The ranges
 /// `*/*` and `text/*` are read as `text/plain` (OA31-063), and a whole query's
 /// `application/jsonpath` as text (OA32-014). In a query the client form-serializes the
-/// name with the value, one pair in one spelling, as the kinds do (R3-6). `None` for a
-/// sequence of items under the 3.2 kind (OA32-041).
+/// name with the value, one pair in one spelling, as the kinds do (R3-6). `None` for a key
+/// that this implementation does not read as a media type.
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
     kind: Kind,
@@ -3130,20 +3135,26 @@ fn representation(
     let charset = media.parameter("charset");
     // The client writes JSON, plain text and a linkset only where the type names no other charset.
     let plain = charset.is_none_or(|c| c == "utf-8");
-    let text = |written| {
-        let charset = match charset {
-            None => None,
-            Some("utf-8") => Some("utf-8"),
-            Some("us-ascii") => Some("us-ascii"),
-            Some(_) => return Some(Err(UNSENT_CHARSET)),
-        };
-        content(Representation::Text { charset }, written)
+    let named = match charset {
+        None => Ok(None),
+        Some("utf-8") => Ok(Some("utf-8")),
+        Some("us-ascii") => Ok(Some("us-ascii")),
+        Some(_) => Err(UNSENT_CHARSET),
     };
+    let text = |written| match named {
+        Ok(charset) => content(Representation::Text { charset }, written),
+        Err(why) => Some(Err(why)),
+    };
+    if edition32 && let Some(framing) = crate::sequence::Framing::of(&media) {
+        return match named {
+            Ok(charset) => content(Representation::Sequence { framing, charset }, false),
+            Err(why) => Some(Err(why)),
+        };
+    }
     match media.row() {
         Row::Json => content(Representation::Json, plain),
         Row::Multipart if whole => Some(Err(UNSENT_MULTIPART_QUERY)),
         Row::Form | Row::Multipart => Some(Err(UNSENT_FORM_CONTENT)),
-        _ if edition32 && media.sequential() => None,
         _ if edition32 && media.is("application", "linkset") => match location {
             "header" if plain => content(Representation::Linkset, true),
             "header" => text(false),

@@ -2436,17 +2436,22 @@ impl<'a> Projector<'a> {
             let mut own = Emit::default();
             // The caller supplies the RFC 9264 JSON model, even though the
             // request carries text. Resolve the actual medium for ranges too.
-            let input_row = if self.kind == Kind::OpenApi32
-                && requested
-                    .elect(written.as_deref())
-                    .and_then(|(sent, _)| crate::media::Media::parse(sent))
-                    .is_some_and(|m| m.is("application", "linkset"))
-            {
+            let sent = (requested.elect(written.as_deref()))
+                .and_then(|(sent, _)| Media::parse(sent))
+                .filter(|_| self.kind == Kind::OpenApi32);
+            let framing = sent.as_ref().and_then(crate::sequence::Framing::of);
+            let input_row = if sent.is_some_and(|m| m.is("application", "linkset")) {
                 Row::Json
             } else {
                 row
             };
             let member = match (input_row, schema, projected) {
+                (_, schema, Some(_)) if let Some(framing) = framing => {
+                    let item = (requested.described(index))
+                        .and_then(|at| declared.media.get(at)?.item_schema.as_ref());
+                    let item = item.map(|schema| &schema.value);
+                    Some(self.sequence(schema, item, framing, &mut own)?)
+                }
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
                         if non_object_forms {
@@ -3589,7 +3594,7 @@ impl<'a> Projector<'a> {
                             }
                         }
                         None => {
-                            let schema = declaration
+                            let media = declaration
                                 .get("content")
                                 .and_then(|c| c.members()?.next().map(|(_, media)| media))
                                 .and_then(|media| {
@@ -3603,9 +3608,18 @@ impl<'a> Projector<'a> {
                                     } else {
                                         Some(media)
                                     }
-                                })
-                                .and_then(|media| media.get("schema"));
+                                });
+                            let schema = media.as_ref().and_then(|media| media.get("schema"));
                             match (schema, profile.content.get(&slot)) {
+                                (schema, Some(Some(content)))
+                                    if let analysis::Representation::Sequence {
+                                        framing, ..
+                                    } = content.representation =>
+                                {
+                                    let item = media.and_then(|media| media.get("itemSchema"));
+                                    let (schema, item) = (schema.as_ref(), item.as_ref());
+                                    self.sequence(schema, item, framing, &mut own)?
+                                }
                                 // A caller gives octets in Base64, which no schema describes.
                                 (_, Some(Some(content)))
                                     if content.representation
@@ -4060,6 +4074,30 @@ impl<'a> Projector<'a> {
                 .as_ref()
                 .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
+    }
+    /// The array that request content in a sequence format is given as (OA32-041). `schema`
+    /// says what holds of the whole array and `item` of each item in it (OA32-036). A `schema`
+    /// that admits no array says nothing of it.
+    fn sequence(
+        &mut self,
+        schema: Option<&Value>,
+        item: Option<&Value>,
+        framing: crate::sequence::Framing,
+        own: &mut Emit,
+    ) -> Result<J, Error> {
+        let whole = match schema {
+            Some(schema) if self.excludes(schema, Values::Array)? => {
+                own.omit(schema);
+                J::any()
+            }
+            Some(schema) => self.root(schema, Side::Request, own)?,
+            None => J::any(),
+        };
+        let items = match item {
+            Some(item) => Some(self.root(item, Side::Request, own)?),
+            None => (framing == crate::sequence::Framing::Events).then(event_object),
+        };
+        Ok(array_of(whole, items))
     }
     /// One value of a record sequence under [`crate::KIND_32`]: a record, which is what
     /// `itemSchema`, and a whole-sequence schema's plain `items`, say of every record.
@@ -4819,6 +4857,52 @@ fn unescape(token: &str) -> String {
 thread_local! {
     /// Properties examined while projecting form members as Base64.
     static BASE64_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An array under `whole`, a schema of all of it, and `items`, one more schema for each item.
+fn array_of(whole: J, items: Option<J>) -> J {
+    let mut all = Vec::new();
+    let mut array = match whole {
+        J::Obj(keywords) => keywords,
+        J::Bool(true) => Vec::new(),
+        other => {
+            all.push(other);
+            Vec::new()
+        }
+    };
+    array.retain(|(name, _)| name != "type");
+    array.insert(0, ("type".into(), J::str("array")));
+    if let Some(items) = items {
+        // Beside `prefixItems`, `items` says nothing of the items that those cover.
+        if (array.iter()).any(|(held, _)| held == "items" || held == "prefixItems") {
+            all.push(J::obj(vec![("items", items)]));
+        } else {
+            array.push(("items".into(), items));
+        }
+    }
+    if !all.is_empty() {
+        match array.iter_mut().find(|(name, _)| name == "allOf") {
+            Some((_, J::Arr(held))) => held.extend(all),
+            _ => array.push(("allOf".into(), J::Arr(all))),
+        }
+    }
+    J::Obj(array)
+}
+/// An event as a caller gives it (OA32-038).
+fn event_object() -> J {
+    let retry = vec![("type", J::str("integer")), ("minimum", J::Raw("0".into()))];
+    let members = vec![
+        ("event", J::string(false)),
+        ("data", J::string(false)),
+        ("id", J::string(false)),
+        ("retry", J::obj(retry)),
+    ];
+    J::obj(vec![
+        ("type", J::str("object")),
+        ("properties", J::obj(members)),
+        ("required", J::Arr(vec![J::str("data")])),
+        ("additionalProperties", J::Bool(false)),
+    ])
 }
 
 #[cfg(test)]

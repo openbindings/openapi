@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Send an OpenAPI 3.2 body or `content` parameter that is a sequence of items: JSON Lines, NDJSON,
+  JSON text sequences and event streams (OA32-041). The value is an array of the items. Each was
+  refused as not implemented. Pull offers it.
+
 - Send an OpenAPI 3.2 whole query of text, a JSONPath or any other content (OA32-014). Text goes
   percent-encoded once, and content that is neither JSON nor text is a string in Base64 for its
   octets. The new binding member `querystringEncoded: true` sends content that is already

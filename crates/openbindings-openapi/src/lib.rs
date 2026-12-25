@@ -38,6 +38,7 @@ mod remedy;
 mod request;
 mod response;
 mod security;
+mod sequence;
 mod server;
 mod stop;
 #[cfg(test)]

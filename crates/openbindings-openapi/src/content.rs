@@ -6,6 +6,7 @@
 //! | JSON: `application/json`, `text/json`, or a `+json` subtype | Any JSON value | Its JSON text, numbers exact |
 //! | `application/x-www-form-urlencoded` | An object | Form fields |
 //! | `multipart/form-data` | An object | Form parts, framed by the client |
+//! | In 3.2, a sequence of items, such as `application/jsonl` | An array | Its items, framed ([`crate::sequence`]) |
 //! | Text: `text/*`, or any type with a `charset` parameter | A string | Its UTF-8 octets |
 //! | Any other but `multipart/*` | A string in canonical Base64 | The octets it encodes |
 //!
@@ -224,6 +225,15 @@ pub(crate) fn content(
     })?;
     let limit = limits.body_bytes;
     let whole = |reason: ValueProblem| Unsendable::body(reason);
+    if form.openapi32
+        && let Some(framing) = crate::sequence::Framing::of(&media)
+    {
+        let label = media.parameter("charset");
+        let bound = ("limits.body_bytes", limit);
+        return crate::sequence::write(body, framing, label, limits, limit, bound)
+            .map(|text| Content::Written(text.into_bytes()))
+            .map_err(whole);
+    }
     match row(&media) {
         // Measured without text: a native body's compact length, a parsed one's token's.
         Row::Json if body.encoded_len() > limit => Err(whole(past("limits.body_bytes", limit))),
