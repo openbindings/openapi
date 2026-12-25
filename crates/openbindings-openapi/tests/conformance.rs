@@ -630,9 +630,10 @@ async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
     invoke_with(vector, None, &options).await
 }
 
-/// Why no adapter is made for the vector's host. No call can then start, so nothing is sent. It is
-/// a difference that `COVERAGE.txt` can record only where the vector expects no request and this
-/// class of refusal.
+/// Why no adapter is made for the vector's host. No call can then start, so nothing is sent. The
+/// first wording appears only where the vector expects no request and this class of refusal. That
+/// is all it says: a `known` line of `COVERAGE.txt` can pin the other wording too, and document
+/// reads the vector expects are not compared.
 fn host_refused(vector: JsonRef<'_>, error: &openbindings_openapi::Error) -> String {
     let expected = vector.get("expected");
     let silent = expected
@@ -1298,6 +1299,22 @@ fn requirement_differs(
             return Some(format!(
                 "security choices {have:?} where {want:?} are expected"
             ));
+        }
+    }
+    // Without `securityChoices` the login is the one the context elects, and no other is offered.
+    if requires.get("securityChoices").is_none()
+        && let Some(elected) = (vector.get("context")).and_then(|context| context.get("security"))
+    {
+        let mut want = names(elected);
+        want.sort();
+        for alternative in &alternatives {
+            let mut have = sdk::selected(alternative);
+            have.sort();
+            if have != want {
+                return Some(format!(
+                    "security {have:?} where the context elects {want:?}"
+                ));
+            }
         }
     }
     if let Some(groups) = requires.get("credentialGroups") {
@@ -2159,6 +2176,33 @@ async fn run(corpus: &Corpus) {
     assert_eq!(failed, 0);
 }
 
+/// Where a vector lists no choices, the challenge keeps to the login the context elects. One that
+/// also asks for a login the context holds a credential for differs, as in Q428.
+#[test]
+fn a_challenge_keeps_to_the_elected_login() {
+    let origin = "https://api.example";
+    let vector = JsonValue::parse(format!(
+        r#"{{"context":{{"security":["a"],"credentials":{{"{origin}":{{"b":"x"}}}}}},"inputEvents":[{{"close":true}}]}}"#
+    ))
+    .unwrap();
+    let requires = JsonValue::parse(format!(
+        r#"{{"credentialOrigin":"{origin}","credentialSchemes":["a"]}}"#
+    ))
+    .unwrap();
+    let differs = |login: &[&str]| {
+        let schema = serde_json_compat::json!({
+            "properties":{"security":{"items":{"enum":login}},
+                "credentials":{"properties":{(origin):{"required":login}}}},
+            "required":["security","credentials"]});
+        let data = serde_json_compat::json!({"message":"Which login?","schema":schema}).to_string();
+        let error = InvocationError::new("CONTEXT_REQUIRED", JsonValue::parse(data).ok()).unwrap();
+        requirement_differs(Some(requires.view()), &error, vector.view())
+    };
+    assert_eq!(differs(&["a"]), None);
+    let why = differs(&["a", "b"]).expect("another login is asked for");
+    assert!(why.contains("the context elects"), "{why}");
+}
+
 /// A choice that forgets a credential of its own differs, although the other choice asks for
 /// none, so nothing that all choices ask for is missing.
 #[test]
@@ -2890,10 +2934,10 @@ async fn a_host_supplied_layout_types_external_objects() {
     }
 }
 
-/// Q186 computes a number whose numeral, written without an exponent, is longer than the
-/// default `limits.number_conversion_chars`, so the corpus records it as refused. A host whose
-/// limit is that numeral's length sends the vector's request exactly. One character less, a
-/// smaller limit, or the default refuses before any request.
+/// Q186 computes the binary64 with the longest numeral, written without an exponent
+/// (OA31-050), a sign aside. The default `limits.number_conversion_chars` holds it with its
+/// sign and no more. A host whose limit is that numeral's length sends the vector's request
+/// exactly. One character less, or a smaller limit, refuses before any request.
 #[tokio::test(flavor = "current_thread")]
 async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
     let corpus = JsonValue::parse(CORPUS_31.requests).unwrap();
@@ -2919,7 +2963,7 @@ async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
     let (_, target) = &expected[0];
     let (_, numeral) = target.split_once("?q=").unwrap();
     let default = Options::default().limits.number_conversion_chars;
-    assert!(numeral.len() > default, "{numeral} fits the default limit");
+    assert_eq!(numeral.len() + "-".len(), default, "{numeral}");
     let limited = |chars: usize| {
         move |vector: JsonRef<'_>| {
             let mut options = options(vector);
@@ -2947,7 +2991,6 @@ async fn q186_is_sent_exactly_when_the_numeral_limit_holds_its_numeral() {
             "half the default",
             invoke_with(vector, None, &limited(default / 2)).await,
         ),
-        ("the default", invoke(vector).await),
     ] {
         let run = run.unwrap();
         assert!(refused_before_sending(&run), "{host}");

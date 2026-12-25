@@ -122,7 +122,7 @@ async fn a_numeral_longer_than_the_client_limit_is_refused_before_sending() {
         .chain([(KIND_32, "3.2.0"), (KIND_32, "3.2.1")])
     {
         let src = source(kind, &document(version), None);
-        // The default limit admits a 256-character numeral and nothing longer.
+        // The default limit admits a 327-character numeral and nothing longer (OA31-050).
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
         call(
@@ -130,17 +130,17 @@ async fn a_numeral_longer_than_the_client_limit_is_refused_before_sending() {
             &src,
             "/values/{p}",
             "post",
-            &[r#"{"path":{"p":1e255}}"#],
+            &[r#"{"path":{"p":1e326}}"#],
             None,
         )
         .await
         .unwrap();
         assert_eq!(
             seen.borrow()[0].target,
-            format!("https://text.example.test/values/1{}", "0".repeat(255))
+            format!("https://text.example.test/values/1{}", "0".repeat(326))
         );
         for input in [
-            r#"{"path":{"p":1e256}}"#,
+            r#"{"path":{"p":1e327}}"#,
             r#"{"path":{"p":1e170141183460469231731687303715884105727}}"#,
             r#"{"path":{"p":1},"query":{"n":1e-170141183460469231731687303715884105728}}"#,
             r#"{"path":{"p":1},"query":{"i":1e999999999999}}"#,

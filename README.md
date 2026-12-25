@@ -57,10 +57,10 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 741 vectors give 726 passes and 10 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 312 passes and 62 refusals, with 20 known differences,
+the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
+the 3.2 delta corpus's 394 vectors give 314 passes and 62 refusals, with 18 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 311 passes and 4 refusals, with 3 known differences.
+and the 2.0 delta corpus's 318 vectors give 315 passes and 3 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0

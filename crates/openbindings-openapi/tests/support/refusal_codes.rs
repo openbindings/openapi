@@ -230,9 +230,14 @@ fn every_refusal_code_has_a_host_class_or_a_documented_undetermined_cause() {
         .filter_map(|line| line.split('`').nth(1))
         .filter(|code| fixed.contains(*code));
     let forwarded = forwarded_codes();
-    // Required content and header parameters carry the class of their declaration.
-    // refusal_reasons exercises each cause through the host.
-    let parameters = ["content-parameter-unusable", "header-parameter-unusable"];
+    // Required content and header parameters carry the class of their declaration, and an empty
+    // literal pair of a Paths key is one that cannot be sent (OA20-024). refusal_reasons and
+    // swagger_empty exercise each cause through the host.
+    let parameters = [
+        "content-parameter-unusable",
+        "header-parameter-unusable",
+        "parameter-value-unsendable",
+    ];
     assert!(parameters.iter().all(|code| forwarded.contains(code)));
     for code in table.chain(forwarded.into_iter().filter(|c| !parameters.contains(c))) {
         let why = Refusal::new(code, "test".into(), crate::Remedy::input(""));

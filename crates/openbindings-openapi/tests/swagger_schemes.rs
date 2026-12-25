@@ -6,7 +6,7 @@ mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings_openapi::{
-    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, Preflight, ResourceInput,
+    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, Preflight, RefusalClass, ResourceInput,
 };
 use serde_json_compat::{Value, json};
 use wire::Seen;
@@ -380,5 +380,67 @@ async fn a_pull_discloses_a_loopback_server_used_unasked() {
             notice["message"].as_str().unwrap().contains(base),
             "{notice}"
         );
+    }
+}
+
+/// A `host` that is no host with an optional port leaves the declared server unusable (OA20-033)
+/// but not the operation: the caller's own base URL replaces the servers (OA31-088).
+#[tokio::test]
+async fn an_unusable_host_is_refused_and_a_base_url_replaces_it() {
+    for bad in [
+        json!(""),
+        json!("https://api.example"),
+        json!("api.example/v2"),
+        json!("a b"),
+        json!(7),
+    ] {
+        let mut api = api(None, Some(json!(["https"])));
+        api["host"] = bad.clone();
+        let data = sdk::source_data(&api, None);
+        let binding = json!({"path": "/items", "method": "get"});
+        let seen = Seen::default();
+        // The message names the host. The remedy is what the caller can do, as for an unusable
+        // server of a 3.x description: a base URL of its own where the provider takes one.
+        for (caller_base_url, remedy) in [
+            (true, ("context", "/server/baseUrl")),
+            (false, ("description", "/host")),
+        ] {
+            let mut options = Options::default();
+            options.caller_base_url = caller_base_url;
+            let provider = OpenApi::new(options).unwrap();
+            let provider = provider.with_transport(wire::host(seen.clone()));
+            let request = sdk::request(KIND_20, &data, &binding, None);
+            let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{bad}");
+            assert!(seen.borrow().is_empty(), "{bad}");
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(refusal.class(), Some(RefusalClass::Unusable), "{refusal}");
+            assert_eq!(refusal.code(), "server-url-unusable", "{refusal}");
+            let message = refusal.message().unwrap();
+            assert!(message.contains("The description's host"), "{refusal}");
+            assert_eq!(
+                (refusal.remedy().kind(), refusal.remedy().target()),
+                remedy,
+                "{refusal}"
+            );
+        }
+
+        let own = json!({"server": {"baseUrl": "https://mine.example/v3"}});
+        assert_eq!(
+            call(KIND_20, &api, None, Some(&own)).await.unwrap(),
+            "https://mine.example/v3/items",
+            "{bad}"
+        );
+
+        api["paths"]["/items"]["get"]["operationId"] = json!("list");
+        let data = sdk::source_data(&api, None);
+        let pulled = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_20, &data).await);
+        let omitted = &pulled["report"]["omitted"][0];
+        assert_eq!(
+            omitted["reasonCode"], "openbindings.openapi.server-url-unusable",
+            "{pulled}"
+        );
+        assert_eq!(omitted["details"]["remedy"]["target"], "/host", "{pulled}");
     }
 }

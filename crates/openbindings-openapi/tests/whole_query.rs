@@ -3,7 +3,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_32, OpenApi};
+use openbindings_openapi::{KIND_31, KIND_32, OpenApi, RefusalClass};
 use serde_json_compat::{Value, json};
 
 const FORM: &str = "application/x-www-form-urlencoded";
@@ -94,40 +94,242 @@ async fn query_fields_are_canonical_under_their_declared_media() {
     }
 }
 
-/// `partMedia` makes a body's choices only (OA32-014), so a member that needs one is refused
-/// before any request, whatever the binding says, and a pull offers no call that must hold it.
+/// `partMedia` makes a body's choices only, and `querystringPartMedia` a whole query's (OA32-014).
+/// A member that needs a choice is refused before any request until the right member makes one.
 #[tokio::test]
-async fn a_member_with_an_open_type_is_refused_and_part_media_does_not_choose_it() {
-    let input = r#"{"querystring":{"filter":{"from":"x"}}}"#;
+async fn a_member_with_an_open_type_needs_a_choice_of_its_own() {
+    let input = r#"{"querystring":{"filter":{"from":"a b"}}}"#;
     for open in ["text/plain, application/json", "text/*", "*/*"] {
-        let mut api = document_with(open);
-        let source = wire::source(KIND_32, &api, None);
+        let source = wire::source(KIND_32, &document_with(open), None);
         let seen = wire::Seen::default();
         let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
-        for choice in [None, Some("text/plain"), Some("image/png")] {
+        let call = async |member: Option<(&str, Value)>| {
             let mut data = json!({"path":"/sales","method":"get"});
-            if let Some(choice) = choice {
-                data["partMedia"] = json!({"from":choice});
+            if let Some((name, choices)) = member {
+                data[name] = choices;
             }
             let request = sdk::request(KIND_32, &source.data, &data, None);
             let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
-            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.map(|why| sdk::openapi(&why).refusal().unwrap().clone());
+            assert_eq!(result.is_err(), why.is_some(), "{result:?}");
+            (
+                why,
+                seen.borrow_mut()
+                    .drain(..)
+                    .map(|w| w.target)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for member in [
+            None,
+            Some(("partMedia", json!({"from":"text/plain"}))),
+            Some(("querystringPartMedia", json!({}))),
+        ] {
+            let (why, sent) = call(member).await;
             let why = why.unwrap();
-            let refusal = sdk::openapi(&why).refusal().unwrap();
-            assert_eq!(
-                refusal.class(),
-                Some(openbindings_openapi::RefusalClass::CannotBeSent)
+            assert!(sent.is_empty(), "{sent:?}");
+            assert_eq!(why.class(), Some(RefusalClass::CannotBeSent), "{why}");
+            assert!(
+                why.message()
+                    .unwrap()
+                    .contains("the binding's querystringPartMedia must"),
+                "{why}"
             );
-            assert!(why.to_string().contains("OA32-014"), "{why}");
+            assert_eq!(why.remedy().kind(), "bindingData");
+            assert_eq!(why.remedy().target(), "/querystringPartMedia/from");
         }
-        assert!(seen.borrow().is_empty());
-        let pulled = sdk::result_json(&sdk::pulled(&provider, KIND_32, &source.data).await);
+        let (why, sent) = call(Some(("querystringPartMedia", json!({"from":"text/plain"})))).await;
+        assert!(why.is_none(), "{why:?}");
+        assert_eq!(sent, ["https://example.test/sales?from=a+b"]);
+        // A type no entry of the declaration admits, and a member that needs no choice.
+        for (choices, at) in [
+            (json!({"from":"image"}), None),
+            (json!({"from":"image/*"}), None),
+            (
+                json!({"from":"text/plain","near":"application/json"}),
+                Some("near"),
+            ),
+            (json!({"from":"image/png"}), Some("from")),
+        ] {
+            if open == "*/*" && choices["from"] == "image/png" {
+                continue;
+            }
+            let (why, sent) = call(Some(("querystringPartMedia", choices))).await;
+            let why = why.unwrap();
+            assert!(sent.is_empty(), "{sent:?}");
+            let (class, code, target) = match at {
+                None => (
+                    RefusalClass::NotValid,
+                    "binding-data-invalid",
+                    "/querystringPartMedia".into(),
+                ),
+                Some(at) => (
+                    RefusalClass::Unusable,
+                    "part-media-unmatched",
+                    format!("/querystringPartMedia/{at}"),
+                ),
+            };
+            assert_eq!(why.class(), Some(class), "{why}");
+            assert_eq!(
+                (why.code(), why.remedy().target()),
+                (code, &*target),
+                "{why}"
+            );
+        }
+    }
+}
+
+/// The entries are checked with the form (OA31-078), so a call without it is sent.
+#[tokio::test]
+async fn whole_query_choices_wait_for_the_form() {
+    let mut api = document_with("text/*");
+    api["paths"]["/sales"]["get"]["parameters"][0]["required"] = json!(false);
+    let source = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get","querystringPartMedia":{"from":"image/png"}});
+    wire::call_bound(&provider, &source, &data, &["{}"], None)
+        .await
+        .unwrap();
+    assert_eq!(seen.borrow()[0].target, "https://example.test/sales");
+}
+
+/// Without a form that is the whole query, `querystringPartMedia` makes the binding unusable, also
+/// beside a form body with that member; an earlier edition does not define it.
+#[tokio::test]
+async fn whole_query_choices_need_a_whole_query_form() {
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let form = json!({"schema":{"type":"object","properties":{"from":{"type":"string"}}},
+        "encoding":{"from":{"contentType":"text/*"}}});
+    let mut json_query = document();
+    json_query["paths"]["/sales"]["get"]["parameters"][0]["content"] =
+        json!({"application/json":{}});
+    let mut body = document();
+    let mut post = body["paths"]["/sales"]["get"].take();
+    post["parameters"] = json!([]);
+    post["requestBody"] = json!({"content":{(FORM):form}});
+    body["paths"]["/sales"] = json!({"post":post});
+    let mut earlier = body.clone();
+    earlier["openapi"] = json!("3.1.2");
+    for (kind, api, method, class, code) in [
+        (
+            KIND_32,
+            &json_query,
+            "get",
+            RefusalClass::Unusable,
+            "part-media-unmatched",
+        ),
+        (
+            KIND_32,
+            &body,
+            "post",
+            RefusalClass::Unusable,
+            "part-media-unmatched",
+        ),
+        (
+            KIND_31,
+            &earlier,
+            "post",
+            RefusalClass::NotValid,
+            "binding-data-invalid",
+        ),
+    ] {
+        let data =
+            json!({"path":"/sales","method":method,"querystringPartMedia":{"from":"text/plain"}});
+        let request = sdk::request(kind, &sdk::source_data(api, None), &data, None);
+        let input = if method == "get" {
+            r#"{"querystring":{"filter":{}}}"#
+        } else {
+            "{}"
+        };
+        let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+        assert!(result.is_err());
+        let why = why.unwrap();
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(
+            (refusal.class(), refusal.code()),
+            (Some(class), code),
+            "{refusal}"
+        );
+        assert_eq!(
+            refusal.remedy().target(),
+            "/querystringPartMedia",
+            "{refusal}"
+        );
+    }
+    assert!(seen.borrow().is_empty());
+}
+
+/// A pull chooses the first concrete type, keeps an author's matching choice, and withholds an
+/// operation only where it can choose none for a member the call must send.
+#[tokio::test]
+async fn a_pull_proposes_whole_query_choices_and_keeps_an_authors() {
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let api = document_with("text/plain, application/json");
+    let source = wire::source(KIND_32, &api, None);
+    let run = sdk::pull_new(&provider, KIND_32, &source.data)
+        .await
+        .ok()
+        .unwrap();
+    let pulled = sdk::result_json(&run.result);
+    let data = &pulled["additions"]["bindings"]["sales.api"]["data"];
+    assert_eq!(
+        data["querystringPartMedia"],
+        json!({"from":"text/plain"}),
+        "{pulled}"
+    );
+    assert!(data["partMedia"].is_null(), "{pulled}");
+    let said = r#"Pull chose \"text/plain\" for the whole-query member \"from\". The binding's querystringPartMedia can also choose from"#;
+    assert!(pulled["report"].to_string().contains(said), "{pulled}");
+    wire::call_bound(
+        &provider,
+        &source,
+        data,
+        &[r#"{"filter":{"from":"a b"}}"#],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        seen.borrow_mut().pop().unwrap().target,
+        "https://example.test/sales?from=a+b"
+    );
+
+    // The next pull finds nothing to change, with pull's choice or with the author's own.
+    let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+    for choice in ["text/plain", "application/json"] {
+        obi["bindings"]["sales.api"]["data"]["querystringPartMedia"] = json!({"from":choice});
+        let next = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), sdk::SOURCE)
+            .await
+            .ok()
+            .unwrap();
+        let next = sdk::result_json(&next.result);
+        assert_eq!(next["report"]["existing"][0]["status"], "current", "{next}");
+    }
+    // One that matches nothing is replaced, and the pull says what it was.
+    obi["bindings"]["sales.api"]["data"]["querystringPartMedia"] = json!({"from":"image/png"});
+    let next = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let next = sdk::result_json(&next.result);
+    let entry = &next["report"]["existing"][0];
+    assert_ne!(entry["status"], "current", "{next}");
+
+    for open in ["text/*", "*/*"] {
+        let mut api = document_with(open);
+        let data = sdk::source_data(&api, None);
+        let pulled = sdk::result_json(&sdk::pulled(&provider, KIND_32, &data).await);
         assert!(
             pulled["additions"]["bindings"]["sales.api"].is_null(),
             "{pulled}"
         );
         assert!(
-            pulled["report"].to_string().contains("OA32-014"),
+            pulled["report"]
+                .to_string()
+                .contains("querystringPartMedia must"),
             "{pulled}"
         );
         // The query without that member still goes.
@@ -135,9 +337,14 @@ async fn a_member_with_an_open_type_is_refused_and_part_media_does_not_choose_it
         let source = wire::source(KIND_32, &api, None);
         let pulled = sdk::result_json(&sdk::pulled(&provider, KIND_32, &source.data).await);
         let data = &pulled["additions"]["bindings"]["sales.api"]["data"];
-        assert!(data.is_object() && data["partMedia"].is_null(), "{pulled}");
         assert!(
-            pulled["report"].to_string().contains("OA32-014"),
+            data.is_object() && data["querystringPartMedia"].is_null(),
+            "{pulled}"
+        );
+        assert!(
+            pulled["report"]
+                .to_string()
+                .contains("querystringPartMedia must"),
             "{pulled}"
         );
         wire::call_bound(
@@ -154,6 +361,35 @@ async fn a_member_with_an_open_type_is_refused_and_part_media_does_not_choose_it
             "https://example.test/sales?near=%7B%22a%22%3A1%7D"
         );
     }
+}
+
+/// An author's choice for a range lets a pull judge the operation it withholds otherwise.
+#[tokio::test]
+async fn an_authored_choice_for_a_range_is_kept_by_a_pull() {
+    let provider = OpenApi::default();
+    let run = sdk::pull_new(
+        &provider,
+        KIND_32,
+        &sdk::source_data(&document_with("text/plain"), None),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+    obi["sources"]["api"]["data"]["document"] = document_with("text/*");
+    obi["bindings"]["sales.api"]["data"]["querystringPartMedia"] = json!({"from":"text/csv"});
+    let next = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let next = sdk::result_json(&next.result);
+    assert_eq!(next["report"]["existing"][0]["status"], "current", "{next}");
+    assert!(
+        !next["report"]
+            .to_string()
+            .contains("querystringPartMedia must"),
+        "{next}"
+    );
 }
 
 #[tokio::test]
@@ -249,8 +485,8 @@ async fn reusable_media_retains_constraints_and_excluded_media_send_nothing() {
 }
 
 #[tokio::test]
-async fn a_choice_for_a_shared_name_is_the_bodys_alone() {
-    let mut api = document();
+async fn a_shared_name_has_a_choice_for_the_body_and_one_for_the_query() {
+    let mut api = document_with("text/plain, application/json");
     let mut post = api["paths"]["/sales"]["get"].take();
     post["requestBody"] = json!({"required":true,"content":{(FORM):{
         "schema":{"type":"object","required":["from"],"properties":{"from":{"type":"string"}}},
@@ -263,6 +499,7 @@ async fn a_choice_for_a_shared_name_is_the_bodys_alone() {
     let result = sdk::result_json(&sdk::pulled(&provider, KIND_32, &source.data).await);
     let data = &result["additions"]["bindings"]["sales.api"]["data"];
     assert_eq!(data["partMedia"], json!({"from":"application/json"}));
+    assert_eq!(data["querystringPartMedia"], json!({"from":"text/plain"}));
     let input = r#"{"filter":{"from":"x"},"payload":{"from":"y"}}"#;
     wire::call_bound(&provider, &source, data, &[input], None)
         .await

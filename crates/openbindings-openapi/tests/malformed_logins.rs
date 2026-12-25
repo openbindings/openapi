@@ -589,3 +589,186 @@ async fn a_login_in_an_object_nothing_typed_is_this_implementations_limit() {
         }
     }
 }
+
+/// The same limit reached through a parameter, a request body or a response is this adapter's
+/// own too, at a call and in a pull. It leaves out that operation alone: the pull still offers the
+/// others. An object that was read, but as something else, stays the description's defect.
+#[tokio::test]
+async fn a_declaration_nothing_typed_is_this_implementations_limit() {
+    let within = |result_bytes| {
+        let mut options = Options::default();
+        options.result_bytes = result_bytes;
+        OpenApi::new(options).unwrap()
+    };
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let last = [
+            (
+                "parameter",
+                json!({"in": "query", "name": "q", "schema": {"type": "string"}}),
+            ),
+            (
+                "request body",
+                json!({"content": {"application/json": {"schema": {}}}}),
+            ),
+            ("response", json!({"description": "ok"})),
+            (
+                "security scheme",
+                json!({"type": "apiKey", "in": "header", "name": "X-Key"}),
+            ),
+        ];
+        for (what, declared) in last {
+            let first = json!({"$ref": "#/x-parts/a"});
+            let mut post =
+                json!({"operationId": "send", "responses": {"204": {"description": "ok"}}});
+            let mut api = json!({"openapi": version, "info": {"title": "Parts", "version": "1"},
+                "servers": [{"url": ORIGIN}],
+                "x-parts": {"a": {"$ref": "#/x-parts/b"}, "b": declared, "pad": "p".repeat(1 << 13)}});
+            match what {
+                "parameter" => post["parameters"] = json!([first]),
+                "request body" => post["requestBody"] = first,
+                "response" => post["responses"]["200"] = first,
+                _ => {
+                    api["components"]["securitySchemes"]["Bad"] = first;
+                    post["security"] = json!([{"Bad": []}]);
+                }
+            }
+            api["paths"] = json!({"/x": {"post": post}, "/other": {"get":
+                {"operationId": "other", "responses": {"204": {"description": "ok"}}}}});
+            let pass = api.to_string().len();
+            for (provider, read) in [
+                (within(pass), false),
+                (within(2 * pass), true),
+                (OpenApi::default(), true),
+            ] {
+                let case = format!("{version} {what}");
+                let data = sdk::source_data(&api, None);
+                let pulled = sdk::result_json(&sdk::pulled(&provider, kind, &data).await);
+                let omitted = pulled["report"]["omitted"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                let added = &pulled["additions"]["operations"];
+                assert!(added.get("other").is_some(), "{case}: {pulled}");
+                assert_eq!(added.get("send").is_some(), read, "{case}: {pulled}");
+                let seen = Seen::default();
+                let provider = provider.with_transport(host(seen.clone()));
+                let binding = json!({"path": "/x", "method": "post"});
+                let context = json!({"credentials": {ORIGIN: {"Bad": "fixture-key"}}});
+                let request = sdk::request(kind, &data, &binding, Some(&context));
+                let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+                if read {
+                    assert!(omitted.is_empty(), "{case}: {pulled}");
+                    assert!(result.is_ok(), "{case}: {why:?}");
+                    assert_eq!(seen.borrow().len(), 1, "{case}");
+                    continue;
+                }
+                assert_eq!(omitted.len(), 1, "{case}: {pulled}");
+                assert_eq!(
+                    omitted[0]["status"], "implementation-unsupported",
+                    "{case}: {pulled}"
+                );
+                let said = format!("implementation did not read as a {what}");
+                assert!(
+                    omitted[0]["message"].as_str().unwrap().contains(&said),
+                    "{case}: {pulled}"
+                );
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                assert!(seen.borrow().is_empty(), "{case}");
+                let why = why.unwrap();
+                let refusal = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(
+                    refusal.class(),
+                    Some(RefusalClass::NotSupported),
+                    "{case}: {refusal}"
+                );
+            }
+        }
+    }
+}
+
+/// An object left unread as a parameter is still a wrong reference for a login that names it: what
+/// this implementation did not read is judged by the kind of object the reference expects.
+#[tokio::test]
+async fn an_unread_parameter_is_no_unread_login() {
+    let file = "https://docs.example.test/api.json";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let get =
+            |id: &str| json!({"operationId": id, "responses": {"204": {"description": "ok"}}});
+        let (mut listed, mut guarded) = (get("listed"), get("guarded"));
+        listed["parameters"] = json!([{"$ref": "#/x-parts/p"}]);
+        guarded["security"] = json!([{"Bad": []}]);
+        let api = json!({"openapi": version, "info": {"title": "Parts", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": {"Bad": {"$ref": format!("{file}#/x-parts/p")}}},
+            "x-parts": {"p": {"in": "query", "name": "q", "schema": {"type": "string"}},
+                "pad": "p".repeat(1 << 13)},
+            "paths": {"/listed": {"get": listed}, "/guarded": {"get": guarded}}});
+        let mut options = Options::default();
+        options.result_bytes = 1 << 13;
+        for (provider, listed) in [
+            (
+                OpenApi::new(options).unwrap(),
+                Some("implementation-unsupported"),
+            ),
+            (OpenApi::default(), None),
+        ] {
+            let data = sdk::source_data(&api, Some(file));
+            let pulled = sdk::result_json(&sdk::pulled(&provider, kind, &data).await);
+            let omitted = pulled["report"]["omitted"].as_array().unwrap();
+            let status = |target: &str| {
+                (omitted.iter())
+                    .find(|entry| entry["details"]["target"] == target)
+                    .map(|entry| entry["status"].as_str().unwrap())
+            };
+            assert_eq!(
+                status("/paths/~1guarded/get"),
+                Some("excluded"),
+                "{version}: {pulled}"
+            );
+            assert_eq!(status("/paths/~1listed/get"), listed, "{version}: {pulled}");
+        }
+    }
+}
+
+/// A login `type` that 3.1 does not define is the description's defect (OA31-023) for a binding
+/// that exists already too. A report can only leave such an entry `unassessed`, and its reason and
+/// remedy say whose defect it is.
+#[tokio::test]
+async fn an_existing_binding_with_an_undefined_login_type_names_the_descriptions_defect() {
+    let mut api = description(
+        "3.1.2",
+        "Bad",
+        &json!({"type": "apiKey", "in": "header", "name": "X-Bad"}),
+    );
+    let paths = api["paths"].as_object_mut().unwrap();
+    paths.remove("/mixed");
+    paths.remove("/optional");
+    let provider = OpenApi::default();
+    let run = sdk::pull_new(&provider, KIND_31, &sdk::source_data(&api, None))
+        .await
+        .ok()
+        .unwrap();
+    let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+    assert_eq!(obi["bindings"].as_object().unwrap().len(), 1, "{obi}");
+    obi["sources"][sdk::SOURCE]["data"]["document"]["components"]["securitySchemes"]["Bad"] =
+        json!({"type": "carrier-pigeon"});
+    let next = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let report = sdk::result_json(&next.result)["report"].clone();
+    let entry = &report["existing"][0];
+    assert_eq!(entry["status"], "unassessed", "{report}");
+    assert_eq!(
+        entry["reasonCode"], "openbindings.openapi.security-alternative-unusable",
+        "{report}"
+    );
+    assert_eq!(
+        entry["details"]["remedy"],
+        json!({"kind": "description", "target": "/components/securitySchemes/Bad"}),
+        "{report}"
+    );
+    assert!(
+        entry["message"].as_str().unwrap().contains("OA31-023"),
+        "{report}"
+    );
+}

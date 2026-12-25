@@ -77,6 +77,7 @@ pub(crate) mod swagger;
 
 use crate::{Message, RefusalClass};
 use crate::{
+    binding::QUERY_PART_MEDIA,
     content::{Unsendable, ValueProblem, past},
     media::{self, Form, Media},
     request::{FileNames, Names},
@@ -104,36 +105,42 @@ impl WholeQuery {
             schema: self.schema.as_ref(),
             encoding: self.encoding.as_ref(),
             openapi32: true,
+            whole_query: true,
             ..Default::default()
         }
     }
 
-    /// The members whose `contentType` list or range leaves their type open. Named encodings
-    /// also apply to pattern and additional properties in 3.2. A binding's `partMedia` makes
-    /// a body's choices only (OA32-014), so a call cannot send one of these members yet.
-    pub fn open_members(&self) -> impl Iterator<Item = &str> {
+    /// The members whose `contentType` list or range leaves their type open, for which the
+    /// binding's `parts` make no choice, each with the choice a pull makes where the
+    /// declaration lists a concrete type. Named encodings also apply to pattern and additional
+    /// properties in 3.2.
+    pub fn open_members(
+        &self,
+        parts: Option<JsonRef<'_>>,
+    ) -> impl Iterator<Item = (&str, Option<PartChoice>)> {
         let rules = self.view().rules(false);
         self.encoding
             .as_ref()
             .and_then(Value::members)
             .into_iter()
             .flatten()
+            .filter(move |(name, _)| parts.and_then(|parts| parts.get(name)).is_none())
             .filter_map(move |(name, entry)| {
-                (first_part_media(name, Some(&entry), rules).is_some()
-                    || range_only_encoding(name, &entry, rules))
-                .then_some(name)
+                let choice = first_part_media(name, Some(&entry), rules);
+                (choice.is_some() || range_only_encoding(name, &entry, rules))
+                    .then_some((name, choice))
             })
     }
 }
 
-/// Why a whole query cannot carry this member, and that only another implementation can.
-pub(crate) fn whole_query_media_open(name: &str) -> (Message, crate::Remedy) {
+/// What a whole-query member whose contentType names no one type needs.
+pub(crate) fn query_part_media_required(name: &str) -> (Message, crate::Remedy) {
     (
         message!(
-            "The whole-query member {:?} cannot be sent: its contentType is a list or range, and this implementation reads no choice for a whole query. The binding's partMedia chooses for a body only (OA32-014, OA32-026).",
+            "The whole-query member {:?} cannot be sent: its contentType is a list or range, so the binding's querystringPartMedia must choose its type (OA32-014, OA31-078).",
             name
         ),
-        crate::Remedy::implementation("a media choice for a whole-query member"),
+        part_media_remedy(QUERY_PART_MEDIA, name),
     )
 }
 
@@ -1313,7 +1320,7 @@ fn plan<'a>(
         )
         .map_err(|why| {
             let problem = if why.message == PART_MEDIA_REQUIRED.message {
-                ValueProblem::from(why).with_remedy(part_media_remedy(&name))
+                ValueProblem::from(why).with_remedy(part_media_remedy(PART_MEDIA, &name))
             } else {
                 part_schema_problem(
                     why,
@@ -1474,6 +1481,7 @@ const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
     "its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078)",
 );
+const PART_MEDIA: &str = "partMedia";
 const CLIENT_MEDIA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
     "the client cannot read its contentType as a media type",
@@ -2114,19 +2122,30 @@ impl FormFile {
 #[derive(Clone)]
 pub(crate) struct PartChoice {
     multipart: bool,
+    whole_query: bool,
     pub name: String,
     pub media: String,
     pub other: Vec<String>,
 }
 
 impl PartChoice {
+    /// The member of the binding data that makes this choice.
+    pub fn place(&self) -> &'static str {
+        choices_place(self.whole_query)
+    }
     pub fn message(&self) -> Message {
         message!(
-            "Pull chose {:?} for the {} member {:?}. The binding's partMedia can also choose from {} (OA31-078).",
+            "Pull chose {:?} for the {} member {:?}. The binding's {} can also choose from {} ({}).",
             &self.media,
-            Message::from(if self.multipart { "multipart" } else { "form" }),
+            Message::from(match (self.whole_query, self.multipart) {
+                (true, _) => "whole-query",
+                (_, true) => "multipart",
+                _ => "form",
+            }),
             &self.name,
-            Message::list(&self.other)
+            Message::from(self.place()),
+            Message::list(&self.other),
+            Message::from(choices_rule(self.whole_query))
         )
     }
 }
@@ -2532,6 +2551,7 @@ fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Optio
         .collect();
     Some(PartChoice {
         multipart: rules.multipart,
+        whole_query: rules.whole_query,
         name: name.to_owned(),
         media: media.trim_matches([' ', '\t']).to_owned(),
         other,
@@ -2590,7 +2610,8 @@ pub(crate) fn check_choices(
                 "part-media-unmatched",
                 why,
                 crate::Remedy::binding_data(format!(
-                    "/partMedia/{}",
+                    "/{}/{}",
+                    choices_place(form.whole_query),
                     crate::request::pointer_token(name)
                 )),
             ));
@@ -2633,8 +2654,10 @@ pub(crate) fn check_part_media(
         .unwrap_or_default();
     if !needs_part_media(&types) {
         return Err(message!(
-            "The binding's partMedia names {:?}, which is no form member with a contentType list or range (OA31-078).",
-            name
+            "The binding's {} names {:?}, which is no form member with a contentType list or range ({}).",
+            Message::from(choices_place(form.whole_query)),
+            name,
+            Message::from(choices_rule(form.whole_query))
         ));
     }
     let chosen = Media::parse(choice).expect("validated partMedia");
@@ -2646,10 +2669,30 @@ pub(crate) fn check_part_media(
         return Ok(());
     }
     Err(message!(
-        "The binding's partMedia choice {:?} matches no declared contentType of {:?} (OA31-078).",
+        "The binding's {} choice {:?} matches no declared contentType of {:?} ({}).",
+        Message::from(choices_place(form.whole_query)),
         choice,
-        name
+        name,
+        Message::from(choices_rule(form.whole_query))
     ))
+}
+
+/// The member of the binding data that chooses the types of a form's members, for a form that
+/// is the whole query or for a body's.
+fn choices_place(whole_query: bool) -> &'static str {
+    if whole_query {
+        QUERY_PART_MEDIA
+    } else {
+        PART_MEDIA
+    }
+}
+
+fn choices_rule(whole_query: bool) -> &'static str {
+    if whole_query {
+        "OA32-014, OA31-078"
+    } else {
+        "OA31-078"
+    }
 }
 
 /// Which form rules a body is written under: its media type, and whether it is read under
@@ -2660,6 +2703,7 @@ struct Rules {
     openapi30: bool,
     binary_format_default: bool,
     openapi32: bool,
+    whole_query: bool,
 }
 impl Form<'_> {
     fn rules(self, multipart: bool) -> Rules {
@@ -2668,6 +2712,7 @@ impl Form<'_> {
             openapi30: self.openapi30,
             binary_format_default: self.binary_format_default,
             openapi32: self.openapi32,
+            whole_query: self.whole_query,
         }
     }
 }
@@ -2794,6 +2839,15 @@ fn transfer(property: Option<&Value>, openapi30: bool, array: bool) -> Option<St
     (!identity_coding(&coding))
         .then(|| coding.as_str().map(str::to_owned))
         .flatten()
+}
+
+/// The media type a binding's `choices` give the form member `name`.
+pub(crate) fn chosen<'c>(
+    choices: &'c [(Cow<'_, str>, Cow<'_, str>)],
+    name: &str,
+) -> Option<&'c str> {
+    let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
+    Some(choice)
 }
 
 /// OA32-014 uses the same form fields as a body, including one chosen
@@ -2955,6 +3009,46 @@ pub(crate) fn check_file_names(
     Ok(())
 }
 
+/// The JSON text of a URL-encoded text member whose line breaks are CR LF (OA31-081), or `None`
+/// when it holds none in its string or in an array item that is a string. Only for a value that
+/// [`canonical_field`] has taken.
+fn broken_lines(value: JsonRef<'_>, limits: &Limits) -> Option<String> {
+    let line = |value: JsonRef<'_>| {
+        let text = (value.as_str()).filter(|text| text.contains(['\r', '\n']))?;
+        serde_json_compat::to_string(&line_breaks(text)).ok()
+    };
+    let Some(items) = value.elements() else {
+        return line(value);
+    };
+    let (mut found, mut array) = (false, String::from("["));
+    for (index, item) in items.enumerate() {
+        if index > 0 {
+            array.push(',');
+        }
+        let chars = limits.number_conversion_chars;
+        match line(item) {
+            Some(text) => {
+                found = true;
+                array.push_str(&text);
+            }
+            // Never `None`: `canonical_field` has written the whole array under the same limits.
+            None => array.push_str(&compact(item, chars, limits.depth, usize::MAX).ok()?),
+        }
+    }
+    array.push(']');
+    found.then_some(array)
+}
+
+/// Each line break in `text`, a CR LF, CR or LF, as CR LF, as RFC 1866 has it for a form
+/// (OA31-081).
+pub(crate) fn line_breaks(text: Cow<'_, str>) -> Cow<'_, str> {
+    if !text.contains(['\r', '\n']) {
+        return text;
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    Cow::Owned(text.replace('\n', "\r\n"))
+}
+
 /// Prepare logical fields for shapes and codings the client serializes itself.
 pub(crate) fn logical_fields(
     body: JsonRef<'_>,
@@ -2989,11 +3083,27 @@ pub(crate) fn logical_fields(
         return Ok(None);
     }
     let mut fields = Vec::new();
-    for (name, value, _) in plan(body, form, multipart)? {
+    for (name, value, plan) in plan(body, form, multipart)? {
         if multipart && !part_name(&name) {
             return Err(Unsendable::member(&name, part_name_problem(&name)));
         }
-        let exact = canonical_field(value, limits).map_err(|why| Unsendable::member(&name, why))?;
+        let mut exact =
+            canonical_field(value, limits).map_err(|why| Unsendable::member(&name, why))?;
+        // The client writes a line break as given, which is right under 3.2 alone (OA32-018).
+        if !multipart
+            && !form.openapi32
+            && matches!(
+                plan,
+                Plan::Media {
+                    kind: Kind::Text | Kind::ByValue,
+                    ..
+                }
+            )
+            && let Some(text) = broken_lines(value, limits)
+        {
+            exact = crate::request::client_value(&text, limits)
+                .map_err(|why| Unsendable::member(&name, why))?;
+        }
         fields.push((name.into_owned(), exact));
     }
     Ok(Some(fields))
@@ -3116,11 +3226,11 @@ pub(crate) fn part_media_required(name: &str) -> (Message, crate::Remedy) {
         name,
         Message::from(PART_MEDIA_REQUIRED.message)
     );
-    (message, part_media_remedy(name))
+    (message, part_media_remedy(PART_MEDIA, name))
 }
 
-fn part_media_remedy(name: &str) -> crate::Remedy {
-    let at = format!("/partMedia/{}", crate::request::pointer_token(name));
+fn part_media_remedy(place: &str, name: &str) -> crate::Remedy {
+    let at = format!("/{place}/{}", crate::request::pointer_token(name));
     crate::Remedy::binding_data(at).stated()
 }
 
@@ -3399,15 +3509,7 @@ fn member_octets(
                     )
                 })?,
             };
-            let text = if urlencoded && text.contains(['\r', '\n']) {
-                Cow::Owned(
-                    text.replace("\r\n", "\n")
-                        .replace('\r', "\n")
-                        .replace('\n', "\r\n"),
-                )
-            } else {
-                text
-            };
+            let text = if urlencoded { line_breaks(text) } else { text };
             if text.len() > remaining {
                 return Err(past("limits.body_bytes", limits.body_bytes));
             }

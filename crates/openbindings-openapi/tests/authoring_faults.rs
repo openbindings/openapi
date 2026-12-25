@@ -1,7 +1,9 @@
 //! A pull names a fault in the description itself, says where it is and how to repair it.
 #[path = "support/sdk.rs"]
 mod sdk;
-use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, ResourceInput};
+use openbindings_openapi::{
+    KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, RefusalClass, ResourceInput,
+};
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
@@ -518,6 +520,55 @@ async fn operations_that_were_removed_leave_an_exhaustive_pull() {
             assert_eq!(report["exhaustive"], true, "{kind}: {report}");
             assert!(report.get("limitation").is_none(), "{kind}: {report}");
             assert_eq!(unmatched(&report), lost, "{kind}: {report}");
+        }
+    }
+}
+
+/// `responses` that is no object is the description's defect (OA20-010, OA31-023), and it is said
+/// so at every operation holding one while the others stay.
+#[tokio::test]
+async fn responses_of_another_shape_are_the_descriptions_defect() {
+    for (kind, member, version) in [
+        (KIND_20, "swagger", "2.0"),
+        (KIND_30, "openapi", "3.0.4"),
+        (KIND_31, "openapi", "3.1.2"),
+        (KIND_32, "openapi", "3.2.0"),
+    ] {
+        for bad in [json!([]), json!("ok"), json!(null), json!(204)] {
+            let mut api = json!({
+                "info":{"title":"Things","version":"1"},
+                "paths":{"/bad":{"get":{"operationId":"bad","responses":bad}},
+                    "/good":{"get":{"operationId":"good","responses":{"204":{"description":"ok"}}}}}
+            });
+            api[member] = json!(version);
+            if member == "swagger" {
+                api["host"] = json!("api.example.test");
+                api["schemes"] = json!(["https"]);
+            } else {
+                api["servers"] = json!([{"url":"https://api.example.test"}]);
+            }
+            let request = sdk::request(
+                kind,
+                &sdk::source_data(&api, None),
+                &json!({"path":"/bad","method":"get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
+            else {
+                panic!("expected a refusal: {version} {bad}")
+            };
+            assert_eq!(
+                why.class(),
+                Some(RefusalClass::Unusable),
+                "{version} {bad}: {why}"
+            );
+            assert!(
+                why.to_string().contains("OA31-023"),
+                "{version} {bad}: {why}"
+            );
+            let report = report(&OpenApi::default(), kind, &api).await;
+            assert_eq!(report["added"].as_array().unwrap().len(), 1, "{report}");
+            assert_eq!(report["omitted"].as_array().unwrap().len(), 1, "{report}");
         }
     }
 }

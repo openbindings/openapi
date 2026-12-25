@@ -472,6 +472,14 @@ impl<'a> Native<'a> {
         Ok(Some(GivenBody { body, at, names }))
     }
 
+    /// Give the header parameter `Accept` the value `line` when the request gives it none.
+    pub(crate) fn fill_accept(&mut self, line: &'a JsonValue, profile: &'a Profile) {
+        if !self.gives_header("accept") {
+            let name = profile.declared_name("header", "accept");
+            (self.parameters).push(("header", name.into(), line.view(), ParameterInput::Native));
+        }
+    }
+
     /// Give each required parameter that has no value one of `values`, so that the client goes
     /// on to the others, and say whether any was given. A parameter that is also an API key is
     /// left to its credential. A style that cannot write the stand-in refuses the stand-in,
@@ -484,7 +492,8 @@ impl<'a> Native<'a> {
             })
             .collect();
         let before = self.parameters.len();
-        for (location, name) in profile.required() {
+        let accept = profile.fills_accept.then_some(("header", "accept"));
+        for (location, name) in profile.required().chain(accept) {
             let slot = (location, name.to_owned());
             // The client takes no form parameter: a form is content.
             if location == FORM_DATA
@@ -1295,21 +1304,27 @@ pub(crate) fn parameter_fields(
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let formats = data.and_then(|d| d.array_format);
+    let query_parts = data.and_then(|d| d.query_part_media);
     if let Some(query) = &profile.whole_query
         && let Some((_, _, value, _)) = native.parameters.iter().find(|p| p.0 == "querystring")
-        && let Some(name) = query.open_members().find(|name| {
+    {
+        if let Some(parts) = query_parts {
+            crate::form::check_choices(query.view(), false, parts)?;
+        }
+        if let Some((name, _)) = query.open_members(query_parts).find(|(name, _)| {
             // A null is left out of a form, whatever its type (OA31-080).
             value.get(name).is_some_and(|v| v.kind() != JsonKind::Null)
-        })
-    {
-        let (message, remedy) = crate::form::whole_query_media_open(name);
-        return Err(crate::stop::classified(
-            "body-unsendable",
-            message,
-            crate::RefusalClass::CannotBeSent,
-            remedy,
-        ));
+        }) {
+            let (message, remedy) = crate::form::query_part_media_required(name);
+            return Err(crate::stop::classified(
+                "body-unsendable",
+                message,
+                crate::RefusalClass::CannotBeSent,
+                remedy,
+            ));
+        }
     }
+    let choices: Vec<_> = crate::binding::part_entries(query_parts).collect();
     let mut input = Some(input);
     // The field that goes with content stands for the parameter, whose value only has to name
     // the same type ([`crate::content_type`]).
@@ -1332,7 +1347,7 @@ pub(crate) fn parameter_fields(
                     input,
                     Some(name),
                     &fields,
-                    |_| None,
+                    |name| crate::form::chosen(&choices, name),
                     None,
                     formats,
                     true,
@@ -1784,8 +1799,16 @@ fn checked<'n>(
             ("limits.document_bytes", limits.document_bytes)
         };
         if let Some(Some(content)) = content {
-            let represented = represented(*value, content, location, limits, budget, limit)
-                .and_then(|text| client_value(&text, limits));
+            let represented = represented(
+                *value,
+                content,
+                location,
+                profile.kind,
+                limits,
+                budget,
+                limit,
+            )
+            .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(unsendable)?;
             place_value(parameter_location, name, &value);
             continue;
@@ -2453,11 +2476,13 @@ fn represented(
     value: JsonRef<'_>,
     content: Representation,
     location: &str,
+    kind: Kind,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
 ) -> Result<String, ValueProblem> {
-    let (representation, json) = representation(value, content, location, limits, budget, limit)?;
+    let (representation, json) =
+        representation(value, content, location, kind, limits, budget, limit)?;
     if location == "cookie" && !crate::analysis::cookie_octets(&representation) {
         return Err(if json && representation.contains('"') {
             crate::analysis::QUOTED_JSON_COOKIE
@@ -2479,13 +2504,14 @@ fn represented(
 /// `charset` is sent as UTF-8, which the URL carries percent-encoded, ruling R3-7), a path
 /// representation that is empty, `.` or `..` (OA31-068), a header representation that is not
 /// a field value a header parameter can carry (OA31-071). In a query, a line break in text
-/// is first made CR LF, as a
-/// media-branch form value's is (OA31-081). The representation is charged against `budget`,
+/// is first made CR LF, as a media-branch form value's is (OA31-081), but not under 3.2, which
+/// sends it as given (OA32-018). The representation is charged against `budget`,
 /// standing for `limit`, and JSON text is never written past it nor past the client's depth.
 fn representation<'v>(
     value: JsonRef<'v>,
     content: Representation,
     location: &str,
+    kind: Kind,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
@@ -2524,12 +2550,9 @@ fn representation<'v>(
             if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
                 return Err("it holds non-ASCII text, and its content media type has no charset=utf-8 (OA31-074)".into());
             }
-            let text = if location == "query" && text.contains(['\r', '\n']) {
-                Cow::Owned(
-                    text.replace("\r\n", "\n")
-                        .replace('\r', "\n")
-                        .replace('\n', "\r\n"),
-                )
+            let breaks = location == "query" && kind != Kind::OpenApi32;
+            let text = if breaks {
+                crate::form::line_breaks(text)
             } else {
                 text
             };

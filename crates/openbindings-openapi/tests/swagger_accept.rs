@@ -132,6 +132,85 @@ async fn a_supplied_accept_parameter_is_the_only_field() {
     }
 }
 
+/// A required `Accept` without a value is the generated field, or `*/*` where the description
+/// generates none (OA20-032, OA20-041), so no call is stopped for it and a pull asks for none.
+#[tokio::test]
+async fn a_required_accept_parameter_without_a_value_takes_the_generated_field() {
+    for (produces, field) in [
+        (
+            Some(json!([XML, JSON])),
+            "application/json, application/xml",
+        ),
+        (Some(json!([JSON])), JSON),
+        (None, "*/*"),
+    ] {
+        let mut api = api("get", produces, None, false);
+        let parameter = &mut api["paths"]["/items"]["get"]["parameters"][0];
+        parameter["required"] = json!(true);
+        for input in ["{}", r#"{"header":{}}"#] {
+            let sent = call(&api, "get", json!({}), input).await.unwrap();
+            assert_eq!(sent.header("accept"), Some(field), "{input}");
+        }
+        let input = r#"{"header":{"Accept":"text/csv"}}"#;
+        let sent = call(&api, "get", json!({}), input).await.unwrap();
+        assert_eq!(sent.header("accept"), Some("text/csv"));
+
+        api["paths"]["/items"]["get"]["operationId"] = json!("list");
+        let data = sdk::source_data(&api, None);
+        let pulled = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_20, &data).await);
+        let input = &pulled["additions"]["operations"]["list"]["input"];
+        assert!(input["properties"]["Accept"].is_object(), "{pulled}");
+        assert!(input["required"].is_null(), "{pulled}");
+    }
+}
+
+/// An array's items are joined again to the whole field, whatever its separator (OA20-032).
+#[tokio::test]
+async fn a_required_accept_array_takes_the_generated_field_too() {
+    let field = "application/json, application/xml";
+    let moved = |to: &'static str| (307, vec![("location", to)], &b""[..]);
+    for format in [None, Some("csv"), Some("ssv"), Some("tsv"), Some("pipes")] {
+        let mut api = api("get", Some(json!([XML, JSON])), None, false);
+        let parameter = &mut api["paths"]["/items"]["get"]["parameters"][0];
+        parameter["required"] = json!(true);
+        parameter["type"] = json!("array");
+        parameter["items"] = json!({"type": "string"});
+        if let Some(format) = format {
+            parameter["collectionFormat"] = json!(format);
+        }
+        let sent = call(&api, "get", json!({}), "{}").await;
+        let accept = sent.as_ref().map(|wire| wire.header("accept"));
+        assert_eq!(accept, Ok(Some(field)), "{format:?}");
+
+        // A supplied value gives way to the field at another origin.
+        let source = source(KIND_20, &api, None);
+        let binding = json!({"path": "/items", "method": "get"});
+        let request = sdk::request(KIND_20, &source.data, &binding, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host_replies(
+            seen.clone(),
+            vec![moved("https://other.example.test/next"), (204, vec![], b"")],
+        ));
+        let input = r#"{"header":{"Accept":["text/csv"]}}"#;
+        let (result, _) = sdk::diagnosed(&provider, request, &[input]).await;
+        assert!(result.is_ok(), "{result:?}");
+        let seen = seen.borrow();
+        let sent: Vec<_> = seen.iter().map(|wire| wire.header("accept")).collect();
+        assert_eq!(sent, [Some("text/csv"), Some(field)], "{format:?}");
+    }
+}
+
+/// Another required header without a value still stops the call.
+#[tokio::test]
+async fn another_required_header_is_not_filled() {
+    let mut api = api("get", Some(json!([JSON])), None, false);
+    let parameter = &mut api["paths"]["/items"]["get"]["parameters"][0];
+    parameter["required"] = json!(true);
+    parameter["name"] = json!("X-Accept");
+    let refused = call(&api, "get", json!({}), "{}").await.unwrap_err();
+    assert_eq!(refused, "parameter-required-absent");
+}
+
 #[tokio::test]
 async fn a_supplied_accept_parameter_ends_where_a_redirect_leaves_the_origin() {
     const VENDOR: &str = "application/vnd.items+json";

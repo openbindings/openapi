@@ -222,11 +222,17 @@ impl Options {
         limits
     }
 }
+/// The longest numeral of a number an expression can compute, such as `-5e-324`: a sign, `0.`
+/// and 324 digits. A binary64's shortest significand has no digit past that place (OA31-050).
+const BINARY64_NUMERAL_CHARS: usize = 327;
 impl Default for Options {
     fn default() -> Self {
         Self {
             document_json_limits: None,
-            limits: Limits::default(),
+            limits: Limits {
+                number_conversion_chars: BINARY64_NUMERAL_CHARS,
+                ..Limits::default()
+            },
             graph_limits: GraphLimits::default(),
             resources: vec![],
             location_documents: BTreeMap::new(),

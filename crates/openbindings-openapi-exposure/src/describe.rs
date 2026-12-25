@@ -78,7 +78,7 @@ impl Exposures {
             let method = one.method.as_str().to_lowercase();
             paths[one.path()][&method] = writer.operation(one);
             let mut binding = json!({"operation": one.key, "source": SOURCE, "data": one.data()});
-            // Callers can then choose without asking: the author's first address, then the next.
+            // The author's order: the first address, then the next.
             let same = self.all.iter().filter(|other| other.key == one.key);
             let place = same.clone().position(|other| other.binding == one.binding);
             if same.count() > 1 {

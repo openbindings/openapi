@@ -579,12 +579,3 @@ impl FormData {
         Ok((format!("{media}; boundary={boundary}"), octets))
     }
 }
-
-/// A URL-encoded value's line breaks, each CR LF, CR or LF, as CR LF (OA31-081).
-fn line_breaks(text: Cow<'_, str>) -> Cow<'_, str> {
-    if !text.contains(['\r', '\n']) {
-        return text;
-    }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    Cow::Owned(text.replace('\n', "\r\n"))
-}
