@@ -111,12 +111,12 @@ can also pass through the original JSON or YAML text as `document`.
 **Hosts.** [`examples/native_host.rs`](examples/native_host.rs) runs the reqwest companion
 behind a destination check, records each request's status and the diagnostics of a 503
 nothing maps, and answers the credential challenge its first call meets (`cargo run -p openbindings-openapi --example
-native_host`). [`worker_host.rs`](../../examples/openapi-workerd-harness/examples/worker_host.rs)
+native_host`). [`worker_host.rs`](https://github.com/openbindings/openapi/blob/main/examples/openapi-workerd-harness/examples/worker_host.rs)
 runs the Fetch companion on the Worker profile. Workers Fetch may resend a request on its
 own, so strict replay admission refuses every request there; a Worker host uses
 `ReplayPolicy::AllowHostManaged`, and then a 401 to a method that is not safe completes
 with `openbindings.openapi.status`, while GET, HEAD and OPTIONS still ask for credentials.
-The [workerd harness](../../examples/openapi-workerd-harness/) ran its 148 checks on
+The [workerd harness](https://github.com/openbindings/openapi/tree/main/examples/openapi-workerd-harness) ran its 148 checks on
 workerd at adapter revision `4649da5` with the client at `90b9724`; it is qualification
 code CI does not run.
 
@@ -656,7 +656,7 @@ the request's JSON body is:
 ```
 
 There is nothing to set up. The evaluator comes with the adapter on every target, and the
-[`openbindings-jsonata`](../openbindings-jsonata/README.md) crate holds it.
+[`openbindings-jsonata`](https://github.com/openbindings/openapi/blob/main/crates/openbindings-jsonata/README.md) crate holds it.
 
 | Member | The expression sees | Its result | An undefined result |
 | --- | --- | --- | --- |
@@ -1549,7 +1549,7 @@ The adapter checks URL validity and scheme downgrades before the redirect limit.
   would skip the credential and downgrade rules above, so a host that cannot observe a
   redirect makes the call unsuccessful: a limitation of browser hosts, not a setting.
   Native and custom hosts deliver the real 3xx, and so does the client's Fetch companion
-  on the Worker profile: the [workerd harness](../../examples/openapi-workerd-harness/)
+  on the Worker profile: the [workerd harness](https://github.com/openbindings/openapi/tree/main/examples/openapi-workerd-harness)
   shows this adapter receiving a 307 there and sending the next hop itself.
 
 ### Context
@@ -2944,7 +2944,7 @@ targets unusable. The client encodes literal Unicode and spaces and preserves en
 A TRACE request can send path and query parameters. Pull omits its optional header, cookie and body
 slots. Selecting a credentialed alternative refuses the call. A malformed response key is disclosed
 and skipped when forming `Accept`. The
-[CRUD consumer](../../examples/openapi-json-path-consumer/src/crud.rs) exercises both
+[CRUD consumer](https://github.com/openbindings/openapi/blob/main/examples/openapi-json-path-consumer/src/crud.rs) exercises both
 manually authored and pulled documents through binding and operation invocation,
 including an authenticated PATCH.
 
@@ -2983,7 +2983,7 @@ The consumer verification entry point is `python3 tools/verify-openapi-json-path
 from the repository root. Archive qualification additionally requires
 `--archives --sdk-source <cached-sdk-checkout>` at the pinned revision.
 
-The maintained [external consumer](../../examples/openapi-json-path-consumer) shows
+The maintained [external consumer](https://github.com/openbindings/openapi/tree/main/examples/openapi-json-path-consumer) shows
 pull, save/reload, explicit evaluator setup, received responses and followed redirects,
 and a finite call helper that preserves the actual terminal even if `send` reports
 closed admission, and ends the call unsent when `send` refuses a value it does not
@@ -2993,5 +2993,5 @@ qualification code, not a published first-class TypeScript adapter API.
 The Wasm probes run in Node, not in a browser or a Worker runtime. Native HTTP and the
 Node/Wasm seam qualification do not establish browser network support, package
 publication, or full OpenAPI coverage. Worker evidence comes from the
-[workerd harness](../../examples/openapi-workerd-harness/), run by
+[workerd harness](https://github.com/openbindings/openapi/tree/main/examples/openapi-workerd-harness), run by
 `python3 tools/verify-openapi-workerd.py`, which CI does not run.

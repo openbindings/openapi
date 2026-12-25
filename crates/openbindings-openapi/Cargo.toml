@@ -8,6 +8,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# Copies of the specification's own pages, whose links work only in its repository.
+exclude = ["/tests/fixtures/conformance*/README.md", "/tests/fixtures/conformance*/sequence-values.md"]
 
 [lints]
 workspace = true
