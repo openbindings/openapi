@@ -3009,6 +3009,46 @@ pub(crate) fn check_file_names(
     Ok(())
 }
 
+/// The JSON text of a URL-encoded text member whose line breaks are CR LF (OA31-081), or `None`
+/// when it holds none in its string or in an array item that is a string. Only for a value that
+/// [`canonical_field`] has taken.
+fn broken_lines(value: JsonRef<'_>, limits: &Limits) -> Option<String> {
+    let line = |value: JsonRef<'_>| {
+        let text = (value.as_str()).filter(|text| text.contains(['\r', '\n']))?;
+        serde_json_compat::to_string(&line_breaks(text)).ok()
+    };
+    let Some(items) = value.elements() else {
+        return line(value);
+    };
+    let (mut found, mut array) = (false, String::from("["));
+    for (index, item) in items.enumerate() {
+        if index > 0 {
+            array.push(',');
+        }
+        let chars = limits.number_conversion_chars;
+        match line(item) {
+            Some(text) => {
+                found = true;
+                array.push_str(&text);
+            }
+            // Never `None`: `canonical_field` has written the whole array under the same limits.
+            None => array.push_str(&compact(item, chars, limits.depth, usize::MAX).ok()?),
+        }
+    }
+    array.push(']');
+    found.then_some(array)
+}
+
+/// Each line break in `text`, a CR LF, CR or LF, as CR LF, as RFC 1866 has it for a form
+/// (OA31-081).
+pub(crate) fn line_breaks(text: Cow<'_, str>) -> Cow<'_, str> {
+    if !text.contains(['\r', '\n']) {
+        return text;
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    Cow::Owned(text.replace('\n', "\r\n"))
+}
+
 /// Prepare logical fields for shapes and codings the client serializes itself.
 pub(crate) fn logical_fields(
     body: JsonRef<'_>,
@@ -3043,11 +3083,27 @@ pub(crate) fn logical_fields(
         return Ok(None);
     }
     let mut fields = Vec::new();
-    for (name, value, _) in plan(body, form, multipart)? {
+    for (name, value, plan) in plan(body, form, multipart)? {
         if multipart && !part_name(&name) {
             return Err(Unsendable::member(&name, part_name_problem(&name)));
         }
-        let exact = canonical_field(value, limits).map_err(|why| Unsendable::member(&name, why))?;
+        let mut exact =
+            canonical_field(value, limits).map_err(|why| Unsendable::member(&name, why))?;
+        // The client writes a line break as given, which is right under 3.2 alone (OA32-018).
+        if !multipart
+            && !form.openapi32
+            && matches!(
+                plan,
+                Plan::Media {
+                    kind: Kind::Text | Kind::ByValue,
+                    ..
+                }
+            )
+            && let Some(text) = broken_lines(value, limits)
+        {
+            exact = crate::request::client_value(&text, limits)
+                .map_err(|why| Unsendable::member(&name, why))?;
+        }
         fields.push((name.into_owned(), exact));
     }
     Ok(Some(fields))
@@ -3453,15 +3509,7 @@ fn member_octets(
                     )
                 })?,
             };
-            let text = if urlencoded && text.contains(['\r', '\n']) {
-                Cow::Owned(
-                    text.replace("\r\n", "\n")
-                        .replace('\r', "\n")
-                        .replace('\n', "\r\n"),
-                )
-            } else {
-                text
-            };
+            let text = if urlencoded { line_breaks(text) } else { text };
             if text.len() > remaining {
                 return Err(past("limits.body_bytes", limits.body_bytes));
             }

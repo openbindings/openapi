@@ -1208,7 +1208,8 @@ in a part without a `charset`, including style-branch parts. Both conflicts are 
 what that charset can. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
-limits as it goes ([limits](#embedding)). For 3.1 and 3.2, read the dialect of each resource used for a form
+limits as it goes ([limits](#embedding)). A 3.0 or 3.1 form that the client writes, such as one
+under `arrayFormat`, is given to it with each line break in text as CR LF. For 3.1 and 3.2, read the dialect of each resource used for a form
 (OA31-079 and OA32-020). A resource root's `$schema` overrides the document default.
 This adapter inspects Draft 2020-12, OAS 3.1 base and 2024-11-10, and OAS 3.2
 2025-09-17 and 2026-02-26 in both kinds. The OAS 3.2 default is 2026-02-26.

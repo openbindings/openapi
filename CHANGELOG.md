@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Send a line break in a text field of a URL-encoded OpenAPI 3.0 or 3.1 body as CR LF also when
+  the binding's `arrayFormat` names a member of the body (OA31-081). It was sent as given.
+
 - Send a line break in an OpenAPI 3.2 text parameter in a query as given, an LF as `%0A`
   (OA32-018). It was sent as CR LF, the rule for 3.0 and 3.1 alone (OA31-081).
 

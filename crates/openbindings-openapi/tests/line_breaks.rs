@@ -145,3 +145,43 @@ async fn a_line_break_in_a_body_follows_the_edition_in_a_url_encoded_field_alone
         assert_eq!(sent.unwrap().body.as_deref(), Some(VALUE), "{version}");
     }
 }
+
+/// With `arrayFormat` the client writes the form, and gives the same octets.
+#[tokio::test]
+async fn an_array_format_leaves_the_line_breaks_of_a_form_as_they_were() {
+    let input = json!({"body": {
+        "filter": {"ids": [1]},
+        "json": {"t": "a\nb"},
+        "lines": [VALUE, "e", null],
+        "note": VALUE,
+        "styled": VALUE
+    }});
+    let binding = json!({"media": FORM, "arrayFormat": {"body": {"filter": "brackets"}}});
+    for (kind, version, form) in KINDS {
+        let sent = call((kind, version), "/body", binding.clone(), input.clone()).await;
+        assert_eq!(
+            sent.unwrap().body.unwrap(),
+            format!(
+                "filter%5Bids%5D%5B%5D=1&json=%7B%22t%22%3A%22a%5Cnb%22%7D\
+                 &lines={form}&lines=e&note={form}&styled={GIVEN}"
+            ),
+            "{version}"
+        );
+    }
+}
+
+/// A member that no property declares follows its value, so a string is text and an object is
+/// JSON (OA30-016, OA31-078).
+#[tokio::test]
+async fn an_undeclared_member_of_a_form_is_text_when_its_value_is() {
+    let input = json!({"body": {"filter": {"ids": [1]}, "open": VALUE, "other": {"t": "\n"}}});
+    let binding = json!({"media": FORM, "arrayFormat": {"body": {"filter": "brackets"}}});
+    for (kind, version, form) in KINDS {
+        let sent = call((kind, version), "/body", binding.clone(), input.clone()).await;
+        assert_eq!(
+            sent.unwrap().body.unwrap(),
+            format!("filter%5Bids%5D%5B%5D=1&open={form}&other=%7B%22t%22%3A%22%5Cn%22%7D"),
+            "{version}"
+        );
+    }
+}

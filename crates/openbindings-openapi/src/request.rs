@@ -2551,12 +2551,8 @@ fn representation<'v>(
                 return Err("it holds non-ASCII text, and its content media type has no charset=utf-8 (OA31-074)".into());
             }
             let breaks = location == "query" && kind != Kind::OpenApi32;
-            let text = if breaks && text.contains(['\r', '\n']) {
-                Cow::Owned(
-                    text.replace("\r\n", "\n")
-                        .replace('\r', "\n")
-                        .replace('\n', "\r\n"),
-                )
+            let text = if breaks {
+                crate::form::line_breaks(text)
             } else {
                 text
             };
