@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Send a line break in an OpenAPI 3.2 text parameter in a query as given, an LF as `%0A`
+  (OA32-018). It was sent as CR LF, the rule for 3.0 and 3.1 alone (OA31-081).
+
 - Add the optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
   crate. From one statement of where operations stand it writes an OpenAPI 3.1 description with
   bindings for callers, and reads their requests. The adapter does not depend on it.

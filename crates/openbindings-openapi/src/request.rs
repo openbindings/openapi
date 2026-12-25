@@ -1799,8 +1799,16 @@ fn checked<'n>(
             ("limits.document_bytes", limits.document_bytes)
         };
         if let Some(Some(content)) = content {
-            let represented = represented(*value, content, location, limits, budget, limit)
-                .and_then(|text| client_value(&text, limits));
+            let represented = represented(
+                *value,
+                content,
+                location,
+                profile.kind,
+                limits,
+                budget,
+                limit,
+            )
+            .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(unsendable)?;
             place_value(parameter_location, name, &value);
             continue;
@@ -2468,11 +2476,13 @@ fn represented(
     value: JsonRef<'_>,
     content: Representation,
     location: &str,
+    kind: Kind,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
 ) -> Result<String, ValueProblem> {
-    let (representation, json) = representation(value, content, location, limits, budget, limit)?;
+    let (representation, json) =
+        representation(value, content, location, kind, limits, budget, limit)?;
     if location == "cookie" && !crate::analysis::cookie_octets(&representation) {
         return Err(if json && representation.contains('"') {
             crate::analysis::QUOTED_JSON_COOKIE
@@ -2494,13 +2504,14 @@ fn represented(
 /// `charset` is sent as UTF-8, which the URL carries percent-encoded, ruling R3-7), a path
 /// representation that is empty, `.` or `..` (OA31-068), a header representation that is not
 /// a field value a header parameter can carry (OA31-071). In a query, a line break in text
-/// is first made CR LF, as a
-/// media-branch form value's is (OA31-081). The representation is charged against `budget`,
+/// is first made CR LF, as a media-branch form value's is (OA31-081), but not under 3.2, which
+/// sends it as given (OA32-018). The representation is charged against `budget`,
 /// standing for `limit`, and JSON text is never written past it nor past the client's depth.
 fn representation<'v>(
     value: JsonRef<'v>,
     content: Representation,
     location: &str,
+    kind: Kind,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
@@ -2539,7 +2550,8 @@ fn representation<'v>(
             if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
                 return Err("it holds non-ASCII text, and its content media type has no charset=utf-8 (OA31-074)".into());
             }
-            let text = if location == "query" && text.contains(['\r', '\n']) {
+            let breaks = location == "query" && kind != Kind::OpenApi32;
+            let text = if breaks && text.contains(['\r', '\n']) {
                 Cow::Owned(
                     text.replace("\r\n", "\n")
                         .replace('\r', "\n")

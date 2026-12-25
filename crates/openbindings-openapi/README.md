@@ -798,7 +798,7 @@ What the request carries:
   percent-encoded once in a path, where it cannot
   be empty, `.` or `..`; takes the URL Standard's form serializer in a query, its name
   with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
-  ruling R3-6); and goes as it is in a header, which
+  ruling R3-6. In 3.2 a line break goes as given, an LF as `%0A`, OA32-018); and goes as it is in a header, which
   then takes only visible US-ASCII, space and tab, or a cookie, which takes only
   cookie-octets. A required parameter with a form media type cannot be sent
   (`cannotBeSent`, OA31-063). Text in a charset other than UTF-8 or US-ASCII is
