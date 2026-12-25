@@ -169,7 +169,8 @@ advisory ignore requires an ID and a written reason there. The fixture-specific
 `-text` attribute preserves literal CRUD exchanges on every host.
 The JSONata evaluator is a WebAssembly module in the `openbindings-jsonata` crate, built
 elsewhere. `DEPENDENCIES.json` records its hash, and its own inventory and notices ship in
-that crate.
+that crate. `tools/module_packages.py` turns that inventory into a manifest, and CI checks the
+packages in it against the advisories too.
 Regenerate `DEPENDENCIES.json` and `THIRD-PARTY-NOTICES.txt` after dependency changes
 with `python3 tools/attribution.py`; CI checks both against the offline locked
 Cargo graph and installed pinned TypeScript sources. Their `-text` attributes

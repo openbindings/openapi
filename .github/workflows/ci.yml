@@ -37,6 +37,7 @@ jobs:
       - run: cargo fetch --locked
       - run: npm ci --ignore-scripts
       - run: python tools/test_attribution.py
+      - run: python tools/test_module_packages.py
       - run: python tools/attribution.py --check
       - run: python tools/test_packages.py
       - run: python tools/verify-product-labels.py --self-test
@@ -107,6 +108,13 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check advisories licenses sources
+          rust-version: ${{ steps.rust-version.outputs.version }}
+      # The embedded evaluator module was built elsewhere, from packages of its own. Its policy is written beside its manifest.
+      - run: python tools/module_packages.py target/module-packages
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          manifest-path: target/module-packages/Cargo.toml
+          command: check advisories
           rust-version: ${{ steps.rust-version.outputs.version }}
 
   ci:
