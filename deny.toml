@@ -7,14 +7,12 @@ yanked = "deny"
 ignore = []
 
 # The licenses our dependencies really have. Another one needs a decision first.
-# Of a choice, one allowed license is enough. Our own unpublished crates are left out.
+# Of a choice, one allowed license is enough. Our own unpublished crates are left out,
+# and so is what only the tests use.
 [licenses]
 version = 2
 allow = [
     "Apache-2.0",
-    "BSD-3-Clause",
-    "CDLA-Permissive-2.0",
-    "ISC",
     "MIT",
     "MIT-0",
     "Unicode-3.0",
