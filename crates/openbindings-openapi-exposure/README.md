@@ -125,7 +125,8 @@ members have places of their own, what the input says of all of them together is
   and callers do not send that value. A host with a router of its own does the same.
 
 An operation can have several addresses in one set, each with a binding of its own. Callers are told to
-prefer them in the order given (`preference` 0, -1 and so on), so the first is the usual one. A set gives one
+prefer them in the order given (`preference` 0, -1 and so on), so the first is the usual one. A
+caller may still ask which one to use, as `ob` does. A set gives one
 OpenAPI document. Several registrations have one each, and joining them is not offered. An
 address is described with one form of answer. A host that also answers in another form, by
 the request's `Accept`, does so beyond the description.
