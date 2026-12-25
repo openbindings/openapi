@@ -432,21 +432,29 @@ async fn a_login_without_a_base_or_with_two_targets_stops_the_whole_call_in_3_2(
 }
 
 /// Two supplied documents give one identity in `$self`, each with a key at the place the login
-/// refers to, so nothing says which is meant (OA32-010, OA32-033). The adapter refuses them when
-/// it is made, before any call. With an identity each, the login context names is used.
+/// refers to, so nothing says which is meant (OA32-010, OA32-033). Only what refers to that
+/// identity is refused: a call that uses neither document goes out, and a pull offers it. With an
+/// identity each, the login context names is used.
 #[tokio::test]
-async fn two_documents_of_one_identity_are_refused_before_any_call() {
+async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
     let at = |name: &str| format!("https://docs.example.test/{name}.json");
     let part = |identity: &str, item: Value, header: &str| {
         let key = json!({"type": "apiKey", "in": "header", "name": header});
         json!({"openapi": "3.2.0", "$self": at(identity), "info": {"title": "Part", "version": "1"},
-            "components": {"pathItems": {"things": item}, "securitySchemes": {"key": key}}})
+            "components": {"pathItems": {"things": item}, "securitySchemes": {"key": key},
+                "parameters": {"page": {"in": "query", "name": "page", "schema": {}}}}})
     };
     let item = |name: &str| json!({"$ref": format!("{}#/components/pathItems/things", at(name))});
     let login = json!({"$ref": format!("{}#/components/securitySchemes/key", at("auth"))});
     let mut api = referring("3.2.0", "Bad", Some(login));
     let operation = api["paths"]["/mixed"].take();
-    api["paths"] = json!({"/things": item("one")});
+    let page = json!({"$ref": format!("{}#/components/parameters/page", at("auth"))});
+    let plain = |id: &str, parameters: Value| {
+        json!({"get": {"operationId": id, "parameters": parameters, "security": [{"Key": []}],
+            "responses": {"204": {"description": "empty"}}}})
+    };
+    api["paths"] = json!({"/things": item("one"), "/shared": item("auth"),
+        "/page": plain("page", json!([page])), "/plain": plain("plain", json!([]))});
     let adapter = |second: &str| {
         let mut options = Options::default();
         options.resources = [
@@ -455,18 +463,44 @@ async fn two_documents_of_one_identity_are_refused_before_any_call() {
         ]
         .map(|(name, part)| ResourceInput::at(&at(name), part.to_string().into_bytes()).unwrap())
         .into();
-        OpenApi::new(options)
+        OpenApi::new(options).unwrap()
     };
-    let error = adapter("auth").err().unwrap();
-    assert_eq!(error.code(), "resource-admission", "{error}");
-    assert_eq!(error.class(), Some(RefusalClass::Unusable), "{error}");
-    let said = "uses a resource identity already assigned to different bytes";
-    assert!(error.to_string().contains(said), "{error}");
-
-    let seen = Seen::default();
-    let provider = adapter("other").unwrap().with_transport(host(seen.clone()));
     let src = source(KIND_32, &api, None);
     let context = json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "fixture-key"}}});
+    let seen = Seen::default();
+    let provider = adapter("auth").with_transport(host(seen.clone()));
+    for (path, says) in [
+        ("/things", "has more than one target (OA32-010)"),
+        ("/page", ""),
+        ("/shared", ""),
+    ] {
+        let binding = json!({"path": path, "method": "get"});
+        let request = sdk::request(KIND_32, &src.data, &binding, Some(&context));
+        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        assert!(seen.borrow().is_empty(), "{path}: sent");
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        let why = why.unwrap();
+        let why = sdk::openapi(&why);
+        assert_eq!(why.class(), Some(RefusalClass::Unusable), "{path}: {why}");
+        assert!(why.to_string().contains(says), "{path}: {why}");
+    }
+    let sent = call(&provider, &src, "/plain", "get", &["{}"], Some(&context)).await;
+    assert!(sent.is_ok(), "{sent:?}");
+    {
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, format!("{ORIGIN}/plain"));
+        assert_eq!(seen[0].header("x-key"), Some("fixture-key"));
+    }
+    let pulled = sdk::pull_new(&adapter("auth"), KIND_32, &src.data)
+        .await
+        .ok()
+        .unwrap();
+    let offered = sdk::added_operations(&pulled.result);
+    assert_eq!(offered.keys().collect::<Vec<_>>(), ["plain"]);
+
+    let seen = Seen::default();
+    let provider = adapter("other").with_transport(host(seen.clone()));
     let sent = call(&provider, &src, "/things", "get", &["{}"], Some(&context)).await;
     assert!(sent.is_ok(), "{sent:?}");
     let seen = seen.borrow();

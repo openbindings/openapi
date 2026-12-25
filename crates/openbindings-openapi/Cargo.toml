@@ -21,7 +21,7 @@ openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.co
 openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d" }
 openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d" }
 openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d" }
-dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "c8d90e9b1d61183978fdd04a6166f22e48540776", version = "=0.0.0" }
+dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "23a763e3cf330e01b5ba1a3788b3ecdd12ce60e6", version = "=0.0.0" }
 jsonschema-regex = "=0.58.6"
 granit-parser = { version = "1.3.0", default-features = false }
 serde_json_compat = { package = "serde_json", version = "1.0.157", features = ["arbitrary_precision", "raw_value"] }
@@ -36,5 +36,5 @@ futures-core = "0.3.32"
 [dev-dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1.53.2", features = ["rt", "macros", "time", "net", "io-util"] }
-dynamic-openapi-client-reqwest = { git = "https://github.com/openbindings/openapi-client", rev = "c8d90e9b1d61183978fdd04a6166f22e48540776", version = "=0.0.0" }
+dynamic-openapi-client-reqwest = { git = "https://github.com/openbindings/openapi-client", rev = "23a763e3cf330e01b5ba1a3788b3ecdd12ce60e6", version = "=0.0.0" }
 openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d" }

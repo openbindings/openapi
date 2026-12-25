@@ -191,16 +191,25 @@ impl Needs {
             dynamic_openapi_client::diagnostics::DiagnosticReason::IdentityCollision { previous },
         ) = diagnostic.reason()
         {
-            message!(
-                "The schema identifier {:?} referenced at {} is declared at both {:?} and {:?} (OA32-010).",
-                display_uri(spelling),
-                pointer,
-                previous.location().pointer,
-                diagnostic
-                    .location()
-                    .expect("located duplicate identity")
-                    .pointer
-            )
+            let first = &previous.location().pointer;
+            let second = &(diagnostic.location())
+                .expect("located duplicate identity")
+                .pointer;
+            if first.is_empty() && second.is_empty() {
+                message!(
+                    "The reference {:?} at {} names two documents (OA32-010).",
+                    display_uri(spelling),
+                    pointer
+                )
+            } else {
+                message!(
+                    "The schema identifier {:?} referenced at {} is declared at both {:?} and {:?} (OA32-010).",
+                    display_uri(spelling),
+                    pointer,
+                    first,
+                    second
+                )
+            }
         } else if diagnostic.code() == Code::MissingResourceBase {
             let resource = spelling.split('#').next().unwrap_or_default();
             if !resource.is_empty() {

@@ -25,8 +25,8 @@ openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.co
 openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d" }
 openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d" }
 openbindings-openapi = { version = "=0.2.0-alpha.1", path = "../../crates/openbindings-openapi" }
-dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "c8d90e9b1d61183978fdd04a6166f22e48540776", version = "=0.0.0" }
-dynamic-openapi-client-fetch = { git = "https://github.com/openbindings/openapi-client", rev = "c8d90e9b1d61183978fdd04a6166f22e48540776", version = "=0.0.0" }
+dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "23a763e3cf330e01b5ba1a3788b3ecdd12ce60e6", version = "=0.0.0" }
+dynamic-openapi-client-fetch = { git = "https://github.com/openbindings/openapi-client", rev = "23a763e3cf330e01b5ba1a3788b3ecdd12ce60e6", version = "=0.0.0" }
 serde_json = "1.0.157"
 wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "=0.4.79"

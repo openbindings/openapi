@@ -419,9 +419,9 @@ SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds'
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 314 passes and 62 refusals, with 18 known differences,
+the 3.2 delta corpus's 394 vectors give 317 passes and 60 refusals, with 17 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 315 passes and 3 refusals.
+and the 2.0 delta corpus's 318 vectors give 316 passes and 2 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -518,7 +518,8 @@ where `final_uri` and `requested` are `String`s and `bytes` is a `Vec<u8>`.
 References find the resource at the requested URI. Its relative server URLs resolve
 against the final URI (OA31-090), still under the live-input rule, and so do a relative
 `$self` and, when it declares no `$self`, its relative `$ref`. Aliases grant no
-authority. The adapter does not fetch a description resource or follow its redirects
+authority. Two OpenAPI 3.2 documents whose `$self` gives one URI are both kept, and only what
+another document refers to by that URI is refused (OA32-010). The adapter does not fetch a description resource or follow its redirects
 to admit it, so a host that does not supply the final bytes, or supplies them without
 the alias, leaves the reference unresolved. This covers only admission, and the adapter
 can still follow redirects when it invokes a service. The client refuses an alias another
@@ -895,10 +896,12 @@ effective server unusable, pull excludes the operation under OA31-091. The
 An authored binding can call it with an explicit `server.baseUrl` (OA31-088).
 When pull cannot establish whether variable values make a usable URL, it reports
 `openbindings.openapi.server-profile-unimplemented` and names the server declaration.
-Under the Swagger 2.0 kind, a `basePath` that is not a plain path, such as the unrendered
-`{{AppSubUrl}}/api/v1` of a template, leaves every operation out as `invalid` with
+Under the Swagger 2.0 kind, a `basePath` that does not start with `/`, such as the unrendered
+`{{AppSubUrl}}/api/v1` of a template, or that holds `?`, `#` or a backslash, leaves every
+operation out as `invalid` with
 `openbindings.openapi.base-path-unusable`. Each omission has the same message and points
-to `/basePath`, so a host can show the cause once. A `host` that is no host with an optional
+to `/basePath`, so a host can show the cause once. Braces elsewhere are text of the path,
+since `basePath` has no templating (OA20-033). A `host` that is no host with an optional
 port, an empty one among them, is left out as `openbindings.openapi.server-url-unusable`
 (OA20-033), and an authored binding can still call it with an explicit `server.baseUrl`.
 An exception applies when every one of them names a

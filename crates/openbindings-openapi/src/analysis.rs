@@ -1328,7 +1328,9 @@ fn referenced_objects(
             check(control)?;
             let targets = (listed.iter())
                 .filter(|target| target.resource == id && !refused.contains(*target));
-            let targets: Vec<_> = targets.cloned().collect();
+            let targets: Vec<_> = (targets.take(document.layout_roots_left()))
+                .cloned()
+                .collect();
             if targets.is_empty() {
                 break;
             }
@@ -1910,7 +1912,10 @@ fn admission_failure(diagnostic: &Diagnostic, code: &'static str) -> Error {
         let remedy = diagnostic
             .resource_need()
             .and_then(|need| need.requested_uri())
-            .map_or_else(|| Remedy::description(pointer), Remedy::resource);
+            .map_or_else(
+                || Remedy::description(pointer),
+                |uri| Remedy::resource(crate::needs::without_userinfo(uri)),
+            );
         Error {
             refusal_class: declaration_class(diagnostic),
             ..Error::new(ErrorKind::Unreadable, code, remedy).with_message(cause.fixed("."))
@@ -2395,7 +2400,7 @@ fn profile(
     }
     let security_failure = missing_scheme.map(|diagnostic| ProfileFailure {
         remedy: diagnostic.resource_need().and_then(|n| n.requested_uri())
-            .map(|uri| Box::new(Remedy::resource(uri))),
+            .map(|uri| Box::new(Remedy::resource(crate::needs::without_userinfo(uri)))),
         class: Some(crate::RefusalClass::Unusable),
         ..ProfileFailure::said("operation-description-unavailable",
             "A security scheme needs an unavailable resource. Supply the missing security declaration.".into())

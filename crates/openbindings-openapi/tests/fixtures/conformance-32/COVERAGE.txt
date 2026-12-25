@@ -10,8 +10,6 @@
 Q32-023 profile querystring-media-unimplemented -- This implementation sends JSON or a form as a whole query, not text.
 Q32-032 profile body-unsendable -- This implementation sends no sequence of items as a request body.
 Q32-033 profile body-unsendable -- This implementation sends no form whose parts may be a list.
-Q32-064 profile document-admission -- Admission rejects userinfo in the document’s identity. The vector uses that identity to find an already supplied document without retrieval.
-Q32-065 profile target-absent -- Lookup interprets the fragment as a location within the document. The vector registers the complete self URI, including its fragment, as the identity of the root Path Item.
 Q32-099 profile body-unsendable -- This implementation sends no form whose parts may be a list.
 Q32-196 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
 Q32-197 profile body-unsendable -- This implementation sends no unnamed parts and no form nested in a field of a form body.
@@ -86,4 +84,3 @@ Q32-291 profile binding-data-invalid -- This implementation sends no unnamed par
 Q32-292 profile input-not-native -- This implementation sends no unnamed parts at the top level of a multipart request, so it has no partHeaders.
 Q32-293 profile body-unsendable -- This implementation sends no form nested in a field of a form body.
 Q32-294 profile body-unsendable -- This implementation sends no form nested in a field of a form body.
-Q32-308 known the adapter is not made for this host: resource-admission -- Nothing is sent, as the vector expects. The whole host is refused, where OA32-010 asks only for what depends on the URI.

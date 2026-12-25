@@ -785,16 +785,16 @@ fn unusable_base_path(
         None => "The description's basePath must be text.".into(),
         Some(path) => {
             let shown = crate::needs::display_uri(path);
-            if path.contains(['{', '}']) {
-                message!(
-                    "The description's basePath {:?} holds a brace, and Swagger 2.0 allows no template there. If this file is a template, use the finished description made from it.",
-                    shown
-                )
-            } else if let Some(c) = path.chars().find(|c| matches!(c, '?' | '#' | '\\')) {
+            if let Some(c) = path.chars().find(|c| matches!(c, '?' | '#' | '\\')) {
                 message!(
                     "The description's basePath {:?} holds {:?}, which a path cannot contain.",
                     shown,
                     c.to_string()
+                )
+            } else if path.starts_with('{') {
+                message!(
+                    "The description's basePath {:?} does not start with \"/\". If this file is a template, use the finished description made from it.",
+                    shown
                 )
             } else {
                 message!(

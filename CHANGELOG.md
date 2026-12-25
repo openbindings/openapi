@@ -2,6 +2,18 @@
 
 ## Working draft
 
+- Keep two OpenAPI 3.2 documents that give one URI in `$self`, and refuse only what another
+  document refers to by that URI (OA32-010). The adapter was refused when it was made, and with
+  it every call.
+
+- Find an OpenAPI 3.2 document by a `$self` that holds userinfo, and read the root of a document
+  as the object a reference to all of it expects (OA32-009, OA31-020). Both were refused.
+
+- Send the braces of a Swagger 2.0 `basePath` as text (OA20-033). Such a description was refused.
+
+- Report a declaration for which `graph_limits.layout_roots` left no room as this implementation's
+  limit. It was called a defect of the description.
+
 - Send a line break in a text field of a URL-encoded OpenAPI 3.0 or 3.1 body as CR LF also when
   the binding's `arrayFormat` names a member of the body (OA31-081). It was sent as given.
 

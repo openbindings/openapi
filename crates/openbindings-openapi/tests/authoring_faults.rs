@@ -183,7 +183,7 @@ async fn an_unusable_base_path_is_the_one_cause_named_for_every_operation() {
     for (base_path, cause) in [
         (
             json!("{{AppSubUrl | JSEscape}}/api/v1"),
-            r#"The description's basePath "{{AppSubUrl | JSEscape}}/api/v1" holds a brace, and Swagger 2.0 allows no template there."#,
+            r#"The description's basePath "{{AppSubUrl | JSEscape}}/api/v1" does not start with "/"."#,
         ),
         (
             json!("api/v1"),
@@ -234,14 +234,17 @@ async fn an_unusable_base_path_is_the_one_cause_named_for_every_operation() {
     }
 }
 
+/// Swagger 2.0 `basePath` has no templating, so its braces are text of the path (OA20-033).
 #[tokio::test]
-async fn a_finished_base_path_pulls_cleanly() {
-    let mut api = swagger(json!("/api/v1"));
-    api["paths"].as_object_mut().unwrap().remove("/orgs");
-    let report = report(&OpenApi::default(), KIND_20, &api).await;
-    assert_eq!(report["exhaustive"], true, "{report}");
-    assert_eq!(report["omitted"], json!([]), "{report}");
-    assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");
+async fn a_usable_base_path_pulls_cleanly() {
+    for base_path in ["/api/v1", "/{tenant}/v1"] {
+        let mut api = swagger(json!(base_path));
+        api["paths"].as_object_mut().unwrap().remove("/orgs");
+        let report = report(&OpenApi::default(), KIND_20, &api).await;
+        assert_eq!(report["exhaustive"], true, "{report}");
+        assert_eq!(report["omitted"], json!([]), "{report}");
+        assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");
+    }
 }
 
 /// Three operations at two paths, and the kind that reads them.
