@@ -1,0 +1,25 @@
+[package]
+name = "openbindings-openapi-exposure"
+description = "Optional OpenAPI 3.1 addresses for OpenBindings operations, described and read from one mapping"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "aa7bffa25ac9e4bf04134110f615536666403b97" }
+openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "aa7bffa25ac9e4bf04134110f615536666403b97" }
+openbindings-openapi = { version = "=0.2.0-alpha.1", path = "../openbindings-openapi" }
+http = "1.5.0"
+percent-encoding = "2.3.2"
+# Exact numbers: a copied schema keeps every digit.
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "raw_value"] }
+
+[dev-dependencies]
+tokio = { version = "1.53.2", features = ["rt", "macros"] }

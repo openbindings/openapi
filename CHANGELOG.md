@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Add the optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
+  crate. From one statement of where operations stand it writes an OpenAPI 3.1 description with
+  bindings for callers, and reads their requests. The adapter does not depend on it.
+
 - Call an operation with a given token when the description leaves its OAuth flow broken, such as
   one without `scopes`. A call reads none of the flow (OA31-101, OA31-023, OA20-039). Without a
   token nothing is sent, and the question for it says where the flow is and what it lacks. A pull

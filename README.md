@@ -83,6 +83,10 @@ each role, what is refused for now, budgets, security policy and pull reports; i
 native or Worker host binds a transport, enforces destinations, records evidence and
 answers a challenge, with an example of each host.
 
+The optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
+crate goes the other way: it describes operations at a host's own HTTP addresses with OpenAPI
+3.1, and reads the requests for them. The adapter does not depend on it.
+
 The Swagger 2.0 preview, `local.openapi-2.0.r3` (`KIND_20`), is a partial implementation
 beside the unchanged 3.x kinds. It reads documents carrying the original `swagger` marker
 `"2.0"`, not one that also carries an `openapi` marker. It takes the same `document` and

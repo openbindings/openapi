@@ -1197,6 +1197,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "openbindings-openapi-exposure"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "http",
+ "openbindings",
+ "openbindings-invocation",
+ "openbindings-openapi",
+ "percent-encoding",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "openbindings-schema-comparison"
 version = "0.2.0-alpha.1"
 source = "git+https://github.com/openbindings/sdk?rev=aa7bffa25ac9e4bf04134110f615536666403b97#aa7bffa25ac9e4bf04134110f615536666403b97"
