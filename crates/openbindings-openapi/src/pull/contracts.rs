@@ -131,7 +131,7 @@ impl Pull<'_> {
             self.round.expected.remove(binding.key());
             let changed = value.get("message").and_then(JsonRef::as_str);
             let shared = if let Some(place) = place {
-                let place = crate::stop::quoted(place);
+                let place = crate::needs::quoted_pointer(place);
                 format!("also changes {place}, which refers to it. Give that place its own schema.")
             } else {
                 let mut peers = bindings[&*operation].iter();

@@ -2,6 +2,46 @@
 
 ## Working draft
 
+- Keep two OpenAPI 3.2 documents that give one URI in `$self`, and refuse only what another
+  document refers to by that URI (OA32-010). The adapter was refused when it was made, and with
+  it every call.
+
+- Find an OpenAPI 3.2 document by a `$self` that holds userinfo, and read the root of a document
+  as the object a reference to all of it expects (OA32-009, OA31-020). Both were refused.
+
+- Show no userinfo of a URI that names a security scheme, which an OpenAPI 3.2 requirement can do
+  (OA32-022): not in a refusal, a title of a challenge, a pointer or a pull's report. The query's
+  values are masked, as in a reference. The names a challenge asks for stay exact, and so does the
+  target of a `context` remedy, which says where the credential goes.
+
+- Say that a Path Item reference by a URI two documents claim "names two documents (OA32-010)" also
+  in a call, as a pull does. The call said that no Path Item was supplied.
+
+- Send an OpenAPI 3.2 form field whose `type` stands beside `anyOf` or `oneOf` when one combination
+  of the entries leaves it a type (OA32-020), as with `type: string` beside `anyOf` of string and
+  null. The first combination without one refused the field. A field declared twice in one body, by
+  `properties` in two `allOf` entries, is read from both declarations. In rare cases its media type
+  changes for that reason, or a request is refused that was sent.
+
+- Send a nested `multipart/mixed` list in a field of an OpenAPI 3.2 form-data body, and a nested
+  form in a field of a whole-query form, with the client this version uses (OA32-030). Such calls
+  were refused. A media type range inside nested content is refused as `cannotBeSent`.
+  Text beyond US-ASCII in a `text/plain` part of nested content is now sent as
+  `text/plain; charset=utf-8`, where it was sent as `text/plain` (OA32-042).
+
+- Send the braces of a Swagger 2.0 `basePath` as text (OA20-033). Such a description was refused.
+
+- Report a declaration for which `graph_limits.layout_roots` left no room as this implementation's
+  limit. It was called a defect of the description.
+
+- Name a declaration that this implementation did not read before a file that the source did not
+  supply, where an operation has both. The message named the declaration as a reference that could
+  not be resolved, and could leave out the file.
+
+- Give a parameter's location and a query style in a message as fixed text (`MessageSpan::Fixed`).
+  They were values, so a host that hides a credential of one letter there cut it out of `query`.
+  No sentence changes.
+
 - Send a line break in a text field of a URL-encoded OpenAPI 3.0 or 3.1 body as CR LF also when
   the binding's `arrayFormat` names a member of the body (OA31-081). It was sent as given.
 
@@ -11,7 +51,7 @@
 - Add the optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
   crate. From one statement of where operations stand it writes an OpenAPI 3.1 description with
   bindings for callers, and reads their requests. The adapter does not depend on it.
-- Use the SDK at `8ff289d1`, whose names follow the specification's words. A host that uses the
+- Use the SDK at `c3dde3a2`, whose names follow the specification's words. A host that uses the
   SDK beside the adapter changes them too; the SDK's changelog lists each one. The adapter's own
   API and its answers are unchanged.
 

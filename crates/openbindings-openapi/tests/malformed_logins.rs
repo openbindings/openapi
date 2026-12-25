@@ -12,7 +12,7 @@ use openbindings_openapi::{
 };
 use sdk::{alternatives, selected};
 use serde_json_compat::{Value, json};
-use wire::{Seen, call, challenge, host, source};
+use wire::{Seen, call, challenge, host, no_host, source};
 
 const ORIGIN: &str = "https://api.example.test";
 /// A secret somebody put in the wrong member.
@@ -432,21 +432,37 @@ async fn a_login_without_a_base_or_with_two_targets_stops_the_whole_call_in_3_2(
 }
 
 /// Two supplied documents give one identity in `$self`, each with a key at the place the login
-/// refers to, so nothing says which is meant (OA32-010, OA32-033). The adapter refuses them when
-/// it is made, before any call. With an identity each, the login context names is used.
+/// refers to, so nothing says which is meant (OA32-010, OA32-033). Only what refers to that
+/// identity is refused: a call that uses neither document goes out, and a pull offers it. With an
+/// identity each, the login context names is used.
 #[tokio::test]
-async fn two_documents_of_one_identity_are_refused_before_any_call() {
+async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
     let at = |name: &str| format!("https://docs.example.test/{name}.json");
     let part = |identity: &str, item: Value, header: &str| {
         let key = json!({"type": "apiKey", "in": "header", "name": header});
         json!({"openapi": "3.2.0", "$self": at(identity), "info": {"title": "Part", "version": "1"},
-            "components": {"pathItems": {"things": item}, "securitySchemes": {"key": key}}})
+            "components": {"pathItems": {"things": item}, "securitySchemes": {"key": key},
+                "parameters": {"page": {"in": "query", "name": "page", "schema": {}}},
+                "schemas": {"size": {"type": "integer"}}}})
     };
     let item = |name: &str| json!({"$ref": format!("{}#/components/pathItems/things", at(name))});
     let login = json!({"$ref": format!("{}#/components/securitySchemes/key", at("auth"))});
     let mut api = referring("3.2.0", "Bad", Some(login));
     let operation = api["paths"]["/mixed"].take();
-    api["paths"] = json!({"/things": item("one")});
+    let page = json!({"$ref": format!("{}#/components/parameters/page", at("auth"))});
+    let plain = |id: &str, parameters: Value| {
+        json!({"get": {"operationId": id, "parameters": parameters, "security": [{"Key": []}],
+            "responses": {"204": {"description": "empty"}}}})
+    };
+    let named = format!("{}#/components/securitySchemes/key", at("auth"));
+    let mut by_name = plain("named", json!([]));
+    by_name["get"]["security"] = json!([{"Key": []}, {(named): []}]);
+    let size = json!({"$ref": format!("{}#/components/schemas/size", at("auth"))});
+    let mut typed = plain("typed", json!([]));
+    typed["get"]["requestBody"] = json!({"content": {"application/x-www-form-urlencoded":
+        {"schema": {"type": "object", "properties": {"size": size, "color": {"type": "string"}}}}}});
+    api["paths"] = json!({"/things": item("one"), "/shared": item("auth"), "/named": by_name,
+        "/typed": typed, "/page": plain("page", json!([page])), "/plain": plain("plain", json!([]))});
     let adapter = |second: &str| {
         let mut options = Options::default();
         options.resources = [
@@ -455,23 +471,296 @@ async fn two_documents_of_one_identity_are_refused_before_any_call() {
         ]
         .map(|(name, part)| ResourceInput::at(&at(name), part.to_string().into_bytes()).unwrap())
         .into();
-        OpenApi::new(options)
+        OpenApi::new(options).unwrap()
     };
-    let error = adapter("auth").err().unwrap();
-    assert_eq!(error.code(), "resource-admission", "{error}");
-    assert_eq!(error.class(), Some(RefusalClass::Unusable), "{error}");
-    let said = "uses a resource identity already assigned to different bytes";
-    assert!(error.to_string().contains(said), "{error}");
-
-    let seen = Seen::default();
-    let provider = adapter("other").unwrap().with_transport(host(seen.clone()));
     let src = source(KIND_32, &api, None);
     let context = json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "fixture-key"}}});
+    let seen = Seen::default();
+    let provider = adapter("auth").with_transport(host(seen.clone()));
+    for (path, says) in [
+        ("/things", "has more than one target (OA32-010)"),
+        (
+            "/named",
+            "as a reference it has more than one target (OA32-010)",
+        ),
+        ("/page", "names two documents (OA32-010)"),
+        ("/shared", "names two documents (OA32-010)"),
+        ("/typed", "names two documents (OA32-010)"),
+    ] {
+        let binding = json!({"path": path, "method": "get"});
+        let request = sdk::request(KIND_32, &src.data, &binding, Some(&context));
+        let input = match path {
+            "/typed" => r#"{"body": {"size": 3}}"#,
+            _ => "{}",
+        };
+        let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+        assert!(seen.borrow().is_empty(), "{path}: sent");
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        let why = why.unwrap();
+        let why = sdk::openapi(&why);
+        assert_eq!(why.class(), Some(RefusalClass::Unusable), "{path}: {why}");
+        assert!(why.to_string().contains(says), "{path}: {why}");
+    }
+    let sent = call(&provider, &src, "/plain", "get", &["{}"], Some(&context)).await;
+    assert!(sent.is_ok(), "{sent:?}");
+    // The field whose schema is ambiguous is the only one that cannot be sent (OA31-023).
+    let color = &[r#"{"body": {"color": "red"}}"#];
+    let sent = call(&provider, &src, "/typed", "get", color, Some(&context)).await;
+    assert!(sent.is_ok(), "{sent:?}");
+    {
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].target, format!("{ORIGIN}/plain"));
+        assert_eq!(seen[0].header("x-key"), Some("fixture-key"));
+        assert_eq!(seen[1].target, format!("{ORIGIN}/typed"));
+        assert_eq!(seen[1].body.as_deref(), Some("color=red"));
+    }
+    let pulled = sdk::pull_new(&adapter("auth"), KIND_32, &src.data)
+        .await
+        .ok()
+        .unwrap();
+    let offered = sdk::added_operations(&pulled.result);
+    assert_eq!(offered.keys().collect::<Vec<_>>(), ["plain", "typed"]);
+    // The operation does not offer that field, and the report says why.
+    let typed = offered["typed"].to_string();
+    assert!(
+        typed.contains("color") && !typed.contains("size"),
+        "{typed}"
+    );
+    let report = sdk::result_json(&pulled.result)["report"].clone();
+    let omitted = r#"The form member \"size\" was omitted."#;
+    assert!(report["added"].to_string().contains(omitted), "{report}");
+    assert!(
+        report["added"].to_string().contains("(OA32-010)"),
+        "{report}"
+    );
+
+    // An OBI from before the second document came keeps what it holds: nothing says that a binding
+    // which cannot be judged is wrong.
+    let before = sdk::pull_new(&adapter("other"), KIND_32, &src.data)
+        .await
+        .ok()
+        .unwrap();
+    let held: Value = serde_json_compat::from_str(&before.text()).unwrap();
+    let ids = ["named", "page", "plain", "shared", "things", "typed"];
+    let after = sdk::pull_document(
+        &adapter("auth"),
+        sdk::conformant(&before.text()),
+        sdk::SOURCE,
+    )
+    .await
+    .ok()
+    .unwrap();
+    let kept: Value = serde_json_compat::from_str(&after.text()).unwrap();
+    for part in ["operations", "bindings"] {
+        assert_eq!(held[part].as_object().unwrap().len(), ids.len(), "{held}");
+        assert_eq!(held[part], kept[part], "{part}");
+    }
+    let report = sdk::result_json(&after.result)["report"].clone();
+    let entries = report["existing"].as_array().unwrap();
+    for id in ["shared", "page", "named", "things", "typed"] {
+        let (key, _) = (held["bindings"].as_object().unwrap().iter())
+            .find(|(_, binding)| binding["data"]["path"] == format!("/{id}"))
+            .unwrap();
+        let entry = (entries.iter())
+            .find(|entry| entry["binding"] == key.as_str())
+            .unwrap_or_else(|| panic!("no entry for {id}: {report}"));
+        assert_eq!(entry["status"], "unassessed", "{entry}");
+        // Of the body, pull says that it leaves out a constraint.
+        let says = entry.to_string().contains("(OA32-010)");
+        assert!(says || id == "typed", "{entry}");
+    }
+
+    let seen = Seen::default();
+    let provider = adapter("other").with_transport(host(seen.clone()));
     let sent = call(&provider, &src, "/things", "get", &["{}"], Some(&context)).await;
     assert!(sent.is_ok(), "{sent:?}");
     let seen = seen.borrow();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].header("x-key"), Some("fixture-key"));
+}
+
+/// In OpenAPI 3.2 a security requirement can name its scheme by a URI (OA32-022), and that URI can
+/// hold userinfo. No text shows it: no refusal, no title and no pointer, neither in a call nor in a
+/// pull. What a host needs to act stays exact: the names the challenge asks for, and the pointer
+/// where the credential goes.
+#[tokio::test]
+async fn a_login_named_by_a_uri_shows_no_userinfo() {
+    const SECRET: &str = "hunter2";
+    let place = "#/components/securitySchemes/key";
+    let file = format!("https://user:{SECRET}@docs.example.test/auth.json");
+    let shown = format!("https://docs.example.test/auth.json{place}");
+    let name = format!("{file}{place}");
+    let key = json!({"type": "apiKey", "in": "header", "name": "X-One"});
+    let api = |version: &str| {
+        let mut api = description(version, &name, &json!({}));
+        let schemes = api["components"]["securitySchemes"].as_object_mut();
+        schemes.unwrap().remove(&name);
+        api
+    };
+    let provider = |schemes: &[&Value]| {
+        let mut options = Options::default();
+        for (at, scheme) in schemes.iter().enumerate() {
+            let part = json!({"openapi": "3.2.0", "$self": file,
+                "info": {"title": "Part", "version": "1"},
+                "components": {"securitySchemes": {"key": scheme}}});
+            let uri = format!("https://files.example.test/{at}.json");
+            let part = ResourceInput::at(&uri, part.to_string().into_bytes()).unwrap();
+            options.resources.push(part);
+        }
+        OpenApi::new(options).unwrap()
+    };
+    let context = |credential: Value| json!({"security": [name], "credentials": {ORIGIN: {(name.clone()): credential}}});
+
+    // The scheme is sound: the challenge names it exactly in its data alone.
+    let src = source(KIND_32, &api("3.2.0"), None);
+    let seen = Seen::default();
+    let sound = provider(&[&key]).with_transport(host(seen.clone()));
+    for asked in [None, Some(json!({"security": [name]}))] {
+        let error = call(&sound, &src, "/mixed", "get", &["{}"], asked.as_ref()).await;
+        let asks = challenge(&error.unwrap_err());
+        assert!(
+            !asks["message"].as_str().unwrap().contains(SECRET),
+            "{asks}"
+        );
+        let branches = alternatives(&asks);
+        let branch = &branches[0];
+        assert_eq!(branch["title"], shown.as_str(), "{asks}");
+        let wants = &branch["properties"];
+        assert_eq!(wants["security"]["items"]["enum"], json!([name]), "{asks}");
+        let held = &wants["credentials"]["properties"][ORIGIN]["properties"];
+        assert!(held.get(&name).is_some(), "{asks}");
+    }
+    let binding = json!({"path": "/mixed", "method": "get"});
+    let wrong = context(json!(5));
+    let request = sdk::request(KIND_32, &src.data, &binding, Some(&wrong));
+    let (result, why) = sdk::diagnosed(&sound, request, &["{}"]).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+    let why = why.unwrap();
+    let refusal = sdk::openapi(&why).refusal().unwrap();
+    assert_eq!(refusal.code(), "credential-form-invalid");
+    let said = refusal.to_string();
+    assert!(said.contains(&shown) && !said.contains(SECRET), "{said}");
+    let token = |text: &str| text.replace('~', "~0").replace('/', "~1");
+    let target = format!("/credentials/{}/{}", token(ORIGIN), token(&name));
+    assert_eq!(refusal.remedy().target(), target);
+    assert!(seen.borrow().is_empty());
+    let right = context(json!("fixture-key"));
+    let sent = call(&sound, &src, "/mixed", "get", &["{}"], Some(&right));
+    assert!(sent.await.is_ok());
+    assert_eq!(seen.borrow()[0].header("x-one"), Some("fixture-key"));
+
+    // It lacks something, two documents claim the URI, or nothing answers to it, which every
+    // edition refuses.
+    let lacking = json!({"type": "apiKey", "in": "header"});
+    let query = json!({"type": "apiKey", "in": "header", "name": "no token"});
+    for (kind, version, schemes) in [
+        (KIND_32, "3.2.0", vec![&key]),
+        (KIND_32, "3.2.0", vec![&lacking]),
+        (KIND_32, "3.2.0", vec![&query]),
+        (KIND_32, "3.2.0", vec![&key, &lacking]),
+        (KIND_32, "3.2.0", vec![]),
+        (KIND_31, "3.1.2", vec![]),
+        (KIND_30, "3.0.4", vec![]),
+    ] {
+        let case = format!("{version} {schemes:?}");
+        let src = source(kind, &api(version), None);
+        let provider = provider(&schemes);
+        let pulled = sdk::pull_new(&provider, kind, &src.data)
+            .await
+            .ok()
+            .unwrap();
+        let result = sdk::result_json(&pulled.result);
+        assert!(!result.to_string().contains(SECRET), "{case}: {result}");
+        if schemes != [&key] {
+            assert!(result.to_string().contains(&shown), "{case}: {result}");
+            let provider = provider.with_transport(no_host());
+            let binding = json!({"path": "/alone", "method": "get"});
+            for context in [None, Some(context(json!("fixture-key")))] {
+                let request = sdk::request(kind, &src.data, &binding, context.as_ref());
+                let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+                let error = result.unwrap_err();
+                let said = match why {
+                    Some(why) => {
+                        let refusal = sdk::openapi(&why).refusal().unwrap();
+                        assert!(!refusal.remedy().target().contains(SECRET), "{case}");
+                        refusal.to_string()
+                    }
+                    None => challenge(&error).to_string(),
+                };
+                assert!(said.contains(&shown), "{case}: {said}");
+                assert!(!said.contains(SECRET), "{case}: {said}");
+            }
+        }
+    }
+}
+
+/// A description can also declare a scheme under a key that is a URI, in every edition. What is wrong
+/// with its flow is said without the userinfo of that key.
+#[tokio::test]
+async fn a_login_declared_under_a_uri_shows_no_userinfo() {
+    const SECRET: &str = "hunter2";
+    let name = format!("https://user:{SECRET}@docs.example.test/login?key={SECRET}#oauth");
+    let shown = "https://docs.example.test/login?key=<masked>#oauth";
+    let place = shown.replace('/', "~1");
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let scheme = if version == "2.0" {
+            json!({"type": "oauth2", "flow": "application", "scopes": {}})
+        } else {
+            json!({"type": "oauth2", "flows": {"clientCredentials": {"scopes": {}}}})
+        };
+        let src = source(kind, &description(version, &name, &scheme), None);
+        let pulled = sdk::pull_new(&OpenApi::default(), kind, &src.data).await;
+        let result = sdk::result_json(&pulled.ok().unwrap().result).to_string();
+        assert!(
+            result.contains("oauth-flow-unreadable"),
+            "{version}: {result}"
+        );
+        assert!(result.contains(&place), "{version}: {result}");
+        assert!(!result.contains(SECRET), "{version}: {result}");
+
+        let provider = OpenApi::default().with_transport(no_host());
+        let error = call(&provider, &src, "/alone", "get", &["{}"], None).await;
+        let asks = challenge(&error.unwrap_err());
+        let branches = alternatives(&asks);
+        assert_eq!(branches[0]["title"], shown, "{version}: {asks}");
+        let credentials = &branches[0]["properties"]["credentials"];
+        let held = &credentials["properties"][ORIGIN]["properties"][&name];
+        assert!(held.is_object(), "{version}: {asks}");
+        let texts = [&asks["message"], &held["title"], &held["description"]];
+        for text in texts.into_iter().filter_map(Value::as_str) {
+            assert!(!text.contains(SECRET), "{version}: {text}");
+        }
+        assert!(held.to_string().contains(&place), "{version}: {asks}");
+        if version == "2.0" {
+            continue;
+        }
+
+        // The scheme can also refer to a file nobody supplied, which the message names with its place.
+        let file = "https://files.example.test/absent.json#/Key";
+        let src = source(
+            kind,
+            &description(version, &name, &json!({"$ref": file})),
+            None,
+        );
+        let pulled = sdk::pull_new(&OpenApi::default(), kind, &src.data).await;
+        let report = sdk::result_json(&pulled.ok().unwrap().result)["report"].to_string();
+        let binding = json!({"path": "/alone", "method": "get"});
+        let request = sdk::request(kind, &src.data, &binding, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        assert!(result.is_err(), "{version}");
+        let refused = why.unwrap().to_string();
+        for said in [report, refused] {
+            assert!(said.contains(file), "{version}: {said}");
+            assert!(said.contains(&place), "{version}: {said}");
+            assert!(!said.contains(SECRET), "{version}: {said}");
+        }
+    }
 }
 
 /// The rule is OpenAPI 3.2's own, and only for those two causes: elsewhere such a login disables
@@ -681,6 +970,47 @@ async fn a_declaration_nothing_typed_is_this_implementations_limit() {
                     "{case}: {refusal}"
                 );
             }
+        }
+    }
+}
+
+/// Beside a file that was not supplied, the object this implementation did not read is named first,
+/// since the file does not cure it. The file follows, and the remedy names it.
+#[tokio::test]
+async fn an_unread_declaration_is_named_before_a_missing_file() {
+    let file = "https://files.example.test/pet.json";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let parameter = |name: &str| json!({"in": "query", "name": name, "schema": {}});
+        let api = json!({"openapi": version, "info": {"title": "Parts", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "x-parts": {"a": {"$ref": "#/x-parts/b"}, "b": parameter("b"),
+                "c": {"$ref": "#/x-parts/d"}, "d": parameter("d"), "pad": "p".repeat(1 << 13)},
+            "paths": {"/x": {"get": {"operationId": "send",
+                "parameters": [{"$ref": "#/x-parts/a"}, {"$ref": "#/x-parts/c"},
+                    {"in": "query", "name": "pet", "schema": {"$ref": file}}],
+                "responses": {"200": {"description": "ok"}}}}}});
+        let mut options = Options::default();
+        options.result_bytes = api.to_string().len();
+        let provider = OpenApi::new(options).unwrap();
+        let data = sdk::source_data(&api, None);
+        let pulled = sdk::result_json(&sdk::pulled(&provider, kind, &data).await);
+        let omitted = &pulled["report"]["omitted"][0];
+        let remedy = &omitted["details"]["remedy"];
+        assert_eq!(remedy["kind"], "resource", "{version}: {pulled}");
+        assert_eq!(remedy["target"], file, "{version}: {pulled}");
+        let seen = Seen::default();
+        let provider = provider.with_transport(host(seen.clone()));
+        let binding = json!({"path": "/x", "method": "get"});
+        let request = sdk::request(kind, &data, &binding, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{version}");
+        assert!(seen.borrow().is_empty(), "{version}");
+        let refused = sdk::openapi(&why.unwrap()).refusal().unwrap().to_string();
+        for message in [omitted["message"].as_str().unwrap(), &refused] {
+            let unread = message.find("implementation did not read as a parameter");
+            let missing = message.find(file);
+            assert!(unread.is_some() && unread < missing, "{version}: {message}");
+            assert!(!message.contains("could not be resolved"), "{message}");
         }
     }
 }

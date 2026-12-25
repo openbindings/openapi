@@ -482,7 +482,7 @@ fn parameter_defect(
                         } else {
                             "The Path Item's"
                         }),
-                        location,
+                        Message::word(&location),
                         first
                     );
                     return Ok(Some(ProfileFailure::with(PARAMETER_REPEATED, said)));
@@ -614,7 +614,7 @@ fn parameter_defect(
         if swagger && let Some(cause) = swagger_parameter_defect(&parameter, location) {
             return unusable(message!(
                 "The {} parameter {:?}{} {}.",
-                location,
+                Message::word(location),
                 name,
                 via(),
                 cause
@@ -627,7 +627,7 @@ fn parameter_defect(
             }
             return unusable(message!(
                 "The {} parameter {:?}{} declares neither schema nor content (OA31-023).",
-                location,
+                Message::word(location),
                 name,
                 via()
             ));
@@ -637,7 +637,7 @@ fn parameter_defect(
         {
             return unusable(message!(
                 "The {} parameter {:?} at {} {} (OA31-023).",
-                location,
+                Message::word(location),
                 name,
                 at(),
                 cause
@@ -1051,10 +1051,7 @@ impl Prepared {
 
     /// Diagnose a 3.2 additional method against the resolved Path Item.
     pub(crate) fn additional_method(&self, path: &str, token: &str) -> crate::stop::Stop {
-        use crate::{
-            Remedy,
-            stop::{quoted, refused_because},
-        };
+        use crate::{Remedy, stop::refused_because};
         let pointer = format!("/paths/{}", crate::request::pointer_token(path));
         let binding = Remedy::binding_data("/additionalMethod");
         let resolved = self
@@ -1089,7 +1086,7 @@ impl Prepared {
                 .chain
                 .iter()
                 .filter_map(|v| v.get("additionalOperations")?.get(method))
-                .map(|v| quoted(&v.location().pointer))
+                .map(|v| crate::needs::quoted_pointer(&v.location().pointer))
                 .collect::<Vec<_>>();
             return refused_because(
                 "ambiguous-path-item-merge",
@@ -1174,6 +1171,8 @@ impl Prepared {
         {
             let why = match cause.code() {
                 Code::ReferenceCycle => "leads into a reference cycle",
+                // The words of the pull's report (`needs`).
+                Code::IdentityCollision => "names two documents (OA32-010)",
                 _ => "does not resolve to a supplied Path Item",
             };
             let message = match reference.as_str() {
@@ -1328,7 +1327,9 @@ fn referenced_objects(
             check(control)?;
             let targets = (listed.iter())
                 .filter(|target| target.resource == id && !refused.contains(*target));
-            let targets: Vec<_> = targets.cloned().collect();
+            let targets: Vec<_> = (targets.take(document.layout_roots_left()))
+                .cloned()
+                .collect();
             if targets.is_empty() {
                 break;
             }
@@ -1910,7 +1911,10 @@ fn admission_failure(diagnostic: &Diagnostic, code: &'static str) -> Error {
         let remedy = diagnostic
             .resource_need()
             .and_then(|need| need.requested_uri())
-            .map_or_else(|| Remedy::description(pointer), Remedy::resource);
+            .map_or_else(
+                || Remedy::description(pointer),
+                |uri| Remedy::resource(crate::needs::without_userinfo(uri)),
+            );
         Error {
             refusal_class: declaration_class(diagnostic),
             ..Error::new(ErrorKind::Unreadable, code, remedy).with_message(cause.fixed("."))
@@ -1979,7 +1983,9 @@ fn admission_cause(
     if let Some(at) = diagnostic.location() {
         pointer.push_str(&at.pointer);
         if !pointer.is_empty() {
-            cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
+            cause = cause
+                .fixed(" at ")
+                .value(crate::needs::quoted_pointer(&pointer));
         }
         if diagnostic.reason()
             == Some(&DiagnosticReason::Yaml(
@@ -2003,7 +2009,9 @@ fn admission_cause(
             .value(at.end)
             .fixed(")");
     } else if !pointer.is_empty() {
-        cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
+        cause = cause
+            .fixed(" at ")
+            .value(crate::needs::quoted_pointer(&pointer));
     }
     (cause, pointer)
 }
@@ -2395,7 +2403,7 @@ fn profile(
     }
     let security_failure = missing_scheme.map(|diagnostic| ProfileFailure {
         remedy: diagnostic.resource_need().and_then(|n| n.requested_uri())
-            .map(|uri| Box::new(Remedy::resource(uri))),
+            .map(|uri| Box::new(Remedy::resource(crate::needs::without_userinfo(uri)))),
         class: Some(crate::RefusalClass::Unusable),
         ..ProfileFailure::said("operation-description-unavailable",
             "A security scheme needs an unavailable resource. Supply the missing security declaration.".into())
@@ -2418,7 +2426,12 @@ fn profile(
             if let Some(cause) = swagger_parameter_defect(&raw, &location) {
                 return Err(ProfileFailure::explained(
                     DECLARATION_UNUSABLE,
-                    message!("The {} parameter {:?} {}.", location, text("name"), cause),
+                    message!(
+                        "The {} parameter {:?} {}.",
+                        Message::word(&location),
+                        text("name"),
+                        cause
+                    ),
                     Remedy::description(raw.location().pointer),
                 ));
             }
@@ -2655,7 +2668,7 @@ fn profile(
                     TRACE_UNSENDABLE,
                     message!(
                         "TRACE cannot send the required {} parameter {:?} (OA31-109).",
-                        location,
+                        Message::word(location),
                         param.name()
                     ),
                     Remedy::description(raw.location().pointer),
@@ -2754,7 +2767,7 @@ fn profile(
                 let keys = declared.members().into_iter().flatten().map(|(key, _)| key);
                 ProfileFailure::explained(
                     "parameter-representation-unimplemented",
-                    message!("The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.", location, param.name(), Message::list(keys)),
+                    message!("The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.", Message::word(location), param.name(), Message::list(keys)),
                     Remedy::implementation("the declared parameter media"),
                 )
             })?;
@@ -2783,7 +2796,7 @@ fn profile(
                         class,
                         message!(
                             "The required {} parameter {:?} cannot be sent because ",
-                            location,
+                            Message::word(location),
                             param.name()
                         ),
                         raw.location().pointer,
@@ -2795,7 +2808,11 @@ fn profile(
                 }
             }
         } else if !styled {
-            let mut message = message!("The {} parameter {:?} declares ", location, param.name());
+            let mut message = message!(
+                "The {} parameter {:?} declares ",
+                Message::word(location),
+                param.name()
+            );
             message = match style.as_deref() {
                 Some(style) => message
                     .fixed("style ")
@@ -3163,81 +3180,82 @@ impl Malformed {
 impl Defect {
     /// What a report says of it.
     pub(crate) fn phrase(&self) -> Message {
+        use crate::needs::display_uri;
         match self {
             Self::Excluded(scheme, value) => message!(
                 "{:?} declares the http scheme {:?}, which the kind excludes (OA31-132)",
-                scheme,
+                display_uri(scheme),
                 value
             ),
             Self::Certificate(scheme) => message!(
                 "{:?} is a mutualTLS scheme, which needs a client certificate this implementation does not hold (OA31-098)",
-                scheme
+                display_uri(scheme)
             ),
             Self::Undefined30(scheme) => message!(
                 "{:?} is a mutualTLS scheme, which OpenAPI 3.0 does not define (OA30-024, OA31-023)",
-                scheme
+                display_uri(scheme)
             ),
             Self::Undefined(name) => message!(
                 "{:?} names no security scheme the document declares (OA31-022)",
-                name
+                display_uri(name)
             ),
             Self::Unavailable(name) => message!(
                 "{:?} names a security scheme in a document that is not supplied (OA31-014)",
-                name
+                display_uri(name)
             ),
             Self::KeyPlace(scheme, place) => message!(
                 "the API key {:?} is in {:?}, and Swagger 2.0 defines only query and header (OA20-037)",
-                scheme,
+                display_uri(scheme),
                 place
             ),
             Self::Malformed(Malformed { scheme, fault, .. }) => match fault {
                 SchemeFault::Lacks(lacking) => message!(
                     "the security scheme {:?} has no valid {} (OA31-023)",
-                    scheme,
+                    display_uri(scheme),
                     Message::join(lacking.iter().map(|key| message!("{:?}", *key)), " or ")
                 ),
                 SchemeFault::Reference => message!(
                     "the security scheme {:?} is a reference that cannot be resolved to a security scheme (OA31-023)",
-                    scheme
+                    display_uri(scheme)
                 ),
                 SchemeFault::Name => message!(
                     "{:?} names no security scheme the document declares, and cannot be resolved as a reference (OA32-022, OA31-023)",
-                    scheme
+                    display_uri(scheme)
                 ),
             },
             Self::UnknownType(scheme, _) => message!(
                 "the security scheme {:?} has a type this implementation does not know",
-                scheme
+                display_uri(scheme)
             ),
             Self::Unread(scheme, _) => message!(
                 "the security scheme {:?} is a reference to an object that this implementation did not read as a security scheme",
-                scheme
+                display_uri(scheme)
             ),
             Self::KeyName(scheme) => {
                 message!(
                     "the API key {:?} declares a name that is not a token",
-                    scheme
+                    display_uri(scheme)
                 )
             }
             Self::KeyHeaderName(scheme, field) => message!(
                 "the API key {:?} declares the header name {:?}, which is not a token (OA31-098)",
-                scheme,
+                display_uri(scheme),
                 field
             ),
             Self::KeyHeader(scheme, field) => message!(
                 "the API key {:?} goes in the header {:?}, which an API key cannot use (OA31-104, OA31-108, OA31-114)",
-                scheme,
+                display_uri(scheme),
                 field
             ),
             Self::QueryOccupied(scheme, name) => message!(
                 "the query API key {:?} cannot add {:?} to the query the Paths key supplies (OA31-098)",
-                scheme,
+                display_uri(scheme),
                 name
             ),
             Self::Shared(location, name) => {
                 message!(
                     "two of its credentials go in the {} {:?} (OA31-098)",
-                    location,
+                    Message::word(location),
                     name
                 )
             }
@@ -3270,12 +3288,12 @@ fn undetermined_scheme(
         let what = if authored.get("$ref").is_some() {
             message!(
                 "The reference of the security scheme {:?}",
-                &requirement.name
+                crate::needs::display_uri(&requirement.name)
             )
         } else {
             message!(
                 "{:?} names no security scheme the document declares, and as a reference it",
-                &requirement.name
+                crate::needs::display_uri(&requirement.name)
             )
         };
         Some(NoProfile::Unsupported(ProfileFailure {
@@ -3766,7 +3784,8 @@ fn unusable_security(
                 ))
             });
         }
-        let names = alternative.schemes.keys().map(|n| message!("{:?}", n));
+        let names = (alternative.schemes.keys())
+            .map(|name| message!("{:?}", crate::needs::display_uri(name)));
         let phrases = Message::join(defects.iter().map(Defect::phrase), ", and ");
         said.push(if alternative.schemes.len() > 1 {
             message!("{}: {}", Message::join(names, " and "), phrases)
@@ -4012,7 +4031,7 @@ impl UnreadableFlow {
         if faults.is_empty() {
             faults.push(format!(
                 "the value at {} is not valid",
-                crate::stop::quoted(&pointer)
+                crate::needs::quoted_pointer(&pointer)
             ));
         }
         Self {
@@ -4032,7 +4051,7 @@ impl UnreadableFlow {
             } else {
                 "OAuth flow"
             },
-            crate::stop::quoted(&self.place),
+            crate::needs::quoted_pointer(&self.place),
             file.map_or_else(String::new, |file| format!(" in {file}")),
             self.fault
         )
@@ -4284,6 +4303,30 @@ mod tests {
                     _ => "requires resource bytes that have not been supplied",
                 }));
             }
+        }
+        // A member name in the pointer can be a URI, which no text shows with its userinfo.
+        let name = "https://user:hunter2@docs.example.test/a";
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Part", "version": "1"},
+            "components": {"parameters": {(name): {"$ref": "#/nowhere"}}}
+        });
+        let mut builder = DocumentBuilder::new(Default::default(), Default::default());
+        let entry = builder.add(crate::ResourceInput::anonymous(
+            document.to_string().into_bytes(),
+        ));
+        let document = builder.build(entry.unwrap()).unwrap();
+        let pointer = "/components/parameters/https:~1~1user:hunter2@docs.example.test~1a";
+        let site = document.protocol_at(pointer, ReferenceKind::Parameter);
+        let failed = document.resolve_protocol(&site.unwrap()).err().unwrap();
+        assert!(failed.location().unwrap().pointer.contains("hunter2"));
+        for error in [
+            admission_failure(&failed, "graph-admission"),
+            resource_admission(&failed, 1, ErrorKind::Unreadable),
+        ] {
+            let said = error.to_string();
+            let shown = "/components/parameters/https:~1~1docs.example.test~1a";
+            assert!(said.contains(shown) && !said.contains("hunter2"), "{said}");
         }
         // Two supplied resources at one identity: the cause's own class is passed on.
         let mut builder = DocumentBuilder::new(Default::default(), Default::default());

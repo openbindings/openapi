@@ -170,7 +170,7 @@ impl Needs {
             return;
         };
         let at = reference.location().pointer;
-        let pointer = crate::stop::quoted(&at);
+        let pointer = quoted_pointer(&at);
         self.first_pointer.get_or_insert(at);
         let reason = if let Some(uri) = diagnostic
             .resource_need()
@@ -191,16 +191,25 @@ impl Needs {
             dynamic_openapi_client::diagnostics::DiagnosticReason::IdentityCollision { previous },
         ) = diagnostic.reason()
         {
-            message!(
-                "The schema identifier {:?} referenced at {} is declared at both {:?} and {:?} (OA32-010).",
-                display_uri(spelling),
-                pointer,
-                previous.location().pointer,
-                diagnostic
-                    .location()
-                    .expect("located duplicate identity")
-                    .pointer
-            )
+            let first = &previous.location().pointer;
+            let second = &(diagnostic.location())
+                .expect("located duplicate identity")
+                .pointer;
+            if first.is_empty() && second.is_empty() {
+                message!(
+                    "The reference {:?} at {} names two documents (OA32-010).",
+                    display_uri(spelling),
+                    pointer
+                )
+            } else {
+                message!(
+                    "The schema identifier {:?} referenced at {} is declared at both {:?} and {:?} (OA32-010).",
+                    display_uri(spelling),
+                    pointer,
+                    first,
+                    second
+                )
+            }
         } else if diagnostic.code() == Code::MissingResourceBase {
             let resource = spelling.split('#').next().unwrap_or_default();
             if !resource.is_empty() {
@@ -241,7 +250,7 @@ impl Needs {
         let spelling = reference.as_str().unwrap_or_default();
         let root = schema.schema_resource_root();
         let at = reference.location().pointer;
-        let pointer = crate::stop::quoted(&at);
+        let pointer = quoted_pointer(&at);
         self.first_pointer.get_or_insert(at);
         // A private schema base has no URI the client can give the host in a
         // Bytes need. Keep the fragment-free name from the authored reference.
@@ -408,6 +417,40 @@ pub(crate) fn display_uri(uri: &str) -> String {
         masked.push_str(fragment);
     }
     masked
+}
+
+/// A JSON Pointer for a text. A member name in it can be a URI, as the key of an OpenAPI 3.2
+/// security requirement can (OA32-022), and is then written as [`display_uri`] writes it.
+pub(crate) fn display_pointer(pointer: &str) -> std::borrow::Cow<'_, str> {
+    if !pointer.contains('@') && !pointer.contains(":~1~1") {
+        return pointer.into();
+    }
+    let tokens = pointer.split('/').map(|token| {
+        let name = token.replace("~1", "/").replace("~0", "~");
+        if name.contains("://") || without_userinfo(&name) != name {
+            crate::request::pointer_token(&display_uri(&name))
+        } else {
+            token.to_owned()
+        }
+    });
+    tokens.collect::<Vec<_>>().join("/").into()
+}
+
+/// A pointer for a message, quoted. A pointer that is quoted before it is cleaned is one no more.
+pub(crate) fn quoted_pointer(pointer: &str) -> String {
+    crate::stop::quoted(&display_pointer(pointer))
+}
+
+/// A value for a message, whatever it is: a pointer as [`display_pointer`] writes it, and no URI
+/// with its userinfo.
+pub(crate) fn display_value(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.starts_with('/') && !value.starts_with("//") {
+        display_pointer(value)
+    } else if value.contains('@') {
+        without_userinfo(value).into()
+    } else {
+        value.into()
+    }
 }
 
 /// What the declarations a target depends on (OA31-023) need: its parameters at both
@@ -599,5 +642,28 @@ mod tests {
         ] {
             assert_eq!(without_userinfo(uri), expected);
         }
+    }
+    #[test]
+    fn a_pointer_names_no_uri_with_its_userinfo() {
+        for (pointer, expected) in [
+            (
+                "/security/0/https:~1~1user:secret@example.test~1a~0b.json?key=x#~1part",
+                "/security/0/https:~1~1example.test~1a~0b.json?key=<masked>#~1part",
+            ),
+            (
+                "/components/securitySchemes/https:~1~1user:secret@example.test/name",
+                "/components/securitySchemes/https:~1~1example.test/name",
+            ),
+            // Not a URI: a path with a query, and a member name with an `@`.
+            ("/paths/~1a@b?c=d/get", "/paths/~1a@b?c=d/get"),
+            ("/components/schemas/a@b", "/components/schemas/a@b"),
+        ] {
+            assert_eq!(display_pointer(pointer), expected);
+            assert_eq!(display_value(pointer), expected);
+        }
+        assert_eq!(
+            display_value("https://user:secret@example.test/a?b=c"),
+            "https://example.test/a?b=c"
+        );
     }
 }

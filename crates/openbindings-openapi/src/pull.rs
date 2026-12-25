@@ -3926,7 +3926,7 @@ impl<'a> Pull<'a> {
                 Ok(_) => (unit.operation.value().get("$ref")).map(|r| r.location().pointer),
             };
             if let Some(at) = at {
-                details.insert("declaration", J::Str(at));
+                details.insert("declaration", J::str(&crate::needs::display_pointer(&at)));
             }
         }
         details.insert("target", J::str(&unit.source_ref));
@@ -4565,7 +4565,23 @@ pub(crate) fn explained(
         .err()
         .filter(|failure| failure.code == reason);
     // What the profile says in full is the cause, unless a file that was not supplied comes first.
-    let told = needs.resources.is_empty() && failure.is_some_and(|failure| failure.complete);
+    // No file cures what this implementation did not read, so that is said before the file.
+    let whole = failure.filter(|failure| failure.complete);
+    if reason == "operation-description-unavailable"
+        && let Some(failure) = whole
+        && let Some(said) = &failure.message
+        && let Some(own) = &failure.remedy
+        && own.kind() == "implementation"
+        && let Some(uri) = needs.resources.first()
+    {
+        let mut message = Message::clone(said);
+        message.push(&message!(
+            " The operation also needs {:?}, which the source did not supply (OA31-016, OA31-020).",
+            crate::needs::display_uri(uri)
+        ));
+        return Ok((message, remedy, needs));
+    }
+    let told = needs.resources.is_empty() && whole.is_some();
     if reason == "operation-description-unavailable"
         && !told
         && let Some(cause) = needs.sentence()
@@ -4576,7 +4592,7 @@ pub(crate) fn explained(
         .and_then(|failure| failure.message.as_deref())
         .cloned()
         .unwrap_or_else(|| Message::from(reason::of(reason).said()));
-    if failure.is_some_and(|failure| failure.complete) {
+    if whole.is_some() {
         return Ok((message, remedy, needs));
     }
     // The request media or form at fault, by the target's profile.
@@ -5001,7 +5017,7 @@ fn schema_differences(
                     if let Some(name) = m.name.as_str() {
                         changes.push(format!(
                             "adds {}",
-                            crate::stop::quoted(&format!(
+                            crate::needs::quoted_pointer(&format!(
                                 "{path}/{}",
                                 name.replace('~', "~0").replace('/', "~1")
                             ))
@@ -5051,7 +5067,7 @@ fn schema_differences(
                         changes.push(format!(
                             "{verb} {} at {}",
                             listed(&names),
-                            crate::stop::quoted(&path)
+                            crate::needs::quoted_pointer(&path)
                         ));
                     }
                 }
@@ -5093,7 +5109,7 @@ fn schema_differences(
                     if path.is_empty() {
                         "the root schema".into()
                     } else {
-                        crate::stop::quoted(&path)
+                        crate::needs::quoted_pointer(&path)
                     }
                 ));
             }
@@ -5710,7 +5726,10 @@ fn needs_details(needs: &crate::needs::Needs) -> Row {
     if needs.omitted_constraint
         && let Some(pointer) = needs.pointer()
     {
-        details.insert("declaration", J::str(pointer));
+        details.insert(
+            "declaration",
+            J::str(&crate::needs::display_pointer(pointer)),
+        );
     }
     details
 }

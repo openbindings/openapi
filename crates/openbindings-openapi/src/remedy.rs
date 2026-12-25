@@ -39,7 +39,6 @@ macro_rules! remedies {
 
 impl Remedy {
     remedies! {
-        description: Description,
         source_data: SourceData,
         binding_data: BindingData,
         obi_document: ObiDocument,
@@ -50,6 +49,19 @@ impl Remedy {
         implementation: Implementation,
         service: Service,
         retry: Retry,
+    }
+
+    /// The pointer names no URI with its userinfo. Nothing looks a value up by it.
+    pub(crate) fn description(pointer: impl Into<Cow<'static, str>>) -> Self {
+        let mut target = pointer.into();
+        if let Cow::Owned(shown) = crate::needs::display_pointer(&target) {
+            target = Cow::Owned(shown);
+        }
+        Self {
+            kind: Kind::Description,
+            target,
+            stated: false,
+        }
     }
 
     pub(crate) fn resource(uri: impl AsRef<str>) -> Self {
@@ -89,7 +101,9 @@ impl Remedy {
         }
     }
 
-    /// The member, resource, setting, or feature to act on.
+    /// The member, resource, setting, or feature to act on. A pointer into the context is exact, so
+    /// that the host can set the value there. A scheme's name in it can then be a URI with userinfo
+    /// (OA32-022), which no message shows.
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -176,7 +190,8 @@ impl Remedy {
     }
 
     pub(crate) fn details(&self) -> serde_json_compat::Value {
-        serde_json_compat::json!({ "kind": self.kind(), "target": self.target() })
+        let target = crate::needs::display_value(self.target());
+        serde_json_compat::json!({ "kind": self.kind(), "target": target })
     }
 }
 

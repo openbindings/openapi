@@ -7,9 +7,9 @@ use sdk::{Call, TestCall};
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings::JsonValue;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, MessageSpan, OpenApi, Options};
 use serde_json_compat::{Value, json};
-use wire::{Seen, host};
+use wire::{Seen, host, no_host};
 
 const ORIGIN: &str = "https://reasons.example.test";
 
@@ -362,6 +362,29 @@ async fn a_host_setting_a_refusal_follows_is_named() {
             assert!(!message.contains("secret"));
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// A host that hides a credential hides it in the values of a message. A key as short as `q` must
+/// not cut letters out of the word `query`, so a location is this adapter's own wording.
+#[tokio::test]
+async fn a_parameter_location_is_wording_and_no_value() {
+    let data = sdk::source_data(&document("3.2.0"), None);
+    let binding = json!({"path": "/nobody", "method": "get"});
+    for location in ["path", "query", "header", "cookie", "querystring"] {
+        let request = sdk::request(KIND_32, &data, &binding, None);
+        let input = json!({location: {"x": "v"}}).to_string();
+        let provider = OpenApi::default().with_transport(no_host());
+        let (result, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{location}");
+        let why = why.unwrap();
+        // The helper checks every message that way.
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(refusal.code(), "parameter-undeclared", "{location}");
+        let said = format!("The operation declares no {location} parameter \"x\"");
+        assert!(refusal.message().unwrap().starts_with(&said), "{refusal}");
+        let spans = refusal.message_spans().unwrap();
+        assert_eq!(spans[1], MessageSpan::Fixed(location), "{refusal}");
     }
 }
 

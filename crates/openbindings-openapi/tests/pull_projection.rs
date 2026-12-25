@@ -4069,7 +4069,11 @@ async fn a_full_layout_keeps_operations_with_admitted_targets() {
         "string"
     );
     assert!(offer.operation("independent").is_object());
-    assert_eq!(offer.result["report"]["omitted"][0]["item"], "operations/b");
+    // The layout had no room for `b`, which is this implementation's limit.
+    let omitted = &offer.result["report"]["omitted"][0];
+    assert_eq!(omitted["item"], "operations/b");
+    assert_eq!(omitted["status"], "implementation-unsupported", "{omitted}");
+    assert_eq!(omitted["details"]["class"], "notSupported", "{omitted}");
 }
 
 #[tokio::test]

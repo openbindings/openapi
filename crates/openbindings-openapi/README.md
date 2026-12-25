@@ -419,9 +419,9 @@ SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds'
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 314 passes and 62 refusals, with 18 known differences,
+the 3.2 delta corpus's 394 vectors give 320 passes and 58 refusals, with 16 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 315 passes and 3 refusals.
+and the 2.0 delta corpus's 318 vectors give 316 passes and 2 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -518,7 +518,8 @@ where `final_uri` and `requested` are `String`s and `bytes` is a `Vec<u8>`.
 References find the resource at the requested URI. Its relative server URLs resolve
 against the final URI (OA31-090), still under the live-input rule, and so do a relative
 `$self` and, when it declares no `$self`, its relative `$ref`. Aliases grant no
-authority. The adapter does not fetch a description resource or follow its redirects
+authority. Two OpenAPI 3.2 documents whose `$self` gives one URI are both kept, and only what
+another document refers to by that URI is refused (OA32-010). The adapter does not fetch a description resource or follow its redirects
 to admit it, so a host that does not supply the final bytes, or supplies them without
 the alias, leaves the reference unresolved. This covers only admission, and the adapter
 can still follow redirects when it invokes a service. The client refuses an alias another
@@ -895,10 +896,12 @@ effective server unusable, pull excludes the operation under OA31-091. The
 An authored binding can call it with an explicit `server.baseUrl` (OA31-088).
 When pull cannot establish whether variable values make a usable URL, it reports
 `openbindings.openapi.server-profile-unimplemented` and names the server declaration.
-Under the Swagger 2.0 kind, a `basePath` that is not a plain path, such as the unrendered
-`{{AppSubUrl}}/api/v1` of a template, leaves every operation out as `invalid` with
+Under the Swagger 2.0 kind, a `basePath` that does not start with `/`, such as the unrendered
+`{{AppSubUrl}}/api/v1` of a template, or that holds `?`, `#` or a backslash, leaves every
+operation out as `invalid` with
 `openbindings.openapi.base-path-unusable`. Each omission has the same message and points
-to `/basePath`, so a host can show the cause once. A `host` that is no host with an optional
+to `/basePath`, so a host can show the cause once. Braces elsewhere are text of the path,
+since `basePath` has no templating (OA20-033). A `host` that is no host with an optional
 port, an empty one among them, is left out as `openbindings.openapi.server-url-unusable`
 (OA20-033), and an authored binding can still call it with an explicit `server.baseUrl`.
 An exception applies when every one of them names a
@@ -1611,7 +1614,10 @@ them and one branch. A single alternative is the schema itself. Bearer tokens an
 keys are `writeOnly` strings with a description of the credential. Basic asks for a
 plain string user name and a `writeOnly` string password. A declared server's branch is titled by its URL and carries the document's own
 `description` of it. Messages and other titles are fixed text whose only variable parts
-are canonical origins and scheme names; no response text and no secret appears. Every challenge is written
+are canonical origins and scheme names; no response text and no secret appears. A scheme's
+name can be a URI in OpenAPI 3.2 (OA32-022). A title and a message then show it without its
+userinfo and with the values of its query masked, while `security` and `credentials` in the
+schema hold it exactly, since an answer has to repeat it. Every challenge is written
 incrementally within `Options.result_bytes`; one that would not fit refuses with
 `ERR_REFUSED` and is never offered truncated.
 
@@ -1926,12 +1932,12 @@ context challenge appear in its schema.
 
 | Kind | Target |
 | --- | --- |
-| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. |
+| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. A member name in it that is a URI is shown without userinfo and with the values of its query masked, so such a target does not find the member by lookup. |
 | `sourceData` | JSON Pointer relative to the affected source's `data` value. Prefix it with the pointer to that source's `data` to locate it in the OBI document. |
 | `bindingData` | JSON Pointer relative to the affected binding's `data` value. Prefix it with the pointer to that binding's `data` to locate it in the OBI document. |
 | `obiDocument` | JSON Pointer relative to the OBI document, for example a held operation, schema, or binding key. |
 | `input` | JSON Pointer relative to the call's input value. A slot filled by a member map points into the input that the caller supplies. |
-| `context` | JSON Pointer relative to the context object for this invocation. |
+| `context` | JSON Pointer relative to the context object for this invocation. It is exact, since the host sets the value there. A scheme's name in it can be a URI with userinfo (OA32-022), so do not show it; the message has a form to show. |
 | `resource` | Resource URI or authored reference when a retrieval base is missing. |
 | `ruledLimit` | Rule identifier for a limit fixed by the kind. The diagnostic names what the limit stops. |
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |

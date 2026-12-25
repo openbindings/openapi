@@ -2219,7 +2219,7 @@ impl<'a> Projector<'a> {
                 let names = alternative
                     .schemes
                     .keys()
-                    .map(|s| crate::stop::quoted(s))
+                    .map(|name| crate::stop::quoted(&crate::needs::display_uri(name)))
                     .collect::<Vec<_>>()
                     .join(" and ");
                 let defects = alternative
@@ -2254,7 +2254,7 @@ impl<'a> Projector<'a> {
                 }
                 // The author chooses the names in the pointer, so it is said here in quotes.
                 message.push_str(" Correct the description at ");
-                message.push_str(&crate::stop::quoted(&flow.pointer));
+                message.push_str(&crate::needs::quoted_pointer(&flow.pointer));
                 if let Some(file) = &broken.file {
                     message.push_str(" in ");
                     message.push_str(file);

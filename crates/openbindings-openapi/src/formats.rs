@@ -71,7 +71,7 @@ pub(crate) fn problem(data: &BindingData<'_>, profile: &Profile) -> Option<(Mess
                 return Some((
                     message!(
                         "The binding's arrayFormat for the {} field {:?} cannot write its declared shapes (OA31-059).",
-                        at,
+                        Message::word(at),
                         field
                     ),
                     Remedy::binding_data(format!("/arrayFormat/{at}/{}", pointer_token(field))),
@@ -94,7 +94,7 @@ pub(crate) fn missing(at: &str, field: &str, format: ArrayFormat) -> (Message, R
     (
         message!(
             "The {} field {:?} needs {} in the binding data (OA31-059).",
-            at,
+            Message::word(at),
             field,
             format!(r#""arrayFormat": {choice}"#)
         ),
@@ -118,7 +118,7 @@ pub(crate) fn proposed(
                 continue;
             }
             if choice.formats.item_unrepresentable {
-                notes.push(("form-item-not-sendable", message!("The {} field {:?} has a declared array item that no form can write as one pair (OA32-030).", at, field).into(), None));
+                notes.push(("form-item-not-sendable", message!("The {} field {:?} has a declared array item that no form can write as one pair (OA32-030).", Message::word(at), field).into(), None));
                 continue;
             }
             let chosen = get(held.and_then(|b| b.array_format), at, field)
@@ -133,7 +133,7 @@ pub(crate) fn proposed(
                 let message = message!(
                     "Pull chose the array format {} for the {} field {:?} (OA31-059).{}",
                     Message::from(name(chosen)),
-                    at,
+                    Message::word(at),
                     field,
                     if others.is_empty() {
                         others

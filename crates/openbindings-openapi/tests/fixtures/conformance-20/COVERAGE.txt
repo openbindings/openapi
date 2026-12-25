@@ -7,4 +7,3 @@
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 Q20-052 profile swagger-profile-unimplemented -- This implementation sends no array inside an array. The refusal names the parameter.
 Q20-083 profile swagger-profile-unimplemented -- This implementation sends no array inside an array. It says so before it reads the value.
-Q20-153 profile base-path-unusable -- This implementation sends no basePath that holds braces.

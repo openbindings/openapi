@@ -17,6 +17,7 @@
 //! elected one. An alternative that would leave it without a value is neither elected without
 //! the caller's choice nor offered.
 use crate::Message;
+use crate::needs::display_uri;
 use crate::{
     DirectLoopback, Kind, Options,
     analysis::Profile,
@@ -341,7 +342,7 @@ fn unmatched(
     }
     let said = match set.iter().filter(|name| !logins.contains(&***name)).count() {
         0 if set.is_empty() => ", [], names".to_owned(),
-        0 => format!(", {}, names", Message::list(set)),
+        0 => format!(", {}, names", listed(set)),
         1 => " holds 1 name this operation has no usable login for, and names".to_owned(),
         n => format!(" holds {n} names this operation has no usable login for, and names"),
     };
@@ -518,7 +519,7 @@ pub(crate) fn select<'p>(
                         "credential-form-invalid",
                         message!(
                             "The credential for the security scheme {:?} at {:?} must be {} (OA31-101, OA31-127).",
-                            name,
+                            display_uri(name),
                             destination.canonical,
                             Message::from(family.form())
                         ),
@@ -657,7 +658,7 @@ pub(crate) fn select<'p>(
                 let named = if chosen.0.is_empty() {
                     "the anonymous security alternative".into()
                 } else {
-                    message!("the security alternative {}", Message::list(&chosen.0))
+                    message!("the security alternative {}", listed(&chosen.0))
                 };
                 let mut message = message!(
                     "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098).",
@@ -744,7 +745,7 @@ pub(crate) fn select<'p>(
             crate::analysis::TRACE_UNSENDABLE,
             message!(
                 "The security alternative {} needs a credential, which a TRACE request cannot carry (OA31-109).",
-                Message::list(names)
+                listed(names)
             ),
             crate::Remedy::context("/security"),
         ));
@@ -756,8 +757,12 @@ pub(crate) fn select<'p>(
     if !missing.is_empty() {
         check_totals(adds(Some(index)))?;
         // A credential under any name of a group is enough.
-        let missing = (missing.into_iter())
-            .map(|g| Message::join(g.iter().map(|name| message!("{:?}", name)), " or "));
+        let missing = (missing.into_iter()).map(|g| {
+            Message::join(
+                g.iter().map(|name| message!("{:?}", display_uri(name))),
+                " or ",
+            )
+        });
         let said = message!(
             "Supply what the chosen security alternative still needs, the credential for {}, for ",
             Message::join(missing, " and for ")
@@ -797,7 +802,7 @@ pub(crate) fn select<'p>(
                 "credential-unsendable",
                 message!(
                     "The credential for the security scheme {:?} is an empty string, and the query parameter {:?} that it supplies admits one only with allowEmptyValue: true (Swagger 2.0 §6.4.9, OA20-024).",
-                    name,
+                    display_uri(name),
                     parameter
                 ),
                 crate::Remedy::context(credential_pointer(&destination.canonical, name)),
@@ -819,7 +824,7 @@ fn selected_credential(
             "credential-absent",
             message!(
                 "Context holds no credential for the security scheme {:?} at the destination.",
-                name
+                display_uri(name)
             ),
             crate::Remedy::context(credential_pointer(&destination.canonical, name)),
         )
@@ -832,7 +837,7 @@ fn selected_credential(
             "credential-unsendable",
             message!(
                 "The credential for the security scheme {:?} cannot be sent: {} (OA31-101).",
-                name,
+                display_uri(name),
                 Message::from(family.unsendable())
             ),
             crate::Remedy::context(credential_pointer(&destination.canonical, name)),
@@ -840,6 +845,12 @@ fn selected_credential(
     })
 }
 
+/// Scheme names for a message. In OpenAPI 3.2 one can be a reference (OA32-022).
+fn listed(names: impl IntoIterator<Item = impl AsRef<str>>) -> Message {
+    Message::list(names.into_iter().map(|name| display_uri(name.as_ref())))
+}
+
+/// Exact, since the host sets the credential there.
 pub(crate) fn credential_pointer(origin: &str, scheme: &str) -> String {
     format!(
         "/credentials/{}/{}",
@@ -995,7 +1006,8 @@ fn challenge(
         let title = if names.is_empty() {
             "No credentials".to_owned()
         } else {
-            names.join(" and ")
+            let shown: Vec<_> = names.iter().map(|name| display_uri(name)).collect();
+            shown.join(" and ")
         };
         challenge.branch(
             &title,

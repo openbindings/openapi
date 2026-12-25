@@ -933,7 +933,7 @@ fn compared_headers(headers: &[(String, Vec<u8>)], agent_supplied: bool) -> Vec<
             if n == "content-type"
                 && media(&v).is_some_and(|(essence, _)| essence == "multipart/form-data")
             {
-                (n, b"multipart/form-data".to_vec())
+                (n, without_boundary(&v))
             } else {
                 (n, v)
             }
@@ -946,11 +946,31 @@ fn compared_headers(headers: &[(String, Vec<u8>)], agent_supplied: bool) -> Vec<
     out
 }
 
-/// The parts of `multipart/form-data` content: each part's header lines and content.
+/// A multipart media type without its `boundary` parameter.
+fn without_boundary(value: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(value);
+    let mut kept = text.split(';').map(str::trim).filter(|parameter| {
+        let name = parameter.split('=').next().unwrap_or_default();
+        !name.trim().eq_ignore_ascii_case("boundary")
+    });
+    let essence = kept.next().unwrap_or_default().to_ascii_lowercase();
+    let mut out = vec![essence];
+    out.extend(kept.map(str::to_owned));
+    out.join("; ").into_bytes()
+}
+
 /// One header field line: its lowercase name and its value.
 type Field = (String, Vec<u8>);
 /// One multipart part: its header lines and its content.
-type Part = (Vec<Field>, Vec<u8>);
+type Part = (Vec<Field>, Content);
+#[derive(Debug, PartialEq)]
+enum Content {
+    Octets(Vec<u8>),
+    Parts(Vec<Part>),
+}
+/// The parts of multipart content: each part's header lines and content. Content that is multipart
+/// itself is its parts, and its `Content-Type` stands without the boundary, since a boundary counts
+/// at no level (the 3.2 corpus's README).
 fn parts(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
     let delimiter = format!("--{boundary}").into_bytes();
     let find = |from: usize| {
@@ -969,7 +989,7 @@ fn parts(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
         let next = find(at)?;
         let part = &body[at..next.checked_sub(2)?];
         let split = part.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let headers = part[..split]
+        let mut headers: Vec<Field> = part[..split]
             .split(|&b| b == b'\n')
             .filter(|l| !l.is_empty())
             .map(|line| {
@@ -984,7 +1004,18 @@ fn parts(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
                 )
             })
             .collect();
-        out.push((headers, part[split + 4..].to_vec()));
+        let body = &part[split + 4..];
+        let kind = headers.iter_mut().find(|(name, _)| name == "content-type");
+        let nested = kind.and_then(|(_, value)| match media(value)? {
+            (essence, Some(boundary)) if essence.starts_with("multipart/") => {
+                let inner = parts(body, &boundary)?;
+                *value = without_boundary(value);
+                Some(inner)
+            }
+            _ => None,
+        });
+        let content = nested.map_or_else(|| Content::Octets(body.to_vec()), Content::Parts);
+        out.push((headers, content));
         at = next + delimiter.len();
     }
 }
@@ -3206,5 +3237,18 @@ fn request_equality_ignores_escape_case_and_header_order() {
     let other = b"--Y\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--Y--\r\n";
     assert_eq!(parts(body, "X"), parts(other, "Y"));
     assert!(parts(body, "X").is_some_and(|p| p.len() == 1));
+    // The boundary of nested content counts as little, and everything else in it does count.
+    let nested = |boundary: &str, media: &str, item: &str| {
+        let body = format!(
+            "--X\r\nContent-Type: {media}; boundary={boundary}\r\n\r\n--{boundary}\r\n\
+             Content-Type: text/plain\r\n\r\n{item}\r\n--{boundary}--\r\n\r\n--X--\r\n"
+        );
+        parts(body.as_bytes(), "X").unwrap()
+    };
+    let mixed = nested("In", "multipart/mixed", "1");
+    assert_eq!(mixed, nested("Other", "multipart/mixed", "1"));
+    assert_ne!(mixed, nested("In", "multipart/mixed", "2"));
+    assert_ne!(mixed, nested("In", "multipart/related", "1"));
+    assert_ne!(mixed, nested("In", "multipart/mixed; type=a", "1"));
     let _ = JsonKind::Null;
 }

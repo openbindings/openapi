@@ -50,6 +50,26 @@ pub(crate) const fn holes(template: &str) -> usize {
 pub(crate) trait Part {
     fn add(&self, to: &mut Message, quoted: bool);
 }
+impl Part for str {
+    fn add(&self, to: &mut Message, quoted: bool) {
+        let shown = crate::needs::display_value(self);
+        if quoted {
+            to.push_value(&crate::stop::quoted(&shown));
+        } else {
+            to.push_value(&shown);
+        }
+    }
+}
+macro_rules! texts {
+    ($($text:ty),+) => {
+        $(impl Part for $text {
+            fn add(&self, to: &mut Message, quoted: bool) {
+                str::add(self, to, quoted);
+            }
+        })+
+    };
+}
+texts!(String, std::borrow::Cow<'_, str>);
 macro_rules! values {
     ($($value:ty),+) => {
         $(impl Part for $value {
@@ -63,14 +83,7 @@ macro_rules! values {
         })+
     };
 }
-values!(
-    str,
-    String,
-    std::borrow::Cow<'_, str>,
-    usize,
-    u16,
-    crate::Diagnostic
-);
+values!(usize, u16, crate::Diagnostic);
 impl Part for Message {
     fn add(&self, to: &mut Message, _: bool) {
         to.push(self);
@@ -104,6 +117,33 @@ impl Message {
         }
         message.push_str(rest);
         message
+    }
+
+    /// A word that OpenAPI defines, a parameter's location or a style, as fixed text wherever
+    /// the caller took it from. A value here would lose letters when a host hides a credential
+    /// that is as short as one of them. Any other text stays a value.
+    pub fn word(text: &str) -> Self {
+        const WORDS: [&str; 15] = [
+            "path",
+            "query",
+            "querystring",
+            "header",
+            "cookie",
+            "body",
+            crate::binding::FORM_DATA,
+            crate::binding::FILE_NAMES,
+            "form",
+            "simple",
+            "label",
+            "matrix",
+            "spaceDelimited",
+            "pipeDelimited",
+            "deepObject",
+        ];
+        match WORDS.into_iter().find(|word| *word == text) {
+            Some(word) => word.into(),
+            None => Self::default().value(text),
+        }
     }
 
     pub fn fixed(mut self, text: &'static str) -> Self {
