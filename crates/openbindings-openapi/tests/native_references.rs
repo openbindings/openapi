@@ -4,7 +4,7 @@ mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 
-use openbindings::{ConformantDocument, native_draft as nd};
+use openbindings::{ConformantDocument, native_references as nd};
 use openbindings_invocation::{BindingRequest, CancellationToken, OperationRequest};
 use openbindings_openapi::{ErrorKind, KIND_31, OpenApi, Preflight};
 use openbindings_source_pull::{
@@ -40,7 +40,7 @@ fn proof(server: &str, media: &str) -> ConformantDocument {
     });
     nd::assess(
         CONSUMER.as_bytes(),
-        vec![nd::Resource::Present {
+        vec![nd::NativeResource::Present {
             uri: "urn:catalog".into(),
             bytes: carrier.to_string().into_bytes(),
         }],

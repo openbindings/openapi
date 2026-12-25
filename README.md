@@ -1,7 +1,7 @@
 The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invokes bindings through the OpenBindings SDK. It uses [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`aa7bffa25ac9e4bf04134110f615536666403b97` and the independent client at
+`8ff289d1aafc5588f82e5004e8017ae0cc4d4d1d` and the independent client at
 `c8d90e9b1d61183978fdd04a6166f22e48540776`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
