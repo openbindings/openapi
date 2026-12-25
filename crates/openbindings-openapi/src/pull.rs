@@ -4565,7 +4565,23 @@ pub(crate) fn explained(
         .err()
         .filter(|failure| failure.code == reason);
     // What the profile says in full is the cause, unless a file that was not supplied comes first.
-    let told = needs.resources.is_empty() && failure.is_some_and(|failure| failure.complete);
+    // No file cures what this implementation did not read, so that is said before the file.
+    let whole = failure.filter(|failure| failure.complete);
+    if reason == "operation-description-unavailable"
+        && let Some(failure) = whole
+        && let Some(said) = &failure.message
+        && let Some(own) = &failure.remedy
+        && own.kind() == "implementation"
+        && let Some(uri) = needs.resources.first()
+    {
+        let mut message = Message::clone(said);
+        message.push(&message!(
+            " The operation also needs {:?}, which the source did not supply (OA31-016, OA31-020).",
+            crate::needs::display_uri(uri)
+        ));
+        return Ok((message, remedy, needs));
+    }
+    let told = needs.resources.is_empty() && whole.is_some();
     if reason == "operation-description-unavailable"
         && !told
         && let Some(cause) = needs.sentence()
@@ -4576,7 +4592,7 @@ pub(crate) fn explained(
         .and_then(|failure| failure.message.as_deref())
         .cloned()
         .unwrap_or_else(|| Message::from(reason::of(reason).said()));
-    if failure.is_some_and(|failure| failure.complete) {
+    if whole.is_some() {
         return Ok((message, remedy, needs));
     }
     // The request media or form at fault, by the target's profile.

@@ -719,6 +719,47 @@ async fn a_declaration_nothing_typed_is_this_implementations_limit() {
     }
 }
 
+/// Beside a file that was not supplied, the object this implementation did not read is named first,
+/// since the file does not cure it. The file follows, and the remedy names it.
+#[tokio::test]
+async fn an_unread_declaration_is_named_before_a_missing_file() {
+    let file = "https://files.example.test/pet.json";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let parameter = |name: &str| json!({"in": "query", "name": name, "schema": {}});
+        let api = json!({"openapi": version, "info": {"title": "Parts", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "x-parts": {"a": {"$ref": "#/x-parts/b"}, "b": parameter("b"),
+                "c": {"$ref": "#/x-parts/d"}, "d": parameter("d"), "pad": "p".repeat(1 << 13)},
+            "paths": {"/x": {"get": {"operationId": "send",
+                "parameters": [{"$ref": "#/x-parts/a"}, {"$ref": "#/x-parts/c"}],
+                "responses": {"200": {"description": "ok",
+                    "content": {"application/json": {"schema": {"$ref": file}}}}}}}}});
+        let mut options = Options::default();
+        options.result_bytes = api.to_string().len();
+        let provider = OpenApi::new(options).unwrap();
+        let data = sdk::source_data(&api, None);
+        let pulled = sdk::result_json(&sdk::pulled(&provider, kind, &data).await);
+        let omitted = &pulled["report"]["omitted"][0];
+        let remedy = &omitted["details"]["remedy"];
+        assert_eq!(remedy["kind"], "resource", "{version}: {pulled}");
+        assert_eq!(remedy["target"], file, "{version}: {pulled}");
+        let seen = Seen::default();
+        let provider = provider.with_transport(host(seen.clone()));
+        let binding = json!({"path": "/x", "method": "get"});
+        let request = sdk::request(kind, &data, &binding, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{version}");
+        assert!(seen.borrow().is_empty(), "{version}");
+        let refused = sdk::openapi(&why.unwrap()).refusal().unwrap().to_string();
+        for message in [omitted["message"].as_str().unwrap(), &refused] {
+            let unread = message.find("implementation did not read as a parameter");
+            let missing = message.find(file);
+            assert!(unread.is_some() && unread < missing, "{version}: {message}");
+            assert!(!message.contains("could not be resolved"), "{message}");
+        }
+    }
+}
+
 /// An object left unread as a parameter is still a wrong reference for a login that names it: what
 /// this implementation did not read is judged by the kind of object the reference expects.
 #[tokio::test]
