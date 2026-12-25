@@ -2225,14 +2225,22 @@ async fn an_operation_that_holds_a_reference_names_what_it_points_to() {
 }
 
 #[tokio::test]
-async fn a_whole_query_under_a_range_is_not_read_as_text() {
-    for range in ["*/*", "text/*"] {
+async fn a_whole_query_under_a_range_is_read_as_a_parameter_is() {
+    for (range, text) in [("*/*", true), ("text/*", true), ("application/*", false)] {
         let api = description(
             "3.2.0",
             json!({"/items":{"get":{"parameters":[{"in":"querystring","name":"filter","content":{(range):{}}}],"responses":empty()}}}),
             json!({}),
         );
-        let row = omitted(&report(KIND_32, &api).await, "/paths/~1items/get");
+        let report = report(KIND_32, &api).await;
+        // `*/*` and `text/*` are text, and any other range is malformed (OA32-014).
+        if text {
+            let said = &report["added"][0]["lossy"][0]["message"];
+            let cause = format!("content under {range}, which is read as text/plain (OA31-063)");
+            assert!(said.as_str().unwrap().contains(&cause), "{report}");
+            continue;
+        }
+        let row = omitted(&report, "/paths/~1items/get");
         assert_eq!(row["rule"], "OA31-023", "{row}");
         let cause = format!("media range \"{range}\" where content requires a media type");
         assert!(row["message"].as_str().unwrap().contains(&cause), "{row}");

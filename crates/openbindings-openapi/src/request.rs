@@ -1159,7 +1159,7 @@ fn form_member_defined(value: JsonRef<'_>, style: Option<&QueryStyle>) -> bool {
 }
 
 /// Supplied fields and known query occupancy. Even before input, a required
-/// JSON query or a mapped constant occupies the query on every sendable call.
+/// whole query that is no form, or a mapped constant, occupies the query on every sendable call.
 /// An optional parameter without a known value is still open at preflight, which holds only a
 /// member map's constants: `known` is whether `native` is a call's whole request.
 pub(crate) fn emitted(
@@ -1225,7 +1225,7 @@ pub(crate) fn emitted(
         return Err(value_problem(
             "querystring",
             name,
-            "the Paths key already supplies a query and a JSON text must occupy the entire query (OA32-014)".into(),
+            "the Paths key already supplies a query, and its content must be the entire query (OA32-014)".into(),
             native.map_or_else(|| Remedy::description("/parameters"), |n| n.parameter_remedy("querystring", Some(name))),
         ));
     }
@@ -1307,9 +1307,11 @@ pub(crate) fn parameter_fields(
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let formats = data.and_then(|d| d.array_format);
+    let encoded = data.is_some_and(|d| d.query_encoded);
     let query_parts = data.and_then(|d| d.query_part_media);
     if let Some(query) = &profile.whole_query
-        && let Some((_, _, value, _)) = native.parameters.iter().find(|p| p.0 == "querystring")
+        && let Some((_, name, value, origin)) =
+            native.parameters.iter().find(|p| p.0 == "querystring")
     {
         if let Some(parts) = query_parts {
             crate::form::check_choices(query.view(), false, parts)?;
@@ -1326,6 +1328,19 @@ pub(crate) fn parameter_fields(
                 remedy,
             ));
         }
+        if let Some(member) = query.string_for_form(*value, query_parts) {
+            return Err(crate::stop::classified(
+                "body-unsendable",
+                message!(
+                    "The form member {:?} cannot be sent: it holds a nested form, which is written from an object, and its value is a string whose schema declares no contentEncoding (OA32-030).",
+                    member
+                ),
+                crate::RefusalClass::CannotBeSent,
+                origin
+                    .remedy("querystring", name)
+                    .member(&pointer_token(&member)),
+            ));
+        }
     }
     let choices: Vec<_> = crate::binding::part_entries(query_parts).collect();
     let mut input = Some(input);
@@ -1334,52 +1349,74 @@ pub(crate) fn parameter_fields(
     let content = native.body.is_some() || native.form;
     let typed =
         |name: &str| content && profile.content_type.is_some() && name.eq_ignore_ascii_case(FIELD);
-    let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
-        if location == ParameterLocation::Header && typed(name) {
-            return;
-        }
-        input = input.take().map(|input| {
-            if location == ParameterLocation::QueryString && profile.whole_query.is_some() {
-                let fields: Vec<_> = value
-                    .members()
-                    .into_iter()
-                    .flatten()
-                    .map(|(field, value)| (field.to_owned(), value))
-                    .collect();
-                return crate::form::send_fields(
-                    input,
-                    Some(name),
-                    &fields,
-                    |name| crate::form::chosen(&choices, name),
-                    None,
-                    formats,
-                    true,
-                );
+    let (values, totals) = checked(
+        native,
+        profile,
+        encoded,
+        limits,
+        control,
+        |location, name, value| {
+            if location == ParameterLocation::Header && typed(name) {
+                return;
             }
-            if location == ParameterLocation::Header
-                && name.eq_ignore_ascii_case("accept")
-                && let Some(accept) = &native.accept
-            {
-                return input.parameter_exact(location, name, accept);
-            }
-            // A content coding describes the content, which a redirect to another origin
-            // keeps, so it is no secret (OA31-115).
-            let input = if location == ParameterLocation::Header
-                && !name.eq_ignore_ascii_case("content-encoding")
-            {
-                input.sensitive_parameter(location, name, &HeaderParameter(value))
-            } else {
-                input.parameter_exact(location, name, value)
-            };
-            if location == ParameterLocation::Query
-                && let Some(f) = crate::formats::get(formats, "query", name)
-            {
-                input.array_format(f)
-            } else {
-                input
-            }
-        });
-    })?;
+            input = input.take().map(|input| {
+                let value = match value {
+                    Given::Value(value) => value,
+                    Given::Content(content) => {
+                        let accept = native.accept.as_ref().filter(|_| {
+                            location == ParameterLocation::Header
+                                && name.eq_ignore_ascii_case("accept")
+                        });
+                        let content = match accept.and_then(Value::as_str) {
+                            Some(accept) => accept.as_bytes().to_vec(),
+                            None => content,
+                        };
+                        return input.serialized_parameter(location, name, content);
+                    }
+                    Given::Encoded(query) => return input.encoded_querystring(name, query),
+                };
+                if location == ParameterLocation::QueryString && profile.whole_query.is_some() {
+                    let fields: Vec<_> = value
+                        .members()
+                        .into_iter()
+                        .flatten()
+                        .map(|(field, value)| (field.to_owned(), value))
+                        .collect();
+                    return crate::form::send_fields(
+                        input,
+                        Some(name),
+                        &fields,
+                        |name| crate::form::chosen(&choices, name),
+                        None,
+                        formats,
+                        true,
+                    );
+                }
+                if location == ParameterLocation::Header
+                    && name.eq_ignore_ascii_case("accept")
+                    && let Some(accept) = &native.accept
+                {
+                    return input.parameter_exact(location, name, accept);
+                }
+                // A content coding describes the content, which a redirect to another origin
+                // keeps, so it is no secret (OA31-115).
+                let input = if location == ParameterLocation::Header
+                    && !name.eq_ignore_ascii_case("content-encoding")
+                {
+                    input.sensitive_parameter(location, name, &HeaderParameter(value))
+                } else {
+                    input.parameter_exact(location, name, value)
+                };
+                if location == ParameterLocation::Query
+                    && let Some(f) = crate::formats::get(formats, "query", name)
+                {
+                    input.array_format(f)
+                } else {
+                    input
+                }
+            });
+        },
+    )?;
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
     let untyped = (profile.content_type.as_ref())
@@ -1466,14 +1503,15 @@ pub(crate) fn body_undeclared(what: &'static str) -> Stop {
 /// binding supplies (`constants`, the native request [`mapped`] takes from no input): a
 /// constant that cannot be sent, or that leaves a required parameter undefined, refuses
 /// every call, whatever its input. A parameter a member fills is not judged here. Returns
-/// what the client counts of the constants ([`Totals`]).
+/// what the client counts of the constants ([`Totals`]). `encoded` as in [`checked`].
 pub(crate) fn constants(
     constants: &Native<'_>,
     profile: &Profile,
+    encoded: bool,
     limits: &Limits,
     control: &dyn WorkControl,
 ) -> Result<Totals, Stop> {
-    let (values, totals) = checked(constants, profile, limits, control, |_, _, _| {})?;
+    let (values, totals) = checked(constants, profile, encoded, limits, control, |_, _, _| {})?;
     for (location, name, _, _) in &constants.parameters {
         let compared = if *location == "header" {
             Cow::Owned(name.to_ascii_lowercase())
@@ -1532,6 +1570,16 @@ enum Presence {
 
 const NONEMPTY_QUERY_EXAMPLE: &str = " Supply an object with a scalar member.";
 
+/// What the client takes for one parameter.
+enum Given<'a> {
+    /// The logical value, which the client writes.
+    Value(&'a Value),
+    /// Content that this adapter has written.
+    Content(Vec<u8>),
+    /// A whole query that is already percent-encoded.
+    Encoded(String),
+}
+
 /// The parameters that contribute something or supply an empty style object, by location
 /// and the name they compare by.
 type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
@@ -1544,13 +1592,15 @@ type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
 /// Returns which parameters contribute something or supply empty style objects, and
-/// what the client counts of their names and values ([`Totals`]).
+/// what the client counts of their names and values ([`Totals`]). `encoded`: a whole query's
+/// content is already percent-encoded.
 fn checked<'n>(
     native: &'n Native<'_>,
     profile: &Profile,
+    encoded: bool,
     limits: &Limits,
     control: &dyn WorkControl,
-    mut place: impl FnMut(ParameterLocation, &str, &Value),
+    mut place: impl FnMut(ParameterLocation, &str, Given<'_>),
 ) -> Result<(ParameterValues<'n>, Totals), Stop> {
     // This implementation's bound on the parameters one request names, which OA31-006
     // permits.
@@ -1566,9 +1616,13 @@ fn checked<'n>(
         ));
     }
     let mut totals = Totals::default();
-    let mut place_value = |location, name: &str, value: &Value| {
+    let mut place_value = |location, name: &str, value: Given<'_>| {
         totals.text(name.len());
-        totals.value(value);
+        match &value {
+            Given::Value(value) => totals.value(value),
+            Given::Content(content) => totals.text(content.len()),
+            Given::Encoded(query) => totals.text(query.len()),
+        }
         place(location, name, value);
     };
     // The parameters that contribute something: a null value, an empty array and an empty
@@ -1800,18 +1854,29 @@ fn checked<'n>(
             ("limits.document_bytes", limits.document_bytes)
         };
         if let Some(Some(content)) = content {
-            let represented = represented(
+            let written = representation(
                 *value,
-                content,
+                content.representation,
                 location,
                 profile.kind,
                 limits,
                 budget,
                 limit,
             )
-            .and_then(|text| client_value(&text, limits));
-            let value = represented.map_err(unsendable)?;
-            place_value(parameter_location, name, &value);
+            .map_err(unsendable)?;
+            let given = if encoded && *location == "querystring" {
+                Given::Encoded(encoded_query(written.octets()).map_err(unsendable)?)
+            } else if content.written {
+                let value = written
+                    .json()
+                    .and_then(|text| client_value(&text, limits))
+                    .map_err(unsendable)?;
+                place_value(parameter_location, name, Given::Value(&value));
+                continue;
+            } else {
+                Given::Content(written.into_octets())
+            };
+            place_value(parameter_location, name, given);
             continue;
         }
         if *location == "querystring" && value.kind() != JsonKind::Object {
@@ -1837,7 +1902,7 @@ fn checked<'n>(
                 ));
             }
             let value = crate::form::canonical_field(*value, limits).map_err(unsendable)?;
-            place_value(parameter_location, name, &value);
+            place_value(parameter_location, name, Given::Value(&value));
             continue;
         }
         // 3.1 leaves a scalar or array under `deepObject` undefined, which OA31-059 fills in.
@@ -1875,7 +1940,7 @@ fn checked<'n>(
                 })
         {
             let value = client_value(&value.text(), limits).map_err(unsendable)?;
-            place_value(parameter_location, name, &value);
+            place_value(parameter_location, name, Given::Value(&value));
             continue;
         }
         // A `simple` path expansion that is empty names another resource.
@@ -1908,7 +1973,7 @@ fn checked<'n>(
             let value = collected(*value, array, location, name, limits, budget, limit)
                 .and_then(|text| client_value(&text, limits))
                 .map_err(unsendable)?;
-            place_value(parameter_location, name, &value);
+            place_value(parameter_location, name, Given::Value(&value));
             continue;
         }
         // A query value holding its style's delimiter cannot be sent, and under
@@ -1926,7 +1991,7 @@ fn checked<'n>(
         let value = canonical(*value, location, query, limits, budget, limit)
             .and_then(|text| client_value(&text, limits))
             .map_err(unsendable)?;
-        place_value(parameter_location, name, &value);
+        place_value(parameter_location, name, Given::Value(&value));
     }
     Ok((values, totals))
 }
@@ -2596,46 +2661,49 @@ pub(crate) fn ascii_field_value(value: &[u8]) -> bool {
         && !value.last().is_some_and(|b| b" \t".contains(b))
 }
 
-/// A `content` parameter's value as the JSON text the client takes for it (OA31-063): under
-/// JSON, its compact JSON text, which the client writes as it is; under text, a JSON string
-/// of a string's characters or a number's or boolean's text. The client percent-encodes
-/// the representation once in a path, form-serializes it in a query and sends it as it is
-/// in a header or cookie. A cookie representation must be cookie-octets (OA31-072).
-fn represented(
-    value: JsonRef<'_>,
-    content: Representation,
-    location: &str,
-    kind: Kind,
-    limits: &Limits,
-    budget: &mut usize,
-    limit: (&'static str, usize),
-) -> Result<String, ValueProblem> {
-    let (representation, json) =
-        representation(value, content, location, kind, limits, budget, limit)?;
-    if location == "cookie" && !crate::analysis::cookie_octets(&representation) {
-        return Err(if json && representation.contains('"') {
-            crate::analysis::QUOTED_JSON_COOKIE
-        } else {
-            "it holds a character a cookie cannot carry (OA31-072)"
+/// A `content` parameter's representation.
+enum Written<'v> {
+    /// Compact JSON text, which the client takes and writes as it is.
+    Json(String),
+    Text(Cow<'v, str>),
+    Octets(Vec<u8>),
+}
+impl Written<'_> {
+    fn octets(&self) -> &[u8] {
+        match self {
+            Self::Json(text) => text.as_bytes(),
+            Self::Text(text) => text.as_bytes(),
+            Self::Octets(octets) => octets,
         }
-        .into());
     }
-    Ok(if json {
-        representation.into_owned()
-    } else {
-        serde_json_compat::to_string(representation.as_ref()).map_err(|_| SURROGATE)?
-    })
+    fn into_octets(self) -> Vec<u8> {
+        match self {
+            Self::Json(text) => text.into_bytes(),
+            Self::Text(text) => text.into_owned().into_bytes(),
+            Self::Octets(octets) => octets,
+        }
+    }
+    /// The JSON text of the value from which the client writes this representation itself.
+    fn json(self) -> Result<String, ValueProblem> {
+        match self {
+            Self::Json(text) => Ok(text),
+            Self::Text(text) => serde_json_compat::to_string(&*text).map_err(|_| SURROGATE.into()),
+            Self::Octets(_) => unreachable!("the client writes no octets itself"),
+        }
+    }
 }
 
-/// A `content` parameter's representation, and whether it is JSON text. `Err` with why it
-/// cannot be sent: an array or object under text (OA31-063), a non-ASCII string under text
-/// without `charset=utf-8` in a header or cookie (OA31-074; in a path or query, text with no
-/// `charset` is sent as UTF-8, which the URL carries percent-encoded, ruling R3-7), a path
-/// representation that is empty, `.` or `..` (OA31-068), a header representation that is not
-/// a field value a header parameter can carry (OA31-071). In a query, a line break in text
-/// is first made CR LF, as a media-branch form value's is (OA31-081), but not under 3.2, which
-/// sends it as given (OA32-018). The representation is charged against `budget`,
-/// standing for `limit`, and JSON text is never written past it nor past the client's depth.
+/// A `content` parameter's representation. `Err` with why it cannot be sent: an array or
+/// object under text (OA31-063), a non-ASCII string under text without `charset=utf-8` in a
+/// header or cookie (OA31-074; in a path or query, text with no `charset` is sent as UTF-8,
+/// which the URL carries percent-encoded, ruling R3-7), a path representation that is empty,
+/// `.` or `..` (OA31-068), a header representation that is not a field value a header
+/// parameter can carry (OA31-071), and a cookie representation that is not cookie-octets
+/// (OA31-072). In a query, a line break in text is first made CR LF, as a media-branch form
+/// value's is (OA31-081), but not under 3.2, which sends it as given (OA32-018). The
+/// representation is charged against `budget`, standing for `limit`, and is never written past
+/// it nor past the client's depth. The client percent-encodes it once in a path or whole query,
+/// form-serializes it in a query and sends it as it is in a header or cookie.
 fn representation<'v>(
     value: JsonRef<'v>,
     content: Representation,
@@ -2644,60 +2712,88 @@ fn representation<'v>(
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
-) -> Result<(Cow<'v, str>, bool), ValueProblem> {
+) -> Result<Written<'v>, ValueProblem> {
     let chars = limits.number_conversion_chars;
-    let (representation, json) = match content {
-        Representation::Linkset => (
-            Cow::Owned(crate::linkset::write(value, *budget, limit)?),
-            false,
-        ),
-        Representation::Json => {
-            let text =
-                crate::form::compact(value, chars, limits.depth, *budget).map_err(|stopped| {
-                    match stopped {
-                        crate::form::Unwritten::Depth => ValueProblem::limited(
-                            "limits.depth",
-                            message!(
-                                "its JSON representation is deeper than limits.depth, {}",
-                                limits.depth
-                            ),
-                        ),
-                        crate::form::Unwritten::Length => crate::content::past(limit.0, limit.1),
-                        crate::form::Unwritten::Numeral => numeral(limits),
-                        crate::form::Unwritten::Undecoded => SURROGATE.into(),
-                    }
-                })?;
-            (Cow::Owned(text), true)
+    let written = match content {
+        Representation::Linkset => {
+            Written::Text(Cow::Owned(crate::linkset::write(value, *budget, limit)?))
         }
-        Representation::Text { utf8 } => {
+        Representation::Json => Written::Json(
+            crate::form::compact(value, chars, limits.depth, *budget).map_err(|stopped| {
+                match stopped {
+                    crate::form::Unwritten::Depth => ValueProblem::limited(
+                        "limits.depth",
+                        message!(
+                            "its JSON representation is deeper than limits.depth, {}",
+                            limits.depth
+                        ),
+                    ),
+                    crate::form::Unwritten::Length => crate::content::past(limit.0, limit.1),
+                    crate::form::Unwritten::Numeral => numeral(limits),
+                    crate::form::Unwritten::Undecoded => SURROGATE.into(),
+                }
+            })?,
+        ),
+        Representation::Text { charset } => {
             let text = scalar_text(value, chars).ok_or_else(|| match value.kind() {
                 JsonKind::Number => numeral(limits),
                 JsonKind::String => SURROGATE.into(),
                 _ => "its content media type is text, which takes a string, number or boolean (OA31-063)"
                     .into(),
             })?;
-            if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
-                return Err("it holds non-ASCII text, and its content media type has no charset=utf-8 (OA31-074)".into());
+            let field = matches!(location, "header" | "cookie");
+            if let Some(why) = crate::content::charset(charset, text.is_ascii(), !field) {
+                return Err(why);
             }
             let breaks = location == "query" && kind != Kind::OpenApi32;
-            let text = if breaks {
+            Written::Text(if breaks {
                 crate::form::line_breaks(text)
             } else {
                 text
-            };
-            (text, false)
+            })
         }
+        Representation::Base64 => Written::Octets(
+            crate::content::decoded(value, *budget, *budget).map_err(|why| match why.limit {
+                Some(_) => crate::content::past(limit.0, limit.1),
+                None => why,
+            })?,
+        ),
     };
+    let octets = written.octets();
     *budget = budget
-        .checked_sub(representation.len())
+        .checked_sub(octets.len())
         .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
     match location {
-        "path" if matches!(representation.as_ref(), "" | "." | "..") => {
+        "path" if matches!(octets, b"" | b"." | b"..") => {
             Err("its representation is empty, . or .., which is no path segment (OA31-068)".into())
         }
-        "header" if !ascii_field_value(representation.as_bytes()) => Err(FIELD_VALUE.into()),
-        _ => Ok((representation, json)),
+        "header" if !ascii_field_value(octets) => Err(FIELD_VALUE.into()),
+        "cookie" if !crate::analysis::cookie_octets(octets) => Err(match &written {
+            Written::Json(text) if text.contains('"') => crate::analysis::QUOTED_JSON_COOKIE,
+            _ => "it holds a character a cookie cannot carry (OA31-072)",
+        }
+        .into()),
+        _ => Ok(written),
     }
+}
+
+/// A whole query that `querystringEncoded` says is already percent-encoded, or why it cannot
+/// be sent: it must match RFC 3986 section 3.4's `query` (OA32-014).
+fn encoded_query(content: &[u8]) -> Result<String, ValueProblem> {
+    let mut rest = content;
+    while let [first, tail @ ..] = rest {
+        rest = match (first, tail) {
+            (b'%', [a, b, tail @ ..]) if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => tail,
+            (b'%', _) => {
+                return Err("it holds a % that starts no percent-encoded octet, and the binding's querystringEncoded says that it is already encoded (OA32-014)".into());
+            }
+            (b, tail) if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(b) => tail,
+            _ => {
+                return Err("it holds a character that a query cannot carry unencoded, and the binding's querystringEncoded says that it is already encoded (OA32-014)".into());
+            }
+        };
+    }
+    Ok(String::from_utf8_lossy(content).into_owned())
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.

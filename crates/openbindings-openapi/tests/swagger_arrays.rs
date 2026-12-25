@@ -623,7 +623,12 @@ async fn an_array_inside_an_array_meets_the_rules_of_an_array() {
 async fn malformed_items_of_an_inner_array_make_the_target_unusable() {
     let string = json!({"type": "string"});
     for (items, cause) in [
+        (json!(null), "not an object"),
         (json!({"type": "array"}), "without items of their own"),
+        (
+            json!({"type": "array", "items": null}),
+            "without items of their own",
+        ),
         (
             json!({"type": "array", "items": {"type": "array"}}),
             "without items of their own",

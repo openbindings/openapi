@@ -90,16 +90,76 @@ use dynamic_openapi_client::{
     schema::SchemaProfile,
 };
 use openbindings::{JsonKind, JsonRef};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// The effective OA32-014 Media Type Object. The client owns wire schema
 /// resolution. Pull uses the original schema and its resource for relocation.
 pub(crate) struct WholeQuery {
     pub schema: Option<Value>,
     pub encoding: Option<Value>,
+    /// The members whose `contentType` can be a form's, each with whether its schema and the one
+    /// of its items declare a `contentEncoding`.
+    pub codings: BTreeMap<String, (bool, bool)>,
 }
 
 impl WholeQuery {
+    pub fn read_codings(
+        &mut self,
+        reader: &crate::form_schema::Reader<'_>,
+    ) -> Result<(), crate::Error> {
+        let rules = self.view().rules(false);
+        let mut work = reader.limits.schema_fact_work;
+        let mut codings = BTreeMap::new();
+        for (name, entry) in (self.encoding.iter()).filter_map(Value::members).flatten() {
+            let declared = entry
+                .get("contentType")
+                .filter(|_| !rules.styled(Some(&entry)));
+            let nests = (declared.as_ref().and_then(Value::as_str)).is_some_and(|declared| {
+                (media::list(declared).into_iter().filter_map(Media::parse))
+                    .any(|media| media.range() || url_form(&media))
+            });
+            if nests && let Some(schema) = &self.schema {
+                let coding = reader.member_coding(schema, name, &mut work)?;
+                codings.insert(name.to_owned(), coding);
+            }
+        }
+        self.codings = codings;
+        Ok(())
+    }
+
+    /// The first member of `value` that gives a string for a nested form (OA32-030). Such a form
+    /// is written from an object. Only a string whose schema declares a `contentEncoding` is its
+    /// own text.
+    pub fn string_for_form<'a>(
+        &self,
+        value: JsonRef<'a>,
+        parts: Option<JsonRef<'_>>,
+    ) -> Option<Cow<'a, str>> {
+        value.members()?.find_map(|member| {
+            let name = member.name.as_str()?;
+            let entry = self.encoding.as_ref()?.get(&name)?;
+            if self.view().rules(false).styled(Some(&entry)) {
+                return None;
+            }
+            let chosen = parts.and_then(|parts| parts.get(&name)?.as_str());
+            let declared = entry.get("contentType")?;
+            let sent = Media::parse(chosen.as_deref().or(declared.as_str())?)?;
+            if !url_form(&sent) {
+                return None;
+            }
+            let (own, items) = self.codings.get(&*name).copied().unwrap_or_default();
+            let string = |value: JsonRef<'_>| value.kind() == JsonKind::String;
+            let refused = match member.value.elements() {
+                Some(mut given) => !items && given.any(string),
+                None => !own && string(member.value),
+            };
+            refused.then_some(name)
+        })
+    }
+
     pub fn view(&self) -> Form<'_> {
         Form {
             schema: self.schema.as_ref(),
@@ -131,6 +191,10 @@ impl WholeQuery {
                     .then_some((name, choice))
             })
     }
+}
+
+fn url_form(media: &Media) -> bool {
+    media.is("application", "x-www-form-urlencoded")
 }
 
 /// What a whole-query member whose contentType names no one type needs.

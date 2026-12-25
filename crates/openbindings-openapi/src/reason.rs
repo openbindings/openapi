@@ -141,8 +141,6 @@ reasons! {
         "A required cookie parameter cannot be sent (OA31-072).";
     "content-parameter-unusable" "OA31-063":
         "A required content parameter's media type cannot be sent (OA31-063, OA31-074).";
-    "querystring-media-unimplemented" NotSupported @ Implementation "the declared whole-query media":
-        "This implementation sends JSON or an application/x-www-form-urlencoded form as a whole query (OA32-014).";
     "deep-object-shape-unusable" "OA31-059":
         "A required deepObject parameter admits no object (OA31-059).";
     "required-style-value-unsendable" "OA31-059":
@@ -208,6 +206,7 @@ reasons! {
     "member-map-unusable" Unusable;
     "media-unmatched" Unusable;
     "part-media-unmatched" Unusable;
+    "querystring-encoded-unmatched" Unusable;
     "response-media-unmatched" Unusable;
     "array-format-unusable" Unusable;
     "array-format-required" CannotBeSent;

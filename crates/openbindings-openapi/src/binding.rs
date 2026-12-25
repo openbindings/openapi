@@ -74,6 +74,10 @@ const QUERY_PART_MEDIA_SHAPE: Unacted = Unacted::invalid(
     "querystringPartMedia must map distinct form members to concrete media types",
     "/querystringPartMedia",
 );
+/// The member that says a whole query's content is already percent-encoded (OA32-014).
+pub(crate) const QUERY_ENCODED: &str = "querystringEncoded";
+const QUERY_ENCODED_SHAPE: Unacted =
+    Unacted::invalid("querystringEncoded takes only true", "/querystringEncoded");
 const RESPONSE_MEDIA: Unacted = Unacted::invalid(
     "responseMedia is not a media type with no *, CR, LF or q parameter",
     "/responseMedia",
@@ -104,6 +108,8 @@ pub(crate) struct BindingData<'a> {
     pub part_media: Option<JsonRef<'a>>,
     /// The media type selected for each named member of a whole-query form.
     pub query_part_media: Option<JsonRef<'a>>,
+    /// Whether the caller gives the whole query's content already percent-encoded (OA32-014).
+    pub query_encoded: bool,
     /// The representation selected for final success content.
     pub response_media: Option<crate::media::Media>,
     /// Whether a final 2xx of records or events gives one value for each (OA31-137).
@@ -177,6 +183,14 @@ impl BindingData<'_> {
                 None,
                 "The binding's querystringPartMedia chooses types for a form that is the whole query, and the operation declares none (OA32-014). Remove it.".into(),
                 Remedy::binding_data("/querystringPartMedia").stated(),
+            ));
+        }
+        if self.query_encoded && !profile.whole_query_given_as_text() {
+            return Some((
+                "querystring-encoded-unmatched",
+                None,
+                "The binding's querystringEncoded says that a whole query is already percent-encoded, and the operation declares none whose content the call gives as text or Base64 (OA32-014). Remove it.".into(),
+                Remedy::binding_data("/querystringEncoded").stated(),
             ));
         }
         if let Some((class, said, remedy)) = self
@@ -540,12 +554,19 @@ impl<'a> BindingData<'a> {
             if data.get("additionalMethod").is_some() {
                 return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
             }
-            if data.get(QUERY_PART_MEDIA).is_some() {
-                return Err(Unacted::member(
-                    "querystringPartMedia is available only under the OpenAPI 3.2 kind",
-                    "",
+            for (name, why) in [
+                (
                     QUERY_PART_MEDIA,
-                ));
+                    "querystringPartMedia is available only under the OpenAPI 3.2 kind",
+                ),
+                (
+                    QUERY_ENCODED,
+                    "querystringEncoded is available only under the OpenAPI 3.2 kind",
+                ),
+            ] {
+                if data.get(name).is_some() {
+                    return Err(Unacted::member(why, "", name));
+                }
             }
             if data.get("method").and_then(|m| m.as_str()).as_deref() == Some("query") {
                 return Err(METHOD);
@@ -584,6 +605,7 @@ impl<'a> BindingData<'a> {
         let mut response_records = false;
         let mut part_media = None;
         let mut query_part_media = None;
+        let mut query_encoded = false;
         let mut array_format = None;
         let mut expressions = Expressions::default();
         for member in members {
@@ -662,6 +684,9 @@ impl<'a> BindingData<'a> {
                 QUERY_PART_MEDIA => {
                     query_part_media = Some(part_choices(value).ok_or(QUERY_PART_MEDIA_SHAPE)?);
                 }
+                QUERY_ENCODED => {
+                    query_encoded = value.as_bool().filter(|&b| b).ok_or(QUERY_ENCODED_SHAPE)?;
+                }
                 "responseMedia" => {
                     response_media = Some(
                         value
@@ -724,6 +749,7 @@ impl<'a> BindingData<'a> {
             media,
             part_media,
             query_part_media,
+            query_encoded,
             array_format,
             response_media,
             response_records,

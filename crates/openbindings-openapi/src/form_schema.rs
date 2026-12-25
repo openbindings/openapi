@@ -209,6 +209,14 @@ fn same_site(a: &Value, b: &Value) -> bool {
     site(a) == site(b)
 }
 
+/// No coding where the schemas cannot be read, except for a limit or a cancellation.
+fn undeclared(read: Result<(bool, bool), Issue>) -> Result<(bool, bool), Error> {
+    match read {
+        Err(Issue::Stopped(error)) => Err(error),
+        read => Ok(read.unwrap_or_default()),
+    }
+}
+
 fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
     if let Some(declaration) = schema.get("$schema") {
         if schema.get("$id").is_none() && !schema.location().pointer.is_empty() {
@@ -382,6 +390,70 @@ impl Reader<'_> {
             Err(Issue::Stopped(error)) => Err(error),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The schemas that `$ref`, `allOf`, `anyOf` and `oneOf` reach from `found`, itself included.
+    fn alternatives(
+        &self,
+        found: Vec<Value>,
+        position: Position,
+        work: &mut usize,
+    ) -> Result<Vec<Value>, Issue> {
+        let (mut out, mut pending, mut seen) = (Vec::new(), found, BTreeSet::new());
+        while let Some(next) = pending.pop() {
+            for part in self.chain(&next, position, work)? {
+                if !seen.insert((part.source_context().id, part.location().start)) {
+                    continue;
+                }
+                for group in ["allOf", "anyOf", "oneOf"] {
+                    if let Some(group) = part.get(group) {
+                        pending.extend(group.elements().ok_or(DEFECT)?);
+                    }
+                }
+                out.push(part);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the schemas `found` for one value declare a `contentEncoding`, and whether those of
+    /// its items do. A schema that cannot be read declares none, so that what depends on a coding
+    /// is refused. Every step is taken from `work`.
+    pub fn declares_coding(
+        &self,
+        found: Vec<Value>,
+        work: &mut usize,
+    ) -> Result<(bool, bool), Error> {
+        let coded =
+            |parts: &[Value]| (parts.iter()).any(|part| part.get("contentEncoding").is_some());
+        undeclared((|| {
+            let parts = self.alternatives(found, Position::Property, work)?;
+            let items = parts.iter().filter_map(|part| part.get("items")).collect();
+            let items = self.alternatives(items, Position::Items, work)?;
+            Ok((coded(&parts), coded(&items)))
+        })())
+    }
+
+    /// [`Self::declares_coding`] for the member `name` of the form schema `form`. A member that
+    /// `patternProperties` could declare too is not looked up there.
+    pub fn member_coding(
+        &self,
+        form: &Value,
+        name: &str,
+        work: &mut usize,
+    ) -> Result<(bool, bool), Error> {
+        let roots = match self.alternatives(vec![form.clone()], Position::Body, work) {
+            Ok(roots) => roots,
+            Err(issue) => return undeclared(Err(issue)),
+        };
+        let declared = roots.iter().filter_map(|root| {
+            let own = root.get("properties").and_then(|p| p.get(name));
+            own.or_else(|| {
+                root.get("additionalProperties")
+                    .filter(|_| root.get("patternProperties").is_none())
+            })
+        });
+        self.declares_coding(declared.collect(), work)
     }
 
     /// A Swagger 2.0 body schema's root and those reached through `$ref` and `allOf`, and

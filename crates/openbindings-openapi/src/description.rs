@@ -297,6 +297,11 @@ fn binding_data(kind: Kind) -> Value {
             "type": "object",
             "additionalProperties": {"type": "string", "pattern": "^[^*\\r\\n]*$"}
         });
+        data["properties"]["querystringEncoded"] = json!({
+            "title": "Whole query already encoded",
+            "description": "The text or Base64 content of the whole query is already percent-encoded and is sent as it is.",
+            "const": true
+        });
         places["querystring"] = formats;
         data["properties"]["input"]["oneOf"][0]["properties"]["querystring"] = slots;
     }

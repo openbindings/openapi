@@ -286,6 +286,7 @@ The table lists the refusal codes and the facts each message explains.
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
+| `querystring-encoded-unmatched` | The binding's `querystringEncoded` stands beside an operation without a whole query of text or Base64 content (OA32-014) |
 | `request-body-dialect-unsupported` | The adapter cannot inspect this form schema dialect |
 | `request-body-dialect-unusable` | A misplaced form schema dialect declaration (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
@@ -547,6 +548,7 @@ add the request media, member maps and response keys:
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
 | `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
+| `querystringEncoded` | `true`, in 3.2 | Sends a whole query of text or Base64 content as it is, because it is already percent-encoded ([3.2 requests](#openapi-32-request-representations), OA32-014) |
 | `querystringPartMedia` | In 3.2, an object like `partMedia` | Selects those types for the members of a form that is the whole query (OA32-014) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
@@ -795,7 +797,8 @@ What the request carries:
   which represents a value as a
   string's characters or a number's or boolean's text. Text with no `charset` is sent as
   UTF-8 in a path or query, which carries its octets percent-encoded, and a non-ASCII
-  string needs `charset=utf-8` in a header or cookie (ruling R3-7). The representation is
+  string needs `charset=utf-8` in a header or cookie (ruling R3-7). Any other type takes a
+  string in Base64 and sends its octets (OA31-073). The representation is
   percent-encoded once in a path, where it cannot
   be empty, `.` or `..`; takes the URL Standard's form serializer in a query, its name
   with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
@@ -805,9 +808,8 @@ What the request carries:
   (`cannotBeSent`, OA31-063). Text in a charset other than UTF-8 or US-ASCII is
   `excluded` (OA31-074, OA31-132). Both refusals use `content-parameter-unusable`
   when the parameter is required. An optional parameter can be left out.
-- Refused for now, before any request: a `content` media type other than JSON and
-  `text/plain`, `text/json` included, or `text/plain` in US-ASCII, which the client does
-  not represent (`parameter-representation-unimplemented`); and a duplicate member name
+- Refused for now, before any request: in 3.2, `content` that is a sequence of items, such
+  as JSON Lines (`parameter-representation-unimplemented`); and a duplicate member name
   anywhere in the value.
   The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
@@ -1639,6 +1641,13 @@ a query API key are unavailable for that invocation, including after a
 401. An explicit election of such an alternative requires reselection
 if another is usable. Otherwise the call is refused. Omitting an optional
 parameter leaves a query API key available.
+
+Text and `application/jsonpath` content goes the same way: the text `a[0]=b` gives
+`?a%5B0%5D%3Db`, and an empty text `?` alone. Content of another type is a string in Base64
+for its octets. Some formats do their own percent-encoding, and a description does not say
+which. A binding with `"querystringEncoded": true` sends the content as it is, with an
+apostrophe as `%27`: `a%5B0%5D=b&c=d` gives `?a%5B0%5D=b&c=d`. Content with a space, a `#` or
+an incomplete percent escape is refused with class `cannotBeSent` (OA32-014).
 
 A `querystring` form sends each member under its one declared or default type. A member whose
 `contentType` is a list or range takes the type the binding's `querystringPartMedia` names,

@@ -2,6 +2,19 @@
 
 ## Working draft
 
+- Send an OpenAPI 3.2 whole query of text, a JSONPath or any other content (OA32-014). Text goes
+  percent-encoded once, and content that is neither JSON nor text is a string in Base64 for its
+  octets. The new binding member `querystringEncoded: true` sends content that is already
+  percent-encoded. Each of these was refused.
+
+- Refuse a string for a nested form in a field of an OpenAPI 3.2 whole-query form, unless its schema
+  declares a `contentEncoding` (OA32-030). A nested form is written from an object. The string was
+  sent as its own text, as if it were encoded content.
+
+- Send a `content` parameter of any media type in a path, query, header or cookie: other text as
+  text, and the rest as the octets of a Base64 string (OA31-063, OA31-073). Only JSON and
+  `text/plain` were sent. `application/linkset` outside a header is refused as excluded (OA32-032).
+
 - Send an array inside a Swagger 2.0 array, each joined by the `collectionFormat` at its own depth
   (OA20-022, OA20-023, OA20-025). A target that declares one was refused, and so was one whose
   `items` give no known `type`. Pull offers both.

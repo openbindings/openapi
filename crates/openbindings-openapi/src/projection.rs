@@ -1999,7 +1999,8 @@ impl<'a> Projector<'a> {
         let value =
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, member, value.view());
-        match crate::request::constants(&native, profile, &self.limits, self.control) {
+        // A pull writes no `querystringEncoded`: only an author knows that content is encoded.
+        match crate::request::constants(&native, profile, false, &self.limits, self.control) {
             Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.cause().to_owned()),
             _ => None,
         }
@@ -3358,7 +3359,10 @@ impl<'a> Projector<'a> {
             }
             let declaration = param.resolved().target;
             if location == "cookie"
-                && profile.content.get(&slot) == Some(&Some(analysis::Representation::Json))
+                && profile
+                    .content
+                    .get(&slot)
+                    .is_some_and(analysis::ParameterContent::json)
                 && let Some(schema) = declaration
                     .get("content")
                     .and_then(|c| c.members()?.next()?.1.get("schema"))
@@ -3602,9 +3606,16 @@ impl<'a> Projector<'a> {
                                 })
                                 .and_then(|media| media.get("schema"));
                             match (schema, profile.content.get(&slot)) {
-                                (Some(schema), Some(Some(representation))) => {
+                                // A caller gives octets in Base64, which no schema describes.
+                                (_, Some(Some(content)))
+                                    if content.representation
+                                        == analysis::Representation::Base64 =>
+                                {
+                                    J::string(true)
+                                }
+                                (Some(schema), Some(Some(content))) => {
                                     if matches!(
-                                        representation,
+                                        content.representation,
                                         analysis::Representation::Text { .. }
                                     ) && self.excludes(&schema, Values::String)?
                                     {

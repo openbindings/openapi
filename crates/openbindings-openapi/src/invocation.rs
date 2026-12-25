@@ -3263,7 +3263,13 @@ pub(crate) fn constant_defects<'d>(
     let (emitted, mut totals) = match data.input {
         Some(map) => {
             let constants = request::mapped(map, None, &options.limits)?;
-            let mut totals = request::constants(&constants, profile, &options.limits, control)?;
+            let mut totals = request::constants(
+                &constants,
+                profile,
+                data.query_encoded,
+                &options.limits,
+                control,
+            )?;
             if let Some(body) = constants.given_body()? {
                 let sent = content(&body, profile, data, &options.limits, None)?;
                 totals.add(sent.2);

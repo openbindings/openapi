@@ -780,3 +780,334 @@ async fn occupancy_can_change_the_challenge() {
     assert_eq!(sent[0].target, "https://example.test/x/sales?null");
     assert_eq!(sent[0].header("x-key"), Some("header-value"));
 }
+
+/// An operation whose whole query `q` has this content, and a query key that no one requires.
+fn whole(media: &str) -> Value {
+    json!({
+        "openapi": "3.2.1",
+        "info": {"title":"Items","version":"1"},
+        "servers": [{"url":"https://example.test"}],
+        "paths": {"/items":{"get":{
+            "operationId":"items",
+            "parameters":[{"in":"querystring","name":"q","content":{media:{}}}],
+            "responses":{"204":{"description":"Empty"}}
+        }}},
+        "components":{"securitySchemes":{"key":{"type":"apiKey","in":"query","name":"token"}}},
+        "security":[{},{"key":[]}]
+    })
+}
+
+/// The refusal of a call or the target it sent.
+async fn whole_call(
+    kind: &str,
+    api: &Value,
+    data: &Value,
+    input: &Value,
+) -> Result<String, (Option<RefusalClass>, String, String)> {
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let request = sdk::request(kind, &sdk::source_data(api, None), data, None);
+    let (result, why) = sdk::diagnosed(&provider, request, &[&input.to_string()]).await;
+    let sent = seen.borrow_mut().pop();
+    if result.is_ok() {
+        return Ok(sent.unwrap().target);
+    }
+    assert!(sent.is_none());
+    let why = why.unwrap();
+    let refusal = sdk::openapi(&why).refusal().unwrap();
+    Err((
+        refusal.class(),
+        refusal.code().to_owned(),
+        refusal.to_string(),
+    ))
+}
+
+/// Content that is no form is the whole query, percent-encoded once, without a name (OA32-014).
+#[tokio::test]
+async fn a_whole_query_of_text_or_octets_is_percent_encoded_once() {
+    let data = json!({"path":"/items","method":"get"});
+    for (media, value, query) in [
+        (
+            "text/plain",
+            json!("a[0]=b&c=%2F \u{e9}'"),
+            "a%5B0%5D%3Db%26c%3D%252F%20%C3%A9%27",
+        ),
+        ("text/plain", json!(""), ""),
+        ("text/plain", json!(1e2), "100"),
+        // Its own characters, where a form or a named parameter makes this CR LF.
+        ("text/plain", json!("a\nb"), "a%0Ab"),
+        ("text/plain; charset=us-ascii", json!("a"), "a"),
+        ("*/*", json!("a b"), "a%20b"),
+        ("text/*", json!("a b"), "a%20b"),
+        ("text/csv", json!("a,b"), "a%2Cb"),
+        (
+            "application/jsonpath",
+            json!("$.a[1:1]"),
+            "%24.a%5B1%3A1%5D",
+        ),
+        ("application/cbor", json!("oWFhAQ=="), "%A1aa%01"),
+        ("application/cbor", json!(""), ""),
+    ] {
+        let input = json!({"querystring":{"q":value}});
+        assert_eq!(
+            whole_call(KIND_32, &whole(media), &data, &input).await,
+            Ok(format!("https://example.test/items?{query}")),
+            "{media} {value}"
+        );
+    }
+    let cannot = Some(RefusalClass::CannotBeSent);
+    for (media, value) in [
+        ("text/plain", json!({"a":1})),
+        ("text/plain", json!(null)),
+        ("text/plain; charset=us-ascii", json!("\u{e9}")),
+        ("application/jsonpath", json!([1])),
+        ("application/cbor", json!("no Base64")),
+        ("application/cbor", json!(1)),
+        ("multipart/mixed", json!([])),
+        ("multipart/form-data", json!({})),
+    ] {
+        let input = json!({"querystring":{"q":value}});
+        let (class, _, said) = whole_call(KIND_32, &whole(media), &data, &input)
+            .await
+            .unwrap_err();
+        assert_eq!(class, cannot, "{media}: {said}");
+    }
+    // The kind writes no linkset in a query (OA32-032).
+    let input = json!({"querystring":{"q":{"linkset":[]}}});
+    let (class, _, said) = whole_call(KIND_32, &whole("application/linkset"), &data, &input)
+        .await
+        .unwrap_err();
+    assert_eq!(class, Some(RefusalClass::Excluded), "{said}");
+}
+
+/// A pair beside such content would change it, so a query credential goes only without it.
+#[tokio::test]
+async fn a_whole_query_of_text_admits_no_query_key_beside_it() {
+    let mut api = whole("text/plain");
+    api["security"] = json!([{"key":[]}]);
+    let source = wire::source(KIND_32, &api, None);
+    let data = json!({"path":"/items","method":"get"});
+    let context = json!({"credentials":{"https://example.test":{"key":"k"}}});
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let given = r#"{"querystring":{"q":"a"}}"#;
+    let refused = wire::call_bound(&provider, &source, &data, &[given], Some(&context)).await;
+    assert_eq!(refused.unwrap_err().code(), "ERR_REFUSED");
+    assert!(seen.borrow().is_empty());
+    wire::call_bound(&provider, &source, &data, &["{}"], Some(&context))
+        .await
+        .unwrap();
+    let sent = seen.borrow_mut().pop().unwrap();
+    assert_eq!(sent.target, "https://example.test/items?token=k");
+}
+
+/// `querystringEncoded` sends the content as it is, and refuses what is no query (OA32-014).
+#[tokio::test]
+async fn an_encoded_whole_query_is_sent_as_it_is() {
+    let data = json!({"path":"/items","method":"get","querystringEncoded":true});
+    for (media, value, query) in [
+        ("text/plain", "a%5B0%5D=b&c=d", "a%5B0%5D=b&c=d"),
+        ("text/plain", "a='b'", "a=%27b%27"),
+        ("text/plain", "", ""),
+        ("application/jsonpath", "%24.a", "%24.a"),
+        ("application/vnd.example.query", "YT0lMjY=", "a=%26"),
+    ] {
+        let input = json!({"querystring":{"q":value}});
+        assert_eq!(
+            whole_call(KIND_32, &whole(media), &data, &input).await,
+            Ok(format!("https://example.test/items?{query}")),
+            "{media}"
+        );
+    }
+    let bad = [
+        "a=b c", "a=5%", "a=%2", "a=%zz", "a#b", "\u{e9}", "a[0]=b", "a\nb",
+    ];
+    for value in bad {
+        let input = json!({"querystring":{"q":value}});
+        let (class, code, said) = whole_call(KIND_32, &whole("text/plain"), &data, &input)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (class, &*code),
+            (
+                Some(RefusalClass::CannotBeSent),
+                "parameter-value-unsendable"
+            ),
+            "{said}"
+        );
+        // A refusal repeats no value.
+        assert!(!said.contains(value), "{said}");
+    }
+    // The octets that Base64 holds are checked, not its text.
+    let input = json!({"querystring":{"q":"YSBi"}});
+    let refused = whole_call(KIND_32, &whole("application/cbor"), &data, &input).await;
+    assert_eq!(refused.unwrap_err().0, Some(RefusalClass::CannotBeSent));
+
+    // The kind writes these types itself, and another operation has no whole query.
+    let mut none = whole("text/plain");
+    none["paths"]["/items"]["get"]["parameters"] = json!([]);
+    for api in [
+        whole("application/json"),
+        whole(FORM),
+        whole("multipart/mixed"),
+        none,
+    ] {
+        let (class, code, said) = whole_call(KIND_32, &api, &data, &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (class, &*code),
+            (
+                Some(RefusalClass::Unusable),
+                "querystring-encoded-unmatched"
+            ),
+            "{said}"
+        );
+    }
+    let mut earlier = whole("text/plain");
+    earlier["openapi"] = json!("3.1.2");
+    earlier["paths"]["/items"]["get"]["parameters"] = json!([]);
+    let mut off = data.clone();
+    off["querystringEncoded"] = json!(false);
+    for (kind, api, data) in [
+        (KIND_31, &earlier, &data),
+        (KIND_32, &whole("text/plain"), &off),
+    ] {
+        let (class, code, said) = whole_call(kind, api, data, &json!({})).await.unwrap_err();
+        assert_eq!(
+            (class, &*code),
+            (Some(RefusalClass::NotValid), "binding-data-invalid"),
+            "{said}"
+        );
+    }
+
+    // A map's constant is judged before any input.
+    let mut constant = data.clone();
+    constant["input"] = json!({"querystring":{"q":{"value":"a b"}}});
+    let request = sdk::request(
+        KIND_32,
+        &sdk::source_data(&whole("text/plain"), None),
+        &constant,
+        None,
+    );
+    let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
+    assert!(
+        matches!(preflight, openbindings_openapi::Preflight::Refused(_)),
+        "{preflight:?}"
+    );
+}
+
+/// Pull keeps an author's `querystringEncoded` and takes it out where the kind writes the
+/// content itself.
+#[tokio::test]
+async fn a_pull_keeps_querystring_encoded_while_it_applies() {
+    let provider = OpenApi::default();
+    let source = sdk::source_data(&whole("application/cbor"), None);
+    let run = sdk::pull_new(&provider, KIND_32, &source)
+        .await
+        .ok()
+        .unwrap();
+    let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+    assert_eq!(
+        obi["operations"]["items"]["input"]["properties"]["q"],
+        json!({"type":"string","contentEncoding":"base64"})
+    );
+    let encoded = |obi: &Value| obi["bindings"]["items.api"]["data"]["querystringEncoded"].clone();
+    assert_eq!(encoded(&obi), json!(null));
+    obi["bindings"]["items.api"]["data"]["querystringEncoded"] = json!(true);
+    let pull = async |obi: &Value| {
+        let run = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), sdk::SOURCE)
+            .await
+            .ok()
+            .unwrap();
+        sdk::result_json(&run.result)
+    };
+    let kept = pull(&obi).await;
+    assert_eq!(kept["report"]["existing"][0]["status"], "current", "{kept}");
+    let query =
+        &mut obi["sources"]["api"]["data"]["document"]["paths"]["/items"]["get"]["parameters"][0];
+    query["content"] = json!({"application/json":{}});
+    let changed = pull(&obi).await;
+    let entry = &changed["report"]["existing"][0];
+    assert_ne!(entry["status"], "current", "{changed}");
+    assert!(
+        entry.to_string().contains("querystringEncoded"),
+        "{changed}"
+    );
+}
+
+/// OA32-030: a nested form is written from an object, and only a string whose schema declares a
+/// `contentEncoding` is its own text.
+#[tokio::test]
+async fn a_string_for_a_nested_form_needs_a_declared_coding() {
+    let coded = || json!({"type":"string","contentEncoding":"base64"});
+    let object = || json!({"type":"object"});
+    let list = |items: Value| json!({"type":"array","items":items});
+    let string = json!("YWI=");
+    let own = "from=YWI%3D";
+    let cases = [
+        (json!({"type":"string"}), string.clone(), None),
+        (json!({}), string.clone(), None),
+        (object(), string.clone(), None),
+        (list(object()), json!([{"b":"1"}, "YWI="]), None),
+        // The coding of an array's items says nothing of a string in its place.
+        (list(coded()), string.clone(), None),
+        // One that does not resolve declares nothing.
+        (
+            json!({"$ref":"#/components/schemas/None"}),
+            string.clone(),
+            None,
+        ),
+        (coded(), string.clone(), Some(own)),
+        (
+            json!({"anyOf":[object(), coded()]}),
+            string.clone(),
+            Some(own),
+        ),
+        (json!({"allOf":[coded()]}), string.clone(), Some(own)),
+        (list(coded()), json!(["YWI="]), Some(own)),
+        (object(), json!({"b":"1"}), Some("from=b%3D1")),
+        (
+            json!({}),
+            json!({"l":["p", "q"]}),
+            Some("from=l%3Dp%26l%3Dq"),
+        ),
+    ];
+    for (declared, choice) in [(FORM, None), ("application/*", Some(FORM))] {
+        for (schema, value, query) in &cases {
+            let mut api = document_with(declared);
+            api["components"]["schemas"]["Filter"]["properties"]["from"] = schema.clone();
+            let source = wire::source(KIND_32, &api, None);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let mut data = json!({"path":"/sales","method":"get"});
+            if let Some(choice) = choice {
+                data["querystringPartMedia"] = json!({"from":choice});
+            }
+            let input = json!({"querystring":{"filter":{"from":value}}}).to_string();
+            let sent = wire::call_bound(&provider, &source, &data, &[&input], None).await;
+            let target = seen.borrow_mut().pop().map(|request| request.target);
+            let expected = query.map(|query| format!("https://example.test/sales?{query}"));
+            assert_eq!(target, expected, "{declared} {schema} {value}");
+            assert_eq!(sent.is_ok(), query.is_some(), "{declared} {schema} {value}");
+        }
+    }
+}
+
+/// The schema of `additionalProperties` stands for a member that `properties` does not name.
+#[tokio::test]
+async fn an_additional_member_with_a_coding_is_its_own_text() {
+    let mut api = document_with(FORM);
+    api["components"]["schemas"]["Filter"] =
+        json!({"type":"object","additionalProperties":{"contentEncoding":"base64"}});
+    let source = wire::source(KIND_32, &api, None);
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let data = json!({"path":"/sales","method":"get"});
+    let input = r#"{"querystring":{"filter":{"from":"YWI="}}}"#;
+    wire::call_bound(&provider, &source, &data, &[input], None)
+        .await
+        .unwrap();
+    let target = seen.borrow_mut().pop().unwrap().target;
+    assert_eq!(target, "https://example.test/sales?from=YWI%3D");
+}

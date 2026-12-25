@@ -485,7 +485,7 @@ async fn adding_an_unrelated_earlier_path_moves_no_existing_key() {
 async fn implementation_unsupported_operations_take_part_in_uniqueness_and_collisions() {
     for (kind, version) in EDITIONS {
         let reserved = json!({"parameters": [
-            {"name": "q", "in": "query", "content": {"text/csv": {}}}
+            {"name": "q", "in": "query", "content": {"application/x*y": {}}}
         ]});
         let text = document(
             version,

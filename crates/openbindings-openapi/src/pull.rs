@@ -20,7 +20,8 @@ mod through;
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{
-        BindingData, FILE_NAMES, FORM_DATA, QUERY_PART_MEDIA, Slot, part_entries, rest_form,
+        BindingData, FILE_NAMES, FORM_DATA, QUERY_ENCODED, QUERY_PART_MEDIA, Slot, part_entries,
+        rest_form,
     },
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
@@ -2565,6 +2566,7 @@ impl<'a> Pull<'a> {
                     projection.data.view(),
                     keep_media,
                     keeps_response(&data),
+                    profile.whole_query_given_as_text(),
                     &part_media_for_pull(
                         &data,
                         projection,
@@ -2685,6 +2687,7 @@ impl<'a> Pull<'a> {
                 projection.data.view(),
                 authored_media,
                 own_response,
+                profile.whole_query_given_as_text(),
                 &parts,
                 &query_part_media_for_pull(&data, projection, profile),
             )?;
@@ -4818,6 +4821,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
     let mut parts = Vec::new();
     let members: Vec<String> = CHOICES
         .into_iter()
+        .chain([QUERY_ENCODED])
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
         .collect();
@@ -5229,12 +5233,14 @@ fn projected_slot<'v>(
 }
 
 /// What pull would write, keeping the binding's response adaptation and `x-` members, and
-/// its `media` in place of pull's when `media` is the author's.
+/// its `media` in place of pull's when `media` is the author's. `encoded` says whether
+/// `querystringEncoded` still applies.
 fn with_authored(
     data: JsonRef<'_>,
     written: JsonRef<'_>,
     media: bool,
     response_media: bool,
+    encoded: bool,
     parts: &PartMedia<'_>,
     query_parts: &PartMedia<'_>,
 ) -> Result<JsonValue, Error> {
@@ -5243,6 +5249,7 @@ fn with_authored(
         member.name.as_str().is_some_and(|name| {
             name.starts_with("x-")
                 || matches!(&*name, "output" | "failure" | "responseRecords")
+                || encoded && name == QUERY_ENCODED
                 || response_media && name == "responseMedia"
                 || choices
                     .iter()
@@ -5581,6 +5588,8 @@ fn wire(
             members.push(("partMedia".into(), part_media_data(&parts)));
         }
     }
+    let query_encoded = data.query_encoded && profile.whole_query_given_as_text();
+    changed |= data.query_encoded != query_encoded;
     let query_parts = query_part_media_for_pull(data, projection, profile);
     changed |= part_entries(data.query_part_media).collect::<PartMedia<'_>>() != query_parts
         || data.query_part_media.is_some() && profile.whole_query.is_none();
@@ -5606,6 +5615,7 @@ fn wire(
             "arrayFormat" => {}
             "partMedia" if content => {}
             QUERY_PART_MEDIA => {}
+            QUERY_ENCODED if !query_encoded => {}
             "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {
