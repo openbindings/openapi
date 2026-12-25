@@ -365,8 +365,12 @@ async fn part_headers_are_written_like_header_parameters() {
         "--OUT|Content-Type: text/plain||1|--OUT--|"
     );
     for (body, headers, at) in [
-        (json!([1, 2]), json!({}), "/body/1"),
-        (json!([1, 2]), json!({"/1": {"X-Must": []}}), "/body/1"),
+        (json!([1, 2]), json!({}), "/partHeaders/~11/X-Must"),
+        (
+            json!([1, 2]),
+            json!({"/1": {"X-Must": []}}),
+            "/partHeaders/~11/X-Must",
+        ),
         (
             json!([1]),
             json!({"/1": {"X-Must": "m"}}),
@@ -1036,5 +1040,321 @@ async fn a_named_part_holds_a_form_whether_or_not_it_declares_encodings() {
             refused(RefusalClass::CannotBeSent, "body-unsendable", "/body/v"),
             "{value}"
         );
+    }
+}
+
+/// A page and its parts, each of which needs a `Content-Location`.
+fn related() -> Value {
+    json!({
+        "schema": {"type": "array", "items": {"type": "string"}},
+        "itemEncoding": {"contentType": "text/html", "headers": {
+            "Content-Type": {"required": true, "schema": {"type": "string"}},
+            "Content-Location": {"required": true, "schema": {"type": "string"}}
+        }}
+    })
+}
+/// What a pull says of the headers of parts without names: each code, place and message.
+async fn said(content: Value) -> Vec<(String, String, String)> {
+    let api = api("3.2.0", "multipart/related", content);
+    let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &sdk::source_data(&api, None)).await;
+    let pulled = sdk::result_json(&pulled);
+    let lossy = pulled["report"]["added"][0]["lossy"].as_array().cloned();
+    headers_said(lossy.as_deref().unwrap_or_default(), "reasonCode")
+}
+fn headers_said(notes: &[Value], field: &str) -> Vec<(String, String, String)> {
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    (notes.iter())
+        .filter(|note| {
+            [REQUIRED, OPTIONAL]
+                .iter()
+                .any(|code| text(&note[field]).ends_with(code))
+        })
+        .map(|note| {
+            let remedy = &note["details"]["remedy"];
+            assert_eq!(remedy["kind"], "bindingData", "{note}");
+            let code = text(&note[field]).replace("openbindings.openapi.", "");
+            (code, text(&remedy["target"]), text(&note["message"]))
+        })
+        .collect()
+}
+
+const REQUIRED: &str = "part-header-required";
+const OPTIONAL: &str = "part-header-not-given";
+
+#[tokio::test]
+async fn a_pull_shows_the_slot_and_following_it_sends_the_header() {
+    let api = api("3.2.0", "multipart/related", related());
+    let source = sdk::source_data(&api, None);
+    let pulled = sdk::pull_new(&OpenApi::default(), KIND_32, &source).await;
+    let pulled = pulled.unwrap_or_else(|_| panic!("the pull completes"));
+    let report = sdk::result_json(&pulled.result)["report"].clone();
+    let lossy = report["added"][0]["lossy"].as_array().unwrap();
+    let message = "The Encoding Object of the body's part at \"/0\" requires the header \"Content-Location\", and its value comes from the request. A call that sends the part without it is refused. To send it, add the member \"partHeaders_0\", an object from header name to value, to the operation's input, and \"partHeaders\": {\"/0\": \"partHeaders_0\"} beside \"body\" in the binding's input (OA32-043). The same Encoding Object describes further parts, and each takes an entry of its own. Where their number changes from call to call, the binding's input can be a JSONata expression that writes the entries.";
+    let place = "/input/partHeaders/~10";
+    assert_eq!(
+        headers_said(lossy, "reasonCode"),
+        [(REQUIRED.to_owned(), place.to_owned(), message.to_owned())]
+    );
+    let mut document: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
+    let refresh = async |document: &Value| {
+        let document = sdk::conformant(&document.to_string());
+        let result = sdk::pull_document(&OpenApi::default(), document, sdk::SOURCE).await;
+        let result = result.unwrap_or_else(|_| panic!("the pull completes"));
+        let row = sdk::result_json(&result.result)["report"]["existing"][0].clone();
+        assert_eq!(row["status"], "current", "{row}");
+        headers_said(row["notices"].as_array().map_or(&[], |n| &n[..]), "code")
+    };
+    assert_eq!(refresh(&document).await.len(), 1);
+    // Do what it says.
+    document["operations"]["send"]["input"]["properties"]["partHeaders_0"] =
+        json!({"type": "object"});
+    document["bindings"]["send.api"]["data"]["input"]["partHeaders"] =
+        json!({"/0": "partHeaders_0"});
+    let map = json!({"input": document["bindings"]["send.api"]["data"]["input"]});
+    let input = json!({"payload": ["<p>"], "partHeaders_0": {"Content-Location": "/a.html"}});
+    let one = "--OUT|Content-Type: text/html|Content-Location: /a.html||<p>|--OUT--|";
+    assert_eq!(send(&api, &map, &input).await.unwrap(), one);
+    assert_eq!(refresh(&document).await, []);
+    // The expression it names, for any number of parts.
+    let map = json!({"input": "{'body': pages, 'partHeaders': $merge($map(places, function($at, $i) {{'/' & $string($i): {'Content-Location': $at}}}))}"});
+    let input = json!({"pages": ["<p>", "<q>"], "places": ["/a.html", "/b.html"]});
+    let two = send(&api, &map, &input).await.unwrap();
+    assert!(two.starts_with(one.trim_end_matches("--|")), "{two}");
+    assert!(two.contains("Content-Location: /b.html||<q>"), "{two}");
+}
+
+#[tokio::test]
+async fn a_pull_names_each_part_whose_headers_a_request_gives() {
+    let must = json!({"required": true, "schema": {"type": "string"}});
+    let may = json!({"schema": {"type": "string"}});
+    let entry = json!({"contentType": "text/plain", "headers": {
+        "X-B": must, "X-A": must, "X-C": may, "Content-Type": must,
+        "Content-Transfer-Encoding": {"schema": {"enum": ["base64"]}}
+    }});
+    let bare = json!({"contentType": "text/plain"});
+    let inner = |more: Value| {
+        let mut inner = json!({"contentType": "multipart/mixed", "prefixEncoding": [bare, entry]});
+        for (name, value) in more.as_object().unwrap() {
+            inner[name] = value.clone();
+        }
+        inner
+    };
+    let array = json!({"type": "array"});
+    let headers = |said: Vec<(String, String, String)>| {
+        said.into_iter()
+            .map(|(code, at, message)| {
+                let more = message.contains("further parts");
+                let names = message.split(['.', ',']).next().unwrap();
+                let names = names.split("header").nth(1).unwrap().to_owned();
+                (code, at, names, more)
+            })
+            .collect::<Vec<_>>()
+    };
+    let both = |at: &str, more| {
+        [(REQUIRED, "s \"X-A\" and \"X-B\""), (OPTIONAL, " \"X-C\"")]
+            .map(|(code, names)| (code.to_owned(), at.to_owned(), names.to_owned(), more))
+            .to_vec()
+    };
+    for (content, expected) in [
+        (
+            json!({"schema": array, "prefixEncoding": [bare, entry]}),
+            both("/input/partHeaders/~11", false),
+        ),
+        (
+            json!({"schema": array, "prefixEncoding": [bare], "itemEncoding": entry}),
+            both("/input/partHeaders/~11", true),
+        ),
+        (
+            json!({"schema": array, "prefixEncoding": [inner(json!({}))]}),
+            both("/input/partHeaders/~10~11", false),
+        ),
+        (
+            json!({"schema": array, "itemEncoding": inner(json!({}))}),
+            both("/input/partHeaders/~10~11", true),
+        ),
+        // Form data gives its own parts no headers.
+        (
+            json!({"schema": array, "prefixEncoding": [inner(json!({"contentType": "multipart/form-data"}))]}),
+            vec![],
+        ),
+        (
+            json!({"schema": array, "prefixEncoding": [inner(json!({"contentType": "text/plain"}))]}),
+            vec![],
+        ),
+        (json!({"schema": array, "prefixEncoding": [bare]}), vec![]),
+    ] {
+        assert_eq!(headers(said(content.clone()).await), expected, "{content}");
+    }
+    let form = |content: Value| async move {
+        let api = api("3.2.0", "multipart/form-data", content);
+        let source = sdk::source_data(&api, None);
+        let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &source).await;
+        let report = sdk::result_json(&pulled)["report"].clone();
+        let lossy = report["added"][0]["lossy"].as_array().cloned();
+        headers_said(lossy.as_deref().unwrap_or_default(), "reasonCode")
+    };
+    let object =
+        json!({"type": "object", "properties": {"a/b": {"type": "array", "items": array}}});
+    let found = form(json!({"schema": object, "encoding": {"a/b": inner(json!({}))}})).await;
+    assert_eq!(
+        headers(found),
+        both("/input/partHeaders/~1a~01b~10~11", true)
+    );
+    let found = form(json!({"schema": array, "prefixEncoding": [inner(json!({}))]})).await;
+    assert!(found[0].2.contains("at \"/0/*/1\"") && found[0].2.contains("the name of the part"));
+    assert_eq!(headers(found), both("/input/partHeaders", false));
+    // The headers of a named part itself are never sent, and the pull says so as before.
+    let named = json!({"schema": object, "encoding": {"a/b": {"contentType": "text/plain", "headers": {"X-A": must}}}});
+    assert_eq!(form(named).await, []);
+}
+
+/// The value is given where the binding takes it from, or by a slot that the binding lacks.
+#[tokio::test]
+async fn a_missing_part_header_is_repaired_where_it_can_be_given() {
+    let api = api("3.2.0", "multipart/related", related());
+    let map = |map: Value| json!({"input": map});
+    for (more, input, at) in [
+        (
+            map(json!({"body": "p"})),
+            json!({"p": ["a"]}),
+            "/input/partHeaders/~10",
+        ),
+        (
+            map(json!({"body": "p", "partHeaders": {"/0": "h"}})),
+            json!({"p": ["a", "b"], "h": {"Content-Location": "/a"}}),
+            "/input/partHeaders/~11",
+        ),
+        (
+            map(json!({"body": "p", "partHeaders": {"/0": "h"}})),
+            json!({"p": ["a"]}),
+            "/h/Content-Location",
+        ),
+        (
+            map(json!({"body": "p", "partHeaders": {"/0": "h"}})),
+            json!({"p": ["a"], "h": {}}),
+            "/h/Content-Location",
+        ),
+        (
+            map(json!({"body": "p", "partHeaders": {"/0": {"const": {}}}})),
+            json!({"p": ["a"]}),
+            "/input/partHeaders/~10/const/Content-Location",
+        ),
+        (
+            json!({}),
+            json!({"body": ["a"]}),
+            "/partHeaders/~10/Content-Location",
+        ),
+        (
+            json!({}),
+            json!({"body": ["a"], "partHeaders": {"/0": {}}}),
+            "/partHeaders/~10/Content-Location",
+        ),
+    ] {
+        let (_, code, found) = send(&api, &more, &input).await.unwrap_err();
+        assert_eq!(
+            (&code[..], &found[..]),
+            ("body-unsendable", at),
+            "{more} {input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_cannot_be_the_array_its_type_needs_is_left_out_for_that() {
+    let object = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+    for (media, schema, code, rule, why) in [
+        (
+            "multipart/mixed",
+            object.clone(),
+            "form-body-non-array",
+            "OA32-042",
+            "Content of parts without names is an array, which the body's schema does not admit (OA32-042).",
+        ),
+        (
+            "multipart/form-data",
+            json!({"type": "string"}),
+            "form-body-non-object",
+            "OA31-073",
+            "The form body's schema admits no object (OA31-073).",
+        ),
+    ] {
+        let mut api = api("3.2.0", media, json!({"schema": schema}));
+        let body =
+            |required: bool| json!({"required": required, "content": {media: {"schema": schema}}});
+        api["paths"]["/items"]["post"]["requestBody"] = body(true);
+        let report = async |api: &Value| {
+            let source = sdk::source_data(api, None);
+            let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &source).await;
+            sdk::result_json(&pulled)["report"].clone()
+        };
+        let row = report(&api).await["omitted"][0].clone();
+        assert_eq!(
+            row["reasonCode"],
+            format!("openbindings.openapi.{code}"),
+            "{row}"
+        );
+        assert_eq!(row["rule"], rule, "{row}");
+        assert!(row["message"].as_str().unwrap().starts_with(why), "{row}");
+        api["paths"]["/items"]["post"]["requestBody"] = body(false);
+        let row = report(&api).await["added"][0]["lossy"].to_string();
+        assert!(row.contains(why), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_its_media_type_does_not_take_is_told_what_it_takes() {
+    let cannot = "cannot be sent:";
+    let base64 = "this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA32-042, OA31-073, OA31-084).";
+    let shape = "its value does not fit its media type. Text takes a string, a number or a boolean, and a type that is neither text nor JSON sends the octets a string in canonical Base64 encodes (OA32-042, OA31-073, OA31-084).";
+    let entry =
+        json!({"prefixEncoding": [{"contentType": "text/plain"}, {"contentType": "image/gif"}]});
+    let nested = json!({"itemEncoding": {"contentType": "multipart/mixed", "itemEncoding": {"contentType": "image/gif"}}});
+    for (media, content, body, why, at) in [
+        (
+            "multipart/mixed",
+            &entry,
+            json!(["a", "no base64"]),
+            base64,
+            "/body/1",
+        ),
+        ("multipart/mixed", &entry, json!(["a", 1]), shape, "/body/1"),
+        (
+            "multipart/mixed",
+            &entry,
+            json!(["a", {}]),
+            shape,
+            "/body/1",
+        ),
+        (
+            "multipart/mixed",
+            &nested,
+            json!([["YQ=="], ["no base64"]]),
+            shape,
+            "/body/1",
+        ),
+        (
+            "multipart/form-data",
+            &entry,
+            json!([{"a": "a"}, {"f": "no base64"}]),
+            base64,
+            "/body/1",
+        ),
+    ] {
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let source = wire::source(KIND_32, &api("3.2.0", media, content.clone()), None);
+        let request = sdk::request(KIND_32, &source.data, &data(&json!({})), None);
+        let input = json!({"body": body}).to_string();
+        let (_, why_not) = sdk::diagnosed(&provider, request, &[&input]).await;
+        let why_not = why_not.unwrap();
+        let refusal = sdk::openapi(&why_not).refusal().unwrap();
+        assert_eq!(refusal.class(), Some(RefusalClass::CannotBeSent), "{input}");
+        let text = refusal.message().unwrap();
+        assert!(
+            text.contains(&format!("{cannot} {why}")),
+            "{media} {input} {text}"
+        );
+        assert_eq!(refusal.remedy().target(), at, "{media} {input}");
+        assert!(seen.borrow().is_empty());
     }
 }

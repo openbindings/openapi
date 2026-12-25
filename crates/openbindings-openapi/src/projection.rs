@@ -2292,6 +2292,7 @@ impl<'a> Projector<'a> {
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
         let mut files = Vec::new();
+        let mut unnamed = Vec::new();
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
@@ -2331,10 +2332,12 @@ impl<'a> Projector<'a> {
             } else {
                 requested.choose(self.control, &BTreeSet::new())?
             };
-            let non_object_forms = !requested.unusable() && requested.only_non_object_forms();
-            if profile.body_required && non_object_forms {
+            let no_value = (!requested.unusable())
+                .then(|| requested.forms_without_value())
+                .flatten();
+            if let Some(code) = no_value.filter(|_| profile.body_required) {
                 return Ok(Err(Omission::new(
-                    crate::pull::FORM_NON_OBJECT,
+                    code,
                     crate::Remedy::description(declared.declaration.target.location().pointer),
                 )));
             }
@@ -2426,6 +2429,7 @@ impl<'a> Projector<'a> {
             if let Some(form) = &mut projected {
                 legacy_binary = std::mem::take(&mut form.legacy_binary);
                 files = std::mem::take(&mut form.files);
+                unnamed = std::mem::take(&mut form.unnamed);
                 for choice in &form.choices {
                     self.charge(choice.message().len())?;
                 }
@@ -2476,8 +2480,8 @@ impl<'a> Projector<'a> {
                 }
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
-                        if non_object_forms {
-                            let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
+                        if let Some(code) = no_value {
+                            let said = crate::reason::of(code).said();
                             Some((said.to_owned(), None))
                         } else if requested.needs_election()
                             && !requested.all_media_unreadable()
@@ -2699,6 +2703,36 @@ impl<'a> Projector<'a> {
                 );
                 let remedy = crate::Remedy::binding_data(slot).stated();
                 notes.push(("file-name-not-given", message, Some(remedy)));
+            }
+            for part in unnamed.iter().filter(|_| body.is_some()) {
+                let (mut required, mut other) = (Vec::new(), Vec::new());
+                for (header, declaration) in &part.headers {
+                    // One that does not resolve requires nothing.
+                    let resolved =
+                        analysis::resolved(&self.document, declaration, ReferenceKind::Header);
+                    let Ok(object) = resolved else { continue };
+                    match object.get("required").and_then(|r| r.as_bool()) {
+                        Some(true) => required.push(header.as_str()),
+                        _ => other.push(header.as_str()),
+                    }
+                }
+                if required.is_empty() && other.is_empty() {
+                    continue;
+                }
+                let key = part.at.trim_start_matches('/').replace('/', "_");
+                let member = qualified(crate::binding::PART_HEADERS, &key, &mut taken);
+                for (code, headers) in [
+                    ("part-header-required", required),
+                    ("part-header-not-given", other),
+                ] {
+                    if headers.is_empty() {
+                        continue;
+                    }
+                    let message = part.message(&headers, code == "part-header-required", &member);
+                    self.charge(message.len())?;
+                    let remedy = crate::Remedy::binding_data(part.slot()).stated();
+                    notes.push((code, message, Some(remedy)));
+                }
             }
         }
         let mut input = vec![

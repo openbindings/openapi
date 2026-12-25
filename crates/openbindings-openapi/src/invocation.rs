@@ -2931,7 +2931,7 @@ fn content<'p>(
     }
     if !list
         && body.view().kind() != openbindings::JsonKind::Object
-        && let Some((sentence, remedy)) =
+        && let Some((_, sentence, remedy)) =
             declared.non_object_form_choice(media, profile.body_required, || body_place(at, ""))
     {
         return Err(classified(
@@ -3219,7 +3219,7 @@ fn no_part_headers(
     headers: &request::PartHeaders<'_>,
     why: impl Into<Message>,
 ) -> Result<(), Stop> {
-    let Some(header) = headers.first() else {
+    let Some(header) = headers.given.first() else {
         return Ok(());
     };
     Err(classified(
@@ -3574,7 +3574,7 @@ fn unbuildable_where(
             classified(
                 "body-unsendable",
                 message!(
-                    "The part {} cannot be sent: it passes the client's {}, {}.",
+                    "Part {} cannot be sent: it passes the client's {}, {}.",
                     *index,
                     Message::from(setting),
                     *maximum
@@ -3593,17 +3593,44 @@ fn unbuildable_where(
                 At::FormField { name, .. } => {
                     message!("The form member {:?} {}", name, Message::from(coded))
                 }
-                _ => message!(
-                    "The part {} {}",
-                    position.unwrap_or(0),
-                    Message::from(coded)
-                ),
+                _ => message!("Part {} {}", position.unwrap_or(0), Message::from(coded)),
             };
             classified(
                 "body-unsendable",
                 message,
                 NotSupported,
                 Remedy::implementation("multipart content that is encoded or lies in a form"),
+            )
+        }
+        // The client says no more than that a value does not fit. A string that does not is no
+        // Base64.
+        (
+            Some(at @ (At::Part { .. } | At::FormField { .. })),
+            Some(Why::Form(FormReason::ValueShape)),
+        ) if let Some(index) = position => {
+            let value = (native.body.as_ref())
+                .and_then(|body| body.view().elements()?.nth(index))
+                .and_then(|item| match at {
+                    At::FormField { .. } => Some(item.members()?.next()?.value),
+                    _ => Some(item),
+                });
+            let why = match value.map(|value| value.kind()) {
+                Some(openbindings::JsonKind::String) => {
+                    "this media type sends the octets a string in canonical Base64 encodes, and the value is not one"
+                }
+                _ => {
+                    "its value does not fit its media type. Text takes a string, a number or a boolean, and a type that is neither text nor JSON sends the octets a string in canonical Base64 encodes"
+                }
+            };
+            classified(
+                "body-unsendable",
+                message!(
+                    "Part {} cannot be sent: {} (OA32-042, OA31-073, OA31-084).",
+                    index,
+                    Message::from(why)
+                ),
+                CannotBeSent,
+                given("", None),
             )
         }
         (Some(At::Part { index }), Some(Why::Form(reason)))
@@ -3615,7 +3642,7 @@ fn unbuildable_where(
             };
             classified(
                 "body-unsendable",
-                message!("The part {} {}", *index, Message::from(why)),
+                message!("Part {} {}", *index, Message::from(why)),
                 class,
                 remedy,
             )
@@ -3883,10 +3910,6 @@ fn part_refusal(
     use crate::RefusalClass::*;
     use dynamic_openapi_client::form::FormReason;
     Some(match reason {
-        FormReason::ValueShape => (
-            "has a value its declared representation cannot carry (OA32-042, OA31-084).",
-            CannotBeSent,
-        ),
         FormReason::TypeIntersection => (
             "has schemas with no type in common (OA32-020).",
             CannotBeSent,

@@ -299,11 +299,11 @@ async fn a_pull_offers_an_array_of_the_items() {
     }
 }
 
-/// Each field of a named member with a sequence type is written from an array (OA32-041), so any
-/// other value is refused before a request. Only a string whose schema declares a
+/// Each field of a named member with a sequence type is written from an array (OA32-041), which
+/// this implementation does not send. Any other value is refused before a request too. Only a string whose schema declares a
 /// `contentEncoding` is its own text.
 #[tokio::test]
-async fn a_named_field_of_a_sequence_type_takes_nothing_but_an_array() {
+async fn a_named_field_of_a_sequence_type_takes_nothing_but_encoded_text() {
     let url = "application/x-www-form-urlencoded";
     let coded = json!({"type": "string", "contentEncoding": "base64"});
     for form in ["multipart/form-data", url, "querystring"] {
@@ -348,11 +348,18 @@ async fn a_named_field_of_a_sequence_type_takes_nothing_but_an_array() {
                     json!(["YWI="]),
                     json!([1]),
                     json!([null, {"data": "a"}]),
+                    json!([[1]]),
                 ] {
                     let (class, code, text) = send(&api, &value).await.unwrap_err();
-                    assert_eq!(class, Some(RefusalClass::CannotBeSent), "{text}");
+                    let expected = match value == json!([[1]]) {
+                        true => RefusalClass::NotSupported,
+                        false => RefusalClass::CannotBeSent,
+                    };
+                    assert_eq!(class, Some(expected), "{text}");
                     assert_eq!(code, "body-unsendable");
-                    assert!(text.contains("is written from an array"), "{form} {text}");
+                    // It asks for no value that the next call would be refused for.
+                    let why = "its media type is a sequence of items, which this implementation does not send in a named field (OA32-041). Leave the member out. An operation that requires it cannot be called here.";
+                    assert!(text.ends_with(why), "{form} {text}");
                 }
                 // A null makes no field, nor does an array without items.
                 for value in [json!(null), json!([]), json!([null])] {

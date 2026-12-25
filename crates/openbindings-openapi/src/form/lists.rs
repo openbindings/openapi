@@ -138,6 +138,7 @@ pub(super) fn projection(form: Form<'_>) -> Result<FormProjection, ProjectionPro
     let rules = form.rules(true);
     let mut out = FormProjection {
         list: true,
+        unnamed: headed(form, true),
         ..Default::default()
     };
     for (key, entry) in form.entries() {
@@ -151,6 +152,119 @@ pub(super) fn projection(form: Form<'_>) -> Result<FormProjection, ProjectionPro
         }
     }
     Ok(out)
+}
+
+/// Parts without names whose Encoding Object declares headers, for a pull to say so.
+pub(crate) struct Headed {
+    /// A JSON Pointer into the body that names the first of them. A `*` in place of a name stands
+    /// for any name.
+    pub at: String,
+    /// Whether the Encoding Object describes further parts too.
+    more: bool,
+    /// Each header with its Header Object or the reference to one.
+    pub headers: Vec<(String, Value)>,
+}
+impl Headed {
+    fn new(at: String, more: bool, entry: &Value) -> Option<Self> {
+        let declared = entry.get("headers")?;
+        let mut headers: Vec<(String, Value)> = (declared.members()?)
+            .filter(|(name, _)| !settled(name))
+            .map(|(name, declaration)| (name.to_owned(), declaration))
+            .collect();
+        headers.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        (!headers.is_empty()).then_some(Self { at, more, headers })
+    }
+
+    /// The slot of the member map that gives the first part its headers.
+    pub fn slot(&self) -> String {
+        let slot = format!("/input/{}", crate::binding::PART_HEADERS);
+        if self.at.contains('*') {
+            return slot;
+        }
+        format!("{slot}/{}", pointer_token(&self.at))
+    }
+
+    /// What a pull says of `headers`, which the parts declare. `member` is a free name for the
+    /// operation's input member that would hold their values.
+    pub fn message(&self, headers: &[&str], required: bool, member: &str) -> String {
+        let names: Vec<_> = headers.iter().map(|name| quoted(name)).collect();
+        let (at, member) = (quoted(&self.at), quoted(member));
+        let (word, their, them) = match headers {
+            [_] => ("header", "its value comes", "it"),
+            _ => ("headers", "their values come", "them"),
+        };
+        let mut message = if required {
+            format!(
+                "The Encoding Object of the body's part at {at} requires the {word} {}, and {their} from the request. A call that sends the part without {them} is refused.",
+                names.join(" and ")
+            )
+        } else {
+            format!(
+                "The Encoding Object of the body's part at {at} declares the {word} {}, and the part is sent without {them} unless the request gives a value.",
+                names.join(" and ")
+            )
+        };
+        message.push_str(&format!(
+            " To send {them}, add the member {member}, an object from header name to value, to the operation's input, and \"partHeaders\": {{{at}: {member}}} beside \"body\" in the binding's input (OA32-043)."
+        ));
+        if self.at.contains('*') {
+            message.push_str(" In place of * goes the name of the part.");
+        }
+        if self.more {
+            message.push_str(" The same Encoding Object describes further parts, and each takes an entry of its own. Where their number changes from call to call, the binding's input can be a JSONata expression that writes the entries.");
+        }
+        message
+    }
+}
+
+/// The parts without names, at both levels, whose Encoding Object declares headers.
+pub(super) fn headed(form: Form<'_>, multipart: bool) -> Vec<Headed> {
+    let rest = |form: Form<'_>| {
+        form.prefix
+            .and_then(Value::elements)
+            .map_or(0, |p| p.count())
+    };
+    let place = |form: Form<'_>, key: &str| match key {
+        "*" => rest(form).to_string(),
+        _ => key.to_owned(),
+    };
+    let mut found = Vec::new();
+    let list = form.takes_list(multipart);
+    let entries = if list {
+        form.entries()
+    } else {
+        let members = form.encoding.and_then(Value::members).into_iter().flatten();
+        members
+            .map(|(name, entry)| (name.to_owned(), entry))
+            .collect()
+    };
+    for (key, entry) in entries {
+        // An array given to a member is one part for each of its items.
+        let (at, more) = match (list, form.unnamed) {
+            (true, true) => (format!("/{}", place(form, &key)), key == "*"),
+            (true, false) => (format!("/{}/*", place(form, &key)), key == "*"),
+            (false, _) => (format!("/{}/0", pointer_token(&key)), true),
+        };
+        if form.unnamed {
+            found.extend(Headed::new(at.clone(), more, &entry));
+        }
+        let choice = part_choice(form.part_media, &key);
+        let Some(media) = one_type(Some(&entry), choice).filter(|media| !media.range()) else {
+            continue;
+        };
+        if !holds_content(&media, multipart)
+            || form.rules(multipart).styled(Some(&entry)) && !form.unnamed
+        {
+            continue;
+        }
+        let inner = Inner::of(Some(&entry));
+        let inner = inner.form(&media, None);
+        for (key, entry) in inner.entries().into_iter().filter(|_| inner.unnamed) {
+            let at = format!("{at}/{}", place(inner, &key));
+            found.extend(Headed::new(at, more || key == "*", &entry));
+        }
+    }
+    found
 }
 
 /// The declarations inside an Encoding Object of nested content.
@@ -225,6 +339,7 @@ pub(super) fn check_nested(
 /// How the parts of one body are made: the headers a request gives them, and the bounds.
 pub(crate) struct Maker<'a> {
     headers: BTreeMap<&'a str, &'a PartHeader<'a>>,
+    given: &'a PartHeaders<'a>,
     /// The keys of `headers` that named an unnamed part.
     used: BTreeSet<String>,
     /// The parts made at both levels, which the client counts too.
@@ -321,7 +436,8 @@ impl<'a> Maker<'a> {
         limits: &'a Limits,
     ) -> Self {
         Self {
-            headers: headers.iter().map(|header| (&*header.at, header)).collect(),
+            headers: (headers.given.iter().map(|header| (&*header.at, header))).collect(),
+            given: headers,
             used: BTreeSet::new(),
             parts: 0,
             sequences: 0,
@@ -480,9 +596,9 @@ impl<'a> Maker<'a> {
         level: &Level<'_>,
     ) -> Result<(), ValueProblem> {
         let mut check = |value: &Value, item| match value.kind() {
-            ValueKind::Array | ValueKind::Null => Ok(()),
+            ValueKind::Null => Ok(()),
             ValueKind::String if self.coded(level, Place::Member(name, item), entry)? => Ok(()),
-            _ => Err(SEQUENCE_FIELD.into()),
+            kind => Err(sequence_field(kind == ValueKind::Array)),
         };
         match value.elements() {
             Some(items) => {
@@ -801,7 +917,7 @@ impl<'a> Maker<'a> {
             }
         }
         for (name, declaration) in &declared {
-            let at = || crate::Remedy::description(declaration.location().pointer);
+            let described = || crate::Remedy::description(declaration.location().pointer);
             let supplied = values.remove(&name.to_ascii_lowercase());
             let object =
                 crate::analysis::resolved(self.document, declaration, ReferenceKind::Header);
@@ -814,7 +930,7 @@ impl<'a> Maker<'a> {
                         message!("the declaration of its header {:?} does not resolve", *name);
                     return Err(ValueProblem {
                         class: Some(RefusalClass::Unusable),
-                        ..ValueProblem::from(why).with_remedy(at())
+                        ..ValueProblem::from(why).with_remedy(described())
                     });
                 }
             };
@@ -827,7 +943,7 @@ impl<'a> Maker<'a> {
                 );
                 return Err(ValueProblem {
                     class: Some(RefusalClass::Unusable),
-                    ..ValueProblem::from(why).with_remedy(at())
+                    ..ValueProblem::from(why).with_remedy(described())
                 });
             }
             let value = match (given, supplied) {
@@ -851,11 +967,7 @@ impl<'a> Maker<'a> {
                 self.totals.value(&value);
                 part = part.header((*name).to_owned(), value);
             } else if required {
-                return Err(message!(
-                    "its Encoding Object requires the header {:?}, and partHeaders gives it no value (OA32-043)",
-                    *name
-                )
-                .into());
+                return Err(self.given.absent(at, name));
             }
         }
         Ok(part)

@@ -171,6 +171,8 @@ reasons! {
         "This implementation cannot send the required form body.";
     "form-body-non-object" "OA31-073":
         "The form body's schema admits no object (OA31-073).";
+    "form-body-non-array" "OA32-042":
+        "Content of parts without names is an array, which the body's schema does not admit (OA32-042).";
     "form-property-schema-unusable" "OA31-079":
         "A form property's schema is unusable (OA31-079).";
     "form-schema-declaration-unusable" "OA31-023":

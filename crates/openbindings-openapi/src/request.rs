@@ -331,7 +331,41 @@ pub(crate) struct GivenBody<'n> {
 }
 
 /// The headers a request gives unnamed parts (OA32-043).
-pub(crate) type PartHeaders<'n> = Vec<PartHeader<'n>>;
+#[derive(Default)]
+pub(crate) struct PartHeaders<'n> {
+    pub given: Vec<PartHeader<'n>>,
+    /// The request that gives them.
+    native: Option<&'n Native<'n>>,
+}
+impl PartHeaders<'_> {
+    /// Why a part whose required header `name` has no value cannot be sent, with the place to
+    /// give one: in the input, or by a slot where the member map has none for the part.
+    pub fn absent(&self, at: &str, name: &str) -> ValueProblem {
+        let given = self.given.iter().find(|given| given.at == at);
+        let place = given.map(|given| given.remedy.clone()).or_else(|| {
+            let native = self.native?;
+            Some(native.absent_input(PART_HEADERS, at))
+        });
+        if given.is_none()
+            && let Some(slot) = place.as_ref().filter(|place| place.kind() == "bindingData")
+        {
+            return ValueProblem::from(message!(
+                "its Encoding Object requires the header {:?}, and the binding's input has no partHeaders entry {:?} to give it (OA32-043)",
+                name,
+                at
+            ))
+            .with_remedy(slot.clone());
+        }
+        let why = ValueProblem::from(message!(
+            "its Encoding Object requires the header {:?}, and partHeaders gives it no value (OA32-043)",
+            name
+        ));
+        match place {
+            Some(place) => why.with_remedy(place.member(&pointer_token(name)).missing()),
+            None => why,
+        }
+    }
+}
 pub(crate) struct PartHeader<'n> {
     /// The JSON Pointer into the body that names the part.
     pub at: Cow<'n, str>,
@@ -514,15 +548,18 @@ impl<'a> Native<'a> {
 
     /// The headers given to unnamed parts.
     pub(crate) fn part_headers(&self) -> PartHeaders<'_> {
-        let given = self.headers.iter();
-        given
+        let given = (self.headers.iter())
             .map(|(at, value, origin)| PartHeader {
                 at: Cow::Borrowed(&**at),
                 value: *value,
                 remedy: origin.remedy(PART_HEADERS, at),
                 constant: matches!(origin, ParameterInput::Constant),
             })
-            .collect()
+            .collect();
+        PartHeaders {
+            given,
+            native: Some(self),
+        }
     }
 
     /// The file names given, each a string, or an array of one string or `null` for each item
@@ -1456,6 +1493,7 @@ pub(crate) fn parameter_fields(
             ));
         }
         if let Some((member, why)) = query.misgiven(*value, query_parts, document, limits) {
+            let remedy = (origin.remedy("querystring", name)).member(&pointer_token(&member));
             return Err(crate::stop::classified(
                 "body-unsendable",
                 message!(
@@ -1464,9 +1502,10 @@ pub(crate) fn parameter_fields(
                     why.message
                 ),
                 why.class,
-                origin
-                    .remedy("querystring", name)
-                    .member(&pointer_token(&member)),
+                match why.remedy.is_some_and(|remedy| remedy.is_stated()) {
+                    true => remedy.stated(),
+                    false => remedy,
+                },
             ));
         }
     }
@@ -1726,7 +1765,7 @@ type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 /// empty array and an empty object are undefined in the style branch and contribute nothing,
 /// except in Swagger 2.0, where every supplied value is sent or refused; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
-/// its representation; and a path value that would be an empty segment cannot be sent.
+/// its representation; and a path value whose text is empty cannot be sent.
 /// Returns which parameters contribute something or supply empty style objects, and
 /// what the client counts of their names and values ([`Totals`]). `encoded`: a whole query's
 /// content is already percent-encoded.
@@ -2079,12 +2118,11 @@ fn checked<'n>(
             place_value(parameter_location, name, Given::Value(&value));
             continue;
         }
-        // A `simple` path expansion that is empty names another resource.
+        // A `simple` path expansion that is empty names another resource, also where it is only a
+        // part of its segment.
         if *location == "path"
-            && profile
-                .path_styles
-                .get(name)
-                .is_some_and(|path| path.style == Style::Simple)
+            && let Some(path) = profile.path_styles.get(name)
+            && path.style == Style::Simple
             && (value.as_str().as_deref() == Some("")
                 || value.elements().is_some_and(|items| {
                     let mut items = items.filter(|i| i.kind() != JsonKind::Null);
@@ -2096,8 +2134,13 @@ fn checked<'n>(
             return Err(refused_because(
                 "path-segment-empty",
                 message!(
-                    "The path parameter {:?} expands to an empty segment, which names another resource (OA31-068).",
-                    name
+                    "The path parameter {:?} expands to {}, which names another resource (OA31-068).",
+                    name,
+                    Message::from(if path.segment {
+                        "an empty segment"
+                    } else {
+                        "nothing"
+                    })
                 ),
                 origin.remedy(location, name),
             ));

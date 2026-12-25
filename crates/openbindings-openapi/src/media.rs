@@ -1220,7 +1220,7 @@ impl RequestMedia {
     }
     /// Whether the declaration itself leaves no media type or no object form to choose.
     pub fn faulty(&self) -> bool {
-        self.unusable || self.keys.is_empty() || self.only_non_object_forms()
+        self.unusable || self.keys.is_empty() || self.forms_without_value().is_some()
     }
     /// The first declared key that is text in a charset other than UTF-8 or US-ASCII, which
     /// cannot be sent (OA31-074), as written.
@@ -1281,13 +1281,14 @@ impl RequestMedia {
     }
     /// OA31-073 leaves no choice when every representation is a form whose
     /// schema excludes objects. A range may still admit another representation.
-    pub fn only_non_object_forms(&self) -> bool {
-        !self.keys.is_empty()
-            && self
-                .keys
-                .iter()
-                .enumerate()
-                .all(|(index, key)| self.non_object_form_key(index, key))
+    /// The reason's code: a list of parts without names takes an array (OA32-042).
+    pub fn forms_without_value(&self) -> Option<&'static str> {
+        let mut keys = self.keys.iter().enumerate();
+        if self.keys.is_empty() || !keys.all(|(index, key)| self.non_object_form_key(index, key)) {
+            return None;
+        }
+        let lists = (0..self.keys.len()).all(|index| self.form(index).unnamed);
+        Some(crate::pull::form_value(lists))
     }
 
     fn non_object_form_key(&self, index: usize, key: &Key) -> bool {
@@ -1319,7 +1320,7 @@ impl RequestMedia {
         media: Option<&str>,
         required: bool,
         omit: impl FnOnce() -> crate::Remedy,
-    ) -> Option<(Message, crate::Remedy)> {
+    ) -> Option<crate::pull::FormChoice> {
         let media = media?;
         let selected = self.selection(Some(media))?;
         let form = self.non_object_form(selected)?;
@@ -1328,6 +1329,7 @@ impl RequestMedia {
         } else {
             ("an object", "OA31-073")
         };
+        let code = crate::pull::form_value(form.unnamed);
         let schema = match form.schema.and_then(|schema| schema.get("type")) {
             Some(ty) => message!("declares type {}", ty.raw()),
             None => message!("does not admit {}", Message::from(takes)),
@@ -1352,11 +1354,16 @@ impl RequestMedia {
             });
         Some(match alternative {
             Some(media) => (
+                code,
                 message!("{} Set the binding's media to {:?}.", cause, media),
                 crate::Remedy::binding_data("/media").stated(),
             ),
-            None if required => (cause, crate::Remedy::description(self.body_pointer.clone())),
-            None => (cause.fixed(" Leave the body out."), omit().stated()),
+            None if required => (
+                code,
+                cause,
+                crate::Remedy::description(self.body_pointer.clone()),
+            ),
+            None => (code, cause.fixed(" Leave the body out."), omit().stated()),
         })
     }
     /// The position of the key at `index` among the keys the client describes, whose

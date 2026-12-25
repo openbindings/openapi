@@ -48,7 +48,18 @@ use std::{
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
-pub(crate) const FORM_NON_OBJECT: &str = "form-body-non-object";
+const FORM_NON_OBJECT: &str = "form-body-non-object";
+const FORM_NON_ARRAY: &str = "form-body-non-array";
+/// The reason for a form body whose schema admits no value the form is written from.
+pub(crate) fn form_value(list: bool) -> &'static str {
+    if list {
+        FORM_NON_ARRAY
+    } else {
+        FORM_NON_OBJECT
+    }
+}
+/// That reason for the media a binding chooses, what a report says, and the next step.
+pub(crate) type FormChoice = (&'static str, Message, Remedy);
 /// The reason a target is not offered when its required request body declares a key that is
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
@@ -654,7 +665,7 @@ impl Change {
 #[derive(Default)]
 struct Proposal {
     /// The cause and remedy when the binding's form media leaves its body unjudged.
-    form_choice: Option<(Message, Remedy)>,
+    form_choice: Option<FormChoice>,
     data: Option<JsonValue>,
     /// The proposed input and output.
     sides: [Option<JsonValue>; 2],
@@ -746,17 +757,17 @@ struct Written {
 fn unjudged_notes(
     unjudged: &BTreeMap<String, Why>,
     output: bool,
-    form_choice: Option<&(Message, Remedy)>,
+    form_choice: Option<&FormChoice>,
 ) -> Vec<Unjudged> {
     let side = if output { "output" } else { "input" };
     let mut notes = Vec::new();
-    if let Some((message, remedy)) = form_choice
+    if let Some((code, message, remedy)) = form_choice
         && let Some((member, _)) = unjudged
             .iter()
             .find(|(_, why)| matches!(why, Why::NonObjectForm { .. }))
     {
         notes.push((
-            FORM_NON_OBJECT,
+            *code,
             format!("Pull leaves the operation's input member {member} unjudged. {message}"),
             remedy.clone(),
         ));
@@ -1574,7 +1585,16 @@ impl<'a> Pull<'a> {
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
+                            // One that every call of a map without a slot for it meets.
+                            let headless = code == "part-header-required"
+                                && note.2.as_ref().is_some_and(|remedy| {
+                                    held.as_ref().is_some_and(|data| {
+                                        data.at("/input/body").is_some()
+                                            && data.at(remedy.target()).is_none()
+                                    })
+                                });
                             if wildcard_json
+                                || headless
                                 || matches!(
                                     code,
                                     "paths-key-components"
@@ -2434,10 +2454,13 @@ impl<'a> Pull<'a> {
             Some(Err(reason))
                 if matches!(
                     reason.code,
-                    FORM_NON_OBJECT | CHARSET_UNSENDABLE | "request-media-unchosen"
-                ) && let Some((message, remedy)) = form_choice =>
+                    FORM_NON_OBJECT
+                        | FORM_NON_ARRAY
+                        | CHARSET_UNSENDABLE
+                        | "request-media-unchosen"
+                ) && let Some((code, message, remedy)) = form_choice =>
             {
-                return Ok(Err(unassessed(FORM_NON_OBJECT, &message, &remedy)));
+                return Ok(Err(unassessed(code, &message, &remedy)));
             }
             Some(Err(reason))
                 if reason.code == projection::FORM_UNIMPLEMENTED
@@ -2526,9 +2549,9 @@ impl<'a> Pull<'a> {
             ..Proposal::default()
         };
         if !matches!(body_slot, Some(Slot::Member(_)))
-            && let Some((message, remedy)) = &proposal.form_choice
+            && let Some((code, message, remedy)) = &proposal.form_choice
         {
-            let why = (FORM_NON_OBJECT, message.to_string(), remedy.clone());
+            let why = (*code, message.to_string(), remedy.clone());
             proposal.unassessed(why);
         }
         let chosen = projection.data.get("media").and_then(|m| m.as_str());

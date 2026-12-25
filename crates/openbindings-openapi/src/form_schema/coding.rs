@@ -16,7 +16,15 @@ pub(crate) enum Step {
 /// What is left of the work for one request, and the patterns compiled for it.
 pub(crate) struct SchemaWork {
     work: usize,
-    patterns: BTreeMap<Site, Option<regex::Regex>>,
+    patterns: BTreeMap<Site, Option<Pattern>>,
+}
+
+/// A compiled pattern, the work that each byte of a name costs, which grows with its size, and
+/// the names it has read. Every item of a list has the same few names.
+struct Pattern {
+    regex: regex::Regex,
+    per_byte: usize,
+    read: BTreeMap<String, bool>,
 }
 impl SchemaWork {
     pub fn new(limits: &Limits) -> Self {
@@ -177,6 +185,21 @@ impl Reader<'_> {
         }
         Ok(out)
     }
+}
+
+/// Take `price` from the work that is left.
+fn charge(limits: &Limits, work: &mut usize, price: usize) -> Result<(), Issue> {
+    *work = work.checked_sub(price).ok_or_else(|| {
+        let maximum = limits.schema_fact_work;
+        Error::limited(
+            "description-limit",
+            "limits.schema_fact_work",
+            "form schema analysis in steps",
+            maximum,
+            maximum.saturating_add(1),
+        )
+    })?;
+    Ok(())
 }
 
 fn site(schema: &Value) -> Site {
@@ -434,36 +457,92 @@ impl Search<'_> {
             let compiled = self.compile(pattern)?;
             self.shared.patterns.insert(site, compiled);
         }
-        Ok(self.shared.patterns[&site]
-            .as_ref()
-            .map(|regex| regex.is_match(name)))
+        let Some(Some(pattern)) = self.shared.patterns.get_mut(&site) else {
+            return Ok(None);
+        };
+        let known = pattern.read.get(name).copied();
+        let price = match known {
+            Some(_) => 1,
+            None => (name.len().saturating_add(1)).saturating_mul(pattern.per_byte),
+        };
+        charge(self.reader.limits, &mut self.shared.work, price)?;
+        Ok(Some(known.unwrap_or_else(|| {
+            let matched = pattern.regex.is_match(name);
+            pattern.read.insert(name.to_owned(), matched);
+            matched
+        })))
     }
 
     /// Only compiling tells how large a pattern gets, so the size it may take grows until it fits
-    /// or the work is spent.
-    fn compile(&mut self, pattern: &str) -> Result<Option<regex::Regex>, Issue> {
+    /// or the work is spent. What this costs, and what reading a name costs, is as in the client.
+    fn compile(&mut self, pattern: &str) -> Result<Option<Pattern>, Issue> {
+        // Translating takes quadratic time, and folding the case of a class walks all of it.
+        let folds = pattern.split("(?").skip(1).any(|group| {
+            let flags = group.split([':', ')']).next();
+            flags.is_some_and(|flags| flags.contains('i'))
+        });
+        let price = pattern.len() / 2 + if folds { 1500 } else { 0 };
+        let parsing = (pattern.len().saturating_mul(price)).saturating_add(1000);
         let mut size: usize = 1 << 12;
         loop {
-            // Translating takes quadratic time.
-            let work = (pattern.len().saturating_mul(pattern.len() / 2)).saturating_add(size / 128);
-            self.shared.work = self.shared.work.checked_sub(work).ok_or_else(|| {
-                let maximum = self.reader.limits.schema_fact_work;
-                Error::limited(
-                    "description-limit",
-                    "limits.schema_fact_work",
-                    "form schema analysis in steps",
-                    maximum,
-                    maximum.saturating_add(1),
-                )
-            })?;
+            let price = parsing.saturating_add(size / 128);
+            charge(self.reader.limits, &mut self.shared.work, price)?;
             let Ok(translated) = jsonschema_regex::to_rust_regex(pattern) else {
                 return Ok(None);
             };
             match (regex::RegexBuilder::new(&translated).size_limit(size)).build() {
-                Ok(regex) => return Ok(Some(regex)),
+                Ok(regex) => {
+                    return Ok(Some(Pattern {
+                        regex,
+                        per_byte: (size >> 13).max(1),
+                        read: BTreeMap::new(),
+                    }));
+                }
                 Err(regex::Error::CompiledTooBig(_)) => size = size.saturating_mul(4),
                 Err(_) => return Ok(None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamic_openapi_client::{Cancellation, Document};
+
+    /// Every item of a list has the same name, so its pattern reads it once.
+    #[test]
+    fn a_pattern_reads_a_name_once() {
+        let text = r#"{"openapi":"3.2.0","info":{"title":"T","version":"1"},"components":{"schemas":{
+            "S":{"patternProperties":{"^(a?){20000}":{"items":{"contentEncoding":"base64"}}}}}}}"#;
+        let limits = Limits::default();
+        let document = Document::parse(text.as_bytes(), None, limits.clone()).unwrap();
+        let cancellation = Cancellation::default();
+        let reader = Reader {
+            document: &document,
+            limits: &limits,
+            control: &openbindings::NeverCancelled,
+            cancellation: &cancellation,
+            openapi30: false,
+            openapi32: true,
+        };
+        let schema = document.root().get("components").unwrap();
+        let schema = schema.get("schemas").unwrap().get("S").unwrap();
+        let mut work = SchemaWork::new(&limits);
+        let mut spent = |name: &str, index| {
+            let before = work.work;
+            let steps = [Step::Member(name.to_owned()), Step::Item(index)];
+            let coded = reader.coded([Some(&schema), None], &steps, None, &mut work);
+            assert!(coded.unwrap());
+            before - work.work
+        };
+        let name = "a".repeat(100);
+        let first = spent(&name, 0);
+        let second = spent(&name, 1);
+        let other = spent(&"b".repeat(100), 0);
+        assert!(second < 20, "{first} {second}");
+        // The other name costs its bytes, by the size of the pattern. Compiling is over.
+        assert!(other > 101 * 100, "{first} {second} {other}");
+        assert!(first > other + 1000, "{first} {other}");
     }
 }

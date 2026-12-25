@@ -483,6 +483,94 @@ async fn an_array_without_text_is_no_path_segment_at_any_depth() {
     }
 }
 
+/// A parameter that is only a part of its segment expands to nothing just as well, in every
+/// edition, and as a constant of the binding.
+#[tokio::test]
+async fn an_empty_part_of_a_path_segment_is_not_sent() {
+    let text = json!({"type": "string"});
+    let list = json!({"type": "array", "items": text});
+    let lists = json!({"type": "array", "items": list});
+    let empty =
+        "The path parameter \"v\" expands to nothing, which names another resource (OA31-068).";
+    for template in ["/a/p{v}/x", "/a/{v}.json", "/a/{v}{w}"] {
+        for (declared, values, legacy) in [
+            (&text, &[r#""""#][..], false),
+            (&list, &["[]", r#"[""]"#], false),
+            (&lists, &["[]", "[[]]", r#"[""]"#, r#"[[""]]"#], true),
+        ] {
+            let parameters = |schema: bool| {
+                let own = |name: &str, declared: &Value| {
+                    let mut own = json!({"in": "path", "name": name, "required": true});
+                    if schema {
+                        own["schema"] = declared.clone();
+                    } else {
+                        let members = declared.as_object().unwrap();
+                        own.as_object_mut().unwrap().extend(members.clone());
+                    }
+                    own
+                };
+                let mut all = vec![own("v", declared)];
+                if template.contains("{w}") {
+                    all.push(own("w", &text));
+                }
+                json!(all)
+            };
+            let swagger = api(template, parameters(false));
+            let mut modern = swagger.clone();
+            modern.as_object_mut().unwrap().remove("swagger");
+            modern["openapi"] = json!("3.1.2");
+            modern["servers"] = json!([{"url": ORIGIN}]);
+            modern["paths"][template]["get"]["parameters"] = parameters(true);
+            for value in values {
+                let other = if template.contains("{w}") {
+                    r#","w":"b""#
+                } else {
+                    ""
+                };
+                let input = format!(r#"{{"path":{{"v":{value}{other}}}}}"#);
+                let mut found = vec![send(&swagger, template, &input).await];
+                // In 3.1 an empty array is no value, which a required parameter refuses.
+                if !legacy && *value != "[]" {
+                    found.push(send(&modern, template, &input).await);
+                }
+                for (refusal, sent) in found {
+                    let (code, why) = refusal.expect("an empty value is refused");
+                    assert_eq!(code, EMPTY_SEGMENT, "{template} {value} {why}");
+                    assert!(why.starts_with(empty), "{template} {value} {why}");
+                    assert!(sent.is_empty(), "{template} {value}");
+                }
+                if template.contains("{w}") {
+                    continue;
+                }
+                let constant: Value = serde_json_compat::from_str(value).unwrap();
+                let binding = json!({"path": template, "method": "get",
+                    "input": {"path": {"v": {"const": constant}}}});
+                let request =
+                    sdk::request(KIND_20, &sdk::source_data(&swagger, None), &binding, None);
+                let Ok(Preflight::Refused(why)) =
+                    sdk::checked_preflight(&OpenApi::default(), &request)
+                else {
+                    panic!("{template} {value} must be refused before input");
+                };
+                assert_eq!(why.code(), EMPTY_SEGMENT, "{why}");
+            }
+            let some = match (legacy, declared == &text) {
+                (true, _) => r#"[["a"],[]]"#,
+                (_, true) => r#""a""#,
+                _ => r#"["a",""]"#,
+            };
+            let input = format!(r#"{{"path":{{"v":{some},"w":"b"}}}}"#);
+            let input = if template.contains("{w}") {
+                input
+            } else {
+                input.replace(r#","w":"b""#, "")
+            };
+            let (refusal, sent) = send(&swagger, template, &input).await;
+            assert!(refusal.is_none() && sent.len() == 1, "{template} {some}");
+        }
+    }
+}
+
 /// The format of items that are no arrays is never read, so a wrong one costs nothing.
 #[tokio::test]
 async fn multi_in_items_that_are_no_arrays_is_ignored() {

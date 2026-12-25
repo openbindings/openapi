@@ -5,7 +5,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi, RefusalClass};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi, Options, RefusalClass};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Wire};
 
@@ -366,6 +366,40 @@ async fn a_transfer_coding_header_declares_the_coding_of_its_part() {
     let named = json!({"encoding": {"f": {"contentType": LINES, "headers": header}}});
     let sent = text(FORM, &named, &json!({"f": "YWI="})).await.unwrap();
     assert!(sent.contains("application/jsonl\r\n\r\nab\r\n"), "{sent}");
+}
+
+/// Reading a name costs work by its length and the size of the pattern, before the client has
+/// counted a part. A name that every string of a list has is read once.
+#[tokio::test]
+async fn reading_a_name_against_a_pattern_is_work() {
+    let sent = async |length: usize, strings: usize, work: Option<usize>| {
+        let name = "a".repeat(length);
+        let content = json!({
+            "schema": {"patternProperties": {"^(a?){2000}": list(coded())}},
+            "encoding": {name.as_str(): {"contentType": LINES}}
+        });
+        let mut options = Options::default();
+        if let Some(work) = work {
+            options.limits.schema_fact_work = work;
+        }
+        let seen = Seen::default();
+        let provider = OpenApi::new(options)
+            .unwrap()
+            .with_transport(wire::host(seen.clone()));
+        let source = sdk::source_data(&api("3.2.0", FORM, &content), None);
+        let data = json!({"path": "/x", "method": "post"});
+        let request = sdk::request(KIND_32, &source, &data, None);
+        let input = json!({"body": {name.as_str(): vec!["YWI="; strings]}});
+        let (_, why) = sdk::diagnosed(&provider, request, &[&input.to_string()]).await;
+        let why = why.map(|why| why.to_string().replace(&name, "NAME"));
+        (why, seen.borrow().len())
+    };
+    assert_eq!(sent(1, 1, Some(100_000)).await, (None, 1));
+    assert_eq!(sent(1, 1024, Some(100_000)).await, (None, 1));
+    let (why, sent) = sent(4000, 1, Some(100_000)).await;
+    let why = why.unwrap();
+    assert!(why.contains("form schema analysis in steps"), "{why}");
+    assert_eq!(sent, 0);
 }
 
 /// The client says which patterns it does not read.

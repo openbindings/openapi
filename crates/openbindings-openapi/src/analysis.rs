@@ -285,11 +285,13 @@ pub(crate) enum Representation {
     },
     Base64,
 }
-/// A path parameter's style (OAS's `simple`, `label` or `matrix`) and its `explode`.
+/// A path parameter's style (OAS's `simple`, `label` or `matrix`), its `explode`, and whether
+/// it fills a segment alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PathStyle {
     pub style: Style,
     pub explode: bool,
+    pub segment: bool,
 }
 /// The styles a path parameter can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,8 +984,8 @@ pub(crate) struct Profile {
     /// The parameters with `content`, by location and compared name, with how their one
     /// media type represents a value.
     pub content: BTreeMap<(&'static str, String), Option<ParameterContent>>,
-    /// Each path parameter with a style, by name: its style and whether it explodes. A
-    /// `simple` expansion can be empty.
+    /// Each parameter with a style that stands in the path, by name. A `simple` expansion can
+    /// be empty.
     pub path_styles: BTreeMap<String, PathStyle>,
     /// Each query parameter with a style, by name: its style, whether it explodes, and
     /// whether it allows reserved characters.
@@ -2919,17 +2921,23 @@ fn profile(
         }
         if location == "path"
             && styling("content").is_none()
-            && key_path.split('/').any(|segment| {
-                segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(name.as_str())
-            })
+            && template_names(key_path).contains(&name.as_str())
         {
+            let segment = key_path.split('/').any(|segment| {
+                segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(name.as_str())
+            });
             let style = match style.as_deref() {
                 Some("label") => Style::Label,
                 Some("matrix") => Style::Matrix,
                 _ => Style::Simple,
             };
             let explode = explode.unwrap_or(false);
-            path_styles.insert(name.clone(), PathStyle { style, explode });
+            let style = PathStyle {
+                style,
+                explode,
+                segment,
+            };
+            path_styles.insert(name.clone(), style);
         }
         if location == "cookie"
             && param.required()

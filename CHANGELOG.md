@@ -13,8 +13,9 @@
 
 - Refuse a string for a nested form in a field of an OpenAPI 3.2 whole-query form, unless its schema
   declares a `contentEncoding` (OA32-030). A nested form is written from an object. The string was
-  sent as its own text, as if it were encoded content, and still is where the coding is declared. A field of such a query whose schemas have no
-  type in common is refused too (OA32-020).
+  sent as its own text, as if it were encoded content, and still is where the coding is declared. A
+  field of such a query whose schemas have no type in common is refused too (OA32-020), and so is a
+  list field of a multipart or URL-encoded body whose `prefixItems` schema has none.
 
 - Send a `content` parameter of any media type in a path, query, header or cookie: other text as
   text, and the rest as the octets of a Base64 string (OA31-063, OA31-073). Only JSON and
@@ -31,7 +32,8 @@
   that admit an array (OA32-020). A list with an entry for null was refused as conflicting in 3.2,
   and `items` beside another type could refuse a field. A `contentEncoding` in such `items` was
   applied to the list, and is not any more. Such `items` do not set the default media type of the
-  list either, in OpenAPI 3.0 too. A field with a `style`, `explode` or `allowReserved` that only
+  list either, in OpenAPI 3.0 too. The default can become `application/octet-stream`, so `[1]` in a
+  URL-encoded form of OpenAPI 3.1 can be refused that was sent. A field with a `style`, `explode` or `allowReserved` that only
   `patternProperties` declares goes out whatever types those schemas have.
 
 - Send a body under any `multipart/*` type in OpenAPI 3.2 from an array with one item for each part,
@@ -41,8 +43,12 @@
   without names (OA32-043), such as `{"partHeaders": {"/0": "links"}, "body": "parts"}`. A part can
   hold `multipart/*` content with choices and headers of its own (OA32-030), or the items of a
   sequence such as `application/jsonl` (OA32-041). A string for such a part is sent where a coding is
-  declared for it, and cannot be sent otherwise. Pull describes these bodies as arrays. They were
-  refused.
+  declared for it, and cannot be sent otherwise. Pull describes these bodies as arrays, and names
+  each header a part declares with the `partHeaders` slot for it (`part-header-required`,
+  `part-header-not-given`). They were refused.
+
+- Pull leaves out a required OpenAPI 3.2 body of parts without names whose schema admits no array as
+  `form-body-non-array` (OA32-042). It said that the schema admits no object.
 
 - Send a nested URL-encoded form in an OpenAPI 3.2 form part that declares no `encoding` for it
   (OA32-030). It was refused as not supported.
@@ -54,6 +60,15 @@
   its Base64, so `[["YWI="]]` under `application/jsonl` went out as `ab`. A number or a boolean under
   `text/event-stream` was sent as text in both, and an array of such values in a field was sent as
   one field for each. These are refused too.
+
+- Refuse a part of nested `multipart/*` content in an OpenAPI 3.2 form part whose Encoding Object
+  requires a `Content-Transfer-Encoding` and lists several codings without `7bit` (OA32-026). It was
+  sent under any media type, without a coding.
+
+- Refuse a Swagger 2.0 path parameter with empty text where it is only a part of its segment, as in
+  `/a/p{q}/x` or `/a/{q}.json` (OA31-068). `""`, `[]` and `[""]` were sent to another resource. A
+  parameter that fills its segment refused them already, and so did OpenAPI 3.x, which now gives the
+  code `path-segment-empty` in place of `path-dot-segment`.
 
 - Refuse any value but an array for a named field of an OpenAPI 3.2 form or whole-query form whose
   media type is a sequence of items (OA32-041). `application/jsonl` sent a string as the octets of its

@@ -184,13 +184,13 @@ impl WholeQuery {
                         let whole = [self.schema.as_ref(), None];
                         match reader.coded(whole, &steps, None, &mut work) {
                             Ok(true) => None,
-                            Ok(false) if sequence => Some(SEQUENCE_FIELD.into()),
+                            Ok(false) if sequence => Some(sequence_field(false)),
                             Ok(false) => Some(FORM_STRING.into()),
                             Err(_) => Some(lists::UNREAD_CODING.into()),
                         }
                     }
-                    JsonKind::Array | JsonKind::Null => None,
-                    _ => sequence.then(|| SEQUENCE_FIELD.into()),
+                    JsonKind::Null => None,
+                    kind => sequence.then(|| sequence_field(kind == JsonKind::Array)),
                 }
             };
             let why = match member.value.elements() {
@@ -238,8 +238,19 @@ impl WholeQuery {
 }
 
 const FORM_STRING: &str = "it holds a nested form, which is written from an object, and its value is a string whose schema declares no contentEncoding (OA32-030)";
-/// Why a value that is no array cannot be sent in a field whose type is a sequence.
-const SEQUENCE_FIELD: &str = "its media type is a sequence of items, so each field is written from an array, and an array given for the member makes one field of each of its items (OA32-019, OA32-041)";
+/// Why no value but encoded text is sent in a named field whose type is a sequence. The kind
+/// writes such a field from an array (OA32-041), which `array` says the value is.
+fn sequence_field(array: bool) -> ValueProblem {
+    let why = "its media type is a sequence of items, which this implementation does not send in a named field (OA32-041). Leave the member out. An operation that requires it cannot be called here";
+    ValueProblem {
+        class: Some(if array {
+            RefusalClass::NotSupported
+        } else {
+            RefusalClass::CannotBeSent
+        }),
+        ..ValueProblem::from(why).with_remedy(crate::Remedy::input("").stated())
+    }
+}
 
 fn sequence(media: &Media) -> bool {
     crate::sequence::Framing::of(media).is_some()
@@ -2198,6 +2209,8 @@ pub(crate) struct FormProjection {
     pub legacy_binary: Vec<String>,
     /// Members sent as files, for which a binding can give a name (OA31-136).
     pub files: Vec<FormFile>,
+    /// Parts without names whose Encoding Object declares headers (OA32-043).
+    pub unnamed: Vec<lists::Headed>,
     /// Index, deepObject style and required flag of each styled member.
     pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
@@ -2375,6 +2388,7 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         }
     }
     if form.openapi32 {
+        out.unnamed = lists::headed(form, multipart);
         // An Encoding Object also applies to a member that only a pattern covers (OA32-020).
         for (name, entry) in form.encoding.and_then(Value::members).into_iter().flatten() {
             let declared = properties.as_ref().and_then(|p| p.get(name));

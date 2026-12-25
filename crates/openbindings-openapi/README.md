@@ -285,7 +285,7 @@ The table lists the refusal codes and the facts each message explains.
 | `part-media-unmatched` | The binding's `partMedia` or `querystringPartMedia` entry names no applicable form member or chooses a type outside the declared `contentType` (OA31-078), or `querystringPartMedia` stands beside an operation without a whole-query form (OA32-014) |
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
-| `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
+| `path-segment-empty` | The path parameter whose expansion is empty (OA31-068) |
 | `querystring-encoded-unmatched` | The binding's `querystringEncoded` stands beside an operation without a whole query of text or Base64 content (OA32-014) |
 | `request-body-dialect-unsupported` | The adapter cannot inspect this form schema dialect |
 | `request-body-dialect-unusable` | A misplaced form schema dialect declaration (OA31-079) |
@@ -733,8 +733,9 @@ What the request carries:
   output schema, such as one a pull proposes. That schema remains the author's contract
   for each value. A caller can assess input before sending it and output after receiving
   it, and the rules here for representing and dispatching a value still apply.
-- A path value that would be an empty segment cannot be sent: an empty segment names
-  another resource. Nor can a templated path whose expansion, as the URL Standard
+- A path value whose text is empty cannot be sent, whether it fills its segment, as in
+  `/files/{id}`, or only a part of it, as in `/files/{id}.json`: the path would name another
+  resource (OA31-068). Nor can a templated path whose expansion, as the URL Standard
   serializes it, equals a concrete Paths key, since a request matches a concrete key
   first: with `/pets/{id}` and `/pets/mine` declared, `{"path": {"id": "mine"}}` refuses.
 - A value may be a scalar, an array of scalars or an object of scalars, serialized by the
@@ -1698,9 +1699,9 @@ form has no such header: its schema alone declares the coding, and it goes out a
 whatever the coding (OA31-085). An `anyOf` or `oneOf` in which an entry states no type declares no
 coding (OA32-020).
 
-A named field declared under a sequence format takes no other value than an array either, in a
+A named field declared under a sequence format is written from an array too (OA32-041), in a
 multipart form, a URL-encoded one and a whole query. This implementation does not send such an array
-yet, so a pull leaves the field out and reports `form-member-not-sendable`, and a form that requires
+yet, so the call is refused, and a pull leaves the field out and reports `form-member-not-sendable`, and a form that requires
 the field is not offered. In a whole query, a pull still describes the field as declared.
 
 A `multipart/form-data` body may be an array too, which keeps the order of its parts and lets a
@@ -1729,7 +1730,11 @@ an array gives one part for each item, so `{"file": [[1, 2]]}` sends one part `f
 Choices inside it go in an object: `{"file": {"partMedia": {"1": "image/png"}}}`. Its headers have
 keys such as `/file/0/1`.
 
-Pull describes such a body as an array, and proposes a type for each position with a list. This
+Pull describes such a body as an array, and proposes a type for each position with a list. It names
+each header that a part without a name declares, and gives the `partHeaders` slot and the input
+member that would send it: `part-header-required` where a call is refused without it, and
+`part-header-not-given` where it is optional. It adds neither, since the description has no value
+for them. A refresh says so again only for a required one that the binding's map has no slot for. This
 implementation does not read `multipart` responses.
 
 ## Swagger 2.0 preview
@@ -1868,8 +1873,9 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   holding the character that joins the items refuses before any request
   (`parameter-value-unsendable`), a single item included. One string, number or boolean is
   one item (OA20-023). Anything else but an array of them refuses, a `null` included. An empty array is one empty value: an
-  empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
-  empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
+  empty header field, or `name=` in a query that permits it and joins its items. In a path it
+  refuses (`path-segment-empty`), as `[""]` and an empty string do, also where the parameter is
+  only a part of its segment. A pull projects
   the array with its items, and does not state the refused character in the schema.
 - **An array inside an array.** Each array is joined by the `collectionFormat` at its own depth,
   `csv` by default: `[["a","b"],["c"]]` is `a%7Cb,c` in a query under `csv` with `pipes` in
@@ -2503,7 +2509,8 @@ kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, as `request-body-dialect-unsupported` for an unsupported dialect, or under the form rule that
 makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
-objects, `form-content-type-unusable`,
+objects, `form-body-non-array` under OA32-042 when it excludes the array that parts without names
+need, `form-content-type-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
@@ -2972,7 +2979,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | Data carrying a JSONata expression, which pull cannot judge since it does not say what it takes or gives | `unassessed`, `input-not-mapped` for an `input` expression and `output-adapted` for the others, with an `obiDocument` remedy identifying the binding to review |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define or a string that is not a JSONata expression | `unassessed`, `binding-data-invalid` |
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
-| A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
+| A binding with selected form media whose body schema excludes objects, or the array that parts without names need | `unassessed`, `form-body-non-object` or `form-body-non-array`, naming the incompatible types and the binding's `/media` |
 | A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |
 | A binding whose target sits under a local Path Item reference that does not resolve, or whose Path Item or method is not an object | `unassessed`, `operation-description-unavailable`, naming the declaration to correct |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
