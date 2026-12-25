@@ -101,8 +101,8 @@ use std::{
 pub(crate) struct WholeQuery {
     pub schema: Option<Value>,
     pub encoding: Option<Value>,
-    /// The members whose `contentType` can be a form's, each with whether its schema and the one
-    /// of its items declare a `contentEncoding`.
+    /// The members whose `contentType` can be a form's or a sequence's, each with whether its
+    /// schema and the one of its items declare a `contentEncoding`.
     pub codings: BTreeMap<String, (bool, bool)>,
 }
 
@@ -120,7 +120,7 @@ impl WholeQuery {
                 .filter(|_| !rules.styled(Some(&entry)));
             let nests = (declared.as_ref().and_then(Value::as_str)).is_some_and(|declared| {
                 (media::list(declared).into_iter().filter_map(Media::parse))
-                    .any(|media| media.range() || url_form(&media))
+                    .any(|media| media.range() || url_form(&media) || sequence(&media))
             });
             if nests && let Some(schema) = &self.schema {
                 let coding = reader.member_coding(schema, name, &mut work)?;
@@ -131,14 +131,14 @@ impl WholeQuery {
         Ok(())
     }
 
-    /// The first member of `value` that gives a string for a nested form (OA32-030). Such a form
-    /// is written from an object. Only a string whose schema declares a `contentEncoding` is its
-    /// own text.
-    pub fn string_for_form<'a>(
+    /// The first member of `value` whose value its media type does not take, and why: a nested form
+    /// is written from an object (OA32-030) and a sequence from an array (OA32-041). Only a string
+    /// whose schema declares a `contentEncoding` is its own text.
+    pub fn misgiven<'a>(
         &self,
         value: JsonRef<'a>,
         parts: Option<JsonRef<'_>>,
-    ) -> Option<Cow<'a, str>> {
+    ) -> Option<(Cow<'a, str>, &'static str)> {
         value.members()?.find_map(|member| {
             let name = member.name.as_str()?;
             let entry = self.encoding.as_ref()?.get(&name)?;
@@ -148,16 +148,28 @@ impl WholeQuery {
             let chosen = parts.and_then(|parts| parts.get(&name)?.as_str());
             let declared = entry.get("contentType")?;
             let sent = Media::parse(chosen.as_deref().or(declared.as_str())?)?;
-            if !url_form(&sent) {
+            let sequence = sequence(&sent);
+            if !sequence && !url_form(&sent) {
                 return None;
             }
             let (own, items) = self.codings.get(&*name).copied().unwrap_or_default();
-            let string = |value: JsonRef<'_>| value.kind() == JsonKind::String;
-            let refused = match member.value.elements() {
-                Some(mut given) => !items && given.any(string),
-                None => !own && string(member.value),
+            let refused = |value: JsonRef<'_>, coded: bool| match value.kind() {
+                JsonKind::String => !coded,
+                JsonKind::Array | JsonKind::Null => false,
+                _ => sequence,
             };
-            refused.then_some(name)
+            let refused = match member.value.elements() {
+                Some(mut given) => given.any(|item| refused(item, items)),
+                None => refused(member.value, own),
+            };
+            refused.then_some((
+                name,
+                if sequence {
+                    SEQUENCE_FIELD
+                } else {
+                    FORM_STRING
+                },
+            ))
         })
     }
 
@@ -194,6 +206,14 @@ impl WholeQuery {
                     .then_some((name, choice))
             })
     }
+}
+
+const FORM_STRING: &str = "it holds a nested form, which is written from an object, and its value is a string whose schema declares no contentEncoding (OA32-030)";
+/// Why a value that is no array cannot be sent in a field whose type is a sequence.
+const SEQUENCE_FIELD: &str = "its media type is a sequence of items, so each field is written from an array, and an array given for the member makes one field of each of its items (OA32-019, OA32-041)";
+
+fn sequence(media: &Media) -> bool {
+    crate::sequence::Framing::of(media).is_some()
 }
 
 fn url_form(media: &Media) -> bool {
@@ -2460,6 +2480,41 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 style_octets,
                 ..
             }) => {
+                // A field of a sequence type is written from an array (OA32-041), which this
+                // implementation does not send in a named one. Encoded text is its own.
+                if rules.openapi32
+                    && let Some((media, _)) = &declared
+                    && Media::parse(media).is_some_and(|media| sequence(&media))
+                    && !coded(
+                        if array {
+                            property.get("items")
+                        } else {
+                            Some(property.clone())
+                        }
+                        .as_ref(),
+                        false,
+                    )
+                {
+                    let why = message!(
+                        "The form member {:?} has the media type {}, a sequence of items, which this implementation does not send in a named field (OA32-041).",
+                        name,
+                        media
+                    );
+                    if requires_member(schema, name) {
+                        return Err(ProjectionProblem::Member(name.to_owned(), why));
+                    }
+                    if multipart {
+                        unsendable
+                            .get_or_insert(ProjectionProblem::Member(name.to_owned(), why.clone()));
+                    }
+                    let remedy =
+                        crate::Remedy::implementation("a sequence of items in a named field");
+                    out.unusable_members.push((name.to_owned(), why, remedy));
+                    out.members.push((name.to_owned(), Projected::Omitted));
+                    // It makes no part to say anything of.
+                    out.headers_left_out.retain(|(field, ..)| field != name);
+                    continue;
+                }
                 if multipart
                     && kind != Kind::Octets
                     && let Some((media, _)) = &declared

@@ -51,6 +51,12 @@
   that field has a sequence type, such as `text/event-stream`, or holds a form itself (OA32-030,
   OA32-041). The string was sent as its own text.
 
+- Refuse any value but an array for a named field of an OpenAPI 3.2 form or whole-query form whose
+  media type is a sequence of items (OA32-041). `application/jsonl` sent a string as the octets of its
+  Base64, or as its own text in a URL-encoded form, and `text/event-stream` sent a string, a number or
+  a boolean as text. A string whose schema declares a `contentEncoding` still goes out as its own
+  text. Pull leaves such a field out of a request body, and the operation where the form requires it.
+
 - Send a form part whose `text/*` type names `charset=us-ascii` when its text is US-ASCII (OA31-074).
   It was refused as not supported. Text with another character still cannot be sent.
 

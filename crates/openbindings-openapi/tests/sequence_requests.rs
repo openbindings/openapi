@@ -298,3 +298,136 @@ async fn a_pull_offers_an_array_of_the_items() {
         }
     }
 }
+
+/// Each field of a named member with a sequence type is written from an array (OA32-041), so any
+/// other value is refused before a request. Only a string whose schema declares a
+/// `contentEncoding` is its own text.
+#[tokio::test]
+async fn a_named_field_of_a_sequence_type_takes_nothing_but_an_array() {
+    let url = "application/x-www-form-urlencoded";
+    let coded = json!({"type": "string", "contentEncoding": "base64"});
+    for form in ["multipart/form-data", url, "querystring"] {
+        for media in [LINES, "application/json-seq", EVENTS] {
+            let api = |schema: Value, declared: &str| {
+                let object = json!({
+                    "schema": {"type": "object", "properties": {"f": schema}},
+                    "encoding": {"f": {"contentType": declared}}
+                });
+                let mut api = api("3.2.0", "application/json", json!({}));
+                if form == "querystring" {
+                    let content = json!({url: object});
+                    api["paths"]["/whole"]["get"]["parameters"][0]["content"] = content;
+                } else {
+                    let content = json!({form: object});
+                    api["paths"]["/body"]["post"]["requestBody"]["content"] = content;
+                }
+                api
+            };
+            let send = async |api: &Value, value: &Value| match form {
+                "querystring" => {
+                    let input = json!({"querystring": {"s": {"f": value, "g": "x"}}});
+                    call(KIND_32, api, "/whole", input).await
+                }
+                _ => {
+                    let input = json!({"body": {"f": value, "g": "x"}});
+                    call(KIND_32, api, "/body", input).await
+                }
+            };
+            for schema in [
+                json!({}),
+                json!({"type": "string"}),
+                json!({"type": "array"}),
+            ] {
+                let api = api(schema, media);
+                for value in [
+                    json!("YWI="),
+                    json!("a"),
+                    json!(1),
+                    json!(true),
+                    json!({"data": "a"}),
+                    json!(["YWI="]),
+                    json!([1]),
+                    json!([null, {"data": "a"}]),
+                ] {
+                    let (class, code, text) = send(&api, &value).await.unwrap_err();
+                    assert_eq!(class, Some(RefusalClass::CannotBeSent), "{text}");
+                    assert_eq!(code, "body-unsendable");
+                    assert!(text.contains("is written from an array"), "{form} {text}");
+                }
+                // A null makes no field, nor does an array without items.
+                for value in [json!(null), json!([]), json!([null])] {
+                    let sent = send(&api, &value).await.unwrap();
+                    let content = sent.body.unwrap_or(sent.target);
+                    assert!(!content.contains("f=") && !content.contains("\"f\""));
+                }
+            }
+            let list = json!({"type": "array", "items": coded});
+            for (schema, value) in [(coded.clone(), json!("YWI=")), (list, json!(["YWI="]))] {
+                let sent = send(&api(schema, media), &value).await.unwrap();
+                let content = sent.body.unwrap_or(sent.target);
+                assert!(content.contains("YWI"), "{form} {media} {content}");
+            }
+        }
+    }
+}
+
+/// A type that `partMedia` chooses for a field is the field's own.
+#[tokio::test]
+async fn a_chosen_sequence_type_takes_nothing_but_an_array() {
+    let form = json!({"multipart/form-data": {
+        "schema": {"type": "object", "properties": {"f": {"type": "string"}}},
+        "encoding": {"f": {"contentType": "text/*"}}
+    }});
+    let mut api = api("3.2.0", "application/json", json!({}));
+    api["paths"]["/body"]["post"]["requestBody"]["content"] = form;
+    let source = sdk::source_data(&api, None);
+    for (media, sent) in [("text/plain", true), (EVENTS, false)] {
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let data = json!({"path": "/body", "method": "post", "partMedia": {"f": media}});
+        let request = sdk::request(KIND_32, &source, &data, None);
+        let input = r#"{"body": {"f": "a"}}"#;
+        let (result, _) = sdk::diagnosed(&provider, request, &[input]).await;
+        assert_eq!(result.is_ok(), sent, "{media}");
+        assert_eq!(seen.borrow().len(), usize::from(sent), "{media}");
+    }
+}
+
+/// A pull offers no field that no call could send: an optional one is left out and reported, and
+/// a required one leaves the operation out.
+#[tokio::test]
+async fn a_pull_offers_no_named_field_of_a_sequence_type() {
+    let coded = json!({"type": "string", "contentEncoding": "base64"});
+    for form in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+        for media in [LINES, EVENTS] {
+            for schema in [json!({}), json!({"type": "string"}), coded.clone()] {
+                for required in [json!([]), json!(["f"])] {
+                    let mut api = api("3.2.0", "application/json", json!({}));
+                    api["paths"]["/body"]["post"]["requestBody"]["content"] = json!({form: {
+                        "schema": {"type": "object", "required": required, "properties": {
+                            "f": schema, "g": {"type": "string"}
+                        }},
+                        "encoding": {"f": {"contentType": media}}
+                    }});
+                    let data = sdk::source_data(&api, None);
+                    let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &data).await;
+                    let pulled = sdk::result_json(&pulled);
+                    let operation = &pulled["additions"]["operations"]["add"];
+                    let own = schema == coded;
+                    let label = format!("{form} {media} {schema} {required} {pulled}");
+                    if required == json!(["f"]) && !own {
+                        assert!(operation.is_null(), "{label}");
+                        continue;
+                    }
+                    let members = &operation["input"]["properties"]["payload"]["properties"];
+                    assert_eq!(members["f"].is_null(), !own, "{label}");
+                    assert!(!members["g"].is_null(), "{label}");
+                    let said = pulled["report"]
+                        .to_string()
+                        .contains("in a named field (OA32-041)");
+                    assert_eq!(said, !own, "{label}");
+                }
+            }
+        }
+    }
+}

@@ -1693,6 +1693,11 @@ in a body of that type (OA32-041).
 A string is no form, no list and no sequence. It is sent for such a part only where the part's
 schema declares a `contentEncoding`, as its own text.
 
+A named field declared under a sequence format takes no other value than an array either, in a
+multipart form, a URL-encoded one and a whole query. This implementation does not send such an array
+yet, so a pull leaves the field out and reports `form-member-not-sendable`, and a form that requires
+the field is not offered. In a whole query, a pull still describes the field as declared.
+
 A `multipart/form-data` body may be an array too, which keeps the order of its parts and lets a
 name repeat. Each item is an object with one member, the part's name and value:
 `[{"note": "a"}, {"note": "b"}]`.

@@ -1453,12 +1453,13 @@ pub(crate) fn parameter_fields(
                 remedy,
             ));
         }
-        if let Some(member) = query.string_for_form(*value, query_parts) {
+        if let Some((member, why)) = query.misgiven(*value, query_parts) {
             return Err(crate::stop::classified(
                 "body-unsendable",
                 message!(
-                    "The form member {:?} cannot be sent: it holds a nested form, which is written from an object, and its value is a string whose schema declares no contentEncoding (OA32-030).",
-                    member
+                    "The form member {:?} cannot be sent: {}.",
+                    member,
+                    Message::from(why)
                 ),
                 crate::RefusalClass::CannotBeSent,
                 origin

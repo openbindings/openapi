@@ -441,9 +441,10 @@ impl<'a> Maker<'a> {
         let choice = part_choice(form.part_media, name);
         let entry = form.encoding.and_then(|entries| entries.get(name));
         let detailed = self.detailed(&at, choice);
-        if form.rules(multipart).styled(entry.as_ref())
-            || !detailed && !nests(entry.as_ref(), choice, multipart)
-        {
+        let media = one_type(entry.as_ref(), choice);
+        let sequence = media.as_ref().is_some_and(sequence);
+        let nests = (media.as_ref()).is_some_and(|media| holds_content(media, multipart));
+        if form.rules(multipart).styled(entry.as_ref()) || !detailed && !nests && !sequence {
             return Ok(None);
         }
         let level = Level {
@@ -454,6 +455,10 @@ impl<'a> Maker<'a> {
             described: [form.schema, form.item_schema],
             steps: Vec::new(),
         };
+        if sequence {
+            self.sequence_field(name, value, &level)?;
+            return Ok(None);
+        }
         // Content that needs no more than its value is checked here and goes as that value.
         let before = self.sequences;
         let position = Position {
@@ -463,6 +468,28 @@ impl<'a> Maker<'a> {
         };
         let parts = self.each(&at, value, &position, &level)?;
         Ok((detailed || self.sequences != before).then_some(parts))
+    }
+
+    /// Refuse a value that is no array for a named field whose type is a sequence of items
+    /// (OA32-041). An array for the member makes a field of each item (OA32-019). A string whose
+    /// schema says that it is encoded is its own text.
+    fn sequence_field(
+        &mut self,
+        name: &str,
+        value: &Value,
+        level: &Level<'_>,
+    ) -> Result<(), ValueProblem> {
+        let mut check = |value: &Value, item| match value.kind() {
+            ValueKind::Array | ValueKind::Null => Ok(()),
+            ValueKind::String if self.coded(level, Place::Member(name, item))? => Ok(()),
+            _ => Err(SEQUENCE_FIELD.into()),
+        };
+        match value.elements() {
+            Some(items) => {
+                (items.enumerate()).try_for_each(|(index, item)| check(&item, Some(index)))
+            }
+            None => check(value, None),
+        }
     }
 
     /// Whether nested content in the value at `at` needs more than the value itself.
@@ -838,14 +865,13 @@ impl<'a> Maker<'a> {
     }
 }
 
-/// Whether a member's one or chosen type is of nested content.
-fn nests(entry: Option<&Value>, choice: Option<MediaChoice<'_>>, multipart: bool) -> bool {
+/// A member's one or chosen type.
+fn one_type(entry: Option<&Value>, choice: Option<MediaChoice<'_>>) -> Option<Media> {
     let declared = entry.and_then(|entry| entry.get("contentType"));
     let types = (declared.as_ref().and_then(Value::as_str)).map(media::list);
     let chosen = choice.and_then(|choice| choice.media());
     let sent = (chosen.as_deref()).or_else(|| types.as_deref()?.first().copied());
     sent.and_then(Media::parse)
-        .is_some_and(|media| holds_content(&media, multipart))
 }
 
 /// The headers that a part's representation settles, which take no value.
