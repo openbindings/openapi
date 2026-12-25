@@ -475,7 +475,7 @@ async fn a_refusal_names_the_malformed_entries_and_their_place() {
             );
             let said = why.to_string();
             assert!(
-                said.contains(&format!("consumes at {place} ")),
+                said.contains(&format!("consumes at {place:?} ")),
                 "{case}: {said}"
             );
             assert!(

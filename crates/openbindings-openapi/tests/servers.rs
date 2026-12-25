@@ -2025,7 +2025,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.code(), "server-url-unusable");
             let message = refusal.message().unwrap();
             assert!(
-                message.contains(" /server/baseUrl.") && message.contains(cause),
+                message.contains(" \"/server/baseUrl\".") && message.contains(cause),
                 "{message}"
             );
             let pull = sdk::pull_document(&provider, request.interface, sdk::SOURCE)
@@ -2038,7 +2038,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
                 existing["message"]
                     .as_str()
                     .unwrap()
-                    .contains(" /server/baseUrl."),
+                    .contains(" \"/server/baseUrl\"."),
                 "{existing}"
             );
 
@@ -2057,7 +2057,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.remedy().kind(), "context");
             assert_eq!(refusal.remedy().target(), "/server/baseUrl");
             assert!(
-                message.contains(cause) && message.contains(" /server/baseUrl."),
+                message.contains(cause) && message.contains(" \"/server/baseUrl\"."),
                 "{message}"
             );
 
