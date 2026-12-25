@@ -132,6 +132,49 @@ async fn a_supplied_accept_parameter_is_the_only_field() {
     }
 }
 
+/// A required `Accept` without a value is the generated field, or `*/*` where the description
+/// generates none (OA20-032, OA20-041), so no call is stopped for it and a pull asks for none.
+#[tokio::test]
+async fn a_required_accept_parameter_without_a_value_takes_the_generated_field() {
+    for (produces, field) in [
+        (
+            Some(json!([XML, JSON])),
+            "application/json, application/xml",
+        ),
+        (Some(json!([JSON])), JSON),
+        (None, "*/*"),
+    ] {
+        let mut api = api("get", produces, None, false);
+        let parameter = &mut api["paths"]["/items"]["get"]["parameters"][0];
+        parameter["required"] = json!(true);
+        for input in ["{}", r#"{"header":{}}"#] {
+            let sent = call(&api, "get", json!({}), input).await.unwrap();
+            assert_eq!(sent.header("accept"), Some(field), "{input}");
+        }
+        let input = r#"{"header":{"Accept":"text/csv"}}"#;
+        let sent = call(&api, "get", json!({}), input).await.unwrap();
+        assert_eq!(sent.header("accept"), Some("text/csv"));
+
+        api["paths"]["/items"]["get"]["operationId"] = json!("list");
+        let data = sdk::source_data(&api, None);
+        let pulled = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_20, &data).await);
+        let input = &pulled["additions"]["operations"]["list"]["input"];
+        assert!(input["properties"]["Accept"].is_object(), "{pulled}");
+        assert!(input["required"].is_null(), "{pulled}");
+    }
+}
+
+/// Another required header without a value still stops the call.
+#[tokio::test]
+async fn another_required_header_is_not_filled() {
+    let mut api = api("get", Some(json!([JSON])), None, false);
+    let parameter = &mut api["paths"]["/items"]["get"]["parameters"][0];
+    parameter["required"] = json!(true);
+    parameter["name"] = json!("X-Accept");
+    let refused = call(&api, "get", json!({}), "{}").await.unwrap_err();
+    assert_eq!(refused, "parameter-required-absent");
+}
+
 #[tokio::test]
 async fn a_supplied_accept_parameter_ends_where_a_redirect_leaves_the_origin() {
     const VENDOR: &str = "application/vnd.items+json";

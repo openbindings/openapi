@@ -2343,21 +2343,12 @@ fn form_body(
     data: &BindingData<'_>,
 ) -> dynamic_openapi_client::RequestBuilder {
     // Each part's chosen media, read here so a choice outlives its lookup.
-    let choices: Vec<_> = data
-        .part_media
-        .and_then(|parts| parts.members())
-        .into_iter()
-        .flatten()
-        .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
-        .collect();
+    let choices: Vec<_> = crate::binding::part_entries(data.part_media).collect();
     crate::form::send_fields(
         input.media(media),
         None,
         fields,
-        |name| {
-            let (_, choice) = choices.iter().find(|(part, _)| part == name)?;
-            Some(&**choice)
-        },
+        |name| crate::form::chosen(&choices, name),
         Some(names),
         data.array_format,
         profile.kind == Kind::OpenApi32,
@@ -2489,6 +2480,17 @@ fn prepare_request<T>(
         Some(evaluated) => evaluated.as_ref(),
         None => value,
     };
+    // The value of a required Swagger 2.0 `Accept` parameter the request leaves out (OA20-032).
+    let filled = (profile.fills_accept)
+        .then(|| {
+            let accept = acceptance(&unit.operation, profile, &data)?;
+            let line = accept
+                .as_ref()
+                .map(|line| String::from_utf8_lossy(line.value()));
+            let text = serde_json_compat::Value::from(line.as_deref().unwrap_or("*/*"));
+            Ok::<_, Stop>(JsonValue::parse(text.to_string()).expect("JSON text"))
+        })
+        .transpose()?;
     // With `generated`, a supplied Swagger 2.0 `Accept` parameter gives way to the kind's field.
     let prepare = |generated: bool| {
         // The native request, and every check that needs no context, come before any
@@ -2504,6 +2506,9 @@ fn prepare_request<T>(
             Some(map) => request::mapped(map, value, &options.limits)?,
             None => request::identity(value, &options.limits, profile.kind)?,
         };
+        if let Some(filled) = &filled {
+            native.fill_accept(filled, profile);
+        }
         // A Swagger 2.0 `Accept` parameter's value goes in place of the field (OA20-032).
         let replaced = profile.kind == Kind::Swagger20 && native.gives_header("accept");
         if generated && let Some(accept) = acceptance(&unit.operation, profile, &data)? {
@@ -3429,7 +3434,11 @@ fn unbuildable_where(
             )
         }
         (Some(At::FormField { name, .. }), Some(Why::Form(FormReason::PartMediaRequired))) => {
-            let (message, remedy) = crate::form::part_media_required(name);
+            let (message, remedy) = if query.is_some() {
+                crate::form::query_part_media_required(name)
+            } else {
+                crate::form::part_media_required(name)
+            };
             classified("body-unsendable", message, CannotBeSent, remedy)
         }
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {

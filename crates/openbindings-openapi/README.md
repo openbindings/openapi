@@ -282,7 +282,7 @@ The table lists the refusal codes and the facts each message explains.
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
 | `parameter-unsendable` | The parameter whose value cannot be sent and the rule (OA20-031, OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059). Under the Swagger 2.0 preview, an empty query value without `allowEmptyValue: true` and where it is in the input |
-| `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
+| `part-media-unmatched` | The binding's `partMedia` or `querystringPartMedia` entry names no applicable form member or chooses a type outside the declared `contentType` (OA31-078), or `querystringPartMedia` stands beside an operation without a whole-query form (OA32-014) |
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
@@ -418,10 +418,10 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds' delta corpora run
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 741 vectors give 726 passes and 10 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 312 passes and 62 refusals, with 20 known differences,
+the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
+the 3.2 delta corpus's 394 vectors give 315 passes and 61 refusals, with 18 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 311 passes and 4 refusals, with 3 known differences.
+and the 2.0 delta corpus's 318 vectors give 315 passes and 3 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -546,6 +546,7 @@ add the request media, member maps and response keys:
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
 | `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
+| `querystringPartMedia` | In 3.2, an object like `partMedia` | Selects those types for the members of a form that is the whole query (OA32-014) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `responseRecords` | `true`, in every kind but 3.2 | Gives one value for each record or event of a final 2xx, as it arrives ([records and events](#records-and-events), OA31-137) |
@@ -714,16 +715,15 @@ What the request carries:
   an optional `-`, digits, and a fraction only when the value is not an integer, with no
   trailing zeros and no exponent. `1e2` and `100.0` are written `100`, `1.50` is `1.5`,
   `1E-2` is `0.01` and `-0` is `0`. The text comes from the exact JSON token, never a
-  binary float. A numeral longer than the client's `Limits::number_conversion_chars`
-  (256 by default) refuses before any request. The limit counts the characters of the
+  binary float. A numeral longer than `limits.number_conversion_chars` (327 here, where the
+  client's own default is 256) refuses before any request. The limit counts the characters of the
   expanded decimal numeral, not those of the JSON token. That count includes the
   numeral's `-` sign, its leading `0` when it has one, and its decimal point. A JSON body
   still carries its JSON text exactly.
 
-  A host that must send a longer numeral sets the limit to that numeral's length.
-  Conformance vector Q186 computes `5e-324`, whose numeral is 326 characters long, so the
-  corpus records it as refused at the default. The conformance test sends its exact request
-  with the limit at 326 and refuses it before any request at 325, at 128 and at the default.
+  The default holds every number an expression can compute (OA31-050), of which `-5e-324` has
+  the longest numeral. A host that must send a longer numeral, from a JSON number the caller
+  writes, sets the limit to that numeral's length.
 
   Neither the binding invoker nor the operation invoker evaluates an operation's input or
   output schema, such as one a pull proposes. That schema remains the author's contract
@@ -898,7 +898,9 @@ When pull cannot establish whether variable values make a usable URL, it reports
 Under the Swagger 2.0 kind, a `basePath` that is not a plain path, such as the unrendered
 `{{AppSubUrl}}/api/v1` of a template, leaves every operation out as `invalid` with
 `openbindings.openapi.base-path-unusable`. Each omission has the same message and points
-to `/basePath`, so a host can show the cause once.
+to `/basePath`, so a host can show the cause once. A `host` that is no host with an optional
+port, an empty one among them, is left out as `openbindings.openapi.server-url-unusable`
+(OA20-033), and an authored binding can still call it with an explicit `server.baseUrl`.
 An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
@@ -1632,9 +1634,11 @@ if another is usable. Otherwise the call is refused. Omitting an optional
 parameter leaves a query API key available.
 
 A `querystring` form sends each member under its one declared or default type. A member whose
-`contentType` is a range, or a list of different kinds of type, is refused with class
-`cannotBeSent`, since `partMedia` makes a body's choices only (OA32-014). Pull withholds
-an operation that must send such a member and otherwise says that the member cannot be sent.
+`contentType` is a list or range takes the type the binding's `querystringPartMedia` names,
+as `partMedia` names a body's, and is refused with class `cannotBeSent` without one (OA32-014).
+The entries are checked when a call supplies the form. Pull chooses the first concrete type of
+a list. It withholds an operation that must send a member with only a range, and otherwise says
+that the member needs a choice.
 
 For a Link header or body declared with `application/linkset`, supply
 the modeled link set. For example,
@@ -1717,7 +1721,9 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   `produces` beside an array `failure`. An entry with `q` makes the target unusable.
   An entry that is no media type counts for nothing. A value supplied for an
   `Accept` header parameter is sent in its place until a redirect leaves the
-  destination's origin. Later requests carry the field (OA20-032, OA20-041).
+  destination's origin. Later requests carry the field (OA20-032, OA20-041). A required
+  parameter with no value is sent as the field, or as `*/*` where there is none, and a pull
+  makes its member optional.
 - **File replies.** Where the response a status selects declares a `schema` whose root
   `type` is `file`, directly or through references, the content is its octets in Base64
   whatever its `Content-Type`, in a mapped failure too. `responseMedia` is still compared
@@ -2250,7 +2256,8 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `required` clauses. A binding requires `path` and a method selector. In 3.0 and 3.1
 the selector is a lowercase `method`. In 3.2 use exactly one of `method` and
 `additionalMethod`, the case-sensitive token under `additionalOperations` (OA32-013).
-The schema also describes request `media`, form member `partMedia`, `arrayFormat`,
+The schema also describes request `media`, form member `partMedia`,
+in 3.2 `querystringPartMedia`, `arrayFormat`,
 success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The schema does not check a JSONata

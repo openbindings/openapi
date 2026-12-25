@@ -19,7 +19,9 @@ mod through;
 
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
-    binding::{BindingData, FILE_NAMES, FORM_DATA, Slot, rest_form},
+    binding::{
+        BindingData, FILE_NAMES, FORM_DATA, QUERY_PART_MEDIA, Slot, part_entries, rest_form,
+    },
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
 };
@@ -233,9 +235,7 @@ impl<T> OpenApi<T> {
             };
             let unit = &prepared.units[*index];
             let Some(raw) = binding.data().filter(|v| {
-                ["media", "partMedia", "responseMedia", "arrayFormat"]
-                    .iter()
-                    .any(|name| v.get(name).is_some())
+                CHOICES.iter().any(|name| v.get(name).is_some())
                     || projections[*index]
                         .as_ref()
                         .and_then(|p| p.as_ref().ok())
@@ -261,6 +261,7 @@ impl<T> OpenApi<T> {
             let default = projections[*index].as_ref().and_then(|p| p.as_ref().ok());
             let body = renamed
                 || projects_authored_body(&mut data, profile, default)
+                || chooses_range_query(&data, profile)
                 || data.array_format.map(|a| a.text())
                     != default
                         .and_then(|p| p.data.get("arrayFormat"))
@@ -283,6 +284,7 @@ impl<T> OpenApi<T> {
                     (
                         b.media.as_deref().map(str::to_owned),
                         b.part_media.map(|p| p.text().into_owned()),
+                        b.query_part_media.map(|p| p.text().into_owned()),
                         b.array_format.map(|p| p.text().into_owned()),
                     )
                 }),
@@ -507,6 +509,15 @@ fn rename_part(
     Ok(found)
 }
 
+/// The binding data's members that choose one of several representations.
+const CHOICES: [&str; 5] = [
+    "media",
+    "partMedia",
+    QUERY_PART_MEDIA,
+    "responseMedia",
+    "arrayFormat",
+];
+
 /// Whether this binding needs a projection of its selected request representation.
 fn projects_authored_body(
     data: &mut BindingData<'_>,
@@ -538,6 +549,14 @@ fn projects_authored_body(
         || data
             .part_media
             .is_some_and(|parts| body.chooses_range_part(selected, parts))
+}
+
+/// Whether the binding chooses a type for a whole-query member that pull can choose none for.
+fn chooses_range_query(data: &BindingData<'_>, profile: &analysis::Profile) -> bool {
+    let (Some(parts), Some(query)) = (data.query_part_media, &profile.whole_query) else {
+        return false;
+    };
+    crate::form::chooses_range_part(query.view(), parts, false)
 }
 
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
@@ -1590,18 +1609,16 @@ impl<'a> Pull<'a> {
                             {
                                 notices.push(self.projection_notice("code", unit, note));
                             }
-                            let proposed = proposed.get("partMedia");
-                            let original = original.and_then(|data| data.get("partMedia"));
                             for choice in &projection.part_choices {
                                 check(self.control)?;
-                                let for_member = |parts: Option<JsonRef<'_>>| {
-                                    parts
+                                let for_member = |data: Option<JsonRef<'_>>| {
+                                    data.and_then(|data| data.get(choice.place()))
                                         .and_then(|parts| parts.get(&choice.name))
                                         .and_then(|value| value.as_str())
                                         .as_deref()
                                         == Some(choice.media.as_str())
                                 };
-                                if for_member(proposed) && !for_member(original) {
+                                if for_member(Some(proposed.view())) && !for_member(original) {
                                     notices.push(notice(
                                         "code",
                                         "part-media-chosen",
@@ -2176,6 +2193,8 @@ impl<'a> Pull<'a> {
             || projects_authored_body(&mut data, profile, Some(projection))
             || data.part_media.is_some()
             || original.part_media.is_some()
+            || data.query_part_media.is_some()
+            || original.query_part_media.is_some()
             || data
                 .response_media
                 .as_ref()
@@ -2556,6 +2575,7 @@ impl<'a> Pull<'a> {
                             chosen.as_deref()
                         },
                     ),
+                    &query_part_media_for_pull(&data, projection, profile),
                 )?)
             }
             targets::Identity::Template | targets::Identity::OperationId => {
@@ -2666,6 +2686,7 @@ impl<'a> Pull<'a> {
                 authored_media,
                 own_response,
                 &parts,
+                &query_part_media_for_pull(&data, projection, profile),
             )?;
             if raw.semantic_eq(&fixed) != Some(true) {
                 proposal.data = Some(fixed);
@@ -4689,18 +4710,20 @@ fn stale_said(
     let mut said = Vec::new();
     if let Some(new) = &proposal.data {
         said.push(data_changes(raw, new.view(), identity));
-        for (name, choice) in part_entries(raw.get("partMedia")) {
-            if new
-                .get("partMedia")
-                .and_then(|p| p.get(&name)?.as_str())
-                .as_deref()
-                != Some(choice.as_ref())
-            {
-                said.push(format!(
-                    "The previous partMedia choice for {} was {}.",
-                    crate::stop::quoted(&name),
-                    crate::stop::quoted(&choice)
-                ));
+        for place in ["partMedia", QUERY_PART_MEDIA] {
+            for (name, choice) in part_entries(raw.get(place)) {
+                if new
+                    .get(place)
+                    .and_then(|p| p.get(&name)?.as_str())
+                    .as_deref()
+                    != Some(choice.as_ref())
+                {
+                    said.push(format!(
+                        "The previous {place} choice for {} was {}.",
+                        crate::stop::quoted(&name),
+                        crate::stop::quoted(&choice)
+                    ));
+                }
             }
         }
         if remove_selector
@@ -4774,7 +4797,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
         .into_iter()
         .collect();
     let mut parts = Vec::new();
-    let members: Vec<String> = ["media", "partMedia", "responseMedia", "arrayFormat"]
+    let members: Vec<String> = CHOICES
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -5194,14 +5217,17 @@ fn with_authored(
     media: bool,
     response_media: bool,
     parts: &PartMedia<'_>,
+    query_parts: &PartMedia<'_>,
 ) -> Result<JsonValue, Error> {
+    let choices = [("partMedia", parts), (QUERY_PART_MEDIA, query_parts)];
     let authored = data.members().into_iter().flatten().filter(|member| {
         member.name.as_str().is_some_and(|name| {
             name.starts_with("x-")
                 || matches!(&*name, "output" | "failure" | "responseRecords")
                 || response_media && name == "responseMedia"
-                || name == "partMedia"
-                    && parts.is_empty()
+                || choices
+                    .iter()
+                    .any(|(place, parts)| name == *place && parts.is_empty())
                     && member.value.members().is_some_and(|m| m.len() == 0)
         })
     });
@@ -5215,7 +5241,7 @@ fn with_authored(
         match member.name.as_str().as_deref() {
             Some("media") if media => {}
             Some("responseMedia") if response_media => {}
-            Some("partMedia") => {}
+            Some("partMedia" | QUERY_PART_MEDIA) => {}
             Some("method" | "additionalMethod") => {
                 members.push(member);
                 members.extend(own_media);
@@ -5233,9 +5259,11 @@ fn with_authored(
         out.push(':');
         out.push_str(&member.value.text());
     }
-    if !parts.is_empty() {
-        out.push_str(",\"partMedia\":");
-        part_media_data(parts).write(&mut out);
+    for (place, parts) in choices {
+        if !parts.is_empty() {
+            out.push_str(&format!(",\"{place}\":"));
+            part_media_data(parts).write(&mut out);
+        }
     }
     out.push('}');
     JsonValue::parse_with_limits(out, crate::admitted_json_limits()).map_err(limit)
@@ -5243,12 +5271,22 @@ fn with_authored(
 
 type PartMedia<'a> = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
 
-fn part_entries(parts: Option<JsonRef<'_>>) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
-    parts
-        .and_then(|parts| parts.members())
-        .into_iter()
-        .flatten()
-        .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
+/// Pull's choices for a whole-query form, with the matching authored ones in their place.
+fn query_part_media_for_pull<'a>(
+    data: &BindingData<'a>,
+    projection: &'a Projection,
+    profile: &analysis::Profile,
+) -> PartMedia<'a> {
+    let Some(query) = &profile.whole_query else {
+        return PartMedia::new();
+    };
+    part_entries(projection.data.get(QUERY_PART_MEDIA))
+        .chain(
+            part_entries(data.query_part_media).filter(|(name, choice)| {
+                crate::form::check_part_media(query.view(), false, name, choice).is_ok()
+            }),
+        )
+        .collect()
 }
 
 /// For the request media the binding would send, keep matching authored choices and use
@@ -5524,6 +5562,12 @@ fn wire(
             members.push(("partMedia".into(), part_media_data(&parts)));
         }
     }
+    let query_parts = query_part_media_for_pull(data, projection, profile);
+    changed |= part_entries(data.query_part_media).collect::<PartMedia<'_>>() != query_parts
+        || data.query_part_media.is_some() && profile.whole_query.is_none();
+    if !query_parts.is_empty() {
+        members.push((QUERY_PART_MEDIA.into(), part_media_data(&query_parts)));
+    }
     if !keep_response {
         let selected = projection.data.get("responseMedia");
         changed |= data.response_media.is_some() || selected.is_some();
@@ -5542,6 +5586,7 @@ fn wire(
             "media" => {}
             "arrayFormat" => {}
             "partMedia" if content => {}
+            QUERY_PART_MEDIA => {}
             "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {

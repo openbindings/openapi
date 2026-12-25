@@ -490,7 +490,9 @@ impl Lists {
                 if let Some(error) = crate::analysis::stopped(&issue, "description-limit") {
                     return Err(error);
                 }
-                let failure: Analyzed = Err(match unusable_base_path(&root, &issue) {
+                let known =
+                    unusable_base_path(&root, &issue).or_else(|| unusable_host(&root, &issue));
+                let failure: Analyzed = Err(match known {
                     Some(failure) => {
                         charge(budget, failure.message.as_ref().map_or(0, |m| m.len()))?;
                         failure
@@ -809,6 +811,33 @@ fn unusable_base_path(
         complete: true,
         remedy: Some(Box::new(Remedy::description(POINTER))),
         ..BASE_PATH_UNUSABLE.into()
+    })
+}
+/// The failure of every operation of a Swagger document whose `host` is no host with an
+/// optional port (OA20-033). A caller's base URL still replaces the servers (OA31-088).
+fn unusable_host(
+    root: &Value,
+    issue: &crate::Diagnostic,
+) -> Option<crate::analysis::ProfileFailure> {
+    const POINTER: &str = "/host";
+    if issue.location()?.pointer != POINTER {
+        return None;
+    }
+    let cause = match root.get("host")?.as_str() {
+        None => "The description's host must be text.".into(),
+        Some(host) => message!(
+            "The description's host {:?} is not a host with an optional port (OA20-033).",
+            crate::needs::display_uri(host)
+        ),
+    };
+    Some(crate::analysis::ProfileFailure {
+        message: Some(Arc::new(cause.fixed(
+            " No operation has a usable address until it is one such as \"api.example\" or \"api.example:8443\".",
+        ))),
+        complete: true,
+        rule: Some("OA20-033"),
+        remedy: Some(Box::new(Remedy::description(POINTER))),
+        ..URL_UNUSABLE.into()
     })
 }
 const SCHEME_EXCLUDED: &str = "its scheme is neither http nor https (OA31-093)";

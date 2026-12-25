@@ -11,7 +11,7 @@ mod sdk;
 mod wire;
 use openbindings::{ConformantDocument, Document, Edit};
 use openbindings_invocation::BindingRequest;
-use openbindings_openapi::{KIND_20, OpenApi, Preflight, Refusal};
+use openbindings_openapi::{KIND_20, OpenApi, Preflight, Refusal, RefusalClass};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Wire};
 
@@ -521,4 +521,47 @@ async fn a_binding_pulled_before_the_rule_is_stale_and_keeps_its_data() {
     let data = &held["bindings"][BINDING]["data"];
     assert_eq!(*data, before["bindings"][BINDING]["data"], "{held}");
     assert_eq!(data["x-note"], "authored");
+}
+
+/// A literal pair of the Paths key without a value is sent only where the effective declaration
+/// of that name allows it, as a value from the caller is (OA20-024).
+#[tokio::test]
+async fn an_empty_literal_pair_needs_the_permission_too() {
+    for key in ["/search?q=", "/search?q", "/search?z=1&q="] {
+        for (permission, sent) in [(None, 0), (Some(false), 0), (Some(true), 1)] {
+            let mut parameter = json!({"name": "q", "in": "query", "type": "string"});
+            if let Some(permission) = permission {
+                parameter["allowEmptyValue"] = json!(permission);
+            }
+            let api = json!({
+                "swagger": "2.0",
+                "info": {"title": "Search", "version": "1"},
+                "host": "api.example.test",
+                "basePath": "/v1",
+                "schemes": ["https"],
+                "paths": {key: {"get": {
+                    "parameters": [parameter],
+                    "responses": {"204": {"description": "empty"}}
+                }}}
+            });
+            let binding = json!({"path": key, "method": "get"});
+            let call = invoke(
+                sdk::request(KIND_20, &data(&api), &binding, None),
+                &json!({}),
+            )
+            .await;
+            assert_eq!(
+                call.sent.len(),
+                sent,
+                "{key} {permission:?}: {}",
+                call.explain()
+            );
+            if sent == 0 {
+                let why = call.refused("parameter-value-unsendable");
+                assert_eq!(why.class(), Some(RefusalClass::CannotBeSent), "{why}");
+            } else {
+                assert!(call.sent[0].target.contains("q"), "{}", call.explain());
+            }
+        }
+    }
 }

@@ -9,6 +9,26 @@
   SDK beside the adapter changes them too; the SDK's changelog lists each one. The adapter's own
   API and its answers are unchanged.
 
+- Read `querystringPartMedia` in an OpenAPI 3.2 binding. It chooses the type of a member whose
+  `contentType` is a list or range in a form that is the whole query, as `partMedia` does in a
+  body (OA32-014). Pull writes it. Without such a form it makes the binding unusable. The binding
+  data was refused as invalid, and such a member could not be sent.
+
+- Send a required Swagger 2.0 `Accept` header without a value as the types the operation
+  produces, or `*/*` (OA20-032, OA20-041). Pull makes its member optional. The call was refused.
+
+- Refuse a Swagger 2.0 `host` that is no host with an optional port as an unusable server that a
+  caller's `baseUrl` replaces (OA20-033, OA31-088), and name `/host` in the message.
+
+- Say that `responses` must be an object, and refuse an empty literal query pair before the
+  request is built where Swagger 2.0 does not allow it (OA31-023, OA20-024).
+
+- Write a parameter number of up to 327 characters by default, the longest numeral of a number an
+  expression can compute (OA31-050). The limit was 256.
+
+- Report a parameter, request body or response that `result_bytes` or `limits.reference_steps`
+  left unread as this implementation's limit. It was called a defect of the description.
+
 - Call an operation with a given token when the description leaves its OAuth flow broken, such as
   one without `scopes`. A call reads none of the flow (OA31-101, OA31-023, OA20-039). Without a
   token nothing is sent, and the question for it says where the flow is and what it lacks. A pull

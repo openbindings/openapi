@@ -2138,6 +2138,7 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         let mut part_choices = Vec::new();
+        let mut query_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
         let mut input_notes = Vec::new();
@@ -2737,8 +2738,24 @@ impl<'a> Projector<'a> {
         }
         if let Some(query) = &profile.whole_query {
             let required = profile.required().any(|(at, _)| at == "querystring");
-            for name in query.open_members() {
-                let (message, remedy) = crate::form::whole_query_media_open(name);
+            let held = binding.and_then(|b| b.query_part_media);
+            let mut parts: Vec<_> = crate::binding::part_entries(held)
+                .filter(|(name, media)| {
+                    crate::form::check_part_media(query.view(), false, name, media).is_ok()
+                })
+                .map(|(name, media)| (name.into_owned(), J::str(&media)))
+                .collect();
+            let made = parts.len();
+            for (name, choice) in query.open_members(None) {
+                if parts[..made].iter().any(|(held, _)| held == name) {
+                    continue;
+                }
+                if let Some(choice) = choice {
+                    parts.push((name.to_owned(), J::str(&choice.media)));
+                    query_choices.push(choice);
+                    continue;
+                }
+                let (message, remedy) = crate::form::query_part_media_required(name);
                 if required
                     && let Some(schema) = &query.schema
                     && self.requires_member(schema, name)?
@@ -2751,6 +2768,9 @@ impl<'a> Projector<'a> {
                 }
                 self.charge(message.len())?;
                 notes.push(("part-media-required", message.into(), Some(remedy)));
+            }
+            if !parts.is_empty() {
+                data.push((crate::binding::QUERY_PART_MEDIA, J::Obj(parts)));
             }
         }
         if !part_choices.is_empty() || binding.and_then(|b| b.part_media).is_some() {
@@ -2765,6 +2785,7 @@ impl<'a> Projector<'a> {
             }
             data.push(("partMedia", J::Obj(parts)));
         }
+        part_choices.extend(query_choices);
         let mut output_emit = Emit::default();
         self.read_records = false;
         let (response_choice, output) = if head {
@@ -3521,6 +3542,9 @@ impl<'a> Projector<'a> {
                 });
             }
             let required = param.required() && param.api_keys.is_empty() && !typed;
+            // The kind's own field stands in for a required `Accept` (OA20-032), but not for the
+            // one value a declaration admits.
+            let filled = profile.fills_accept && slot.0 == "header" && slot.1 == "accept";
             let constant = match (&description, required) {
                 (Some(description), true) => self.single_value(description)?,
                 _ => None,
@@ -3607,7 +3631,7 @@ impl<'a> Projector<'a> {
             parameters.push(Parameter {
                 location: index,
                 name: param.name().to_owned(),
-                required,
+                required: required && !filled,
                 schema,
                 refused,
                 own: emit.fold(own),

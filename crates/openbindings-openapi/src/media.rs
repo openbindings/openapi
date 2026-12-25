@@ -594,6 +594,9 @@ pub(crate) struct Form<'a> {
     /// on `format` and its Schema Object's one `type` name.
     pub openapi30: bool,
     pub openapi32: bool,
+    /// Whether the form is a whole query, whose choices `querystringPartMedia` makes and not
+    /// `partMedia` (OA32-014).
+    pub whole_query: bool,
     /// OA31-078 follows the entry document for binary strings in 3.1.0 and 3.1.1.
     pub binary_format_default: bool,
     pub conflicts: Option<&'a std::collections::BTreeMap<String, crate::form_schema::Conflict>>,
@@ -1912,6 +1915,7 @@ impl RequestMedia {
             file_names: None,
             openapi30: self.openapi30,
             openapi32: self.openapi32,
+            whole_query: false,
             binary_format_default: self.binary_format_default,
             conflicts,
             adapter_framed,

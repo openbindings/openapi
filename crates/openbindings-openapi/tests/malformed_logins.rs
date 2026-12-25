@@ -589,3 +589,173 @@ async fn a_login_in_an_object_nothing_typed_is_this_implementations_limit() {
         }
     }
 }
+
+/// The same limit reached through a parameter, a request body or a response is this adapter's
+/// own too, at a call and in a pull, whether `result_bytes` or `limits.reference_steps` ends the
+/// reading. An object that was read, but as something else, stays the description's defect.
+#[tokio::test]
+async fn a_declaration_nothing_typed_is_this_implementations_limit() {
+    let within = |set: &dyn Fn(&mut Options)| {
+        let mut options = Options::default();
+        set(&mut options);
+        OpenApi::new(options).unwrap()
+    };
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let last = [
+            (
+                "parameter",
+                json!({"in": "query", "name": "q", "schema": {"type": "string"}}),
+            ),
+            (
+                "request body",
+                json!({"content": {"application/json": {"schema": {}}}}),
+            ),
+            ("response", json!({"description": "ok"})),
+            (
+                "security scheme",
+                json!({"type": "apiKey", "in": "header", "name": "X-Key"}),
+            ),
+        ];
+        for (what, declared) in last {
+            let first = json!({"$ref": "#/x-parts/a"});
+            let mut post =
+                json!({"operationId": "send", "responses": {"204": {"description": "ok"}}});
+            let mut api = json!({"openapi": version, "info": {"title": "Parts", "version": "1"},
+                "servers": [{"url": ORIGIN}],
+                "x-parts": {"a": {"$ref": "#/x-parts/b"}, "b": declared, "pad": "p".repeat(1 << 13)}});
+            match what {
+                "parameter" => post["parameters"] = json!([first]),
+                "request body" => post["requestBody"] = first,
+                "response" => post["responses"]["200"] = first,
+                _ => {
+                    api["components"]["securitySchemes"]["Bad"] = first;
+                    post["security"] = json!([{"Bad": []}]);
+                }
+            }
+            api["paths"] = json!({"/x": {"post": post}});
+            let pass = api.to_string().len();
+            for (provider, read) in [
+                (within(&|options| options.result_bytes = pass), false),
+                (within(&|options| options.result_bytes = 2 * pass), true),
+                (within(&|options| options.limits.reference_steps = 1), false),
+                (OpenApi::default(), true),
+            ] {
+                let case = format!("{version} {what}");
+                let data = sdk::source_data(&api, None);
+                let pulled = sdk::result_json(&sdk::pulled(&provider, kind, &data).await);
+                let omitted = pulled["report"]["omitted"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                let seen = Seen::default();
+                let provider = provider.with_transport(host(seen.clone()));
+                let binding = json!({"path": "/x", "method": "post"});
+                let context = json!({"credentials": {ORIGIN: {"Bad": "fixture-key"}}});
+                let request = sdk::request(kind, &data, &binding, Some(&context));
+                let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+                if read {
+                    assert!(omitted.is_empty(), "{case}: {pulled}");
+                    assert!(result.is_ok(), "{case}: {why:?}");
+                    assert_eq!(seen.borrow().len(), 1, "{case}");
+                    continue;
+                }
+                assert_eq!(omitted.len(), 1, "{case}: {pulled}");
+                assert_eq!(
+                    omitted[0]["status"], "implementation-unsupported",
+                    "{case}: {pulled}"
+                );
+                let said = format!("implementation did not read as a {what}");
+                assert!(
+                    omitted[0]["message"].as_str().unwrap().contains(&said),
+                    "{case}: {pulled}"
+                );
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                assert!(seen.borrow().is_empty(), "{case}");
+                let why = why.unwrap();
+                let refusal = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(
+                    refusal.class(),
+                    Some(RefusalClass::NotSupported),
+                    "{case}: {refusal}"
+                );
+            }
+        }
+    }
+}
+
+/// An object left unread as a parameter is still a wrong reference for a login that names it: what
+/// this implementation did not read is judged by the kind of object the reference expects.
+#[tokio::test]
+async fn an_unread_parameter_is_no_unread_login() {
+    let file = "https://docs.example.test/api.json";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        let get =
+            |id: &str| json!({"operationId": id, "responses": {"204": {"description": "ok"}}});
+        let (mut listed, mut guarded) = (get("listed"), get("guarded"));
+        listed["parameters"] = json!([{"$ref": "#/x-parts/p"}]);
+        guarded["security"] = json!([{"Bad": []}]);
+        let api = json!({"openapi": version, "info": {"title": "Parts", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": {"Bad": {"$ref": format!("{file}#/x-parts/p")}}},
+            "x-parts": {"p": {"in": "query", "name": "q", "schema": {"type": "string"}},
+                "pad": "p".repeat(1 << 13)},
+            "paths": {"/listed": {"get": listed}, "/guarded": {"get": guarded}}});
+        let mut options = Options::default();
+        options.result_bytes = 1 << 13;
+        for (provider, listed) in [
+            (
+                OpenApi::new(options).unwrap(),
+                Some("implementation-unsupported"),
+            ),
+            (OpenApi::default(), None),
+        ] {
+            let data = sdk::source_data(&api, Some(file));
+            let pulled = sdk::result_json(&sdk::pulled(&provider, kind, &data).await);
+            let omitted = pulled["report"]["omitted"].as_array().unwrap();
+            let status = |target: &str| {
+                (omitted.iter())
+                    .find(|entry| entry["details"]["target"] == target)
+                    .map(|entry| entry["status"].as_str().unwrap())
+            };
+            assert_eq!(
+                status("/paths/~1guarded/get"),
+                Some("excluded"),
+                "{version}: {pulled}"
+            );
+            assert_eq!(status("/paths/~1listed/get"), listed, "{version}: {pulled}");
+        }
+    }
+}
+
+/// A binding that exists already is judged alike: a login `type` that 3.1 does not define is the
+/// description's defect (OA31-023) and no limit of this implementation.
+#[tokio::test]
+async fn an_existing_binding_with_an_undefined_login_type_is_excluded() {
+    let mut api = description(
+        "3.1.2",
+        "Bad",
+        &json!({"type": "apiKey", "in": "header", "name": "X-Bad"}),
+    );
+    let paths = api["paths"].as_object_mut().unwrap();
+    paths.remove("/mixed");
+    paths.remove("/optional");
+    let provider = OpenApi::default();
+    let run = sdk::pull_new(&provider, KIND_31, &sdk::source_data(&api, None))
+        .await
+        .ok()
+        .unwrap();
+    let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+    assert_eq!(obi["bindings"].as_object().unwrap().len(), 1, "{obi}");
+    obi["sources"][sdk::SOURCE]["data"]["document"]["components"]["securitySchemes"]["Bad"] =
+        json!({"type": "carrier-pigeon"});
+    let next = sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let report = sdk::result_json(&next.result)["report"].clone();
+    let entry = &report["existing"][0];
+    assert_eq!(entry["status"], "excluded", "{report}");
+    assert!(
+        entry["message"].as_str().unwrap().contains("OA31-023"),
+        "{report}"
+    );
+}

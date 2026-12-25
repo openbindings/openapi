@@ -291,6 +291,12 @@ fn binding_data(kind: Kind) -> Value {
             .as_array_mut()
             .unwrap()
             .push(json!("query"));
+        data["properties"]["querystringPartMedia"] = json!({
+            "title": "Whole-query member media",
+            "description": "Concrete media types keyed by exact member name of a form that is the whole query. A choice matches a type or range in that member's contentType list or range.",
+            "type": "object",
+            "additionalProperties": {"type": "string", "pattern": "^[^*\\r\\n]*$"}
+        });
         places["querystring"] = formats;
         data["properties"]["input"]["oneOf"][0]["properties"]["querystring"] = slots;
     }

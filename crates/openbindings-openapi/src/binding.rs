@@ -1,4 +1,4 @@
-//! Binding data under the kinds: `{path, method, media?, partMedia?, responseMedia?, responseRecords?, input?, output?, failure?}`.
+//! Binding data under the kinds: `{path, method, media?, partMedia?, querystringPartMedia?, responseMedia?, responseRecords?, input?, output?, failure?}`.
 //!
 //! The data is closed. Any other member makes it not valid under the kind, except members
 //! whose names begin with `x-`, which carry no meaning. `input` and `output` are each a
@@ -68,6 +68,12 @@ const PART_MEDIA: Unacted = Unacted::invalid(
     "partMedia must map distinct form members to concrete media types",
     "/partMedia",
 );
+/// The member that chooses types for the members of a 3.2 whole-query form (OA32-014).
+pub(crate) const QUERY_PART_MEDIA: &str = "querystringPartMedia";
+const QUERY_PART_MEDIA_SHAPE: Unacted = Unacted::invalid(
+    "querystringPartMedia must map distinct form members to concrete media types",
+    "/querystringPartMedia",
+);
 const RESPONSE_MEDIA: Unacted = Unacted::invalid(
     "responseMedia is not a media type with no *, CR, LF or q parameter",
     "/responseMedia",
@@ -93,9 +99,11 @@ pub(crate) struct BindingData<'a> {
     pub additional: bool,
     /// The request content's media type, when the binding names one.
     pub media: Option<Cow<'a, str>>,
-    /// The media type selected for each named multipart member.
     pub array_format: Option<JsonRef<'a>>,
+    /// The media type selected for each named member of the body's form.
     pub part_media: Option<JsonRef<'a>>,
+    /// The media type selected for each named member of a whole-query form.
+    pub query_part_media: Option<JsonRef<'a>>,
     /// The representation selected for final success content.
     pub response_media: Option<crate::media::Media>,
     /// Whether a final 2xx of records or events gives one value for each (OA31-137).
@@ -162,6 +170,14 @@ impl BindingData<'_> {
     ) -> Option<(&'static str, Option<RefusalClass>, Message, Remedy)> {
         if let Some((said, remedy)) = crate::formats::problem(self, profile) {
             return Some(("array-format-unusable", None, said, remedy));
+        }
+        if self.query_part_media.is_some() && profile.whole_query.is_none() {
+            return Some((
+                "part-media-unmatched",
+                None,
+                "The binding's querystringPartMedia chooses types for a form that is the whole query, and the operation declares none (OA32-014). Remove it.".into(),
+                Remedy::binding_data("/querystringPartMedia").stated(),
+            ));
         }
         if let Some((class, said, remedy)) = self
             .input
@@ -524,6 +540,13 @@ impl<'a> BindingData<'a> {
             if data.get("additionalMethod").is_some() {
                 return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
             }
+            if data.get(QUERY_PART_MEDIA).is_some() {
+                return Err(Unacted::member(
+                    "querystringPartMedia is available only under the OpenAPI 3.2 kind",
+                    "",
+                    QUERY_PART_MEDIA,
+                ));
+            }
             if data.get("method").and_then(|m| m.as_str()).as_deref() == Some("query") {
                 return Err(METHOD);
             }
@@ -560,6 +583,7 @@ impl<'a> BindingData<'a> {
         let mut response_media = None;
         let mut response_records = false;
         let mut part_media = None;
+        let mut query_part_media = None;
         let mut array_format = None;
         let mut expressions = Expressions::default();
         for member in members {
@@ -634,19 +658,9 @@ impl<'a> BindingData<'a> {
                     }
                     array_format = Some(value);
                 }
-                "partMedia" => {
-                    let mut members = BTreeSet::new();
-                    for choice in value.members().ok_or(PART_MEDIA)? {
-                        let name = choice.name.as_str().ok_or(PART_MEDIA)?;
-                        if !members.insert(name)
-                            || !choice.value.as_str().is_some_and(|media| {
-                                !media.contains('*') && crate::media::Media::parse(&media).is_some()
-                            })
-                        {
-                            return Err(PART_MEDIA);
-                        }
-                    }
-                    part_media = Some(value);
+                "partMedia" => part_media = Some(part_choices(value).ok_or(PART_MEDIA)?),
+                QUERY_PART_MEDIA => {
+                    query_part_media = Some(part_choices(value).ok_or(QUERY_PART_MEDIA_SHAPE)?);
                 }
                 "responseMedia" => {
                     response_media = Some(
@@ -709,6 +723,7 @@ impl<'a> BindingData<'a> {
             additional,
             media,
             part_media,
+            query_part_media,
             array_format,
             response_media,
             response_records,
@@ -718,6 +733,34 @@ impl<'a> BindingData<'a> {
             expressions,
         })
     }
+}
+
+/// `value` as media choices: distinct form members, each with a concrete media type.
+fn part_choices(value: JsonRef<'_>) -> Option<JsonRef<'_>> {
+    let mut members = BTreeSet::new();
+    value
+        .members()?
+        .all(|choice| {
+            choice
+                .name
+                .as_str()
+                .is_some_and(|name| members.insert(name))
+                && choice.value.as_str().is_some_and(|media| {
+                    !media.contains('*') && crate::media::Media::parse(&media).is_some()
+                })
+        })
+        .then_some(value)
+}
+
+/// The media choices a binding makes, by form member.
+pub(crate) fn part_entries(
+    parts: Option<JsonRef<'_>>,
+) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    parts
+        .and_then(|parts| parts.members())
+        .into_iter()
+        .flatten()
+        .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
 }
 
 /// One slot of a member map: the name of the input member that supplies it, or a literal.

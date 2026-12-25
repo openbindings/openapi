@@ -22,8 +22,9 @@ pub(crate) struct SourceGraph {
     pub retrieved: bool,
     pub document: Document,
     /// The objects [`referenced_objects`] gave no kind although a local reference names them,
-    /// by source and pointer. That is this implementation's limit, not a wrong reference.
-    unread: BTreeSet<(usize, String)>,
+    /// by source and pointer, with the kinds those references expect. That is this
+    /// implementation's limit, not a wrong reference.
+    unread: BTreeMap<(usize, String), Vec<ReferenceKind>>,
 }
 pub(crate) struct Prepared {
     pub graph: Arc<SourceGraph>,
@@ -52,11 +53,39 @@ impl std::ops::Deref for Prepared {
     }
 }
 impl SourceGraph {
-    /// Whether `error` is that a reference leads to an object in `unread`.
-    fn left_unread(&self, error: &Diagnostic) -> bool {
+    /// Whether `error` is that a reference expecting `kind` leads to an object in `unread`.
+    fn left_unread(&self, error: &Diagnostic, kind: ReferenceKind) -> bool {
         error.code() == Code::WrongReferenceKind
             && (error.source_context().zip(error.location()))
-                .is_some_and(|(source, at)| self.unread.contains(&(source.id, at.pointer.clone())))
+                .and_then(|(source, at)| self.unread.get(&(source.id, at.pointer.clone())))
+                .is_some_and(|kinds| kinds.contains(&kind))
+    }
+    /// The first parameter, request body or response of `operation` that leads to an object in
+    /// `unread`, with what it is.
+    fn unread_declaration(&self, operation: &Operation) -> Option<(Value, &'static str)> {
+        if self.unread.is_empty() {
+            return None;
+        }
+        let lists = operation.inspect();
+        let parameters = [lists.path_parameters, lists.parameters];
+        let parameters = (parameters.iter().flatten())
+            .flat_map(|list| list.elements().into_iter().flatten())
+            .map(|entry| (entry, ReferenceKind::Parameter, "parameter"));
+        let body = (operation.value().get("requestBody"))
+            .map(|entry| (entry, ReferenceKind::RequestBody, "request body"));
+        let responses = operation.value().get("responses");
+        let responses = (responses
+            .as_ref()
+            .and_then(Value::members)
+            .into_iter()
+            .flatten())
+        .map(|(_, entry)| (entry, ReferenceKind::Response, "response"));
+        (parameters.chain(body).chain(responses))
+            .find(|(entry, kind, _)| {
+                resolved(&self.document, entry, *kind)
+                    .is_err_and(|error| self.left_unread(&error, *kind))
+            })
+            .map(|(entry, _, what)| (entry, what))
     }
     pub(crate) fn unread_path_item(&self, path: &str) -> Option<crate::needs::Needs> {
         let item = self.document.root().get("paths")?.get(path)?;
@@ -774,6 +803,9 @@ fn response_defect(
             && v.location().pointer == at.pointer
     };
     let responses = operation.value().get("responses")?;
+    if diagnostic.code() == Code::InvalidDeclaration && invalid(&responses) {
+        return Some("The operation's responses must be a Responses Object (OA31-023).");
+    }
     // The client locates a Responses Object with no defined response at the
     // object itself. A bad declaration under a defined key has its own location.
     if diagnostic.code() == Code::InvalidDeclaration
@@ -886,6 +918,9 @@ pub(crate) struct Profile {
     /// generated for a body satisfies and must respect (OA20-031). `None` under 3.x, which
     /// ignores such a parameter (OA31-032).
     pub content_type: Option<crate::content_type::Declared>,
+    /// Whether a Swagger 2.0 target requires an `Accept` header parameter. The kind's own field
+    /// is its value when the request gives none (OA20-032), so no call lacks it.
+    pub fills_accept: bool,
     /// A Swagger 2.0 target's form, when it declares `formData` parameters. They are also in
     /// `parameters`, under that location. Such a target has no `body`.
     pub form: Option<crate::form::swagger::FormData>,
@@ -1548,12 +1583,13 @@ pub(crate) fn admit(
         return Err(entry_error(error));
     }
     let document = referenced_objects(document, options, control, cancellation)?;
-    let unread = (document.untyped_targets().into_iter())
-        .filter_map(|target| {
-            let source = document.resource(target.resource)?.root().source_context();
-            Some((source.id, target.pointer))
-        })
-        .collect();
+    let mut unread = BTreeMap::<_, Vec<_>>::new();
+    for target in document.untyped_targets() {
+        if let Some(resource) = document.resource(target.resource) {
+            let place = (resource.root().source_context().id, target.pointer);
+            unread.entry(place).or_default().push(target.kind);
+        }
+    }
     Ok(Arc::new(SourceGraph {
         kind,
         source_text: data.text().into(),
@@ -2291,6 +2327,22 @@ fn profile(
                     Remedy::description(pointer),
                 ));
             }
+            if let Some((entry, what)) = graph.unread_declaration(operation) {
+                return Err(ProfileFailure {
+                    class: Some(crate::RefusalClass::NotSupported),
+                    remedy: Some(Box::new(Remedy::implementation("the referenced declaration"))),
+                    ..ProfileFailure::said(
+                        "operation-description-unavailable",
+                        message!(
+                            "The {} at {:?} is a reference to an object that this implementation did not read as a {}.",
+                            Message::from(what),
+                            entry.location().pointer,
+                            Message::from(what)
+                        ),
+                    )
+                }
+                .into());
+            }
             // Lists and declarations a kind rule makes unusable are refused by the client
             // (OA31-023, OA31-029, OA31-031); any other description it refuses is this
             // implementation's to report.
@@ -2428,6 +2480,8 @@ fn profile(
     let mut shared_keys = BTreeMap::new();
     let mut fixed_keys = BTreeSet::new();
     let mut content_type = None;
+    let mut fills_accept = false;
+    let mut empty_literal = None;
     for param in d.parameters.iter() {
         let location = crate::projection::place(param.location());
         let compared = if location == "header" {
@@ -2442,6 +2496,13 @@ fn profile(
             )
         {
             let why = if param.supplied_by_key() {
+                if kind == Kind::Swagger20
+                    && literal_pairs(key_query)
+                        .any(|(name, value)| name == param.name() && value.is_empty())
+                    && !allows_empty(&param.resolved().target)
+                {
+                    empty_literal = Some(param.name().to_owned());
+                }
                 fixed_keys.extend(param.api_keys.iter().cloned());
                 "the Paths key already supplies it (OA31-091)"
             } else {
@@ -2478,15 +2539,8 @@ fn profile(
             swagger_arrays.insert((location, compared.clone()), format);
         }
         let styling = |key: &str| raw.get(key).filter(|_| !array);
-        if kind == Kind::Swagger20 && location == "query" {
-            // Only an explicit `true` permits an empty value. A value of another JSON type
-            // permits nothing.
-            if !raw
-                .get("allowEmptyValue")
-                .is_some_and(|v| v.as_bool() == Some(true))
-            {
-                empty_refused.insert((location, param.name().to_owned()));
-            }
+        if kind == Kind::Swagger20 && location == "query" && !allows_empty(&raw) {
+            empty_refused.insert((location, param.name().to_owned()));
         }
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
         let style = styling("style")
@@ -2520,7 +2574,16 @@ fn profile(
             && matches!(compared.as_str(), "accept-encoding" | "content-length");
         // The type of the content fills a `Content-Type` parameter, so a call lacks a required
         // one only where it sends none (OA20-031).
-        let required = param.required() && !supplied && !(typed && d.request_body.is_some());
+        // The kind's own `Accept` fills a required Swagger 2.0 parameter of that name that has
+        // no value (OA20-032), unless it is an API key, whose credential does.
+        let accepts = kind == Kind::Swagger20
+            && location == "header"
+            && compared == "accept"
+            && param.required()
+            && param.api_keys.is_empty();
+        fills_accept |= accepts;
+        let required =
+            param.required() && !supplied && !accepts && !(typed && d.request_body.is_some());
         // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
@@ -2799,7 +2862,7 @@ fn profile(
                 unsendable.insert(slot.clone(), UNSENT_TYPE);
             }
         }
-        if (field.declaration.get("allowEmptyValue")).and_then(|v| v.as_bool()) != Some(true) {
+        if !allows_empty(&field.declaration) {
             empty_refused.insert(slot);
         }
         (parameters.entry(FORM_DATA).or_default()).insert(field.name.clone(), field.required);
@@ -2877,6 +2940,24 @@ fn profile(
     if query && request_body.is_none() {
         return Err(QUERY_BODY_EXCLUDED.into());
     }
+    // What is malformed comes first: such a binding is unusable, and this one only cannot be
+    // sent (OA31-135).
+    let empty_literal = empty_literal.map(|name| ProfileFailure {
+        class: Some(crate::RefusalClass::CannotBeSent),
+        rule: Some("OA20-024"),
+        remedy: Some(Box::new(Remedy::description(format!(
+            "/paths/{}",
+            crate::request::pointer_token(operation.path())
+        )))),
+        ..ProfileFailure::said(
+            "parameter-value-unsendable",
+            message!(
+                "The Paths key {:?} gives the query parameter {:?} an empty value, which its declaration admits only with allowEmptyValue: true (Swagger 2.0 §6.4.9, OA20-024).",
+                operation.path(),
+                name
+            ),
+        )
+    });
     let reader = crate::form_schema::Reader {
         document,
         limits: stop.limits,
@@ -2892,6 +2973,9 @@ fn profile(
         .transpose()?;
     let responses = crate::media::ResponseMedia::read(&d, document, kind, operation)
         .map_err(|said| ProfileFailure::said("response-media-key-unusable", said))?;
+    if let Some(failure) = empty_literal {
+        return Err(failure.into());
+    }
     let distinct = crate::security::distinct(&security);
     Ok(Profile {
         kind,
@@ -2916,6 +3000,7 @@ fn profile(
         empty_refused,
         form,
         content_type,
+        fills_accept,
         unavailable,
         shared_keys,
         fixed_keys,
@@ -3243,6 +3328,20 @@ fn leaves_private_base(
     leaves().unwrap_or(false)
 }
 
+/// The decoded pairs of a Paths key's query that hold no template expression.
+fn literal_pairs(query: &str) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.contains(['{', '}']))
+        .flat_map(|pair| url::form_urlencoded::parse(pair.as_bytes()))
+}
+
+/// Whether a Swagger 2.0 declaration lets its parameter send an empty value: only the boolean
+/// `allowEmptyValue: true` does (OA20-024).
+fn allows_empty(declaration: &Value) -> bool {
+    (declaration.get("allowEmptyValue")).is_some_and(|v| v.as_bool() == Some(true))
+}
+
 /// Each effective security alternative of the described operation `d`, with what makes it
 /// unusable, empty when nothing does. A requirement's scope or role names never change the
 /// request; an OAuth or OpenID Connect scheme's facts go to the challenge's `oauth2`
@@ -3259,11 +3358,7 @@ fn alternatives(
     use dynamic_openapi_client::inspect::SecurityScheme;
     let document = &graph.document;
     let (_, query) = dynamic_openapi_client::inspect::path_components(&d.path);
-    let fixed: BTreeSet<_> = query
-        .split('&')
-        .filter(|p| !p.contains(['{', '}']))
-        .flat_map(|pair| url::form_urlencoded::parse(pair.as_bytes()).map(|(n, _)| n.into_owned()))
-        .collect();
+    let fixed: BTreeSet<_> = literal_pairs(query).map(|(n, _)| n.into_owned()).collect();
     let source_id = document.root().source_context().id;
     let v32 = document
         .version()
@@ -3444,7 +3539,8 @@ fn alternatives(
                 // later 3.2 may define more.
                 scheme => {
                     let unread = matches!(scheme, SecurityScheme::Malformed { error }
-                        if error.code() == Code::ResourceLayoutRequired || graph.left_unread(error));
+                        if error.code() == Code::ResourceLayoutRequired
+                            || graph.left_unread(error, ReferenceKind::SecurityScheme));
                     let unknown = v32 && matches!(scheme, SecurityScheme::Unsupported { .. });
                     let known = !unread && !unknown;
                     alternative.defective |= known;
