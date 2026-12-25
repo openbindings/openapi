@@ -2,6 +2,21 @@
 
 ## Working draft
 
+- Call an operation with a given token when the description leaves its OAuth flow broken, such as
+  one without `scopes`. A call reads none of the flow (OA31-101, OA31-023, OA20-039). Without a
+  token nothing is sent, and the question for it says where the flow is and what it lacks. A pull
+  offers the operation and says so (`oauth-flow-unreadable`). It was refused and left out.
+
+- Let the type of a body fill a Swagger 2.0 `Content-Type` header parameter, a required one too
+  (OA20-031). A value given for it beside a body must name the same type, and one field is sent.
+  Without a body the value is sent as given. An `enum` entry compares as a media type, so
+  `Application/JSON` lists `application/json`. Any value, and any operation requiring the
+  parameter, was refused.
+
+- Say "Give it a value" of a required parameter that a request leaves out
+  (`parameter-required-absent`), and name the supplied security set that matches no
+  alternative. A name in it that the operation has no usable login for is counted, never repeated.
+
 - Let a stream read one record or event at a time go on for as long as the caller wants. The
   limits of 4 MiB, 500,000 JSON values and, for a JSON sequence, 32 MiB of JSON text now hold for
   each record or event instead of the whole stream. A host that wants a total sets the new
@@ -77,9 +92,6 @@
 
 - Refuse a Swagger 2.0 array of arrays whose items declare `collectionFormat: multi` as `unusable`.
   Only a parameter can have that format. It was refused as something this implementation lacks.
-
-- Give a required Swagger 2.0 `Content-Type` parameter the class `notSupported`. The kind admits
-  the call and only this implementation does not make it. The class was `unusable`.
 
 - Say what is wrong with the version of a Swagger 2.0 document at `/swagger`. The rejection named
   `/openapi`.
@@ -381,13 +393,9 @@
 
 - Correct Swagger 2.0 handling of the reserved `Content-Type` header. The
   adapter generates it only for a body that is present, and checks it against
-  the constraints it can prove an optional `Content-Type` parameter places on
-  that body. The adapter cannot satisfy a required `Content-Type` parameter.
-  A supplied value is refused, including a literal `null` or an empty value.
-  Leave the header out of request mappings. If the body is also absent, the
-  adapter sends no `Content-Type`. Pull no longer offers the header as an
-  input. It keeps existing authored mappings for review, including when the
-  service description later withdraws the parameter.
+  the constraints it can prove a `Content-Type` parameter places on that body.
+  Pull keeps existing authored mappings for review, including when the service
+  description later withdraws the parameter.
 
 - Build OpenAPI 3.2 Accept headers from resolved Response Object keys even
   when a response media reference is broken. Pull still needs the media

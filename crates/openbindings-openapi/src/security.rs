@@ -223,6 +223,8 @@ pub(crate) struct Alternative {
     /// Facts for each OAuth or OpenID Connect credential, before server election.
     pub oauth2: BTreeMap<String, OAuth2>,
     pub descriptions: BTreeMap<String, String>,
+    /// Each OAuth scheme's flows that cannot be read. They disable nothing.
+    pub unreadable: BTreeMap<String, crate::analysis::UnreadableFlows>,
     pub defective: bool,
     pub defects: Vec<crate::analysis::Defect>,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
@@ -316,6 +318,37 @@ fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
         })
         .collect()
 }
+/// What a challenge says of a supplied set that is no alternative's. A name the operation has
+/// no usable login for can be a credential put in the wrong place, and hosts show this message,
+/// so such names are only counted.
+fn unmatched(
+    profile: &Profile,
+    set: &BTreeSet<Cow<'_, str>>,
+    work: &dyn WorkControl,
+) -> Result<String, Stop> {
+    let mut logins = BTreeSet::new();
+    for alternative in &profile.security {
+        for (name, family) in &alternative.schemes {
+            if work.is_cancelled() {
+                return Err(InvocationError::cancelled().into());
+            }
+            #[cfg(test)]
+            EXAMINED.with(|e| e.set(e.get() + 1));
+            if *family != Family::Undefined {
+                logins.insert(name.as_str());
+            }
+        }
+    }
+    let said = match set.iter().filter(|name| !logins.contains(&***name)).count() {
+        0 if set.is_empty() => ", [], names".to_owned(),
+        0 => format!(", {}, names", Message::list(set)),
+        1 => " holds 1 name this operation has no usable login for, and names".to_owned(),
+        n => format!(" holds {n} names this operation has no usable login for, and names"),
+    };
+    Ok(format!(
+        "The supplied security set{said} no usable security alternative for "
+    ))
+}
 /// Each distinct scheme set's first alternative, in document order
 /// (OA31-097: alternatives with the same set of names are one).
 pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
@@ -395,7 +428,6 @@ fn may_serve(alternative: &Alternative, emitted: &SuppliedFields) -> bool {
 
 const QUERY_OCCUPIED: &str = "The JSON value occupies the entire query. No usable security alternative remains without appending a query API key (OA32-014, OA31-100).";
 const UNUSABLE: &str = "Every usable security alternative needs a bearer token, which requires HTTPS or a direct loopback connection (OA31-098, OA31-102).";
-const UNMATCHED: &str = "The supplied security set names no usable security alternative for ";
 const MISSING: &str = "Supply the credentials of one security alternative for ";
 const SELECT: &str = "The credentials satisfy several security alternatives. Choose one for ";
 const HELD: &str = "The credentials satisfy one of several security alternatives. Choose one for ";
@@ -543,7 +575,7 @@ pub(crate) fn select<'p>(
                         Message::from(*location),
                         name
                     ),
-                    absent.remedy.clone(),
+                    absent.remedy.clone().missing(),
                 ));
             }
             // The other alternatives are not offered, and only the input can make them so.
@@ -592,7 +624,7 @@ pub(crate) fn select<'p>(
                 .iter()
                 .find(|(names, _)| names.iter().copied().eq(set.iter().map(|name| &**name)))
             else {
-                return offer(UNMATCHED, None);
+                return offer(&unmatched(profile, set, work)?, None);
             };
             if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
@@ -628,20 +660,21 @@ pub(crate) fn select<'p>(
                     message!("the security alternative {}", Message::list(&chosen.0))
                 };
                 let mut message = message!(
-                    "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098). Give it a value",
+                    "The {} parameter {:?} is required and has no value. Context chooses {}, which needs no credential for that field, and a credential of another alternative never fills it (OA31-055, OA31-098).",
                     Message::from(absent.location),
                     &absent.name,
                     named
                 );
-                message.push_str(if alternatives.iter().any(|(_, index)| serves(*index)) {
-                    ", or name an alternative that can supply it."
-                } else {
-                    "."
-                });
+                if alternatives.iter().any(|(_, index)| serves(*index)) {
+                    message.push_str(" Context can name an alternative that supplies it instead.");
+                }
+                if absent.remedy.is_stated() {
+                    message.push_str(" Give it a value.");
+                }
                 return Err(refused_because(
                     "parameter-required-absent",
                     message,
-                    absent.remedy.clone(),
+                    absent.remedy.clone().missing(),
                 ));
             }
             chosen
@@ -932,12 +965,15 @@ fn challenge(
                     token
                 }
                 .unwrap_or(&group[0]);
-                let describe = |name: &String| {
-                    if unestablished {
-                        UNESTABLISHED
-                    } else {
+                let describe = |name: &String| -> Cow<'_, str> {
+                    if !unestablished {
                         (alt.descriptions.get(name))
                             .map_or(alt.schemes[name].description(), String::as_str)
+                            .into()
+                    } else if let Some(broken) = alt.unreadable.get(name) {
+                        format!("{UNESTABLISHED}\n\n{}", broken.said()).into()
+                    } else {
+                        UNESTABLISHED.into()
                     }
                 };
                 let mut names = vec![(name.as_str(), describe(name))];
@@ -975,7 +1011,7 @@ fn challenge(
 
 #[cfg(test)]
 thread_local! {
-    /// Scheme sets a call examines to list the alternatives.
+    /// Scheme sets a call examines to list the alternatives, and schemes to name a supplied set.
     static EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1050,6 +1086,22 @@ mod tests {
             examined <= N,
             "{examined} scheme sets examined for {N} alternatives"
         );
+        // A supplied set of as many names reads each scheme once, not once for each name.
+        EXAMINED.with(|e| e.set(0));
+        let stray: BTreeSet<_> = (0..N).map(|i| Cow::from(format!("stray{i}"))).collect();
+        let said = unmatched(profile, &stray, &control).ok().unwrap();
+        assert!(said.contains("holds 2000 names"), "{said}");
+        let examined = EXAMINED.with(std::cell::Cell::get);
+        assert!(
+            examined <= N,
+            "{examined} schemes examined for {N} names and {N} alternatives"
+        );
+        // It stops when the call is cancelled.
+        control.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            unmatched(profile, &stray, &control),
+            Err(Stop::Ended(error)) if error.code() == InvocationError::cancelled().code()
+        ));
     }
 
     #[test]

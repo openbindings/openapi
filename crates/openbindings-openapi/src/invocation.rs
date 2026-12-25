@@ -2566,8 +2566,8 @@ fn prepare_request<T>(
                 cancellation,
             )?;
         }
-        // The field generated for the body respects an omitted optional Content-Type
-        // parameter, which no context can repair. A boundary the client frames is judged once
+        // The field generated for the body respects a Content-Type parameter and names the type
+        // a value for it does, which no context can repair. A boundary the client frames is judged once
         // it is chosen, before the request is sent.
         let reframed = match &body {
             Some((media, sent, _)) => {
@@ -2582,7 +2582,7 @@ fn prepare_request<T>(
                     Generated::Exact(media)
                 };
                 let media = data.media.as_deref();
-                crate::content_type::before_context(profile, generated, media)?
+                crate::content_type::before_context(profile, generated, media, &native)?
             }
             None => false,
         };

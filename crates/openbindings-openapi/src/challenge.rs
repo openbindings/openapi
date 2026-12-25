@@ -46,7 +46,7 @@ pub(crate) struct Credentials<'a> {
 /// A credential under any one of its scheme names does.
 pub(crate) struct Secret<'a> {
     /// Each scheme name, with what its scheme says the credential is.
-    pub names: Vec<(&'a str, &'a str)>,
+    pub names: Vec<(&'a str, std::borrow::Cow<'a, str>)>,
     /// Whether the credential is `{username, password}` rather than a string.
     pub basic: bool,
     /// The access token's OAuth facts and the effective API server URL.
@@ -514,7 +514,7 @@ mod tests {
     }
     fn secret<'a>(name: &'a str, description: &'a str) -> Secret<'a> {
         Secret {
-            names: vec![(name, description)],
+            names: vec![(name, description.into())],
             basic: false,
             oauth2: None,
         }

@@ -280,7 +280,7 @@ The table lists the refusal codes and the facts each message explains.
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
 | `parameter-required-absent` | The required parameter given no value, or given an empty object, which sends nothing under a style (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
-| `parameter-unsendable` | The parameter whose value cannot be sent and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
+| `parameter-unsendable` | The parameter whose value cannot be sent and the rule (OA20-031, OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059). Under the Swagger 2.0 preview, an empty query value without `allowEmptyValue: true` and where it is in the input |
 | `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
@@ -421,7 +421,7 @@ outcome. The test keeps these totals current and checks each recorded difference
 the 3.1 corpus's 741 vectors give 726 passes and 10 refusals, with 5 known differences,
 the 3.2 delta corpus's 392 vectors give 311 passes and 62 refusals, with 19 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 303 passes and 12 refusals, with 3 known differences.
+and the 2.0 delta corpus's 318 vectors give 311 passes and 4 refusals, with 3 known differences.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -1799,9 +1799,12 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   called all the same, and its reply is read by its `Content-Type` (OA20-010). Where
   `produces` lists no media type, no `Accept` is sent, and a pull leaves the output open and
   says so (`response-media-unlisted`).
-- **A `Content-Type` header parameter.** It takes no value, a required one refuses the
-  operation (`notSupported`), and the type a body or form is sent with must be one its `enum` lists, so an
-  `enum` of `multipart/form-data` alone refuses such a form.
+- **A `Content-Type` header parameter.** The type a body or form is sent with fills it, a
+  required one too, and must be one its `enum` lists, as media types compare (OA20-031). The
+  parameter chooses no type: a value given beside a body must name the body's type, or the call
+  is refused, and one `Content-Type` is sent. Without a body the value is sent as given. A pull
+  offers the parameter only where a call can need it: for an operation without a body, or a
+  required one beside a body that can be left out.
 - **Outside this preview.** Arrays of arrays outside the body are outside this preview. Not
   every security definition is covered.
 
@@ -2108,6 +2111,9 @@ nor a pull needs or stores secrets.
   resolves against the elected server URL, including its path, expanded variables or a caller's `server.baseUrl` (OA31-088
   through OA31-091). A relative server URL first resolves against its document base.
   Server election must succeed before a credential challenge can supply endpoints.
+  A flow that lacks a member its edition requires gives no URL. The question for the token
+  then says where the flow is and what it lacks, and a pull adds `oauth-flow-unreadable`. A
+  given token is sent all the same.
   A credential challenge carries absolute HTTPS URLs and HTTP
   URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A lone scheme declared in a
   resource obtained by reference, which is live input, still gets no annotation.

@@ -265,7 +265,11 @@ pub(crate) fn content(
 
 /// Types whose non-ASCII text the kind sends with a UTF-8 label (OA31-074).
 pub(crate) fn unlabelled_utf8(media: &Media) -> bool {
-    media.parameter("charset").is_none() && (media.is("text", "plain") || xml_text(media))
+    media.parameter("charset").is_none() && labels_utf8(media)
+}
+/// Types the kind can add a `charset=utf-8` to (OA31-036).
+pub(crate) fn labels_utf8(media: &Media) -> bool {
+    media.is("text", "plain") || xml_text(media)
 }
 
 /// A string's UTF-8 octets under a text media type, at most `limit` of them, or why they
