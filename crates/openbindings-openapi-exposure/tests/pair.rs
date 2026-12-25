@@ -625,6 +625,8 @@ fn a_path_finds_its_operation() {
     assert_eq!(found(Method::PUT, "/orders/recent"), "renameOrder");
     assert_eq!(found(Method::GET, "/orders/a%2fevents"), "getOrder");
     assert_eq!(found(Method::HEAD, "/orders"), "[GET]");
+    // Two operations answer GET there, and `Allow` names it once.
+    assert_eq!(found(Method::DELETE, "/orders/recent"), "[GET, PUT]");
     assert_eq!(found(Method::GET, "/orders/"), "nothing");
     assert_eq!(found(Method::GET, "/orders/7/"), "nothing");
 }

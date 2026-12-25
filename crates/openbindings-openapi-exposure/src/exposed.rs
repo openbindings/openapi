@@ -56,7 +56,7 @@ pub struct Exposures {
 pub enum Found<'a> {
     /// This operation.
     One(&'a Exposed),
-    /// The path is there for these methods only, the content of an `Allow` field.
+    /// The path is there for these methods only, each once: the content of an `Allow` field.
     Method(Vec<&'a Method>),
     /// Nothing, or a request that fits two operations and so reaches neither.
     Nothing,
@@ -158,7 +158,15 @@ impl Exposures {
         {
             Some(one) => Found::One(one),
             None if there.is_empty() => Found::Nothing,
-            None => Found::Method(there.iter().map(|one| &one.method).collect()),
+            None => {
+                let mut methods = Vec::new();
+                for one in there {
+                    if !methods.contains(&&one.method) {
+                        methods.push(&one.method);
+                    }
+                }
+                Found::Method(methods)
+            }
         }
     }
     /// The addresses as plain data, for [`crate::reassigned`]. `mount` stands before each
@@ -279,11 +287,10 @@ impl Check<'_> {
             self.no(Limit::Package, format!("{member} has two places"));
         }
         self.tried.push(member.to_owned());
-        const KEPT: [&str; 3] = ["accept", "content-type", "authorization"];
-        if at == At::Header && KEPT.iter().any(|it| wire.eq_ignore_ascii_case(it)) {
+        if let Some((limit, why)) = unsendable(wire).filter(|_| at == At::Header) {
             self.no(
-                Limit::OpenApi,
-                format!("no parameter can be the header field {wire}"),
+                limit,
+                format!("{member} cannot be the header field {wire}: {why}"),
             );
         }
         let Member {
@@ -599,6 +606,37 @@ impl Check<'_> {
             }
         }
     }
+}
+
+/// Why no member can be this header field, if none can.
+fn unsendable(name: &str) -> Option<(Limit, &'static str)> {
+    let lower = name.to_ascii_lowercase();
+    Some(match &*lower {
+        "accept" | "content-type" | "authorization" => {
+            (Limit::OpenApi, "OpenAPI ignores a parameter of that name")
+        }
+        "accept-encoding" | "content-length" => (
+            Limit::Kind,
+            "the request states it itself, and a value for it cannot be sent (OA31-104)",
+        ),
+        "connection" | "keep-alive" | "host" | "transfer-encoding" | "te" | "trailer"
+        | "upgrade" | "expect" => (
+            Limit::Kind,
+            "it belongs to the connection, and a value for it cannot be sent (OA31-108)",
+        ),
+        _ if lower.starts_with("proxy-") => (
+            Limit::Kind,
+            "it belongs to a proxy, and a value for it cannot be sent (OA31-108)",
+        ),
+        "content-encoding" => (
+            Limit::Package,
+            "it decides how the body is sent, and this package reads a body without a coding",
+        ),
+        _ if http::HeaderName::from_bytes(lower.as_bytes()).is_err() => {
+            (Limit::Mapping, "that is no name of a field")
+        }
+        _ => return None,
+    })
 }
 
 /// The statuses that refuse a request before the host has its input, and what each says.

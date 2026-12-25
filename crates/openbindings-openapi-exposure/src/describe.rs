@@ -30,7 +30,8 @@ pub struct Address {
 /// An OBI for callers, and the OpenAPI document inside it.
 #[derive(Clone, Debug)]
 pub struct Described {
-    /// The operations with these addresses only, and no other source or binding.
+    /// The operations with these addresses only, and no other source or binding. The kind of
+    /// its source is [`openbindings_openapi::KIND_31`].
     pub document: ConformantDocument,
     /// The document of its one source.
     pub openapi: Value,

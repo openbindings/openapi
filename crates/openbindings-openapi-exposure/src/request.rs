@@ -323,7 +323,8 @@ impl Exposed {
         !self.place.outcomes.contains(&status.as_u16())
             && (self.place.declares(status.as_u16()) || own())
     }
-    /// A failure before the first value, in the host's own words.
+    /// A failure before the first value, in the host's own words. `media` and `body` are not
+    /// compared with the Response Object that [`crate::Place::fails`] states for the status.
     pub fn failure(
         &self,
         status: StatusCode,

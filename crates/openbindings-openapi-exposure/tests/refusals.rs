@@ -74,9 +74,24 @@ fn each_shape_is_refused_by_name() {
     );
     says(
         &refused(with(text()), get().header("Authorization", "a")),
-        "no parameter can be the header field Authorization",
+        "a cannot be the header field Authorization",
         OPENAPI,
     );
+    for (name, limit) in [
+        ("Content-Length", KIND),
+        ("accept-encoding", KIND),
+        ("Host", KIND),
+        ("TE", KIND),
+        ("Proxy-Authorization", KIND),
+        ("Content-Encoding", PART),
+        ("Request Key", MAPPING),
+    ] {
+        says(
+            &refused(with(text()), get().header(name, "a")),
+            &format!("a cannot be the header field {name}"),
+            limit,
+        );
+    }
     says(
         &refused(with(text()), get().header("B", "b")),
         "does not name b",

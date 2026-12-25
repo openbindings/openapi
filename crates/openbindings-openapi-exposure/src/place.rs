@@ -108,7 +108,9 @@ impl Place {
         self.stream = Some(Stream::Events);
         self
     }
-    /// The status of a success with a value or with several. 200 unless stated.
+    /// The status of a success with a value or with several. 200 unless stated. An operation
+    /// that states no output can give a value or none, so it uses this and [`Self::empty`]. One
+    /// whose output is `false` uses only [`Self::empty`].
     pub fn success(mut self, status: u16) -> Self {
         self.success = status;
         self
