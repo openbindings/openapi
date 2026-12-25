@@ -21,6 +21,9 @@ pub(crate) struct SourceGraph {
     pub location_origin: Option<String>,
     pub retrieved: bool,
     pub document: Document,
+    /// The objects [`referenced_objects`] gave no kind although a local reference names them,
+    /// by source and pointer. That is this implementation's limit, not a wrong reference.
+    unread: BTreeSet<(usize, String)>,
 }
 pub(crate) struct Prepared {
     pub graph: Arc<SourceGraph>,
@@ -49,6 +52,12 @@ impl std::ops::Deref for Prepared {
     }
 }
 impl SourceGraph {
+    /// Whether `error` is that a reference leads to an object in `unread`.
+    fn left_unread(&self, error: &Diagnostic) -> bool {
+        error.code() == Code::WrongReferenceKind
+            && (error.source_context().zip(error.location()))
+                .is_some_and(|(source, at)| self.unread.contains(&(source.id, at.pointer.clone())))
+    }
     pub(crate) fn unread_path_item(&self, path: &str) -> Option<crate::needs::Needs> {
         let item = self.document.root().get("paths")?.get(path)?;
         crate::needs::path_item(&self.document, &item)
@@ -1539,6 +1548,12 @@ pub(crate) fn admit(
         return Err(entry_error(error));
     }
     let document = referenced_objects(document, options, control, cancellation)?;
+    let unread = (document.untyped_targets().into_iter())
+        .filter_map(|target| {
+            let source = document.resource(target.resource)?.root().source_context();
+            Some((source.id, target.pointer))
+        })
+        .collect();
     Ok(Arc::new(SourceGraph {
         kind,
         source_text: data.text().into(),
@@ -1547,6 +1562,7 @@ pub(crate) fn admit(
             .map(|url| url.origin().ascii_serialization()),
         retrieved: embedded.is_none(),
         document,
+        unread,
     }))
 }
 
@@ -1678,8 +1694,7 @@ pub(crate) fn prepare_operations(
             Err("ambiguous-path-item-merge".into())
         } else {
             match profile(
-                kind,
-                document,
+                &graph,
                 &operation,
                 established.as_ref().ok().map(|item| item.chain.as_slice()),
                 &mut servers,
@@ -2160,14 +2175,14 @@ pub(crate) fn operation_reference(reference: &Value) -> Message {
 }
 
 fn profile(
-    kind: Kind,
-    document: &Document,
+    graph: &SourceGraph,
     operation: &Operation,
     path_item: Option<&[Value]>,
     servers: &mut crate::server::Lists,
     budget: &mut usize,
     stop: Stop<'_>,
 ) -> Result<Profile, NoProfile> {
+    let (kind, document) = (graph.kind, &graph.document);
     let (key_path, key_query) = dynamic_openapi_client::inspect::path_components(operation.path());
     // Fragments are discarded before expansion. Only the path and query need balanced
     // expressions (OA31-031, OA31-091).
@@ -2296,6 +2311,11 @@ fn profile(
             });
         }
     };
+    if kind == Kind::OpenApi32
+        && let Some(failure) = undetermined_scheme(document, &d)
+    {
+        return Err(failure);
+    }
     // The kinds ignore the field (OA31-023). Where nothing else describes the call, its author
     // meant what the reference points to, and a request without that is not the one described.
     // A refusal before sending is always allowed (OA31-006).
@@ -2372,7 +2392,7 @@ fn profile(
             }
         }
     }
-    let security = alternatives(&d, document);
+    let security = alternatives(&d, graph);
     let analyzed_servers = if kind == Kind::Swagger20 {
         servers.swagger(document, operation, budget, stop.control, stop.cancellation)
     } else {
@@ -2790,10 +2810,13 @@ fn profile(
         }
         // No alternative is usable at this destination, including when all need a
         // certificate this host lacks (OA31-100, Q121 and Q176). A `type` this implementation
-        // does not know is its own limit.
+        // does not know, or an object it did not read, is its own limit.
         let (said, pointer) = unusable_security(&d, &security);
         let unknown = security.iter().any(|(alternative, defects)| {
-            !alternative.defective && defects.iter().any(|d| matches!(d, Defect::UnknownType(..)))
+            !alternative.defective
+                && defects
+                    .iter()
+                    .any(|d| matches!(d, Defect::UnknownType(..) | Defect::Unread(..)))
         });
         return Err(ProfileFailure {
             class: Some(if unknown {
@@ -2979,8 +3002,11 @@ pub(crate) enum Defect {
     KeyPlace(String, String),
     /// A scheme that lacks what a request needs of it.
     Malformed(Malformed),
-    /// A scheme of a `type` this implementation does not know, and where it is named.
+    /// An OpenAPI 3.2 scheme of a `type` this implementation does not know, and where it is named.
     UnknownType(String, String),
+    /// A reference to an object that nothing gave a kind, and where it is named. The host gave no
+    /// layout for the file that holds it, or `result_bytes` ran out.
+    Unread(String, String),
     /// An API key whose name is not a token.
     KeyName(String),
     /// A header API key with a name that is not a token: the scheme and its name.
@@ -2991,12 +3017,21 @@ pub(crate) enum Defect {
     Shared(&'static str, String),
     QueryOccupied(String, String),
 }
+#[derive(Clone, Debug)]
+enum SchemeFault {
+    /// It has no valid member of one of these names.
+    Lacks(Vec<&'static str>),
+    /// It is a reference that cannot be resolved.
+    Reference,
+    /// In OpenAPI 3.2, its name in the requirement names no scheme and is itself the reference.
+    Name,
+}
 /// A security scheme without a member the kinds read, or with one of no meaning to them. What
 /// the member holds instead is never said, since it can be a misplaced secret.
 #[derive(Clone, Debug)]
 pub(crate) struct Malformed {
     scheme: String,
-    lacking: Vec<&'static str>,
+    fault: SchemeFault,
     /// Where the entry document names the scheme.
     pub pointer: String,
 }
@@ -3005,9 +3040,19 @@ impl Malformed {
         requirement: &dynamic_openapi_client::inspect::SecurityRequirement,
         swagger: bool,
     ) -> Self {
+        use dynamic_openapi_client::inspect::SecurityScheme;
         let declared = &requirement.declaration.target;
         let text = |key: &str| Some(declared.get(key)?.as_str()?.to_owned());
-        let lacking = match text("type").as_deref() {
+        // The client keeps such a reference as its own target. In OpenAPI 3.2 it can also be the
+        // name in the requirement, which is no object.
+        let reference = requirement.declaration.authored.get("$ref").is_some();
+        let unresolved = declared.get("$ref").is_some()
+            || reference && declared.kind() != ValueKind::Object
+            || matches!(&requirement.scheme, SecurityScheme::Malformed { error }
+                if error.code() != Code::InvalidDeclaration);
+        let fault = match text("type").as_deref() {
+            _ if unresolved && reference => SchemeFault::Reference,
+            _ if unresolved => SchemeFault::Name,
             Some("apiKey") => {
                 let place = text("in");
                 let known = match place.as_deref() {
@@ -3015,17 +3060,17 @@ impl Malformed {
                     Some("cookie") => !swagger,
                     _ => false,
                 };
-                [("name", text("name").is_none()), ("in", !known)]
+                let lacking = [("name", text("name").is_none()), ("in", !known)]
                     .into_iter()
-                    .filter_map(|(key, lacks)| lacks.then_some(key))
-                    .collect()
+                    .filter_map(|(key, lacks)| lacks.then_some(key));
+                SchemeFault::Lacks(lacking.collect())
             }
-            Some("http") if !swagger => vec!["scheme"],
-            _ => vec!["type"],
+            Some("http") if !swagger => SchemeFault::Lacks(vec!["scheme"]),
+            _ => SchemeFault::Lacks(vec!["type"]),
         };
         Self {
             scheme: requirement.name.clone(),
-            lacking,
+            fault,
             pointer: requirement.declaration.authored.location().pointer,
         }
     }
@@ -3060,15 +3105,27 @@ impl Defect {
                 scheme,
                 place
             ),
-            Self::Malformed(Malformed {
-                scheme, lacking, ..
-            }) => message!(
-                "the security scheme {:?} has no valid {} (OA31-023)",
-                scheme,
-                Message::join(lacking.iter().map(|key| message!("{:?}", *key)), " or ")
-            ),
+            Self::Malformed(Malformed { scheme, fault, .. }) => match fault {
+                SchemeFault::Lacks(lacking) => message!(
+                    "the security scheme {:?} has no valid {} (OA31-023)",
+                    scheme,
+                    Message::join(lacking.iter().map(|key| message!("{:?}", *key)), " or ")
+                ),
+                SchemeFault::Reference => message!(
+                    "the security scheme {:?} is a reference that cannot be resolved to a security scheme (OA31-023)",
+                    scheme
+                ),
+                SchemeFault::Name => message!(
+                    "{:?} names no security scheme the document declares, and cannot be resolved as a reference (OA32-022, OA31-023)",
+                    scheme
+                ),
+            },
             Self::UnknownType(scheme, _) => message!(
                 "the security scheme {:?} has a type this implementation does not know",
+                scheme
+            ),
+            Self::Unread(scheme, _) => message!(
+                "the security scheme {:?} is a reference to an object that this implementation did not read as a security scheme",
                 scheme
             ),
             Self::KeyName(scheme) => {
@@ -3103,6 +3160,89 @@ impl Defect {
     }
 }
 
+/// The refusal of a whole OpenAPI 3.2 target for one scheme of its security declaration whose
+/// reference needs a base it lacks or is ambiguous (OA32-033). A login that may be the one meant
+/// is then unknown, so no other alternative is used, not even one context names.
+fn undetermined_scheme(
+    document: &Document,
+    d: &dynamic_openapi_client::inspect::NegotiationDescription,
+) -> Option<NoProfile> {
+    use dynamic_openapi_client::inspect::SecurityScheme;
+    let requirements = d.security.iter().flat_map(|a| &a.requirements);
+    requirements.into_iter().find_map(|requirement| {
+        let SecurityScheme::Malformed { error } = &requirement.scheme else {
+            return None;
+        };
+        let why = match error.code() {
+            Code::IdentityCollision => "has more than one target (OA32-010)",
+            Code::MissingResourceBase => "needs a base URI, and its document has none (OA32-009)",
+            Code::MissingReference if leaves_private_base(document, requirement, error) => {
+                "needs a base URI, and its document has none (OA32-009)"
+            }
+            _ => return None,
+        };
+        let authored = &requirement.declaration.authored;
+        let what = if authored.get("$ref").is_some() {
+            message!(
+                "The reference of the security scheme {:?}",
+                &requirement.name
+            )
+        } else {
+            message!(
+                "{:?} names no security scheme the document declares, and as a reference it",
+                &requirement.name
+            )
+        };
+        Some(NoProfile::Unsupported(ProfileFailure {
+            rule: Some("OA32-033"),
+            remedy: Some(Box::new(Remedy::description(authored.location().pointer))),
+            ..ProfileFailure::said(
+                "security-declaration-unusable",
+                message!(
+                    "{} {}. The call then uses no other login either (OA32-033).",
+                    what,
+                    Message::from(why)
+                ),
+            )
+        }))
+    })
+}
+
+/// Whether the relative reference that `error` finds no target for leads out of a document
+/// without a base of its own. Its private base serves only references into itself (OA32-009), so
+/// a place it lacks is an ordinary defect, and any other target needs the base it lacks.
+fn leaves_private_base(
+    document: &Document,
+    requirement: &dynamic_openapi_client::inspect::SecurityRequirement,
+    error: &Diagnostic,
+) -> bool {
+    use dynamic_openapi_client::uri::resolve;
+    const PRIVATE: &str = "x:/";
+    let leaves = || {
+        let id = error.source_context()?.id;
+        let resource = document
+            .resources()
+            .find(|resource| resource.root().source_context().id == id)?;
+        if resource.description_base().is_some() {
+            return None;
+        }
+        let root = resource.root();
+        let at = root.pointer(&error.location()?.pointer).ok()?;
+        // Either the text of a `$ref`, or the requirement whose name is the reference.
+        let reference = at
+            .as_str()
+            .map_or_else(|| requirement.name.clone(), str::to_owned);
+        let itself = root
+            .get("$self")
+            .and_then(|own| resolve(own.as_str()?, PRIVATE).ok())
+            .unwrap_or_else(|| PRIVATE.to_owned());
+        let target = resolve(&reference, &itself).ok()?;
+        let file = |uri: &str| uri.split('#').next().map(str::to_owned);
+        Some(target.starts_with(PRIVATE) && file(&target) != file(&itself))
+    };
+    leaves().unwrap_or(false)
+}
+
 /// Each effective security alternative of the described operation `d`, with what makes it
 /// unusable, empty when nothing does. A requirement's scope or role names never change the
 /// request; an OAuth or OpenID Connect scheme's facts go to the challenge's `oauth2`
@@ -3113,10 +3253,11 @@ impl Defect {
 /// has it.
 fn alternatives(
     d: &dynamic_openapi_client::inspect::NegotiationDescription,
-    document: &Document,
+    graph: &SourceGraph,
 ) -> Vec<(crate::security::Alternative, Vec<Defect>)> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
+    let document = &graph.document;
     let (_, query) = dynamic_openapi_client::inspect::path_components(&d.path);
     let fixed: BTreeSet<_> = query
         .split('&')
@@ -3298,10 +3439,14 @@ fn alternatives(
                     defects.push(Defect::Certificate(r.name.clone()));
                     continue;
                 }
-                // Neither has a credential of a known form and place. Swagger 2.0 defines every
-                // `type` it has (OA20-037), and a later 3.x may define more.
+                // Neither has a credential of a known form and place. A `type` that the edition
+                // does not define is malformed (OA20-037, OA30-024, OA31-023), except that a
+                // later 3.2 may define more.
                 scheme => {
-                    let known = swagger || !matches!(scheme, SecurityScheme::Unsupported { .. });
+                    let unread = matches!(scheme, SecurityScheme::Malformed { error }
+                        if error.code() == Code::ResourceLayoutRequired || graph.left_unread(error));
+                    let unknown = v32 && matches!(scheme, SecurityScheme::Unsupported { .. });
+                    let known = !unread && !unknown;
                     alternative.defective |= known;
                     alternative.unimplemented |= !known;
                     alternative
@@ -3310,6 +3455,8 @@ fn alternatives(
                     let malformed = Malformed::read(r, swagger);
                     defects.push(if known {
                         Defect::Malformed(malformed)
+                    } else if unread {
+                        Defect::Unread(malformed.scheme, malformed.pointer)
                     } else {
                         Defect::UnknownType(malformed.scheme, malformed.pointer)
                     });
@@ -3431,9 +3578,12 @@ fn alternatives(
             }
         }
         // A scheme that only this implementation cannot use leaves `unimplemented` to say so.
-        alternative.defective |= defects
-            .iter()
-            .any(|defect| !matches!(defect, Defect::Certificate(_) | Defect::UnknownType(..)));
+        alternative.defective |= defects.iter().any(|defect| {
+            !matches!(
+                defect,
+                Defect::Certificate(_) | Defect::UnknownType(..) | Defect::Unread(..)
+            )
+        });
         alternative.unavailable = !defects.is_empty()
             && defects
                 .iter()
@@ -3505,7 +3655,8 @@ fn unusable_security(
                         ));
                     }
                     Defect::Malformed(Malformed { pointer, .. })
-                    | Defect::UnknownType(_, pointer) => return Some(pointer.clone()),
+                    | Defect::UnknownType(_, pointer)
+                    | Defect::Unread(_, pointer) => return Some(pointer.clone()),
                     Defect::Undefined(_)
                     | Defect::Unavailable(_)
                     | Defect::Shared(_, _)

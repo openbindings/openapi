@@ -729,7 +729,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074). Set the binding's media to \"text/csv; charset=utf-8\" to send this text."
+        "The body at \"/body\" cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074). Set the binding's media to \"text/csv; charset=utf-8\" to send this text."
     );
     let csv_input = Some(r#"{"body":"café"}"#);
     let markdown = refusal_message(
@@ -793,7 +793,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body must be an object (OA31-073). Correct the invocation input at \"/body\"."
+        "The body at \"/body\" cannot be sent as application/x-www-form-urlencoded: a form body must be an object (OA31-073). Correct the invocation input at \"/body\"."
     );
     // A member names its input pointer, wherever a member map takes the body from.
     for (binding, at) in [
@@ -819,7 +819,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         assert_eq!(
             message,
             format!(
-                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at \"{at}\"."
+                "The body member at \"{at}\" cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field takes a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at \"{at}\"."
             )
         );
         assert!(!message.contains("not base64!"));
@@ -921,7 +921,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","sort":["secret one"]}}"#),
-            "The query parameter \"sort\" holds a value that cannot be sent: the item at /query/sort/0 holds a space, which reads as a delimiter of spaceDelimited (OA31-067).",
+            "The query parameter \"sort\" holds a value that cannot be sent: the item at \"/query/sort/0\" holds a space, which reads as a delimiter of spaceDelimited (OA31-067).",
             "secret one",
         ),
         (
@@ -945,7 +945,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","pipes":["secret|pipe"]}}"#),
-            "The query parameter \"pipes\" holds a value that cannot be sent: the item at /query/pipes/0 holds |, which reads as a delimiter of pipeDelimited (OA31-067).",
+            "The query parameter \"pipes\" holds a value that cannot be sent: the item at \"/query/pipes/0\" holds |, which reads as a delimiter of pipeDelimited (OA31-067).",
             "secret|pipe",
         ),
         (
@@ -953,7 +953,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","commas":["secret,comma"]}}"#),
-            "The query parameter \"commas\" holds a value that cannot be sent: the item at /query/commas/0 holds a comma under allowReserved, which reads as a delimiter of form (OA31-067).",
+            "The query parameter \"commas\" holds a value that cannot be sent: the item at \"/query/commas/0\" holds a comma under allowReserved, which reads as a delimiter of form (OA31-067).",
             "secret,comma",
         ),
         (

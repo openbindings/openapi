@@ -2754,8 +2754,8 @@ fn read_only_member(
         return Ok(());
     };
     let place = match at {
-        Some(at) => message!("The body member at {}{}", at, member),
-        None => message!("The member at {} of the binding's literal body", member),
+        Some(at) => message!("The body member at {:?}", format!("{at}{member}")),
+        None => message!("The member at {:?} of the binding's literal body", member),
     };
     Err(match declared {
         read_only::Declared::ReadOnly(declared) => classified(
@@ -3208,10 +3208,12 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
         _ => None,
     };
     let what = match (at, &member) {
-        (Some(at), Some(member)) => message!("The body member at {}{}", at, member),
+        (Some(at), Some(member)) => message!("The body member at {:?}", format!("{at}{member}")),
         (Some(""), None) => "The body from the input's other members".into(),
-        (Some(at), None) => message!("The body at {}", at),
-        (None, Some(member)) => message!("The member at {} of the binding's literal body", member),
+        (Some(at), None) => message!("The body at {:?}", at),
+        (None, Some(member)) => {
+            message!("The member at {:?} of the binding's literal body", member)
+        }
         (None, None) => "The binding's literal body".into(),
     };
     let mut message = message!(

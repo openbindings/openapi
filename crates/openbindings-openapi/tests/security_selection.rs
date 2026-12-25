@@ -1480,8 +1480,7 @@ async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_sche
     // The client labels an `http` scheme it does not implement `http:<scheme>`, and passes any
     // other `type` it does not know through as written. A scheme whose `type` is the string
     // `http:digest` is no `http` scheme at all, so OA31-098's exclusion does not apply to it:
-    // the target stays implementation-unsupported, as for any `type` this implementation does
-    // not implement, and is never reported excluded.
+    // it is malformed, as any `type` the edition does not define (OA31-023).
     for (kind, version) in KINDS {
         let mut document = document(version);
         document["components"]["securitySchemes"]["Odd"] = json!({"type": "http:digest"});
@@ -1499,12 +1498,16 @@ async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_sche
             .find(|e| e["details"]["target"] == "/paths/~1odd/get")
             .cloned()
             .unwrap();
-        assert_eq!(entry["status"], "implementation-unsupported", "{version}");
+        assert_eq!(entry["status"], "excluded", "{version}");
         assert_eq!(
-            entry["reasonCode"], "openbindings.openapi.security-unimplemented",
+            entry["reasonCode"], "openbindings.openapi.security-alternative-unusable",
             "{version}"
         );
-        assert!(entry.get("rule").is_none(), "{version}");
+        let said = r#""Odd" has no valid "type" (OA31-023)"#;
+        assert!(
+            entry["message"].as_str().unwrap().contains(said),
+            "{version}"
+        );
     }
 }
 

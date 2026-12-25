@@ -93,7 +93,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             json!({"path":"/labels","method":"get","input":{"query":{"tags":"labels"}}}),
             None,
             Some(r#"{"labels":["hw","urgent fix"]}"#),
-            "/labels/1 holds a space",
+            "\"/labels/1\" holds a space",
             "urgent fix",
         ),
         (
@@ -165,7 +165,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"querry":{"q":"secret-5"}}"#),
-            "The input member /querry is none of path, query, header, cookie, body and filename (OA31-053).",
+            "The input member \"/querry\" is none of path, query, header, cookie, body and filename (OA31-053).",
             "secret-5",
         ),
         (
@@ -502,32 +502,32 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
         (
             "spaceDelimited",
             json!(["secret%20value"]),
-            "the item at /a~1b/0 holds %20 under allowReserved",
+            "the item at \"/a~1b/0\" holds %20 under allowReserved",
         ),
         (
             "pipeDelimited",
             json!({"p/q":"secret|value"}),
-            "the member at /a~1b/p~1q holds |",
+            "the member at \"/a~1b/p~1q\" holds |",
         ),
         (
             "pipeDelimited",
             json!({"~key":"secret%7cvalue"}),
-            "the member at /a~1b/~0key holds %7C under allowReserved",
+            "the member at \"/a~1b/~0key\" holds %7C under allowReserved",
         ),
         (
             "deepObject",
             json!({"name[":"secret"}),
-            "the member name at /a~1b/name[ holds [",
+            "the member name at \"/a~1b/name[\" holds [",
         ),
         (
             "form",
             json!({"tag":"secret,value"}),
-            "the member at /a~1b/tag holds a comma under allowReserved",
+            "the member at \"/a~1b/tag\" holds a comma under allowReserved",
         ),
         (
             "spaceDelimited",
             json!("secret"),
-            "the value at /a~1b is a string, and spaceDelimited takes an array or object (OA31-059)",
+            "the value at \"/a~1b\" is a string, and spaceDelimited takes an array or object (OA31-059)",
         ),
     ] {
         let mut api = document("3.1.2");
@@ -561,11 +561,11 @@ async fn a_query_style_refusal_identifies_a_constant_in_binding_data() {
     for (constant, cause) in [
         (
             json!(["a b"]),
-            "the item in the binding's constant at /input/query/tags/const/0 holds a space",
+            "the item in the binding's constant at \"/input/query/tags/const/0\" holds a space",
         ),
         (
             json!({"a/b~c":"a b"}),
-            "the member in the binding's constant at /input/query/tags/const/a~1b~0c holds a space",
+            "the member in the binding's constant at \"/input/query/tags/const/a~1b~0c\" holds a space",
         ),
     ] {
         let binding =

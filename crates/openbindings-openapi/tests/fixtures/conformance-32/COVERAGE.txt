@@ -88,3 +88,4 @@ Q32-291 profile binding-data-invalid -- This implementation sends no unnamed par
 Q32-292 profile input-not-native -- This implementation sends no unnamed parts at the top level of a multipart request, so it has no partHeaders.
 Q32-293 profile body-unsendable -- This implementation sends no form nested in a field of a form body.
 Q32-294 profile body-unsendable -- This implementation sends no form nested in a field of a form body.
+Q32-308 known the adapter is not made for this host: resource-admission -- Nothing is sent, as the vector expects. The whole host is refused, where OA32-010 asks only for what depends on the URI.

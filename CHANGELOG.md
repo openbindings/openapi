@@ -9,11 +9,17 @@
   The same holds for an OpenID Connect login without its URL (`openid-url-unreadable`).
 
 - Disable only the alternatives that name a malformed security scheme, such as an API key without
-  `name` or `in` (OA31-023, OA31-098, OA20-037). The operation's other alternatives can be called,
-  and the message says what the scheme lacks. Every operation naming one was refused.
+  `name` or `in`, or a reference that cannot be resolved (OA31-023, OA31-098, OA20-037). The
+  operation's other alternatives can be called, and the message says what the scheme lacks. Every
+  operation naming one was refused. In 3.0 and 3.1 this includes a `type` that the edition does
+  not define: a pull reports an operation with no other alternative as `excluded`, no longer as
+  `implementation-unsupported`. In 3.2 a scheme's reference that needs a base URI the document
+  lacks, or that is ambiguous, still stops every call of the operation (OA32-033), and the
+  message says so.
 
-- Quote the place a message asks to correct, as in `Correct the description at "/paths/~1a"`, so
-  that no line break in a name reaches the message.
+- Quote every place that holds a name from the description, the binding or the input, as in `Correct
+  the description at "/paths/~1a"` and `the item at "/tags/0"`, so that no line break in a name
+  reaches the message.
 
 - End a cancelled pull or call inside the description of one operation that it cannot represent.
 
@@ -474,8 +480,8 @@
   it computes with, compares or writes it as text. Such a number is never rounded. The
   evaluator's README describes the limits and which expressions can be declined.
 - The conformance corpora of all four editions are those of specification commit
-  `deec00c7dc979fab0eb4c91822dd60ea37df2978`, copied whole. Swagger 2.0 had none here, and the others
-  lacked 122 vectors. Each vector that does not pass is listed with its reason.
+  `9f8ed3517fee217217d5758e53319e4ff8874823`, copied whole. Swagger 2.0 had none here, and the others
+  lacked 124 vectors. Each vector that does not pass is listed with its reason.
 - Pull reports a binding with a JSONata expression as `unassessed` with `input-not-mapped`
   or `output-adapted`, in place of `adaptation-unimplemented`.
 - Pin the SDK to `1c0016ab`. At that revision an output mismatch was marked

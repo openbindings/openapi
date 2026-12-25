@@ -654,7 +654,7 @@ async fn a_swagger_constant_body_with_a_read_only_member_is_refused_by_preflight
         let taking = json!({"body": {"const": constant}, "query": {"draft": "draft"}});
         let place = format!("/input/body/const{member}");
         let remedy = ("bindingData", place.as_str());
-        let literal = format!("{member} of the binding's literal body");
+        let literal = format!("{member:?} of the binding's literal body");
         for (map, input, given) in [
             ("alone", &alone, "{}"),
             ("beside a constant query", &beside, "{}"),
@@ -780,13 +780,13 @@ async fn a_swagger_valid_constant_body_is_sent_and_a_body_taking_input_is_checke
         (
             &from_input,
             note_input.as_str(),
-            "The body member at /note/id",
+            "The body member at \"/note/id\"",
             ("input", "/note/id"),
         ),
         (
             &rest,
             rest_input.as_str(),
-            "The body member at /id",
+            "The body member at \"/id\"",
             ("input", "/id"),
         ),
     ] {

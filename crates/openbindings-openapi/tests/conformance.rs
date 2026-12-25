@@ -630,6 +630,25 @@ async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
     invoke_with(vector, None, &options).await
 }
 
+/// Why no adapter is made for the vector's host. No call can then start, so nothing is sent. It is
+/// a difference that `COVERAGE.txt` can record only where the vector expects no request and this
+/// class of refusal.
+fn host_refused(vector: JsonRef<'_>, error: &openbindings_openapi::Error) -> String {
+    let expected = vector.get("expected");
+    let silent = expected
+        .and_then(|e| e.get("operationRequests"))
+        .and_then(|r| r.elements())
+        .is_some_and(|mut requests| requests.next().is_none());
+    let class = expected
+        .and_then(|e| e.get("terminal"))
+        .and_then(|t| string(t, "refusal"));
+    if silent && class.is_some() && class.as_deref() == error.class().map(|c| c.as_str()) {
+        format!("the adapter is not made for this host: {}", error.code())
+    } else {
+        format!("options refused: {}", error.code())
+    }
+}
+
 /// How long a row whose input breaks off is watched for a request. The same row with its close
 /// event sends within milliseconds.
 const BROKEN_OFF: std::time::Duration = std::time::Duration::from_millis(500);
@@ -720,7 +739,7 @@ async fn invoke_with(
     );
     let host = Rc::new(host);
     let provider = OpenApi::new(options)
-        .map_err(|e| format!("options refused: {}", e.code()))?
+        .map_err(|e| host_refused(vector, &e))?
         .with_transport(transport(host.clone()));
     let inputs: Vec<JsonValue> = vector
         .get("inputEvents")
@@ -806,7 +825,7 @@ async fn invoke_with(
                 r##"ambiguous-path-item-merge: Referenced Path Items both declare the additional method "REPORT" at "/paths/~1items/additionalOperations/REPORT" and "/components/pathItems/extra/additionalOperations/REPORT" (OA32-013). Correct the description at "/components/pathItems/extra/additionalOperations/REPORT"."##,
             ),
             Some("Q32-088") => Some(
-                r##"body-unsendable: The body member at /body/a cannot be sent as application/x-www-form-urlencoded. The schema identifier "https://docs.example/type" referenced at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref" is declared at both "/components/schemas/One" and "/components/schemas/Two" (OA32-010). Correct the description at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref"."##,
+                r##"body-unsendable: The body member at "/body/a" cannot be sent as application/x-www-form-urlencoded. The schema identifier "https://docs.example/type" referenced at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref" is declared at both "/components/schemas/One" and "/components/schemas/Two" (OA32-010). Correct the description at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref"."##,
             ),
             _ => None,
         } {

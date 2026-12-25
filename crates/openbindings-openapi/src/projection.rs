@@ -2211,7 +2211,8 @@ impl<'a> Projector<'a> {
                     crate::request::pointer_token(scheme)
                 )),
                 analysis::Defect::Malformed(malformed) => Some(malformed.pointer.clone()),
-                analysis::Defect::UnknownType(_, pointer) => Some(pointer.clone()),
+                analysis::Defect::UnknownType(_, pointer)
+                | analysis::Defect::Unread(_, pointer) => Some(pointer.clone()),
                 _ => None,
             }) {
                 let names = alternative
