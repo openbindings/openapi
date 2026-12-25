@@ -40,7 +40,8 @@ pub fn refusal_values(why: &Refusal) -> Vec<&str> {
 }
 
 /// Whether a value is a bare word, which only the adapter's own wording puts in a sentence: what
-/// a caller or a description gives is quoted, holds more than letters, or is one of these.
+/// a caller or a description gives is quoted, holds more than letters, or is one of these. Only the
+/// scheme of a `Location` can be any word: the server's answer chose it, so it stays a value.
 fn own_word(value: &str) -> bool {
     const GIVEN: &[&str] = &[
         "get", "put", "post", "delete", "options", "head", "patch", "trace", // Methods.
@@ -55,15 +56,21 @@ fn own_word(value: &str) -> bool {
 pub fn values<'a>(text: &'a str, spans: &[MessageSpan]) -> Vec<&'a str> {
     let mut cursor = 0;
     let mut values = Vec::new();
+    let mut before = "";
     for span in spans {
         if let MessageSpan::Fixed(words) = *span {
             let fixed: &'static str = words;
             assert_eq!(text.get(cursor..cursor + fixed.len()), Some(fixed));
             cursor += fixed.len();
+            before = fixed;
         } else if let MessageSpan::Value { start, end } = *span {
             assert_eq!(cursor, start);
             let value = text.get(start..end).expect("UTF-8 value range");
-            assert!(!own_word(value), "{value:?} is given as a value in: {text}");
+            let answered = before.ends_with("Location uses the ");
+            assert!(
+                answered || !own_word(value),
+                "{value:?} is given as a value in: {text}"
+            );
             values.push(value);
             cursor = end;
         } else {

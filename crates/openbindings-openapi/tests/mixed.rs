@@ -20,7 +20,7 @@ async fn q32_034_distinguishes_outer_values_from_inner_parts() {
     let seen = wire::Seen::default();
     let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
     let data = json!({"path":"/items","method":"post"});
-    for value in ["[1]", "[[]]", "[[1,2]]", "[[1],2]"] {
+    for value in ["[1]", "[[]]", "[[1],2]"] {
         let input = format!(r#"{{"body":{{"file":{value}}}}}"#);
         assert!(
             wire::call_bound(&provider, &source, &data, &[&input], None)
@@ -30,36 +30,37 @@ async fn q32_034_distinguishes_outer_values_from_inner_parts() {
         );
         assert!(seen.borrow().is_empty());
     }
-    wire::call_bound(
-        &provider,
-        &source,
-        &data,
-        &[r#"{"body":{"file":[[1]]}}"#],
-        None,
-    )
-    .await
-    .unwrap();
-    let sent = seen.borrow_mut().pop().unwrap();
-    let outer = sent
-        .header("content-type")
-        .unwrap()
-        .split_once("boundary=")
-        .unwrap()
-        .1;
+    // An item with no entry takes the defaults: a number without a schema is text (OA32-042, OA31-078).
+    for (value, parts) in [
+        ("[[1]]", &[("application/json", "1")][..]),
+        ("[[1,2]]", &[("application/json", "1"), ("text/plain", "2")]),
+    ] {
+        let input = format!(r#"{{"body":{{"file":{value}}}}}"#);
+        wire::call_bound(&provider, &source, &data, &[&input], None)
+            .await
+            .unwrap();
+        holds_one_list(&seen.borrow_mut().pop().unwrap(), parts);
+        assert!(seen.borrow().is_empty());
+    }
+}
+
+/// Check every byte of a form that holds one `multipart/mixed` field, whose parts are these.
+fn holds_one_list(sent: &wire::Wire, parts: &[(&str, &str)]) {
+    let after = |text: &str, before| text.split_once(before).unwrap().1.to_owned();
+    let outer = after(sent.header("content-type").unwrap(), "boundary=");
     let text = sent.body.as_deref().unwrap();
-    let inner = text
-        .split_once("multipart/mixed; boundary=")
-        .unwrap()
-        .1
-        .split_once("\r\n")
-        .unwrap()
-        .0;
+    let inner = after(text, "multipart/mixed; boundary=");
+    let inner = inner.split_once("\r\n").unwrap().0;
     assert_ne!(inner, outer);
+    let held: String = parts
+        .iter()
+        .map(|(media, content)| format!("--{inner}\r\nContent-Type: {media}\r\n\r\n{content}\r\n"))
+        .collect();
     let expected = format!(
-        "--{outer}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: multipart/mixed; boundary={inner}\r\n\r\n--{inner}\r\nContent-Type: application/json\r\n\r\n1\r\n--{inner}--\r\n\r\n--{outer}--\r\n"
+        "--{outer}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: multipart/mixed; boundary={inner}\r\n\r\n{held}--{inner}--\r\n\r\n--{outer}--\r\n"
     );
     assert_eq!(text, expected);
-    println!("Q32-034 positive wire {text:?}");
+    println!("wire {text:?}");
 }
 
 #[tokio::test]
@@ -93,12 +94,19 @@ async fn positions_repeat_without_flattening_and_both_boundaries_avoid_collision
 }
 
 #[tokio::test]
-async fn refuse_implicit_types_unhandled_headers_and_deeper_encoding() {
+async fn an_entry_without_a_type_takes_the_default_and_unhandled_ones_refuse() {
     let seen = wire::Seen::default();
     let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
     let data = json!({"path":"/items","method":"post"});
+    // An entry that names no type leaves OA31-078's default, text for a number (OA32-042).
+    let api = source(json!({"contentType":"multipart/mixed","itemEncoding":{}}));
+    let listed = wire::source(KIND_32, &api, None);
+    let input = r#"{"body":{"file":[[1]]}}"#;
+    wire::call_bound(&provider, &listed, &data, &[input], None)
+        .await
+        .unwrap();
+    holds_one_list(&seen.borrow_mut().pop().unwrap(), &[("text/plain", "1")]);
     for entry in [
-        json!({}),
         json!({"contentType":"*/*"}),
         json!({"contentType":"application/json","headers":{"X-Required":{"required":true,"schema":{"type":"string"}}}}),
         json!({"contentType":"multipart/mixed","itemEncoding":{"contentType":"application/json"}}),

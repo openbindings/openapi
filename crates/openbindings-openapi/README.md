@@ -1932,7 +1932,7 @@ context challenge appear in its schema.
 
 | Kind | Target |
 | --- | --- |
-| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. A member name in it that is a URI is shown without userinfo. |
+| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. A member name in it that is a URI is shown without userinfo and with the values of its query masked, so such a target does not find the member by lookup. |
 | `sourceData` | JSON Pointer relative to the affected source's `data` value. Prefix it with the pointer to that source's `data` to locate it in the OBI document. |
 | `bindingData` | JSON Pointer relative to the affected binding's `data` value. Prefix it with the pointer to that binding's `data` to locate it in the OBI document. |
 | `obiDocument` | JSON Pointer relative to the OBI document, for example a held operation, schema, or binding key. |

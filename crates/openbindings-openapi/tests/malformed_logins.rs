@@ -695,6 +695,51 @@ async fn a_login_named_by_a_uri_shows_no_userinfo() {
     }
 }
 
+/// A description can also declare a scheme under a key that is a URI, in every edition. What is wrong
+/// with its flow is said without the userinfo of that key.
+#[tokio::test]
+async fn a_login_declared_under_a_uri_shows_no_userinfo() {
+    const SECRET: &str = "hunter2";
+    let name = format!("https://user:{SECRET}@docs.example.test/login?key={SECRET}#oauth");
+    let shown = "https://docs.example.test/login?key=<masked>#oauth";
+    let place = shown.replace('/', "~1");
+    for (kind, version) in [
+        (KIND_20, "2.0"),
+        (KIND_30, "3.0.4"),
+        (KIND_31, "3.1.2"),
+        (KIND_32, "3.2.0"),
+    ] {
+        let scheme = if version == "2.0" {
+            json!({"type": "oauth2", "flow": "application", "scopes": {}})
+        } else {
+            json!({"type": "oauth2", "flows": {"clientCredentials": {"scopes": {}}}})
+        };
+        let src = source(kind, &description(version, &name, &scheme), None);
+        let pulled = sdk::pull_new(&OpenApi::default(), kind, &src.data).await;
+        let result = sdk::result_json(&pulled.ok().unwrap().result).to_string();
+        assert!(
+            result.contains("oauth-flow-unreadable"),
+            "{version}: {result}"
+        );
+        assert!(result.contains(&place), "{version}: {result}");
+        assert!(!result.contains(SECRET), "{version}: {result}");
+
+        let provider = OpenApi::default().with_transport(no_host());
+        let error = call(&provider, &src, "/alone", "get", &["{}"], None).await;
+        let asks = challenge(&error.unwrap_err());
+        let branches = alternatives(&asks);
+        assert_eq!(branches[0]["title"], shown, "{version}: {asks}");
+        let credentials = &branches[0]["properties"]["credentials"];
+        let held = &credentials["properties"][ORIGIN]["properties"][&name];
+        assert!(held.is_object(), "{version}: {asks}");
+        let texts = [&asks["message"], &held["title"], &held["description"]];
+        for text in texts.into_iter().filter_map(Value::as_str) {
+            assert!(!text.contains(SECRET), "{version}: {text}");
+        }
+        assert!(held.to_string().contains(&place), "{version}: {asks}");
+    }
+}
+
 /// The rule is OpenAPI 3.2's own, and only for those two causes: elsewhere such a login disables
 /// its own alternatives (OA31-023), and one whose document is only missing leaves a choice.
 #[tokio::test]

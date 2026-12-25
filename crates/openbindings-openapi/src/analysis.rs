@@ -1986,7 +1986,11 @@ fn admission_cause(
     if let Some(at) = diagnostic.location() {
         pointer.push_str(&at.pointer);
         if !pointer.is_empty() {
-            cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
+            cause = cause
+                .fixed(" at ")
+                .value(crate::stop::quoted(&crate::needs::display_pointer(
+                    &pointer,
+                )));
         }
         if diagnostic.reason()
             == Some(&DiagnosticReason::Yaml(
@@ -2010,7 +2014,11 @@ fn admission_cause(
             .value(at.end)
             .fixed(")");
     } else if !pointer.is_empty() {
-        cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
+        cause = cause
+            .fixed(" at ")
+            .value(crate::stop::quoted(&crate::needs::display_pointer(
+                &pointer,
+            )));
     }
     (cause, pointer)
 }
@@ -4302,6 +4310,30 @@ mod tests {
                     _ => "requires resource bytes that have not been supplied",
                 }));
             }
+        }
+        // A member name in the pointer can be a URI, which no text shows with its userinfo.
+        let name = "https://user:hunter2@docs.example.test/a";
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Part", "version": "1"},
+            "components": {"parameters": {(name): {"$ref": "#/nowhere"}}}
+        });
+        let mut builder = DocumentBuilder::new(Default::default(), Default::default());
+        let entry = builder.add(crate::ResourceInput::anonymous(
+            document.to_string().into_bytes(),
+        ));
+        let document = builder.build(entry.unwrap()).unwrap();
+        let pointer = "/components/parameters/https:~1~1user:hunter2@docs.example.test~1a";
+        let site = document.protocol_at(pointer, ReferenceKind::Parameter);
+        let failed = document.resolve_protocol(&site.unwrap()).err().unwrap();
+        assert!(failed.location().unwrap().pointer.contains("hunter2"));
+        for error in [
+            admission_failure(&failed, "graph-admission"),
+            resource_admission(&failed, 1, ErrorKind::Unreadable),
+        ] {
+            let said = error.to_string();
+            let shown = "/components/parameters/https:~1~1docs.example.test~1a";
+            assert!(said.contains(shown) && !said.contains("hunter2"), "{said}");
         }
         // Two supplied resources at one identity: the cause's own class is passed on.
         let mut builder = DocumentBuilder::new(Default::default(), Default::default());

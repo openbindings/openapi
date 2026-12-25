@@ -416,7 +416,9 @@ async fn an_expression_whose_made_value_needs_an_entry_is_refused_with_the_entry
         assert_eq!(refusal.remedy().target(), "/arrayFormat");
         assert_eq!(
             refusal.message().unwrap(),
-            "The [redacted] field [redacted] needs [redacted] in the binding data (OA31-059)."
+            format!(
+                "The {location} field [redacted] needs [redacted] in the binding data (OA31-059)."
+            )
         );
 
         // The masked entry does repair the call: same expression, same input.

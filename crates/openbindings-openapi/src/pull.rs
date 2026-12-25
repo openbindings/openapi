@@ -3926,7 +3926,7 @@ impl<'a> Pull<'a> {
                 Ok(_) => (unit.operation.value().get("$ref")).map(|r| r.location().pointer),
             };
             if let Some(at) = at {
-                details.insert("declaration", J::Str(at));
+                details.insert("declaration", J::str(&crate::needs::display_pointer(&at)));
             }
         }
         details.insert("target", J::str(&unit.source_ref));
@@ -5726,7 +5726,10 @@ fn needs_details(needs: &crate::needs::Needs) -> Row {
     if needs.omitted_constraint
         && let Some(pointer) = needs.pointer()
     {
-        details.insert("declaration", J::str(pointer));
+        details.insert(
+            "declaration",
+            J::str(&crate::needs::display_pointer(pointer)),
+        );
     }
     details
 }

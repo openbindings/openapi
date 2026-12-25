@@ -17,6 +17,12 @@
 - Say that a Path Item reference by a URI two documents claim "names two documents (OA32-010)" also
   in a call, as a pull does. The call said that no Path Item was supplied.
 
+- Send an OpenAPI 3.2 form field whose `type` stands beside `anyOf` or `oneOf` when one combination
+  of the entries leaves it a type (OA32-020), as with `type: string` beside `anyOf` of string and
+  null. The first combination without one refused the field. A field declared twice in one body, by
+  `properties` in two `allOf` entries, is read from both declarations. In rare cases its media type
+  changes for that reason, or a request is refused that was sent.
+
 - Send a nested `multipart/mixed` list in a field of an OpenAPI 3.2 form-data body, and a nested
   form in a field of a whole-query form, with the client this version uses (OA32-030). Such calls
   were refused. A media type range inside nested content is refused as `cannotBeSent`.

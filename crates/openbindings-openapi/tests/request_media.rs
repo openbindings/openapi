@@ -2937,3 +2937,62 @@ async fn a_sequence_body_is_admitted_and_not_sent_here() {
         assert!(row["message"].as_str().unwrap().starts_with(&said), "{row}");
     }
 }
+
+/// In OpenAPI 3.2 the types of `anyOf` and `oneOf` entries are one constraint beside the field's own
+/// `type` (OA32-020). An entry that has no type in common with it is no reason to refuse a field that
+/// another entry admits.
+#[tokio::test]
+async fn a_form_field_is_sent_when_one_combination_of_its_types_is_left() {
+    let entries = json!([{"type": "string"}, {"type": "null"}]);
+    let form = "application/x-www-form-urlencoded";
+    let fields = [
+        ("any", json!({"type": "string", "anyOf": entries})),
+        ("one", json!({"type": "string", "oneOf": entries})),
+        (
+            "none",
+            json!({"type": "integer", "anyOf": [{"type": "string"}, {"type": "null"}]}),
+        ),
+    ];
+    for media in [form, "multipart/form-data"] {
+        for (name, schema) in &fields {
+            let case = format!("{media} {name}");
+            let body = json!({"type": "object", "properties": {"color": schema}});
+            let api = json!({"openapi": "3.2.0", "info": {"title": "Fields", "version": "1"},
+                "servers": [{"url": "https://media.example.test"}],
+                "paths": {"/things": {"post": {"operationId": "send",
+                    "requestBody": {"content": {(media): {"schema": body}}},
+                    "responses": {"204": {"description": "empty"}}}}}});
+            let src = source(KIND_32, &api, None);
+            let pulled = sdk::pull_new(&OpenApi::default(), KIND_32, &src.data).await;
+            let pulled = pulled.ok().unwrap();
+            let offered = sdk::added_operations(&pulled.result)["send"].to_string();
+            let possible = *name != "none";
+            assert_eq!(offered.contains("color"), possible, "{case}: {offered}");
+            let report = sdk::result_json(&pulled.result).to_string();
+            let said = "admits no JSON type (OA32-020)";
+            assert_eq!(report.contains(said), !possible, "{case}: {report}");
+
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let binding = json!({"path": "/things", "method": "post"});
+            let request = sdk::request(KIND_32, &src.data, &binding, None);
+            let input = r#"{"body": {"color": "red"}}"#;
+            let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            if !possible {
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                assert!(seen.borrow().is_empty(), "{case}");
+                continue;
+            }
+            assert!(result.is_ok(), "{case}: {why:?}");
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 1, "{case}");
+            let sent = seen[0].body.as_deref().unwrap();
+            if media == form {
+                assert_eq!(sent, "color=red", "{case}");
+            } else {
+                let part = "name=\"color\"\r\nContent-Type: text/plain\r\n\r\nred\r\n";
+                assert!(sent.contains(part), "{case}: {sent:?}");
+            }
+        }
+    }
+}
