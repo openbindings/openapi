@@ -3685,13 +3685,13 @@ fn styled_pairs(
                 }
                 Some(DiagnosticReason::AmbiguousStyleDelimiter) => message!(
                     "its data holds a delimiter of {} (OA31-067)",
-                    style
+                    Message::word(style)
                 )
                 .into(),
                 Some(
                     DiagnosticReason::UnsupportedStyleValue
                     | DiagnosticReason::ArrayFormatRequired { .. },
-                ) => message!("its value at {:?} cannot be written in {} style with the chosen array format (OA31-059)", if at.is_empty() { "/" } else { at }, style)
+                ) => message!("its value at {:?} cannot be written in {} style with the chosen array format (OA31-059)", if at.is_empty() { "/" } else { at }, Message::word(style))
                     .into(),
                 Some(DiagnosticReason::Limit { .. }) => ValueProblem::json_limit(&error, limits),
                 _ => FormProblem::new(

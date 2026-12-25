@@ -39,6 +39,19 @@ pub fn refusal_values(why: &Refusal) -> Vec<&str> {
     values(why.message().unwrap(), why.message_spans().unwrap())
 }
 
+/// Whether a value is a bare word, which only the adapter's own wording puts in a sentence: what
+/// a caller or a description gives is quoted, holds more than letters, or is one of these.
+fn own_word(value: &str) -> bool {
+    const GIVEN: &[&str] = &[
+        "get", "put", "post", "delete", "options", "head", "patch", "trace", // Methods.
+        "true", "false", "null", // JSON as written.
+        "ftp", "file", // A URL's scheme.
+    ];
+    value.len() > 1
+        && value.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && !GIVEN.contains(&value.to_ascii_lowercase().as_str())
+}
+
 pub fn values<'a>(text: &'a str, spans: &[MessageSpan]) -> Vec<&'a str> {
     let mut cursor = 0;
     let mut values = Vec::new();
@@ -49,7 +62,9 @@ pub fn values<'a>(text: &'a str, spans: &[MessageSpan]) -> Vec<&'a str> {
             cursor += fixed.len();
         } else if let MessageSpan::Value { start, end } = *span {
             assert_eq!(cursor, start);
-            values.push(text.get(start..end).expect("UTF-8 value range"));
+            let value = text.get(start..end).expect("UTF-8 value range");
+            assert!(!own_word(value), "{value:?} is given as a value in: {text}");
+            values.push(value);
             cursor = end;
         } else {
             panic!("unexamined message span");

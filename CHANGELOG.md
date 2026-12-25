@@ -18,6 +18,10 @@
   supply, where an operation has both. The message named the declaration as a reference that could
   not be resolved, and could leave out the file.
 
+- Give a parameter's location and a query style in a message as fixed text (`MessageSpan::Fixed`).
+  They were values, so a host that hides a credential of one letter there cut it out of `query`.
+  No sentence changes.
+
 - Send a line break in a text field of a URL-encoded OpenAPI 3.0 or 3.1 body as CR LF also when
   the binding's `arrayFormat` names a member of the body (OA31-081). It was sent as given.
 

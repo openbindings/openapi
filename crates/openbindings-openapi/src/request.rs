@@ -779,14 +779,14 @@ pub(crate) fn identity<'a>(
         let parameters = member.value.members().ok_or_else(|| {
             not_native(message!(
                 "The input member at /{} is not an object",
-                location
+                Message::word(location)
             ))
         })?;
         for parameter in parameters {
             let Some(parameter_name) = parameter.name.as_str() else {
                 return Err(not_native(message!(
                     "A name in the input at /{} holds an unpaired surrogate",
-                    location
+                    Message::word(location)
                 )));
             };
             if location == FILE_NAMES {
@@ -1084,7 +1084,7 @@ pub(crate) fn unusable(
                             Unusable,
                             message!(
                                 "Remove the slot for the {} parameter {:?} because {}.",
-                                name,
+                                Message::word(name),
                                 &*parameter,
                                 Message::from(why)
                             ),
@@ -1100,7 +1100,7 @@ pub(crate) fn unusable(
                             Unusable,
                             message!(
                                 "The operation declares no {} parameter {:?} for the member map's slot (OA31-054). Remove the slot.",
-                                name,
+                                Message::word(name),
                                 &*parameter
                             ),
                             Remedy::binding_data(format!(
@@ -1140,7 +1140,7 @@ pub(crate) fn unusable(
             let declared = profile.declared_name(location, name);
             (
                 CannotBeSent,
-                message!("The {} parameter {:?} is required, and the member map has no slot for it (OA31-055). Add one.", location, declared),
+                message!("The {} parameter {:?} is required, and the member map has no slot for it (OA31-055). Add one.", Message::word(location), declared),
                 Remedy::binding_data(format!("/input{}", parameter_pointer(location, declared))).stated(),
             )
         })
@@ -1398,7 +1398,7 @@ pub(crate) fn parameter_fields(
         };
         let mut message = message!(
             "The {} parameter {:?} is required, and {} (OA31-055, OA31-061).",
-            location,
+            Message::word(location),
             profile.declared_name(location, name),
             Message::from(cause)
         );
@@ -1498,7 +1498,7 @@ pub(crate) fn constants(
         };
         let mut message = message!(
             "The binding's member map gives the required {} parameter {:?} {} (OA31-055, OA31-061).",
-            location,
+            Message::word(location),
             profile.declared_name(location, &slot.1),
             Message::from(cause)
         );
@@ -1591,7 +1591,7 @@ fn checked<'n>(
                 "parameter-unsendable",
                 message!(
                     "The {} parameter {:?} cannot be sent: {}.",
-                    location,
+                    Message::word(location),
                     name,
                     Message::from(why)
                 ),
@@ -1603,7 +1603,7 @@ fn checked<'n>(
                 "parameter-undeclared",
                 message!(
                     "The operation declares no {} parameter {:?}{} (OA31-053).",
-                    location,
+                    Message::word(location),
                     name,
                     declared_names(profile, location)
                 ),
@@ -1681,7 +1681,7 @@ fn checked<'n>(
         if let Some(unsent) = unsent {
             let mut message = message!(
                 "The {} parameter {:?} cannot be sent: {}.",
-                location,
+                Message::word(location),
                 profile.declared_name(location, &compared),
                 Message::from(unsent.why)
             );
@@ -1962,7 +1962,7 @@ pub(crate) fn value_problem(
         "parameter-value-unsendable",
         message!(
             "The {} parameter {:?} holds a value that cannot be sent: {}.",
-            location,
+            Message::word(location),
             name,
             why.message
         ),

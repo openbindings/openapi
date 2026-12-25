@@ -3683,7 +3683,7 @@ fn unbuildable_where(
                 {
                     let message = message!(
                         "Request preparation stopped at the {} parameter {:?}: {}.",
-                        place(*location),
+                        Message::from(place(*location)),
                         name,
                         cause()
                     );

@@ -482,7 +482,7 @@ fn parameter_defect(
                         } else {
                             "The Path Item's"
                         }),
-                        location,
+                        Message::word(&location),
                         first
                     );
                     return Ok(Some(ProfileFailure::with(PARAMETER_REPEATED, said)));
@@ -614,7 +614,7 @@ fn parameter_defect(
         if swagger && let Some(cause) = swagger_parameter_defect(&parameter, location) {
             return unusable(message!(
                 "The {} parameter {:?}{} {}.",
-                location,
+                Message::word(location),
                 name,
                 via(),
                 cause
@@ -627,7 +627,7 @@ fn parameter_defect(
             }
             return unusable(message!(
                 "The {} parameter {:?}{} declares neither schema nor content (OA31-023).",
-                location,
+                Message::word(location),
                 name,
                 via()
             ));
@@ -637,7 +637,7 @@ fn parameter_defect(
         {
             return unusable(message!(
                 "The {} parameter {:?} at {} {} (OA31-023).",
-                location,
+                Message::word(location),
                 name,
                 at(),
                 cause
@@ -2423,7 +2423,12 @@ fn profile(
             if let Some(cause) = swagger_parameter_defect(&raw, &location) {
                 return Err(ProfileFailure::explained(
                     DECLARATION_UNUSABLE,
-                    message!("The {} parameter {:?} {}.", location, text("name"), cause),
+                    message!(
+                        "The {} parameter {:?} {}.",
+                        Message::word(&location),
+                        text("name"),
+                        cause
+                    ),
                     Remedy::description(raw.location().pointer),
                 ));
             }
@@ -2660,7 +2665,7 @@ fn profile(
                     TRACE_UNSENDABLE,
                     message!(
                         "TRACE cannot send the required {} parameter {:?} (OA31-109).",
-                        location,
+                        Message::word(location),
                         param.name()
                     ),
                     Remedy::description(raw.location().pointer),
@@ -2759,7 +2764,7 @@ fn profile(
                 let keys = declared.members().into_iter().flatten().map(|(key, _)| key);
                 ProfileFailure::explained(
                     "parameter-representation-unimplemented",
-                    message!("The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.", location, param.name(), Message::list(keys)),
+                    message!("The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.", Message::word(location), param.name(), Message::list(keys)),
                     Remedy::implementation("the declared parameter media"),
                 )
             })?;
@@ -2788,7 +2793,7 @@ fn profile(
                         class,
                         message!(
                             "The required {} parameter {:?} cannot be sent because ",
-                            location,
+                            Message::word(location),
                             param.name()
                         ),
                         raw.location().pointer,
@@ -2800,7 +2805,11 @@ fn profile(
                 }
             }
         } else if !styled {
-            let mut message = message!("The {} parameter {:?} declares ", location, param.name());
+            let mut message = message!(
+                "The {} parameter {:?} declares ",
+                Message::word(location),
+                param.name()
+            );
             message = match style.as_deref() {
                 Some(style) => message
                     .fixed("style ")
@@ -3242,7 +3251,7 @@ impl Defect {
             Self::Shared(location, name) => {
                 message!(
                     "two of its credentials go in the {} {:?} (OA31-098)",
-                    location,
+                    Message::word(location),
                     name
                 )
             }

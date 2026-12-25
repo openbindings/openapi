@@ -106,6 +106,33 @@ impl Message {
         message
     }
 
+    /// A word that OpenAPI defines, a parameter's location or a style, as fixed text wherever
+    /// the caller took it from. A value here would lose letters when a host hides a credential
+    /// that is as short as one of them. Any other text stays a value.
+    pub fn word(text: &str) -> Self {
+        const WORDS: [&str; 15] = [
+            "path",
+            "query",
+            "querystring",
+            "header",
+            "cookie",
+            "body",
+            crate::binding::FORM_DATA,
+            crate::binding::FILE_NAMES,
+            "form",
+            "simple",
+            "label",
+            "matrix",
+            "spaceDelimited",
+            "pipeDelimited",
+            "deepObject",
+        ];
+        match WORDS.into_iter().find(|word| *word == text) {
+            Some(word) => word.into(),
+            None => Self::default().value(text),
+        }
+    }
+
     pub fn fixed(mut self, text: &'static str) -> Self {
         self.push_str(text);
         self
