@@ -11,7 +11,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_URL = "https://github.com/openbindings/sdk"
-SDK_REV = "c3dde3a296c576ffde995c2e167892d02f6b9261"
+SDK_REV = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0"
 CLIENT_URL = "https://github.com/openbindings/openapi-client"
 CLIENT_REV = "53b3a6c4efe33e2b0c9cfa92670f5090df3767b6"
 SDK_PATHS = [
