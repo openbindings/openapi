@@ -467,25 +467,224 @@ async fn multi_in_items_that_are_no_arrays_is_ignored() {
     assert_eq!(observed("query", &sent).as_deref(), Some("/items"));
 }
 
+/// The `items` of an array of arrays of strings, joined by `format` inside.
+fn nested(format: Option<&str>) -> Value {
+    let mut items = json!({"type": "array", "items": {"type": "string"}});
+    if let Some(format) = format {
+        items["collectionFormat"] = json!(format);
+    }
+    json!({"items": items})
+}
+
+/// Each array is joined by the format of the declaration at its depth (OA20-022, OA20-023).
 #[tokio::test]
-async fn an_array_of_arrays_keeps_its_operation_refused() {
-    for location in ["path", "query", "header"] {
-        let items = json!({"items": {"type": "array", "collectionFormat": "pipes",
-            "items": {"type": "string"}}});
-        let api = single(location, None, &items);
-        let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &sdk::source_data(&api, None))
+async fn an_array_inside_an_array_is_joined_by_its_own_format() {
+    let two = r#"[["a","b"],["c"]]"#;
+    let mut failures = Vec::new();
+    for (location, format, inner, value, expected) in [
+        ("query", None, Some("pipes"), two, "/items?v=a%7Cb,c"),
+        ("path", None, Some("pipes"), two, "/items/a%7Cb,c"),
+        ("header", None, Some("pipes"), two, "a|b,c"),
+        ("query", Some("pipes"), None, two, "/items?v=a,b%7Cc"),
+        ("query", Some("multi"), None, two, "/items?v=a,b&v=c"),
+        (
+            "query",
+            Some("multi"),
+            Some("tsv"),
+            two,
+            "/items?v=a%09b&v=c",
+        ),
+        (
+            "query",
+            Some("multi"),
+            Some("ssv"),
+            r#"[["a","b"]]"#,
+            "/items?v=a%20b",
+        ),
+        // A value that is no array is one item at any depth.
+        (
+            "query",
+            None,
+            Some("ssv"),
+            r#"["é",[1.50,true]]"#,
+            "/items?v=%C3%A9,1.5%20true",
+        ),
+        ("query", None, Some("ssv"), r#""a""#, "/items?v=a"),
+        // An array of one item writes no separator, and an empty one is an empty item.
+        ("query", None, None, r#"[["a"],["b"]]"#, "/items?v=a,b"),
+        (
+            "query",
+            None,
+            Some("pipes"),
+            r#"[[],["a"],[""]]"#,
+            "/items?v=,a,",
+        ),
+    ] {
+        let place = (location, format, nested(inner));
+        check(place, value, Ok(expected), &mut failures).await;
+    }
+    // Three deep, each by its own.
+    let deep = json!({"items": {"type": "array", "collectionFormat": "pipes",
+        "items": {"type": "array", "collectionFormat": "ssv", "items": {"type": "string"}}}});
+    let value = r#"[[["a","b"],["c"]],[["d"]]]"#;
+    let place = ("query", None, deep);
+    check(place, value, Ok("/items?v=a%20b%7Cc,d"), &mut failures).await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// No item holds the separator of its own array or of one around it (OA20-025), and the rules
+/// for empty values and for undeclared arrays hold at every depth.
+#[tokio::test]
+async fn an_array_inside_an_array_meets_the_rules_of_an_array() {
+    let mut failures = Vec::new();
+    for (format, inner, value, held) in [
+        (
+            None,
+            Some("pipes"),
+            r#"[["a,b"]]"#,
+            "its item 0/0 holds a comma, which collectionFormat csv",
+        ),
+        (
+            None,
+            Some("pipes"),
+            r#"["a",["b","c|d"]]"#,
+            "its item 1/1 holds a pipe, which collectionFormat pipes",
+        ),
+        (None, None, r#"[["a","b"]]"#, "its item 0 holds a comma"),
+        (
+            Some("ssv"),
+            Some("ssv"),
+            r#"[["a"],["b","c"]]"#,
+            "its item 1 holds a space",
+        ),
+        (
+            None,
+            Some("pipes"),
+            "[[]]",
+            "is an array whose text is empty",
+        ),
+        (
+            None,
+            Some("pipes"),
+            r#"[[""]]"#,
+            "is an array whose text is empty",
+        ),
+        (
+            Some("multi"),
+            Some("pipes"),
+            r#"[["a"],[]]"#,
+            "is an array whose text is empty",
+        ),
+        (
+            None,
+            Some("pipes"),
+            "[[null]]",
+            "an array inside it only where",
+        ),
+        (
+            None,
+            Some("pipes"),
+            "[[{}]]",
+            "an array inside it only where",
+        ),
+        (
+            None,
+            Some("pipes"),
+            r#"[[["a"]]]"#,
+            "an array inside it only where",
+        ),
+    ] {
+        let expected = Err((UNSENDABLE, held));
+        check(
+            ("query", format, nested(inner)),
+            value,
+            expected,
+            &mut failures,
+        )
+        .await;
+    }
+    let mut open = nested(Some("pipes"));
+    open["allowEmptyValue"] = json!(true);
+    check(
+        ("query", None, open),
+        "[[]]",
+        Ok("/items?v="),
+        &mut failures,
+    )
+    .await;
+    // Items of no declared type are strings, numbers or booleans too.
+    let place = ("query", None, json!({"items": {}}));
+    check(place, r#"["a",1]"#, Ok("/items?v=a,1"), &mut failures).await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Items that are arrays are declared as a parameter's array is, but for `multi` (OA20-018).
+#[tokio::test]
+async fn malformed_items_of_an_inner_array_make_the_target_unusable() {
+    let string = json!({"type": "string"});
+    for (items, cause) in [
+        (json!({"type": "array"}), "without items of their own"),
+        (
+            json!({"type": "array", "items": {"type": "array"}}),
+            "without items of their own",
+        ),
+        (
+            json!({"type": "array", "items": string, "collectionFormat": "multi"}),
+            "\"multi\"",
+        ),
+        (
+            json!({"type": "array", "items": string, "collectionFormat": "x"}),
+            "does not define",
+        ),
+        (
+            json!({"type": "array", "items": string, "collectionFormat": 1}),
+            "does not define",
+        ),
+        (
+            json!({"type": "array", "items":
+                {"type": "array", "items": string, "collectionFormat": "multi"}}),
+            "\"multi\"",
+        ),
+    ] {
+        for format in [None, Some("multi")] {
+            let api = single("query", format, &json!({"items": items}));
+            let (refusal, sent) = send(&api, "/items", "{}").await;
+            let (code, message) = refusal.unwrap();
+            assert_eq!(code, "parameter-declaration-unusable", "{items}");
+            assert!(message.contains(cause), "{items}: {message}");
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pull_projects_an_array_inside_an_array() {
+    for format in [None, Some("multi")] {
+        let data = sdk::source_data(&single("query", format, &nested(Some("pipes"))), None);
+        let pulled = sdk::pull_new(&OpenApi::default(), KIND_20, &data)
             .await
             .unwrap_or_else(|_| panic!("the pull completes"));
-        assert!(sdk::added(&pulled.result).is_empty(), "{location}");
-        let input = format!(r#"{{"{location}":{{"v":[["a"]]}}}}"#);
-        let (refusal, sent) = send(&api, path(location), &input).await;
-        let (code, message) = refusal.unwrap();
-        assert_eq!(code, "swagger-profile-unimplemented");
-        assert!(
-            message.contains("\"v\" is an array whose items are not strings"),
-            "{message}"
+        let report = sdk::result_json(&pulled.result);
+        assert!(sdk::omissions(&pulled.result).is_empty(), "{report}");
+        let mut inner = json!({"type": "array", "items": {"type": "string"}});
+        if format.is_some() {
+            // Each item is a pair of its own, whose text cannot be empty.
+            inner["minItems"] = json!(1);
+        }
+        let input = &report["additions"]["operations"]["listItems"]["input"];
+        assert_eq!(
+            input["properties"]["v"],
+            json!({"type": "array", "items": inner, "minItems": 1}),
+            "{report}"
         );
-        assert!(sent.is_empty(), "{location}: {sent:?}");
+        let key = sdk::binding_for(&pulled.result, "/items", "get").unwrap();
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let request = BindingRequest::new(pulled.document.clone(), key);
+        let (result, _) = sdk::diagnosed(&provider, request, &[r#"{"v":[["a","b"]]}"#]).await;
+        assert!(result.is_ok());
+        let sent = observed("query", &seen.borrow());
+        assert_eq!(sent.as_deref(), Some("/items?v=a%7Cb"));
     }
 }
 

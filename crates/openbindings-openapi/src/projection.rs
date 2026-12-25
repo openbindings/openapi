@@ -3254,7 +3254,7 @@ impl<'a> Projector<'a> {
         let mut schema = self.emit(declaration, resource, Side::Request, own, 0, false)?;
         if matches!(location, "query" | crate::binding::FORM_DATA) {
             let slot = (location, name.to_owned());
-            let array = profile.swagger_arrays.get(&slot).copied();
+            let array = profile.swagger_arrays.get(&slot);
             if profile.empty_refused.contains(&slot) {
                 nonempty(&mut schema, array);
             } else if array.is_some_and(|array| array.delimiter.is_none())
@@ -4614,8 +4614,9 @@ fn binary_schema(nullable: bool) -> J {
 /// `minItems: 1` the same way, since an empty array sends no value, and so do its items
 /// `minLength: 1` under `multi`, where each is its own pair. In a joined array an item can be
 /// empty beside others, so its items keep their own constraints; a call still refuses the
-/// sole item `""`. A schema admitting no string keeps its own constraints alone.
-fn nonempty(schema: &mut J, array: Option<analysis::SwaggerArray>) {
+/// sole item `""`. An item that is an array itself is held to the same, by its own format.
+/// A schema admitting no string keeps its own constraints alone.
+fn nonempty(schema: &mut J, array: Option<&analysis::SwaggerArray>) {
     let J::Obj(members) = schema else {
         return;
     };
@@ -4624,7 +4625,7 @@ fn nonempty(schema: &mut J, array: Option<analysis::SwaggerArray>) {
         if array.delimiter.is_none()
             && let Some((_, items)) = members.iter_mut().find(|(key, _)| key == "items")
         {
-            nonempty(items, None);
+            nonempty(items, array.items.as_deref());
         }
         return;
     }

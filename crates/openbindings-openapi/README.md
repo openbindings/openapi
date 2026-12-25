@@ -421,7 +421,7 @@ outcome. The test keeps these totals current and checks each recorded difference
 the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
 the 3.2 delta corpus's 394 vectors give 320 passes and 58 refusals, with 16 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 316 passes and 2 refusals.
+and the 2.0 delta corpus's 318 vectors all pass.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -1800,8 +1800,11 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   one item (OA20-023). Anything else but an array of them refuses, a `null` included. An empty array is one empty value: an
   empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
   empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
-  the array with its items, and does not state the refused character in the schema. A
-  target declaring an array of arrays is refused (`swagger-profile-unimplemented`).
+  the array with its items, and does not state the refused character in the schema.
+- **An array inside an array.** Each array is joined by the `collectionFormat` at its own depth,
+  `csv` by default: `[["a","b"],["c"]]` is `a%7Cb,c` in a query under `csv` with `pipes` in
+  `items`. An item cannot hold the character of its own array or of one around it, so an inner
+  array of two items refuses under the format of an outer one (OA20-025).
 - **OpenAPI 3.x keys on an array.** Any `style`, `explode`,
   `allowReserved` or `content` the declaration also holds is left unread. Swagger 2.0
   defines none of these keys, and the client reads none of them there. The checks of

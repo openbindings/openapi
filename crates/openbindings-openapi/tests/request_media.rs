@@ -2998,3 +2998,172 @@ async fn a_form_field_is_sent_when_one_combination_of_its_types_is_left() {
         }
     }
 }
+
+/// A style writes a form field without reading its types (OA32-020), so one that several
+/// `patternProperties` entries declare goes out also where their types have none in common.
+#[tokio::test]
+async fn a_styled_form_field_declared_by_patterns_is_sent_whatever_its_types() {
+    let patterns = json!({"^a": {"type": "string"}, "a$": {"type": "number"}});
+    for (entry, sendable) in [(json!({}), false), (json!({"style": "form"}), true)] {
+        for (media, written) in [
+            ("application/x-www-form-urlencoded", "a=red"),
+            ("multipart/form-data", "name=\"a\"\r\n\r\nred\r\n"),
+        ] {
+            let case = format!("{media} {entry}");
+            let body = json!({"type": "object", "patternProperties": patterns});
+            let content = json!({"schema": body, "encoding": {"a": entry}});
+            let api = json!({"openapi": "3.2.0", "info": {"title": "Fields", "version": "1"},
+                "servers": [{"url": "https://media.example.test"}],
+                "paths": {"/things": {"post": {"requestBody": {"content": {(media): content}},
+                    "responses": {"204": {"description": "empty"}}}}}});
+            let src = source(KIND_32, &api, None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let binding = json!({"path": "/things", "method": "post"});
+            let request = sdk::request(KIND_32, &src.data, &binding, None);
+            let (result, why) =
+                sdk::diagnosed(&provider, request, &[r#"{"body": {"a": "red"}}"#]).await;
+            assert_eq!(result.is_ok(), sendable, "{case}: {why:?}");
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), usize::from(sendable), "{case}");
+            if let Some(sent) = seen.first() {
+                let sent = sent.body.as_deref().unwrap();
+                assert!(sent.contains(written), "{case}: {sent:?}");
+            }
+        }
+    }
+}
+
+/// A schema's `$id` can be the address of its document (OA32-010). The description is read, a
+/// pull offers the operations, and each call goes out. The schema of the form is the document's own.
+#[tokio::test]
+async fn a_schema_id_that_is_the_address_of_its_document_stops_nothing() {
+    let me = "https://docs.example.test/api.json";
+    for (kind, version, itself, location) in [
+        (KIND_32, "3.2.0", true, None),
+        (KIND_32, "3.2.0", false, Some(me)),
+        (KIND_31, "3.1.2", false, Some(me)),
+    ] {
+        let case = format!("{version} {location:?}");
+        let body = |name: &str| json!({"schema": {"$ref": format!("#/components/schemas/{name}")}});
+        let done = json!({"204": {"description": "empty"}});
+        let mut api = json!({"openapi": version, "info": {"title": "Same", "version": "1"},
+            "servers": [{"url": "https://media.example.test"}],
+            "components": {"schemas": {
+                "Thing": {"$id": me, "type": "object", "properties": {"a": {"type": "string"}}},
+                "Plain": {"type": "object", "properties": {"b": {"type": "string"}}}}},
+            "paths": {
+                "/none": {"get": {"operationId": "none", "responses": done}},
+                "/plain": {"post": {"operationId": "plain", "responses": done,
+                    "requestBody": {"content": {"application/x-www-form-urlencoded": body("Plain")}}}},
+                "/thing": {"post": {"operationId": "thing", "responses": done,
+                    "requestBody": {"content": {"application/x-www-form-urlencoded": body("Thing")}}}}}});
+        if itself {
+            api["$self"] = me.into();
+        }
+        let src = source(kind, &api, location);
+        let pulled = sdk::pull_new(&OpenApi::default(), kind, &src.data).await;
+        let pulled = pulled.ok().unwrap();
+        let offered = sdk::added_operations(&pulled.result);
+        for name in ["none", "plain", "thing"] {
+            assert!(offered.get(name).is_some(), "{case} {name}: {offered:?}");
+        }
+        for (path, method, input, sent) in [
+            ("/none", "get", "{}", None),
+            ("/plain", "post", r#"{"body": {"b": "v"}}"#, Some("b=v")),
+            ("/thing", "post", r#"{"body": {"a": "v"}}"#, Some("a=v")),
+        ] {
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let binding = json!({"path": path, "method": method});
+            let request = sdk::request(kind, &src.data, &binding, None);
+            let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            assert!(result.is_ok(), "{case} {path}: {why:?}");
+            assert_eq!(seen.borrow().len(), 1, "{case} {path}");
+            assert_eq!(seen.borrow()[0].body.as_deref(), sent, "{case} {path}");
+        }
+    }
+}
+
+/// Only the entries of `anyOf` that admit an array state its items (OA32-020), so an entry for
+/// null beside them leaves the items as the field declares them.
+#[tokio::test]
+async fn a_list_that_can_also_be_null_sends_its_items() {
+    let list = json!({"type": "array", "items": {"type": "string"}});
+    let mut field = list.clone();
+    field["anyOf"] = json!([list, {"type": "null"}]);
+    for (media, written) in [
+        ("application/x-www-form-urlencoded", "f=v"),
+        (
+            "multipart/form-data",
+            "name=\"f\"\r\nContent-Type: text/plain\r\n\r\nv\r\n",
+        ),
+    ] {
+        let schema = json!({"type": "object", "properties": {"f": field}});
+        let api = json!({"openapi": "3.2.0", "info": {"title": "Fields", "version": "1"},
+            "servers": [{"url": "https://media.example.test"}],
+            "paths": {"/things": {"post": {"operationId": "send",
+                "requestBody": {"content": {(media): {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}}}}});
+        let src = source(KIND_32, &api, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let binding = json!({"path": "/things", "method": "post"});
+        let request = sdk::request(KIND_32, &src.data, &binding, None);
+        let (result, why) =
+            sdk::diagnosed(&provider, request, &[r#"{"body": {"f": ["v"]}}"#]).await;
+        assert!(result.is_ok(), "{media}: {why:?}");
+        let sent = seen.borrow()[0].body.clone().unwrap();
+        assert!(sent.contains(written), "{media}: {sent:?}");
+    }
+}
+
+/// The items of an array are those of the `anyOf` entries that admit an array (OA32-020), and
+/// `items` beside another type says nothing of them.
+#[tokio::test]
+async fn items_beside_another_type_say_nothing_of_an_array() {
+    let list = json!({"type": "array", "items": {"type": "string"}});
+    let other = json!({"type": "object"});
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        for (entry, sendable) in [
+            (json!({"type": "string", "items": other}), true),
+            (
+                json!({"type": "array", "allOf": [{"type": "string"}], "items": other}),
+                true,
+            ),
+            (
+                json!({"type": "string", "items": {"contentEncoding": "base64"}}),
+                true,
+            ),
+            (json!({"type": "array", "items": other}), false),
+        ] {
+            for (media, written) in [
+                ("application/x-www-form-urlencoded", "f=YWI%3D"),
+                (
+                    "multipart/form-data",
+                    "name=\"f\"\r\nContent-Type: text/plain\r\n\r\nYWI=\r\n",
+                ),
+            ] {
+                let case = format!("{version} {media} {entry}");
+                let schema =
+                    json!({"type": "object", "properties": {"f": {"anyOf": [entry, list]}}});
+                let api = json!({"openapi": version, "info": {"title": "Fields", "version": "1"},
+                    "servers": [{"url": "https://media.example.test"}],
+                    "paths": {"/things": {"post": {"operationId": "send",
+                        "requestBody": {"content": {(media): {"schema": schema}}},
+                        "responses": {"204": {"description": "empty"}}}}}});
+                let src = source(kind, &api, None);
+                let seen = Seen::default();
+                let provider = OpenApi::default().with_transport(host(seen.clone()));
+                let binding = json!({"path": "/things", "method": "post"});
+                let request = sdk::request(kind, &src.data, &binding, None);
+                let input = r#"{"body": {"f": ["YWI="]}}"#;
+                let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+                assert_eq!(result.is_ok(), sendable, "{case}: {why:?}");
+                let sent = seen.borrow().first().and_then(|sent| sent.body.clone());
+                assert_eq!(sent.is_some(), sendable, "{case}");
+                assert!(sent.is_none_or(|sent| sent.contains(written)), "{case}");
+            }
+        }
+    }
+}

@@ -711,13 +711,16 @@ impl<'n> FormValues<'n> {
         let Some(array) = self.profile.swagger_arrays.get(&slot) else {
             return Ok(Some(vec![text(*value)?]));
         };
-        let items = swagger_items(*value)
-            .map(text)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(match array.delimiter {
-            None => items,
-            Some(delimiter) => vec![Cow::Owned(items.join(delimiter.encode_utf8(&mut [0; 4])))],
-        }))
+        let text = |value, array| {
+            swagger_text(value, array, limits).ok_or_else(|| refused(numeral(limits)))
+        };
+        if array.delimiter.is_some() {
+            return Ok(Some(vec![text(*value, Some(array))?]));
+        }
+        swagger_items(*value)
+            .map(|item| text(item, array.items.as_deref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 }
 
@@ -1638,7 +1641,7 @@ fn checked<'n>(
         }
         // No Swagger 2.0 value is undefined: a null, an object, and an array for a parameter
         // whose `type` is not `array` cannot be sent (OA20-023).
-        let array = profile.swagger_arrays.get(&slot).copied();
+        let array = profile.swagger_arrays.get(&slot);
         let scalar = |kind| {
             matches!(
                 kind,
@@ -1649,19 +1652,17 @@ fn checked<'n>(
             let remedy = origin.remedy(location, name);
             return Err(value_problem(location, name, SWAGGER_SCALAR.into(), remedy));
         }
-        if array.is_some() && unsent.is_none() {
-            let invalid = || {
-                let remedy = origin.remedy(location, name);
-                value_problem(location, name, SWAGGER_ITEMS.into(), remedy)
+        if let Some(array) = array
+            && unsent.is_none()
+            && !swagger_shape(*value, array, control)?
+        {
+            let why = if array.items.is_some() {
+                SWAGGER_NESTED
+            } else {
+                SWAGGER_ITEMS
             };
-            for item in swagger_items(*value) {
-                if control.is_cancelled() {
-                    return Err(InvocationError::cancelled().into());
-                }
-                if !scalar(item.kind()) {
-                    return Err(invalid());
-                }
-            }
+            let remedy = origin.remedy(location, name);
+            return Err(value_problem(location, name, why.into(), remedy));
         }
         // OA31-061 defines undefined values only for the style branch.
         if *location != "querystring"
@@ -2147,6 +2148,15 @@ fn empty_string(value: JsonRef<'_>) -> bool {
     value.kind() == JsonKind::String && value.as_str().is_some_and(|text| text.is_empty())
 }
 
+/// Whether an item of a Swagger 2.0 array has the empty string as its text (OA20-024).
+fn empty_item(item: JsonRef<'_>) -> bool {
+    let mut items = item.elements().into_iter().flatten();
+    empty_string(item)
+        || item.kind() == JsonKind::Array
+            && items.next().is_none_or(empty_item)
+            && items.next().is_none()
+}
+
 /// Why a Swagger 2.0 query or form value cannot be sent when it writes a pair with an empty value and
 /// its declaration does not set `allowEmptyValue: true`, that is `refused` (OA20-024). A
 /// scalar declaration writes one pair, which is empty for the empty string. The client
@@ -2158,7 +2168,7 @@ fn empty_string(value: JsonRef<'_>) -> bool {
 /// can be sent.
 fn empty_pair(
     value: JsonRef<'_>,
-    array: Option<SwaggerArray>,
+    array: Option<&SwaggerArray>,
     refused: bool,
     origin: &ParameterInput<'_>,
     location: &str,
@@ -2188,7 +2198,11 @@ fn empty_pair(
         if count == 0 {
             held = "an empty array, which is one empty value";
         } else if array.delimiter.is_none() || count == 1 {
-            item = Some(value.elements()?.position(empty_string)?);
+            let index = value.elements()?.position(empty_item)?;
+            if (value.elements()?.nth(index)).is_some_and(|item| item.kind() == JsonKind::Array) {
+                held = "an array whose text is empty";
+            }
+            item = Some(index);
         } else {
             return None;
         }
@@ -2376,6 +2390,9 @@ const SWAGGER_SCALAR: &str = "a Swagger 2.0 parameter that declares no array nee
 /// it can write.
 const SWAGGER_ITEMS: &str = "a Swagger 2.0 array parameter needs an array of string, number or boolean values, or one such value";
 
+/// [`SWAGGER_ITEMS`] for a parameter whose items are declared to be arrays.
+const SWAGGER_NESTED: &str = "a Swagger 2.0 array parameter needs an array of string, number or boolean values, or one such value, and an array inside it only where its declaration has one";
+
 /// The items of a Swagger 2.0 array parameter's value: a value that is no array is one item,
 /// whatever the declared `type` (OA20-023).
 fn swagger_items(value: JsonRef<'_>) -> impl Iterator<Item = JsonRef<'_>> {
@@ -2383,78 +2400,190 @@ fn swagger_items(value: JsonRef<'_>) -> impl Iterator<Item = JsonRef<'_>> {
     (value.elements().into_iter().flatten()).chain(one)
 }
 
+/// Whether every item of `value` is a string, number or boolean, or an array where `array`
+/// declares one.
+fn swagger_shape(
+    value: JsonRef<'_>,
+    array: &SwaggerArray,
+    control: &dyn WorkControl,
+) -> Result<bool, InvocationError> {
+    for item in swagger_items(value) {
+        if control.is_cancelled() {
+            return Err(InvocationError::cancelled());
+        }
+        let fits = match (item.kind(), &array.items) {
+            (JsonKind::String | JsonKind::Number | JsonKind::Boolean, _) => true,
+            (JsonKind::Array, Some(items)) => swagger_shape(item, items, control)?,
+            _ => false,
+        };
+        if !fits {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The text of an item under the format of its declaration, an array joined by its own.
+/// `None` for a number past the limit, since [`collected`] has admitted the value.
+fn swagger_text<'a>(
+    item: JsonRef<'a>,
+    array: Option<&SwaggerArray>,
+    limits: &Limits,
+) -> Option<Cow<'a, str>> {
+    let Some(array) = array.filter(|_| item.kind() == JsonKind::Array) else {
+        return scalar_text(item, limits.number_conversion_chars);
+    };
+    let texts = swagger_items(item)
+        .map(|item| swagger_text(item, array.items.as_deref(), limits))
+        .collect::<Option<Vec<_>>>()?;
+    let mut delimiter = [0; 4];
+    let delimiter = array.delimiter.map(|d| &*d.encode_utf8(&mut delimiter));
+    Some(Cow::Owned(texts.join(delimiter.unwrap_or_default())))
+}
+
 /// A Swagger 2.0 array parameter's value as the JSON array the client writes under `array`:
 /// the client percent-encodes each item once, outside a header, and puts the delimiter
-/// between items. An empty joined array is one empty value (OA20-024). A number is the
+/// between items, for an array inside it the one of its own declaration. An empty joined array
+/// is one empty value (OA20-024). A number is the
 /// canonical numeral of its exact value, as in [`canonical`]. An item holding the delimiter
-/// cannot be sent, since the recipient would read two items (OA20-025), nor can a
+/// of its array or of one around it cannot be sent, since the recipient would read two items
+/// (OA20-025), nor can a
 /// header whose joined items are no field value. Each item, and each delimiter or repeated
 /// name, is charged against `budget` before the text grows.
 fn collected(
     value: JsonRef<'_>,
-    array: SwaggerArray,
+    array: &SwaggerArray,
     location: &str,
     name: &str,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
 ) -> Result<String, ValueProblem> {
-    let mut charge = |bytes: usize| -> Result<(), ValueProblem> {
-        *budget = budget
-            .checked_sub(bytes)
-            .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
-        Ok(())
+    let mut collecting = Collecting {
+        limits,
+        charge: &mut |bytes| {
+            *budget = budget
+                .checked_sub(bytes)
+                .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
+            Ok(())
+        },
+        // The name and `=` of each pair.
+        pair: name.len().saturating_add(1),
+        around: Vec::new(),
+        at: String::new(),
+        text: String::new(),
+        joined: String::new(),
     };
-    let (mut text, mut joined) = (String::from("["), String::new());
-    for (index, item) in swagger_items(value).enumerate() {
-        let scalar =
-            scalar_text(item, limits.number_conversion_chars).ok_or_else(|| match item.kind() {
-                JsonKind::Number => numeral(limits),
-                JsonKind::String => SURROGATE.into(),
-                _ => SWAGGER_ITEMS.into(),
-            })?;
-        if index > 0 {
-            text.push(',');
-        }
-        match array.delimiter {
-            // The name and `=` of each pair.
-            None => charge(name.len().saturating_add(1))?,
-            Some(delimiter) if scalar.contains(delimiter) => {
-                return Err(message!(
-                    "its item {} holds {}, which collectionFormat {} writes between items",
-                    index,
-                    Message::from(match delimiter {
-                        ',' => "a comma",
-                        ' ' => "a space",
-                        '\t' => "a tab",
-                        _ => "a pipe",
-                    }),
-                    Message::from(array.format)
-                )
-                .into());
-            }
-            Some(delimiter) if index > 0 => {
-                charge(delimiter.len_utf8())?;
-                joined.push(delimiter);
-            }
-            Some(_) => {}
-        }
-        charge(scalar.len())?;
-        joined.push_str(&scalar);
-        if item.kind() == JsonKind::String {
-            text.push_str(&item.text());
-        } else {
-            text.push_str(&scalar);
-        }
-    }
-    if text.len() == 1 {
-        text.push_str(r#""""#);
-    }
-    text.push(']');
-    if location == "header" && !ascii_field_value(joined.as_bytes()) {
+    collecting.array(value, array)?;
+    if location == "header" && !ascii_field_value(collecting.joined.as_bytes()) {
         return Err(FIELD_VALUE.into());
     }
-    Ok(text)
+    Ok(collecting.text)
+}
+
+/// What [`collected`] has written of a value.
+struct Collecting<'c> {
+    limits: &'c Limits,
+    charge: &'c mut dyn FnMut(usize) -> Result<(), ValueProblem>,
+    pair: usize,
+    /// The arrays around an item, the outermost first.
+    around: Vec<&'c SwaggerArray>,
+    /// The item's position in the value, as a JSON Pointer names it, without the first `/`.
+    at: String,
+    /// The JSON the client takes.
+    text: String,
+    /// The text without percent-encoding.
+    joined: String,
+}
+impl<'c> Collecting<'c> {
+    fn array(&mut self, value: JsonRef<'_>, array: &'c SwaggerArray) -> Result<(), ValueProblem> {
+        self.around.push(array);
+        self.text.push('[');
+        let parent = self.at.len();
+        let mut empty = true;
+        for (index, item) in swagger_items(value).enumerate() {
+            if parent > 0 {
+                self.at.push('/');
+            }
+            self.at.push_str(&index.to_string());
+            if index > 0 {
+                self.text.push(',');
+            }
+            match array.delimiter {
+                None => (self.charge)(self.pair)?,
+                Some(delimiter) if index > 0 => {
+                    (self.charge)(delimiter.len_utf8())?;
+                    self.joined.push(delimiter);
+                }
+                Some(_) => {}
+            }
+            self.item(item, array.items.as_deref())?;
+            self.at.truncate(parent);
+            empty = false;
+        }
+        if empty {
+            self.text.push_str(r#""""#);
+        }
+        self.text.push(']');
+        self.around.pop();
+        Ok(())
+    }
+
+    fn item(
+        &mut self,
+        item: JsonRef<'_>,
+        array: Option<&'c SwaggerArray>,
+    ) -> Result<(), ValueProblem> {
+        if let Some(array) = array.filter(|_| item.kind() == JsonKind::Array) {
+            let start = self.joined.len();
+            self.array(item, array)?;
+            // Its items hold no separator of an array around it, so only its own can be one.
+            let joined = &self.joined[start..];
+            return match self.around.iter().find(|a| a.holds_separator(joined)) {
+                Some(around) => Err(self.divided(around)),
+                None => Ok(()),
+            };
+        }
+        let scalar = scalar_text(item, self.limits.number_conversion_chars).ok_or_else(|| {
+            match item.kind() {
+                JsonKind::Number => numeral(self.limits),
+                JsonKind::String => SURROGATE.into(),
+                _ => SWAGGER_ITEMS.into(),
+            }
+        })?;
+        if let Some(around) = self
+            .around
+            .iter()
+            .rev()
+            .find(|a| a.holds_separator(&scalar))
+        {
+            return Err(self.divided(around));
+        }
+        (self.charge)(scalar.len())?;
+        self.joined.push_str(&scalar);
+        if item.kind() == JsonKind::String {
+            self.text.push_str(&item.text());
+        } else {
+            self.text.push_str(&scalar);
+        }
+        Ok(())
+    }
+
+    /// Why the current item cannot be sent: its text holds what `around` writes between items.
+    fn divided(&self, around: &SwaggerArray) -> ValueProblem {
+        message!(
+            "its item {} holds {}, which collectionFormat {} writes between items (OA20-025)",
+            &self.at,
+            Message::from(match around.delimiter {
+                Some(' ') => "a space",
+                Some('\t') => "a tab",
+                Some('|') => "a pipe",
+                _ => "a comma",
+            }),
+            Message::from(around.format)
+        )
+        .into()
+    }
 }
 
 /// Whether a header parameter's value can be sent: visible US-ASCII characters, space and

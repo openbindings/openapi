@@ -317,16 +317,18 @@ impl QueryStyle {
 }
 /// How a Swagger 2.0 non-body array parameter writes its items: its `collectionFormat`,
 /// `csv` when absent, and the character between items. Under `multi` there is none, since
-/// each item is its own query pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// each item is its own query pair. `items` is the array its items are declared to be, which
+/// has a format of its own (OA20-023).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SwaggerArray {
     pub format: &'static str,
     pub delimiter: Option<char>,
+    pub items: Option<Box<Self>>,
 }
 impl SwaggerArray {
     /// `None` for a `collectionFormat` Swagger 2.0 does not define.
-    fn read(parameter: &Value) -> Option<Self> {
-        let declared = parameter.get("collectionFormat");
+    fn read(declaration: &Value) -> Option<Self> {
+        let declared = declaration.get("collectionFormat");
         let (format, delimiter) = match declared.as_ref().map_or(Some("csv"), |v| v.as_str())? {
             "csv" => ("csv", Some(',')),
             "ssv" => ("ssv", Some(' ')),
@@ -335,8 +337,60 @@ impl SwaggerArray {
             "multi" => ("multi", None),
             _ => return None,
         };
-        Some(Self { format, delimiter })
+        let items = match array_items(declaration) {
+            Some(items) => Some(Box::new(Self::read(&items)?)),
+            None => None,
+        };
+        Some(Self {
+            format,
+            delimiter,
+            items,
+        })
     }
+
+    /// Whether `text` holds the character this array writes between its items.
+    pub fn holds_separator(&self, text: &str) -> bool {
+        self.delimiter
+            .is_some_and(|delimiter| text.contains(delimiter))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .items
+                .as_ref()
+                .map_or(0, |items| items.retained_bytes())
+    }
+}
+/// The Items Object of an array's declaration, when its items are arrays themselves.
+fn array_items(declaration: &Value) -> Option<Value> {
+    (declaration.get("items"))
+        .filter(|items| (items.get("type")).is_some_and(|ty| ty.as_str() == Some("array")))
+}
+/// Why the Items Objects of an array of arrays make its declaration malformed (OA20-018). The
+/// format of items that are no arrays is never read.
+fn items_defect(declaration: &Value) -> Option<&'static str> {
+    let mut at = array_items(declaration);
+    while let Some(items) = at {
+        if items.get("items").is_none() {
+            return Some("has items that are arrays without items of their own (OA20-018)");
+        }
+        match items.get("collectionFormat").as_ref().map(Value::as_str) {
+            None | Some(Some("csv" | "ssv" | "tsv" | "pipes")) => {}
+            Some(Some("multi")) => {
+                return Some(
+                    "has items with collectionFormat \"multi\", which only a parameter can have (OA20-018)",
+                );
+            }
+            Some(_) => {
+                return Some(
+                    "has items with a collectionFormat that Swagger 2.0 does not define (OA20-018)",
+                );
+            }
+        }
+        at = array_items(&items);
+    }
+    None
 }
 pub(crate) const QUOTED_JSON_COOKIE: &str =
     "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
@@ -695,20 +749,9 @@ fn swagger_parameter_defect(parameter: &Value, location: &str) -> Option<Message
         Some("array") if parameter.get("items").is_none() => {
             Some("is an array without items (OA20-018)".into())
         }
-        // Only items that are arrays themselves have a format that is read (OA20-023).
-        Some("array")
-            if parameter.get("items").is_some_and(|items| {
-                let is = |key, value| {
-                    (items.get(key)).is_some_and(|given| given.as_str() == Some(value))
-                };
-                is("type", "array") && is("collectionFormat", "multi")
-            }) =>
-        {
-            Some("has items with collectionFormat \"multi\", which only a parameter can have (OA20-018)".into())
-        }
         Some("array") => match text("collectionFormat").as_deref() {
-            None | Some("csv" | "ssv" | "tsv" | "pipes") => None,
-            Some("multi") if form || location == "query" => None,
+            None | Some("csv" | "ssv" | "tsv" | "pipes") => items_defect(parameter).map(Into::into),
+            Some("multi") if form || location == "query" => items_defect(parameter).map(Into::into),
             Some(format) => Some(message!(
                 "declares collectionFormat {:?}, which Swagger 2.0 does not define for it (OA20-018)",
                 format
@@ -1016,6 +1059,9 @@ impl Profile {
             + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
             + kept(self.empty_refused.iter().map(|(_, name)| name), 64)
             + kept(self.swagger_arrays.keys().map(|(_, name)| name), 64)
+            + (self.swagger_arrays.values())
+                .map(SwaggerArray::retained_bytes)
+                .sum::<usize>()
             + self
                 .content_type
                 .as_ref()
@@ -2413,7 +2459,7 @@ fn profile(
         .flatten();
     if kind == Kind::Swagger20 {
         // The client refuses a collectionFormat Swagger 2.0 does not define, and multi outside
-        // a query. This implementation does not write an array inside an array (OA20-023).
+        // a query.
         let fields = form.iter().flat_map(|form| &form.fields);
         let raw = (d.parameters.iter().map(|param| param.resolved().target))
             .chain(fields.map(|field| field.declaration.clone()));
@@ -2434,26 +2480,6 @@ fn profile(
                     ),
                     Remedy::description(raw.location().pointer),
                 ));
-            }
-            if raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
-                && !raw
-                    .get("items")
-                    .and_then(|items| items.get("type"))
-                    .is_some_and(|v| {
-                        matches!(
-                            v.as_str(),
-                            Some("string" | "number" | "boolean" | "integer")
-                        )
-                    })
-            {
-                return Err(ProfileFailure::said(
-                    "swagger-profile-unimplemented",
-                    message!(
-                        "The parameter {:?} is an array whose items are not strings, numbers, integers or booleans, such as an array of arrays. This implementation cannot write it, so it cannot call the operation.",
-                        text("name")
-                    ),
-                )
-                .into());
             }
         }
     }

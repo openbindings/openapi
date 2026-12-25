@@ -2,6 +2,19 @@
 
 ## Working draft
 
+- Send an array inside a Swagger 2.0 array, each joined by the `collectionFormat` at its own depth
+  (OA20-022, OA20-023, OA20-025). A target that declares one was refused, and so was one whose
+  `items` give no known `type`. Pull offers both.
+
+- Read an OpenAPI 3.1 or 3.2 description in which a schema's `$id` is the address of the document
+  (OA32-010). Nothing of it could be pulled or called.
+
+- Take the items of an array in an OpenAPI 3.1 or 3.2 form only from the `anyOf` and `oneOf` entries
+  that admit an array (OA32-020). A list with an entry for null was refused as conflicting in 3.2,
+  and `items` beside another type could refuse a field. A `contentEncoding` in such `items` was
+  applied to the list, and is not any more. A field with a `style`, `explode` or `allowReserved` that only
+  `patternProperties` declares goes out whatever types those schemas have.
+
 - Keep two OpenAPI 3.2 documents that give one URI in `$self`, and refuse only what another
   document refers to by that URI (OA32-010). The adapter was refused when it was made, and with
   it every call.

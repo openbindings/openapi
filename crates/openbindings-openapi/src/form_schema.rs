@@ -882,9 +882,11 @@ impl View<'_, '_> {
         const ALL: u8 = (1 << TYPE_NAMES.len()) - 1;
         enum Step {
             Read(Value, usize),
-            Combine(usize, bool),
+            /// How many masks, whether as a union, and for a whole schema how many `items` were
+            /// found before it.
+            Combine(usize, bool, Option<usize>),
         }
-        let mut pending = vec![Step::Combine(roots.len(), false)];
+        let mut pending = vec![Step::Combine(roots.len(), false, None)];
         pending.extend(roots.iter().cloned().map(|v| Step::Read(v, 0)));
         let mut scheduled = roots.len();
         let mut composed = false;
@@ -893,13 +895,22 @@ impl View<'_, '_> {
         let mut members = BTreeMap::<String, J>::new();
         while let Some(step) = pending.pop() {
             match step {
-                Step::Combine(count, union) => {
+                Step::Combine(count, union, found) => {
                     let group = masks.drain(masks.len() - count..);
                     let mask = if union {
                         group.fold(0, |a, b| a | b)
                     } else {
                         group.fold(ALL, |a, b| a & b)
                     };
+                    // A schema that admits no array says nothing of an array's items (OA32-020).
+                    if let Some(found) = found
+                        && !TYPE_NAMES
+                            .iter()
+                            .enumerate()
+                            .any(|(i, name)| *name == "array" && mask & (1 << i) != 0)
+                    {
+                        items.truncate(found);
+                    }
                     masks.push(mask);
                 }
                 Step::Read(root, depth) => {
@@ -917,6 +928,7 @@ impl View<'_, '_> {
                     let chain = self.reader.chain(&root, position, &mut self.work)?;
                     let mut direct = ALL;
                     let mut groups = Vec::new();
+                    let found = items.len();
                     for part in chain {
                         if let Some(b) = part.as_bool() {
                             if !b {
@@ -995,10 +1007,10 @@ impl View<'_, '_> {
                         }
                     }
                     masks.push(direct);
-                    pending.push(Step::Combine(groups.len() + 1, false));
+                    pending.push(Step::Combine(groups.len() + 1, false, Some(found)));
                     for (union, group) in groups {
                         let children = group.elements().ok_or(DEFECT)?;
-                        pending.push(Step::Combine(children.len(), union));
+                        pending.push(Step::Combine(children.len(), union, None));
                         pending.extend(children.map(|v| Step::Read(v, depth + 1)));
                     }
                 }

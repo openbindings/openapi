@@ -190,8 +190,6 @@ reasons! {
         "No effective server is http or https (OA31-093).";
     "base-path-unusable" Unusable:
         "The description's basePath cannot be used.";
-    "swagger-profile-unimplemented" NotSupported @ Implementation "the declared Swagger 2.0 feature":
-        "The current experimental profile cannot realize this Swagger 2.0 operation.";
     "server-profile-unimplemented" @ Implementation "the declared server profile":
         "No effective server can be used.";
     "security-declaration-unusable" Unusable "OA31-023":

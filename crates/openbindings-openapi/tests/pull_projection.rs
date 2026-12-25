@@ -5973,7 +5973,7 @@ async fn swagger20_repeated_query() {
             .any(|r| r["status"] == "stale"),
         "{changed}"
     );
-    // Every other format joins the items. An array of arrays stays omitted.
+    // Every other format joins the items, an array inside the array by its own (OA20-022).
     for (format, target) in [
         ("csv", "https://legacy.example/list?tag=abc,def"),
         ("pipes", "https://legacy.example/list?tag=abc%7Cdef"),
@@ -5988,8 +5988,11 @@ async fn swagger20_repeated_query() {
         let mut nested = api.clone();
         nested["paths"]["/list"]["get"]["parameters"][0]["items"] =
             json!({"type":"array","items":{"type":"string"}});
-        let omitted = pulled(KIND_20, &nested.to_string()).await;
-        assert_eq!(sdk::omissions(&omitted.result).len(), 1);
+        let offered = pulled(KIND_20, &nested.to_string()).await;
+        assert!(sdk::omissions(&offered.result).is_empty());
+        let input = r#"{"tag":[["abc"],"def"]}"#;
+        let (get, _) = run(&offered.document, "list", input, None, reply(204, None, "")).await;
+        assert_eq!(get.target, target);
     }
 }
 
