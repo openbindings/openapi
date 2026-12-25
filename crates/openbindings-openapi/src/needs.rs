@@ -419,6 +419,35 @@ pub(crate) fn display_uri(uri: &str) -> String {
     masked
 }
 
+/// A JSON Pointer for a text. A member name in it can be a URI, as the key of an OpenAPI 3.2
+/// security requirement can (OA32-022), and is then written as [`display_uri`] writes it.
+pub(crate) fn display_pointer(pointer: &str) -> std::borrow::Cow<'_, str> {
+    if !pointer.contains('@') && !pointer.contains(":~1~1") {
+        return pointer.into();
+    }
+    let tokens = pointer.split('/').map(|token| {
+        let name = token.replace("~1", "/").replace("~0", "~");
+        if name.contains("://") || without_userinfo(&name) != name {
+            crate::request::pointer_token(&display_uri(&name))
+        } else {
+            token.to_owned()
+        }
+    });
+    tokens.collect::<Vec<_>>().join("/").into()
+}
+
+/// A value for a message, whatever it is: a pointer as [`display_pointer`] writes it, and no URI
+/// with its userinfo.
+pub(crate) fn display_value(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.starts_with('/') && !value.starts_with("//") {
+        display_pointer(value)
+    } else if value.contains('@') {
+        without_userinfo(value).into()
+    } else {
+        value.into()
+    }
+}
+
 /// What the declarations a target depends on (OA31-023) need: its parameters at both
 /// levels and their schemas, its request body and its media's schemas, its Response
 /// Objects, and the security schemes its requirements name. Each declaration and schema is
@@ -608,5 +637,28 @@ mod tests {
         ] {
             assert_eq!(without_userinfo(uri), expected);
         }
+    }
+    #[test]
+    fn a_pointer_names_no_uri_with_its_userinfo() {
+        for (pointer, expected) in [
+            (
+                "/security/0/https:~1~1user:secret@example.test~1a~0b.json?key=x#~1part",
+                "/security/0/https:~1~1example.test~1a~0b.json?key=<masked>#~1part",
+            ),
+            (
+                "/components/securitySchemes/https:~1~1user:secret@example.test/name",
+                "/components/securitySchemes/https:~1~1example.test/name",
+            ),
+            // Not a URI: a path with a query, and a member name with an `@`.
+            ("/paths/~1a@b?c=d/get", "/paths/~1a@b?c=d/get"),
+            ("/components/schemas/a@b", "/components/schemas/a@b"),
+        ] {
+            assert_eq!(display_pointer(pointer), expected);
+            assert_eq!(display_value(pointer), expected);
+        }
+        assert_eq!(
+            display_value("https://user:secret@example.test/a?b=c"),
+            "https://example.test/a?b=c"
+        );
     }
 }

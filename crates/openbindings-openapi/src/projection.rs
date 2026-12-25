@@ -2219,7 +2219,7 @@ impl<'a> Projector<'a> {
                 let names = alternative
                     .schemes
                     .keys()
-                    .map(|s| crate::stop::quoted(s))
+                    .map(|name| crate::stop::quoted(&crate::needs::display_uri(name)))
                     .collect::<Vec<_>>()
                     .join(" and ");
                 let defects = alternative

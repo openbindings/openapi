@@ -9,7 +9,7 @@ mod wire;
 use openbindings::JsonValue;
 use openbindings_openapi::{KIND_30, KIND_31, KIND_32, MessageSpan, OpenApi, Options};
 use serde_json_compat::{Value, json};
-use wire::{Seen, host};
+use wire::{Seen, host, no_host};
 
 const ORIGIN: &str = "https://reasons.example.test";
 
@@ -374,7 +374,8 @@ async fn a_parameter_location_is_wording_and_no_value() {
     for location in ["path", "query", "header", "cookie", "querystring"] {
         let request = sdk::request(KIND_32, &data, &binding, None);
         let input = json!({location: {"x": "v"}}).to_string();
-        let (result, why) = sdk::diagnosed(&OpenApi::default(), request, &[&input]).await;
+        let provider = OpenApi::default().with_transport(no_host());
+        let (result, why) = sdk::diagnosed(&provider, request, &[&input]).await;
         assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{location}");
         let why = why.unwrap();
         // The helper checks every message that way.

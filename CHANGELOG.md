@@ -9,6 +9,18 @@
 - Find an OpenAPI 3.2 document by a `$self` that holds userinfo, and read the root of a document
   as the object a reference to all of it expects (OA32-009, OA31-020). Both were refused.
 
+- Show no userinfo of a URI that names a security scheme, which an OpenAPI 3.2 requirement can do
+  (OA32-022): not in a refusal, a title of a challenge, a pointer or a pull's report. The query's
+  values are masked, as in a reference. The names a challenge asks for stay exact, and so does the
+  target of a `context` remedy, which says where the credential goes.
+
+- Say that a Path Item reference by a URI two documents claim "names two documents (OA32-010)" also
+  in a call, as a pull does. The call said that no Path Item was supplied.
+
+- Send a nested `multipart/mixed` list in a field of an OpenAPI 3.2 form-data body, and a nested
+  form in a field of a whole-query form, with the client this version uses (OA32-030). Such calls
+  were refused. A media type range inside nested content is refused as `cannotBeSent`.
+
 - Send the braces of a Swagger 2.0 `basePath` as text (OA20-033). Such a description was refused.
 
 - Report a declaration for which `graph_limits.layout_roots` left no room as this implementation's

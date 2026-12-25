@@ -50,6 +50,26 @@ pub(crate) const fn holes(template: &str) -> usize {
 pub(crate) trait Part {
     fn add(&self, to: &mut Message, quoted: bool);
 }
+impl Part for str {
+    fn add(&self, to: &mut Message, quoted: bool) {
+        let shown = crate::needs::display_value(self);
+        if quoted {
+            to.push_value(&crate::stop::quoted(&shown));
+        } else {
+            to.push_value(&shown);
+        }
+    }
+}
+macro_rules! texts {
+    ($($text:ty),+) => {
+        $(impl Part for $text {
+            fn add(&self, to: &mut Message, quoted: bool) {
+                str::add(self, to, quoted);
+            }
+        })+
+    };
+}
+texts!(String, std::borrow::Cow<'_, str>);
 macro_rules! values {
     ($($value:ty),+) => {
         $(impl Part for $value {
@@ -63,14 +83,7 @@ macro_rules! values {
         })+
     };
 }
-values!(
-    str,
-    String,
-    std::borrow::Cow<'_, str>,
-    usize,
-    u16,
-    crate::Diagnostic
-);
+values!(usize, u16, crate::Diagnostic);
 impl Part for Message {
     fn add(&self, to: &mut Message, _: bool) {
         to.push(self);

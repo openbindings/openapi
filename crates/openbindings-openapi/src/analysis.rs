@@ -1174,6 +1174,8 @@ impl Prepared {
         {
             let why = match cause.code() {
                 Code::ReferenceCycle => "leads into a reference cycle",
+                // The words of the pull's report (`needs`).
+                Code::IdentityCollision => "names two documents (OA32-010)",
                 _ => "does not resolve to a supplied Path Item",
             };
             let message = match reference.as_str() {
@@ -3177,75 +3179,76 @@ impl Malformed {
 impl Defect {
     /// What a report says of it.
     pub(crate) fn phrase(&self) -> Message {
+        use crate::needs::display_uri;
         match self {
             Self::Excluded(scheme, value) => message!(
                 "{:?} declares the http scheme {:?}, which the kind excludes (OA31-132)",
-                scheme,
+                display_uri(scheme),
                 value
             ),
             Self::Certificate(scheme) => message!(
                 "{:?} is a mutualTLS scheme, which needs a client certificate this implementation does not hold (OA31-098)",
-                scheme
+                display_uri(scheme)
             ),
             Self::Undefined30(scheme) => message!(
                 "{:?} is a mutualTLS scheme, which OpenAPI 3.0 does not define (OA30-024, OA31-023)",
-                scheme
+                display_uri(scheme)
             ),
             Self::Undefined(name) => message!(
                 "{:?} names no security scheme the document declares (OA31-022)",
-                name
+                display_uri(name)
             ),
             Self::Unavailable(name) => message!(
                 "{:?} names a security scheme in a document that is not supplied (OA31-014)",
-                name
+                display_uri(name)
             ),
             Self::KeyPlace(scheme, place) => message!(
                 "the API key {:?} is in {:?}, and Swagger 2.0 defines only query and header (OA20-037)",
-                scheme,
+                display_uri(scheme),
                 place
             ),
             Self::Malformed(Malformed { scheme, fault, .. }) => match fault {
                 SchemeFault::Lacks(lacking) => message!(
                     "the security scheme {:?} has no valid {} (OA31-023)",
-                    scheme,
+                    display_uri(scheme),
                     Message::join(lacking.iter().map(|key| message!("{:?}", *key)), " or ")
                 ),
                 SchemeFault::Reference => message!(
                     "the security scheme {:?} is a reference that cannot be resolved to a security scheme (OA31-023)",
-                    scheme
+                    display_uri(scheme)
                 ),
                 SchemeFault::Name => message!(
                     "{:?} names no security scheme the document declares, and cannot be resolved as a reference (OA32-022, OA31-023)",
-                    scheme
+                    display_uri(scheme)
                 ),
             },
             Self::UnknownType(scheme, _) => message!(
                 "the security scheme {:?} has a type this implementation does not know",
-                scheme
+                display_uri(scheme)
             ),
             Self::Unread(scheme, _) => message!(
                 "the security scheme {:?} is a reference to an object that this implementation did not read as a security scheme",
-                scheme
+                display_uri(scheme)
             ),
             Self::KeyName(scheme) => {
                 message!(
                     "the API key {:?} declares a name that is not a token",
-                    scheme
+                    display_uri(scheme)
                 )
             }
             Self::KeyHeaderName(scheme, field) => message!(
                 "the API key {:?} declares the header name {:?}, which is not a token (OA31-098)",
-                scheme,
+                display_uri(scheme),
                 field
             ),
             Self::KeyHeader(scheme, field) => message!(
                 "the API key {:?} goes in the header {:?}, which an API key cannot use (OA31-104, OA31-108, OA31-114)",
-                scheme,
+                display_uri(scheme),
                 field
             ),
             Self::QueryOccupied(scheme, name) => message!(
                 "the query API key {:?} cannot add {:?} to the query the Paths key supplies (OA31-098)",
-                scheme,
+                display_uri(scheme),
                 name
             ),
             Self::Shared(location, name) => {
@@ -3284,12 +3287,12 @@ fn undetermined_scheme(
         let what = if authored.get("$ref").is_some() {
             message!(
                 "The reference of the security scheme {:?}",
-                &requirement.name
+                crate::needs::display_uri(&requirement.name)
             )
         } else {
             message!(
                 "{:?} names no security scheme the document declares, and as a reference it",
-                &requirement.name
+                crate::needs::display_uri(&requirement.name)
             )
         };
         Some(NoProfile::Unsupported(ProfileFailure {
@@ -3780,7 +3783,8 @@ fn unusable_security(
                 ))
             });
         }
-        let names = alternative.schemes.keys().map(|n| message!("{:?}", n));
+        let names = (alternative.schemes.keys())
+            .map(|name| message!("{:?}", crate::needs::display_uri(name)));
         let phrases = Message::join(defects.iter().map(Defect::phrase), ", and ");
         said.push(if alternative.schemes.len() > 1 {
             message!("{}: {}", Message::join(names, " and "), phrases)
@@ -4026,7 +4030,7 @@ impl UnreadableFlow {
         if faults.is_empty() {
             faults.push(format!(
                 "the value at {} is not valid",
-                crate::stop::quoted(&pointer)
+                crate::stop::quoted(&crate::needs::display_pointer(&pointer))
             ));
         }
         Self {
@@ -4046,7 +4050,7 @@ impl UnreadableFlow {
             } else {
                 "OAuth flow"
             },
-            crate::stop::quoted(&self.place),
+            crate::stop::quoted(&crate::needs::display_pointer(&self.place)),
             file.map_or_else(String::new, |file| format!(" in {file}")),
             self.fault
         )

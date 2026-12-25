@@ -12,7 +12,7 @@ use openbindings_openapi::{
 };
 use sdk::{alternatives, selected};
 use serde_json_compat::{Value, json};
-use wire::{Seen, call, challenge, host, source};
+use wire::{Seen, call, challenge, host, no_host, source};
 
 const ORIGIN: &str = "https://api.example.test";
 /// A secret somebody put in the wrong member.
@@ -442,7 +442,8 @@ async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
         let key = json!({"type": "apiKey", "in": "header", "name": header});
         json!({"openapi": "3.2.0", "$self": at(identity), "info": {"title": "Part", "version": "1"},
             "components": {"pathItems": {"things": item}, "securitySchemes": {"key": key},
-                "parameters": {"page": {"in": "query", "name": "page", "schema": {}}}}})
+                "parameters": {"page": {"in": "query", "name": "page", "schema": {}}},
+                "schemas": {"size": {"type": "integer"}}}})
     };
     let item = |name: &str| json!({"$ref": format!("{}#/components/pathItems/things", at(name))});
     let login = json!({"$ref": format!("{}#/components/securitySchemes/key", at("auth"))});
@@ -453,8 +454,15 @@ async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
         json!({"get": {"operationId": id, "parameters": parameters, "security": [{"Key": []}],
             "responses": {"204": {"description": "empty"}}}})
     };
-    api["paths"] = json!({"/things": item("one"), "/shared": item("auth"),
-        "/page": plain("page", json!([page])), "/plain": plain("plain", json!([]))});
+    let named = format!("{}#/components/securitySchemes/key", at("auth"));
+    let mut by_name = plain("named", json!([]));
+    by_name["get"]["security"] = json!([{"Key": []}, {(named): []}]);
+    let size = json!({"$ref": format!("{}#/components/schemas/size", at("auth"))});
+    let mut typed = plain("typed", json!([]));
+    typed["get"]["requestBody"] = json!({"content": {"application/x-www-form-urlencoded":
+        {"schema": {"type": "object", "properties": {"size": size, "color": {"type": "string"}}}}}});
+    api["paths"] = json!({"/things": item("one"), "/shared": item("auth"), "/named": by_name,
+        "/typed": typed, "/page": plain("page", json!([page])), "/plain": plain("plain", json!([]))});
     let adapter = |second: &str| {
         let mut options = Options::default();
         options.resources = [
@@ -471,12 +479,21 @@ async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
     let provider = adapter("auth").with_transport(host(seen.clone()));
     for (path, says) in [
         ("/things", "has more than one target (OA32-010)"),
-        ("/page", ""),
-        ("/shared", ""),
+        (
+            "/named",
+            "as a reference it has more than one target (OA32-010)",
+        ),
+        ("/page", "names two documents (OA32-010)"),
+        ("/shared", "names two documents (OA32-010)"),
+        ("/typed", "names two documents (OA32-010)"),
     ] {
         let binding = json!({"path": path, "method": "get"});
         let request = sdk::request(KIND_32, &src.data, &binding, Some(&context));
-        let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        let input = match path {
+            "/typed" => r#"{"body": {"size": 3}}"#,
+            _ => "{}",
+        };
+        let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
         assert!(seen.borrow().is_empty(), "{path}: sent");
         assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{path}");
         let why = why.unwrap();
@@ -486,18 +503,73 @@ async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
     }
     let sent = call(&provider, &src, "/plain", "get", &["{}"], Some(&context)).await;
     assert!(sent.is_ok(), "{sent:?}");
+    // The field whose schema is ambiguous is the only one that cannot be sent (OA31-023).
+    let color = &[r#"{"body": {"color": "red"}}"#];
+    let sent = call(&provider, &src, "/typed", "get", color, Some(&context)).await;
+    assert!(sent.is_ok(), "{sent:?}");
     {
         let seen = seen.borrow();
-        assert_eq!(seen.len(), 1);
+        assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].target, format!("{ORIGIN}/plain"));
         assert_eq!(seen[0].header("x-key"), Some("fixture-key"));
+        assert_eq!(seen[1].target, format!("{ORIGIN}/typed"));
+        assert_eq!(seen[1].body.as_deref(), Some("color=red"));
     }
     let pulled = sdk::pull_new(&adapter("auth"), KIND_32, &src.data)
         .await
         .ok()
         .unwrap();
     let offered = sdk::added_operations(&pulled.result);
-    assert_eq!(offered.keys().collect::<Vec<_>>(), ["plain"]);
+    assert_eq!(offered.keys().collect::<Vec<_>>(), ["plain", "typed"]);
+    // The operation does not offer that field, and the report says why.
+    let typed = offered["typed"].to_string();
+    assert!(
+        typed.contains("color") && !typed.contains("size"),
+        "{typed}"
+    );
+    let report = sdk::result_json(&pulled.result)["report"].clone();
+    let omitted = r#"The form member \"size\" was omitted."#;
+    assert!(report["added"].to_string().contains(omitted), "{report}");
+    assert!(
+        report["added"].to_string().contains("(OA32-010)"),
+        "{report}"
+    );
+
+    // An OBI from before the second document came keeps what it holds: nothing says that a binding
+    // which cannot be judged is wrong.
+    let before = sdk::pull_new(&adapter("other"), KIND_32, &src.data)
+        .await
+        .ok()
+        .unwrap();
+    let held: Value = serde_json_compat::from_str(&before.text()).unwrap();
+    let ids = ["named", "page", "plain", "shared", "things", "typed"];
+    let after = sdk::pull_document(
+        &adapter("auth"),
+        sdk::conformant(&before.text()),
+        sdk::SOURCE,
+    )
+    .await
+    .ok()
+    .unwrap();
+    let kept: Value = serde_json_compat::from_str(&after.text()).unwrap();
+    for part in ["operations", "bindings"] {
+        assert_eq!(held[part].as_object().unwrap().len(), ids.len(), "{held}");
+        assert_eq!(held[part], kept[part], "{part}");
+    }
+    let report = sdk::result_json(&after.result)["report"].clone();
+    let entries = report["existing"].as_array().unwrap();
+    for id in ["shared", "page", "named", "things", "typed"] {
+        let (key, _) = (held["bindings"].as_object().unwrap().iter())
+            .find(|(_, binding)| binding["data"]["path"] == format!("/{id}"))
+            .unwrap();
+        let entry = (entries.iter())
+            .find(|entry| entry["binding"] == key.as_str())
+            .unwrap_or_else(|| panic!("no entry for {id}: {report}"));
+        assert_eq!(entry["status"], "unassessed", "{entry}");
+        // Of the body, pull says that it leaves out a constraint.
+        let says = entry.to_string().contains("(OA32-010)");
+        assert!(says || id == "typed", "{entry}");
+    }
 
     let seen = Seen::default();
     let provider = adapter("other").with_transport(host(seen.clone()));
@@ -506,6 +578,121 @@ async fn two_documents_of_one_identity_stop_only_what_refers_to_it() {
     let seen = seen.borrow();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].header("x-key"), Some("fixture-key"));
+}
+
+/// In OpenAPI 3.2 a security requirement can name its scheme by a URI (OA32-022), and that URI can
+/// hold userinfo. No text shows it: no refusal, no title and no pointer, neither in a call nor in a
+/// pull. What a host needs to act stays exact: the names the challenge asks for, and the pointer
+/// where the credential goes.
+#[tokio::test]
+async fn a_login_named_by_a_uri_shows_no_userinfo() {
+    const SECRET: &str = "hunter2";
+    let place = "#/components/securitySchemes/key";
+    let file = format!("https://user:{SECRET}@docs.example.test/auth.json");
+    let shown = format!("https://docs.example.test/auth.json{place}");
+    let name = format!("{file}{place}");
+    let key = json!({"type": "apiKey", "in": "header", "name": "X-One"});
+    let api = |version: &str| {
+        let mut api = description(version, &name, &json!({}));
+        let schemes = api["components"]["securitySchemes"].as_object_mut();
+        schemes.unwrap().remove(&name);
+        api
+    };
+    let provider = |schemes: &[&Value]| {
+        let mut options = Options::default();
+        for (at, scheme) in schemes.iter().enumerate() {
+            let part = json!({"openapi": "3.2.0", "$self": file,
+                "info": {"title": "Part", "version": "1"},
+                "components": {"securitySchemes": {"key": scheme}}});
+            let uri = format!("https://files.example.test/{at}.json");
+            let part = ResourceInput::at(&uri, part.to_string().into_bytes()).unwrap();
+            options.resources.push(part);
+        }
+        OpenApi::new(options).unwrap()
+    };
+    let context = |credential: Value| json!({"security": [name], "credentials": {ORIGIN: {(name.clone()): credential}}});
+
+    // The scheme is sound: the challenge names it exactly in its data alone.
+    let src = source(KIND_32, &api("3.2.0"), None);
+    let seen = Seen::default();
+    let sound = provider(&[&key]).with_transport(host(seen.clone()));
+    for asked in [None, Some(json!({"security": [name]}))] {
+        let error = call(&sound, &src, "/mixed", "get", &["{}"], asked.as_ref()).await;
+        let asks = challenge(&error.unwrap_err());
+        assert!(
+            !asks["message"].as_str().unwrap().contains(SECRET),
+            "{asks}"
+        );
+        let branches = alternatives(&asks);
+        let branch = &branches[0];
+        assert_eq!(branch["title"], shown.as_str(), "{asks}");
+        let wants = &branch["properties"];
+        assert_eq!(wants["security"]["items"]["enum"], json!([name]), "{asks}");
+        let held = &wants["credentials"]["properties"][ORIGIN]["properties"];
+        assert!(held.get(&name).is_some(), "{asks}");
+    }
+    let binding = json!({"path": "/mixed", "method": "get"});
+    let wrong = context(json!(5));
+    let request = sdk::request(KIND_32, &src.data, &binding, Some(&wrong));
+    let (result, why) = sdk::diagnosed(&sound, request, &["{}"]).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+    let why = why.unwrap();
+    let refusal = sdk::openapi(&why).refusal().unwrap();
+    assert_eq!(refusal.code(), "credential-form-invalid");
+    let said = refusal.to_string();
+    assert!(said.contains(&shown) && !said.contains(SECRET), "{said}");
+    let token = |text: &str| text.replace('~', "~0").replace('/', "~1");
+    let target = format!("/credentials/{}/{}", token(ORIGIN), token(&name));
+    assert_eq!(refusal.remedy().target(), target);
+    assert!(seen.borrow().is_empty());
+    let right = context(json!("fixture-key"));
+    let sent = call(&sound, &src, "/mixed", "get", &["{}"], Some(&right));
+    assert!(sent.await.is_ok());
+    assert_eq!(seen.borrow()[0].header("x-one"), Some("fixture-key"));
+
+    // It lacks something, two documents claim the URI, or nothing answers to it, which every
+    // edition refuses.
+    let lacking = json!({"type": "apiKey", "in": "header"});
+    let query = json!({"type": "apiKey", "in": "header", "name": "no token"});
+    for (kind, version, schemes) in [
+        (KIND_32, "3.2.0", vec![&key]),
+        (KIND_32, "3.2.0", vec![&lacking]),
+        (KIND_32, "3.2.0", vec![&query]),
+        (KIND_32, "3.2.0", vec![&key, &lacking]),
+        (KIND_32, "3.2.0", vec![]),
+        (KIND_31, "3.1.2", vec![]),
+        (KIND_30, "3.0.4", vec![]),
+    ] {
+        let case = format!("{version} {schemes:?}");
+        let src = source(kind, &api(version), None);
+        let provider = provider(&schemes);
+        let pulled = sdk::pull_new(&provider, kind, &src.data)
+            .await
+            .ok()
+            .unwrap();
+        let result = sdk::result_json(&pulled.result);
+        assert!(!result.to_string().contains(SECRET), "{case}: {result}");
+        if schemes != [&key] {
+            assert!(result.to_string().contains(&shown), "{case}: {result}");
+            let provider = provider.with_transport(no_host());
+            let binding = json!({"path": "/alone", "method": "get"});
+            for context in [None, Some(context(json!("fixture-key")))] {
+                let request = sdk::request(kind, &src.data, &binding, context.as_ref());
+                let (result, why) = sdk::diagnosed(&provider, request, &["{}"]).await;
+                let error = result.unwrap_err();
+                let said = match why {
+                    Some(why) => {
+                        let refusal = sdk::openapi(&why).refusal().unwrap();
+                        assert!(!refusal.remedy().target().contains(SECRET), "{case}");
+                        refusal.to_string()
+                    }
+                    None => challenge(&error).to_string(),
+                };
+                assert!(said.contains(&shown), "{case}: {said}");
+                assert!(!said.contains(SECRET), "{case}: {said}");
+            }
+        }
+    }
 }
 
 /// The rule is OpenAPI 3.2's own, and only for those two causes: elsewhere such a login disables
@@ -731,9 +918,9 @@ async fn an_unread_declaration_is_named_before_a_missing_file() {
             "x-parts": {"a": {"$ref": "#/x-parts/b"}, "b": parameter("b"),
                 "c": {"$ref": "#/x-parts/d"}, "d": parameter("d"), "pad": "p".repeat(1 << 13)},
             "paths": {"/x": {"get": {"operationId": "send",
-                "parameters": [{"$ref": "#/x-parts/a"}, {"$ref": "#/x-parts/c"}],
-                "responses": {"200": {"description": "ok",
-                    "content": {"application/json": {"schema": {"$ref": file}}}}}}}}});
+                "parameters": [{"$ref": "#/x-parts/a"}, {"$ref": "#/x-parts/c"},
+                    {"in": "query", "name": "pet", "schema": {"$ref": file}}],
+                "responses": {"200": {"description": "ok"}}}}}});
         let mut options = Options::default();
         options.result_bytes = api.to_string().len();
         let provider = OpenApi::new(options).unwrap();

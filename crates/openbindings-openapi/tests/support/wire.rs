@@ -36,6 +36,10 @@ impl Wire {
 }
 pub type Seen = Rc<RefCell<Vec<Wire>>>;
 
+/// A host for calls that must be refused before anything is sent: it fails when it is called.
+pub fn no_host() -> impl Fn(PreparedRequest, Cancellation) -> std::future::Ready<Outcome> {
+    |_, _| panic!("a call that must be refused was sent")
+}
 pub fn host(
     seen: Seen,
 ) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {

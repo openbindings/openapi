@@ -419,7 +419,7 @@ SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds'
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 317 passes and 60 refusals, with 17 known differences,
+the 3.2 delta corpus's 394 vectors give 320 passes and 58 refusals, with 16 known differences,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
 and the 2.0 delta corpus's 318 vectors give 316 passes and 2 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
@@ -1614,7 +1614,10 @@ them and one branch. A single alternative is the schema itself. Bearer tokens an
 keys are `writeOnly` strings with a description of the credential. Basic asks for a
 plain string user name and a `writeOnly` string password. A declared server's branch is titled by its URL and carries the document's own
 `description` of it. Messages and other titles are fixed text whose only variable parts
-are canonical origins and scheme names; no response text and no secret appears. Every challenge is written
+are canonical origins and scheme names; no response text and no secret appears. A scheme's
+name can be a URI in OpenAPI 3.2 (OA32-022). A title and a message then show it without its
+userinfo and with the values of its query masked, while `security` and `credentials` in the
+schema hold it exactly, since an answer has to repeat it. Every challenge is written
 incrementally within `Options.result_bytes`; one that would not fit refuses with
 `ERR_REFUSED` and is never offered truncated.
 
@@ -1929,12 +1932,12 @@ context challenge appear in its schema.
 
 | Kind | Target |
 | --- | --- |
-| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. |
+| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. A member name in it that is a URI is shown without userinfo. |
 | `sourceData` | JSON Pointer relative to the affected source's `data` value. Prefix it with the pointer to that source's `data` to locate it in the OBI document. |
 | `bindingData` | JSON Pointer relative to the affected binding's `data` value. Prefix it with the pointer to that binding's `data` to locate it in the OBI document. |
 | `obiDocument` | JSON Pointer relative to the OBI document, for example a held operation, schema, or binding key. |
 | `input` | JSON Pointer relative to the call's input value. A slot filled by a member map points into the input that the caller supplies. |
-| `context` | JSON Pointer relative to the context object for this invocation. |
+| `context` | JSON Pointer relative to the context object for this invocation. It is exact, since the host sets the value there. A scheme's name in it can be a URI with userinfo (OA32-022), so do not show it; the message has a form to show. |
 | `resource` | Resource URI or authored reference when a retrieval base is missing. |
 | `ruledLimit` | Rule identifier for a limit fixed by the kind. The diagnostic names what the limit stops. |
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |
