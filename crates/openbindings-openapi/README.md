@@ -1723,7 +1723,8 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   `Accept` header parameter is sent in its place until a redirect leaves the
   destination's origin. Later requests carry the field (OA20-032, OA20-041). A required
   parameter with no value is sent as the field, or as `*/*` where there is none, and a pull
-  makes its member optional.
+  makes its member optional. All of this holds for an array parameter too, whatever its
+  `collectionFormat`.
 - **File replies.** Where the response a status selects declares a `schema` whose root
   `type` is `file`, directly or through references, the content is its octets in Base64
   whatever its `Content-Type`, in a mapped failure too. `responseMedia` is still compared

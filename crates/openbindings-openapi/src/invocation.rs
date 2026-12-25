@@ -2355,6 +2355,17 @@ fn form_body(
     )
 }
 
+/// The value with which the Swagger 2.0 header parameter `Accept` is sent as `line`. For an
+/// array it is `line` split at the separator that joins the items again, so that no item holds
+/// it (OA20-025).
+fn accept_value(line: &str, profile: &analysis::Profile) -> serde_json_compat::Value {
+    let slot = ("header", "accept".to_owned());
+    match (profile.swagger_arrays.get(&slot)).and_then(|array| array.delimiter) {
+        Some(delimiter) => line.split(delimiter).collect(),
+        None => line.into(),
+    }
+}
+
 fn acceptance(
     operation: &dynamic_openapi_client::Operation,
     profile: &analysis::Profile,
@@ -2487,8 +2498,8 @@ fn prepare_request<T>(
             let line = accept
                 .as_ref()
                 .map(|line| String::from_utf8_lossy(line.value()));
-            let text = serde_json_compat::Value::from(line.as_deref().unwrap_or("*/*"));
-            Ok::<_, Stop>(JsonValue::parse(text.to_string()).expect("JSON text"))
+            let text = accept_value(line.as_deref().unwrap_or("*/*"), profile).to_string();
+            Ok::<_, Stop>(JsonValue::parse(text).expect("JSON text"))
         })
         .transpose()?;
     // With `generated`, a supplied Swagger 2.0 `Accept` parameter gives way to the kind's field.
@@ -2512,8 +2523,8 @@ fn prepare_request<T>(
         // A Swagger 2.0 `Accept` parameter's value goes in place of the field (OA20-032).
         let replaced = profile.kind == Kind::Swagger20 && native.gives_header("accept");
         if generated && let Some(accept) = acceptance(&unit.operation, profile, &data)? {
-            let text = serde_json_compat::Value::from(String::from_utf8_lossy(accept.value()));
-            native.accept = request::client_value(&text.to_string(), &options.limits).ok();
+            let text = accept_value(&String::from_utf8_lossy(accept.value()), profile).to_string();
+            native.accept = request::client_value(&text, &options.limits).ok();
         }
         let input = unit.operation.request().cancellation(cancellation.clone());
         let (mut input, mut totals) = request::parameters(
@@ -2703,8 +2714,7 @@ fn prepare_request<T>(
         };
         request::protect_credentials(stop, data.input, value, profile)
     })?;
-    // Only a declaration that cannot hold the field's text, an array for one, fails here. A
-    // later request to another origin then has no `Accept`.
+    // Where this fails, a later request to another origin has no `Accept`.
     let generated_accept = withheld
         .then(|| prepare(true).ok().map(|(request, _, _)| request))
         .flatten();

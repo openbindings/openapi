@@ -16,6 +16,8 @@
 
 - Send a required Swagger 2.0 `Accept` header without a value as the types the operation
   produces, or `*/*` (OA20-032, OA20-041). Pull makes its member optional. The call was refused.
+  An array parameter takes the same types whatever its `collectionFormat`, and after a
+  redirect to another origin too, where the header was lost before.
 
 - Refuse a Swagger 2.0 `host` that is no host with an optional port as an unusable server that a
   caller's `baseUrl` replaces (OA20-033, OA31-088), and name `/host` in the message.
