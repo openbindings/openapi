@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package both crates without compiling them, and check the license and notices each carries."""
+"""Package the crates without compiling them, and check the license and notices each carries."""
 from pathlib import Path
 import json
 import posixpath
@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALUATOR = "openbindings-jsonata"
-CRATES = [EVALUATOR, "openbindings-openapi"]
+CRATES = [EVALUATOR, "openbindings-openapi", "openbindings-openapi-exposure"]
 
 
 class Packages(unittest.TestCase):
