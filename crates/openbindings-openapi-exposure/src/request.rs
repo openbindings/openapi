@@ -90,10 +90,13 @@ impl Exposed {
         body: &[u8],
         limits: JsonLimits,
     ) -> Result<Option<JsonValue>, Refused> {
-        let held = self.holds(path).ok_or(Refused {
-            at: At::Path,
-            status: StatusCode::NOT_FOUND,
-            message: "nothing stands at this address".into(),
+        let held = self.holds(path).ok_or_else(|| {
+            let mut why = Refused::new(At::Path, "nothing stands at this address");
+            // Where 404 comes with a value, a caller would read this as one.
+            if !self.place.outcomes.contains(&404) {
+                why.status = StatusCode::NOT_FOUND;
+            }
+            why
         })?;
         let mut held = held.into_iter();
         let query = self.query(request)?;
@@ -108,7 +111,7 @@ impl Exposed {
             let texts: Vec<_> = match slot.at {
                 At::Path => {
                     let raw = held.next().expect("as many as the path has fields");
-                    vec![decoded(raw).ok_or_else(|| no("is not UTF-8"))?]
+                    vec![decoded(raw).ok_or_else(|| no("is no percent-encoded UTF-8"))?]
                 }
                 At::Query => query
                     .iter()
@@ -196,7 +199,7 @@ impl Exposed {
             let text = |raw: &str| decoded(&raw.replace('+', " "));
             let pair = text(name)
                 .zip(text(value))
-                .ok_or_else(|| Refused::new(At::Query, "the query is not UTF-8"))?;
+                .ok_or_else(|| Refused::new(At::Query, "the query is no percent-encoded UTF-8"))?;
             if !self
                 .slots
                 .iter()
@@ -310,13 +313,15 @@ impl Exposed {
             ))),
         }
     }
-    /// Whether the description tells callers of this failure.
+    /// Whether the description tells callers of this failure. A status that comes with a
+    /// value is none, whatever range is stated beside it.
     pub fn declares(&self, status: StatusCode) -> bool {
         let own = || {
             refusals(self.body != Body::Nothing, !self.place.except.is_empty())
                 .any(|(own, _)| own == status.as_u16())
         };
-        self.place.declares(status.as_u16()) || own()
+        !self.place.outcomes.contains(&status.as_u16())
+            && (self.place.declares(status.as_u16()) || own())
     }
     /// A failure before the first value, in the host's own words.
     pub fn failure(

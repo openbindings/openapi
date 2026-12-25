@@ -253,6 +253,17 @@ impl Check<'_> {
             ),
         }
     }
+    /// Refuses a member that is not found: the author's slip, or out of this package's sight.
+    fn unnamed(&mut self, shape: &Shape, member: &str, slip: String) {
+        match shape
+            .hidden
+            .as_ref()
+            .filter(|_| !shape.members.contains_key(member))
+        {
+            Some(why) => self.no(Limit::Package, format!("{member} is not found: {why}")),
+            None => self.no(Limit::Mapping, slip),
+        }
+    }
     fn slot(&mut self, shape: &Shape, slots: &mut Vec<Slot>, at: At, wire: &str, member: &str) {
         let same = |a: &str, b: &str| a == b || (at == At::Header && a.eq_ignore_ascii_case(b));
         if slots
@@ -289,8 +300,9 @@ impl Check<'_> {
                 );
             }
             None => {
-                return self.no(
-                    Limit::Mapping,
+                return self.unnamed(
+                    shape,
+                    member,
                     format!("the input's schema does not name {member}"),
                 );
             }
@@ -378,8 +390,9 @@ impl Check<'_> {
             };
             match slots.iter_mut().find(text) {
                 Some(slot) => slot.except.extend(texts.iter().cloned()),
-                None => self.no(
-                    Limit::Mapping,
+                None => self.unnamed(
+                    &shape,
+                    member,
                     format!("it excepts texts of {member}, which is no text in the path"),
                 ),
             }
@@ -387,7 +400,7 @@ impl Check<'_> {
         let body = self.body(&place, &method, &shape, &mut slots);
         self.statuses(&place, body != Body::Nothing);
         // Then a request that says nothing stands for two calls.
-        let open = !shape.none && shape.required.is_empty();
+        let open = !shape.none && shape.required.is_empty() && shape.hidden.is_none();
         let nothing_is_empty = open && !matches!(body, Body::Rest | Body::Whole);
         if nothing_is_empty {
             self.loss(Loss::NoInput, "a call without input arrives with {}");
@@ -395,10 +408,10 @@ impl Check<'_> {
         let void = operation
             .output()
             .is_some_and(|it| it.json().view().as_bool() == Some(false));
-        if void && place.stream.is_some() {
+        if void && (place.stream.is_some() || !place.outcomes.is_empty()) {
             self.no(
                 Limit::Mapping,
-                "it is said to give several values, and its output allows none",
+                "it is said to give several values, or one with a failure status, and its output allows none",
             );
         }
         let placed = |name: &String| slots.iter().any(|slot| slot.member == *name);
@@ -451,8 +464,9 @@ impl Check<'_> {
         };
         if let Body::Member(member) = &body {
             if self.tried.contains(member) || !shape.members.contains_key(member) {
-                self.no(
-                    Limit::Mapping,
+                self.unnamed(
+                    shape,
+                    member,
                     format!("{member} is no member that the body can hold alone"),
                 );
             }
@@ -465,7 +479,18 @@ impl Check<'_> {
             );
         }
         if matches!(body, Body::Rest | Body::Whole) {
-            if body == Body::Rest && !shape.object {
+            if let Some(why) = shape
+                .hidden
+                .as_ref()
+                .filter(|_| body == Body::Rest && !shape.object)
+            {
+                self.no(
+                    Limit::Package,
+                    format!(
+                        "its members are spread over the request, and not all can be seen: {why}"
+                    ),
+                );
+            } else if body == Body::Rest && !shape.object {
                 self.no(
                     Limit::Kind,
                     "its members are spread over the request, and its input need not be an object",
@@ -477,7 +502,11 @@ impl Check<'_> {
                 body
             };
         }
-        if let Some(why) = shape.unseen.as_ref().filter(|_| !shape.none) {
+        let any = (!shape.object).then(|| match shape.stands_at {
+            None => "the operation states no input".to_owned(),
+            Some(_) => "the input need not be an object".to_owned(),
+        });
+        if let Some(why) = shape.hidden.clone().or(any).filter(|_| !shape.none) {
             self.no(
                 Limit::Package,
                 format!("not all members of its input can be seen, so none may be missed: {why}"),
@@ -543,8 +572,18 @@ impl Check<'_> {
         for (key, _) in &place.fails {
             let range = matches!(&**key, "4XX" | "5XX" | "default");
             let status = key.parse::<u16>().is_ok_and(|status| {
-                (400..600).contains(&status) && !place.outcomes.contains(&status)
+                // As OpenAPI writes it, so neither `+404` nor `0404`.
+                (400..600).contains(&status) && key.len() == 3 && !place.outcomes.contains(&status)
             });
+            // The exact status is read before a range, by OpenAPI and by the kind. So this
+            // is allowed, and `Exposed::declares` keeps failures away from that status.
+            for status in place.outcomes.iter().filter(|_| range) {
+                if covers(key, *status) {
+                    self.note(format!(
+                        "{status} comes with a value, so no failure stated by {key} can have it"
+                    ));
+                }
+            }
             if !range && !status {
                 self.no(Limit::Mapping, format!("{key} is no failure: a status from 400 to 599, 4XX, 5XX or default, and not one of its values"));
             }
@@ -581,8 +620,11 @@ pub(crate) fn refusals(has_body: bool, excepts: bool) -> impl Iterator<Item = (u
 impl Place {
     /// Whether one of the stated failures covers this status.
     pub(crate) fn declares(&self, status: u16) -> bool {
-        let range = format!("{}XX", status / 100);
-        let covers = |key: &str| key == "default" || key == range || key == status.to_string();
-        self.fails.iter().any(|(key, _)| covers(key))
+        self.fails.iter().any(|(key, _)| covers(key, status))
     }
+}
+
+/// Whether a key of an OpenAPI Responses Object speaks of this status.
+fn covers(key: &str, status: u16) -> bool {
+    key == "default" || key == format!("{}XX", status / 100) || key == status.to_string()
 }

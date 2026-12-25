@@ -120,6 +120,7 @@ impl Place {
     }
     /// A value of the operation that is answered with a status from 400 on, such as a "not
     /// found" that its output declares. A caller receives it as a value, not as a failure.
+    /// So nothing else at this address may be answered with this status, not even by a proxy.
     pub fn outcome(mut self, status: u16) -> Self {
         self.outcomes.push(status);
         self

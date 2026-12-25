@@ -119,11 +119,14 @@ impl Host {
             Gives::Outcome(status, given) => {
                 one.outcome(StatusCode::from_u16(*status).unwrap(), &value(given))
             }
-            Gives::Fails(status) => one.failure(
-                StatusCode::from_u16(*status).unwrap(),
-                "text/plain",
-                b"no".into(),
-            ),
+            // The next status where the crate lets no failure have this one.
+            Gives::Fails(status) => {
+                let fails = |status: u16| {
+                    let status = StatusCode::from_u16(status).unwrap();
+                    one.failure(status, "application/json", br#"{"error":"down"}"#.into())
+                };
+                fails(*status).or_else(|_| fails(status + 1))
+            }
             Gives::Many(values, whole) => {
                 let start = one.start().unwrap();
                 return (

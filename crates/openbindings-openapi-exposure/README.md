@@ -72,7 +72,7 @@ description calls it, because that name is not sent.
 | Path, query, header | A string, number, integer or boolean. In the query also a list of one of them, as a repeated name |
 | Body | JSON: the whole input, one member (`Place::body`), or every member without another place. With POST, PUT or PATCH and no member placed elsewhere, the whole input is the body at any path: `Place::at("POST", "/orders")`. A call without input then has no body, and `{}` has the body `{}` |
 | Success | One JSON value, no value, or several as JSON Lines or server-sent events. The author chooses each status |
-| Failure | Refusals here are 400, 404 and 415. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares |
+| Failure | Refusals here are 400, 404 and 415. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares. No failure can have that status here, though a range such as `4XX` or `default` may stand beside it |
 | Sign-in | The host's own Security Scheme Object. A key stands in a header |
 
 `Unfit` gives every other shape a reason and says whose limit it is: OpenAPI's, the kind's, this
@@ -85,6 +85,7 @@ adapter and not written or served here.
   outside the query and the body, and lists in any form but a repeated name
 - a part of a path that mixes text and a field, such as `{id}.json`
 - a member in two places, or a constant that the caller does not see
+- a place for a member that the input's schema names only under `allOf`, `anyOf` and the like
 - forms, multipart, files, and text or binary as a body or a result
 - HEAD, OPTIONS and TRACE. An answer to HEAD has no content and so carries no result. A host can answer
   it as its GET, without the content. The other two call no operation
@@ -97,6 +98,10 @@ adapter and not written or served here.
 is no way to pass it in: bring it into the document's `schemas` first. An absolute reference stays in the
 OBI for callers as it is, the OpenAPI document leaves that schema out, and `notes` says so. A
 member can stand in the path, query or header only if its type can be read in the document.
+
+**What the OpenAPI document cannot repeat of a schema** stands in the OBI, and `notes` names it. If
+members have places of their own, what the input says of all of them together is left out, such as
+`oneOf` or `minProperties`. The remaining body keeps `additionalProperties` and `propertyNames`.
 
 ## What is refused, accepted and named
 

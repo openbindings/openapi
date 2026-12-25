@@ -50,7 +50,16 @@ impl Scalar {
 pub(crate) fn segment(key: &str) -> String {
     utf8_percent_encode(key, UNRESERVED).to_string()
 }
+/// Nothing where a percent sign has no two hex digits (RFC 3986 section 2.1), or where the
+/// octets are not UTF-8.
 pub(crate) fn decoded(raw: &str) -> Option<String> {
+    let hex = |rest: &str| {
+        let two = rest.as_bytes().get(..2);
+        two.is_some_and(|two| two.iter().all(u8::is_ascii_hexdigit))
+    };
+    if !raw.split('%').skip(1).all(hex) {
+        return None;
+    }
     percent_decode_str(raw).decode_utf8().ok().map(Into::into)
 }
 /// An object whose members keep the texts they have.

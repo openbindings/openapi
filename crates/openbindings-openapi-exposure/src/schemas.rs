@@ -13,6 +13,12 @@ pub(crate) fn untoken(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 
+/// Whether a place is this one or lies in it.
+fn within(place: &str, outer: &str) -> bool {
+    let rest = place.strip_prefix(outer);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// A copy, or nothing where the copy would not be the same.
 pub(crate) fn exact(document: &Document, pointer: &str) -> Option<Value> {
     let value = document.value().at(pointer)?.to_owned();
@@ -100,7 +106,7 @@ impl Schemas {
         }
         let places = used.iter().map(|name| format!("/schemas/{name}"));
         for place in places.chain([pointer.to_owned()]) {
-            let own = |root: &String| root.starts_with(&place) || place.starts_with(root);
+            let own = |root: &String| within(root, &place) || within(&place, root);
             if self.named.iter().any(own) {
                 return Err("a schema has an $id of its own".into());
             }

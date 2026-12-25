@@ -206,6 +206,59 @@ async fn one_value_none_and_an_outcome_stay_apart() {
     assert_eq!(seen("never", "{}", Gives::One(None)).await, good(&[]));
 }
 
+/// A range or `default` beside a status that comes with a value. The kind reads the exact
+/// status first, so a failure with it would be a success for the caller.
+#[tokio::test]
+async fn a_failure_never_arrives_as_a_value() {
+    let status = |code: u16| http::StatusCode::from_u16(code).unwrap();
+    let at = || Place::at("GET", "/orders/{id}").outcome(404);
+    // The same where a success holds several values.
+    for (range, place) in [
+        ("4XX", at()),
+        ("default", at()),
+        ("4XX", at().events()),
+        ("default", at().lines()),
+    ] {
+        let place = place.fails(range, json!({"description": "It did not work"}));
+        let all = set(&shop(), vec![("getOrder", place)]).unwrap();
+        let described = all.describe(&address()).unwrap();
+        let said = format!("404 comes with a value, so no failure stated by {range} can have it");
+        assert!(
+            described.notes.iter().any(|note| note.contains(&said)),
+            "{:?}",
+            described.notes
+        );
+        let id = Some(r#"{"id":"7"}"#);
+        let host = Host::new(&all, Gives::Fails(404));
+        let failed = call(&host, &described, "getOrder", id).await;
+        let error = Some("openbindings.openapi.status".to_owned());
+        assert_eq!(
+            failed,
+            Seen {
+                values: vec![],
+                error
+            }
+        );
+        let host = Host::new(&all, Gives::Outcome(404, json!({"gone": true})));
+        let value = call(&host, &described, "getOrder", id).await;
+        assert_eq!(
+            value,
+            Seen {
+                values: vec![r#"{"gone":true}"#.into()],
+                error: None
+            }
+        );
+
+        let one = all.get("getOrder").unwrap();
+        assert!(!one.declares(status(404)) && one.declares(status(405)));
+        assert!(one.failure(status(404), "text/plain", vec![]).is_err());
+        // Nor may a refusal have it, where a host brings a request to the wrong operation.
+        let request = get(http::Method::GET, "/x");
+        let why = one.decode(&request, "/elsewhere", b"", Default::default());
+        assert_eq!(why.unwrap_err().status, status(400));
+    }
+}
+
 /// Values that an evaluator could unwrap or drop.
 #[tokio::test]
 async fn several_values_arrive_one_by_one_and_a_cut_is_a_failure() {
@@ -307,8 +360,129 @@ fn the_body_is_described_without_the_members_that_stand_elsewhere() {
     let note = json!({"type": ["string", "null"]});
     assert_eq!(
         *body,
-        json!({"type": "object", "properties": {"lines": {"type": "array"}, "note": note}, "required": ["lines"]})
+        json!({"type": "object", "properties": {"lines": {"type": "array"}, "note": note}, "required": ["lines"], "additionalProperties": false})
     );
+}
+
+/// What the OpenAPI document can say of a schema it says, and it names the rest.
+#[tokio::test]
+async fn no_part_of_a_schema_is_left_out_silently() {
+    let text = json!({"type": "string"});
+    let with = |more: Value| {
+        let mut input = object(
+            json!({"id": {"$ref": "#/schemas/Id"}, "note": text}),
+            &["id"],
+        );
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"input": input})
+    };
+    let document = conformant(&json!({
+        "openbindings": "0.2.0", "name": "Shop",
+        "schemas": {"Id": {"type": "string", "maxLength": 9}, "Big": {"type": "object", "properties": {"id": {"$ref": "#/schemas/Id"}}}},
+        "operations": {
+            "one": {"input": object(json!({"id": {"$ref": "#/schemas/Id"}, "b": {"$ref": "#/schemas/Big"}}), &["id", "b"])},
+            "far": {"input": object(json!({"id": text, "b": {"$ref": "https://schemas.example/b"}}), &["id", "b"])},
+            "rest": with(json!({"title": "T", "propertyNames": {"maxLength": 9}, "minProperties": 2, "oneOf": [true]})),
+            "patterns": with(json!({"patternProperties": {"^x": text}})),
+            "query": with(json!({"maxProperties": 1})),
+            "watch": {"input": false, "output": {"$ref": "#/schemas/Big"}},
+        }
+    }));
+    let places = vec![
+        ("one", Place::at("PUT", "/one/{id}").body("b")),
+        ("far", Place::at("PUT", "/far/{id}").body("b")),
+        ("rest", Place::at("POST", "/rest/{id}")),
+        ("patterns", Place::at("POST", "/patterns/{id}")),
+        ("query", Place::at("GET", "/query")),
+        ("watch", Place::at("GET", "/watch").events()),
+    ];
+    let all = set(&document, places).unwrap();
+    let described = all.describe(&address()).unwrap();
+    let paths = &described.openapi["paths"];
+    let body = |of: &Value| of["requestBody"]["content"]["application/json"]["schema"].clone();
+    let id = json!({"$ref": "#/components/schemas/Id"});
+    let one = &paths["/one/{id}"]["put"];
+    assert_eq!(
+        (&one["parameters"][0]["schema"], body(one)),
+        (&id, json!({"$ref": "#/components/schemas/Big"}))
+    );
+    let schemas = &described.openapi["components"]["schemas"];
+    assert!(schemas["Id"]["maxLength"] == 9 && schemas["Big"]["properties"]["id"] == id);
+    let note = json!({"note": text});
+    assert_eq!(
+        body(&paths["/rest/{id}"]["post"]),
+        json!({"type": "object", "properties": note, "additionalProperties": false, "propertyNames": {"maxLength": 9}})
+    );
+    assert_eq!(
+        body(&paths["/patterns/{id}"]["post"]),
+        json!({"type": "object", "properties": note})
+    );
+    let named = |start: &str, words: &[&str]| {
+        let mut notes = described
+            .notes
+            .iter()
+            .filter(|note| note.starts_with(start));
+        assert!(
+            notes.any(|note| note.contains("not in the OpenAPI document")
+                && words.iter().all(|word| note.contains(word))),
+            "{start} {words:?}: {:?}",
+            described.notes
+        );
+    };
+    named("far: b", &["https://schemas.example/b"]);
+    named("rest: ", &["title", "minProperties", "oneOf"]);
+    named("patterns: ", &["patternProperties", "additionalProperties"]);
+    named("query: ", &["maxProperties"]);
+    named("watch: ", &["each value"]);
+    let left = |note: &&String| note.contains("not in the OpenAPI document");
+    assert_eq!(
+        described.notes.iter().filter(left).count(),
+        5,
+        "{:?}",
+        described.notes
+    );
+    let input = r#"{"b":{"id":"x"},"id":"7"}"#;
+    assert_eq!(
+        travels(&all, "one", Some(input)).await,
+        Ok(Some(input.into()))
+    );
+}
+
+/// One schema has an identifier of its own, and the name of the other only begins alike.
+#[test]
+fn like_names_are_not_taken_for_one_another() {
+    for (whole, own) in [("Big", "BigOther"), ("BigOther", "Big")] {
+        let document = conformant(&json!({
+            "openbindings": "0.2.0", "name": "Shop",
+            "schemas": {
+                (whole): {"type": "object"},
+                (own): {"$id": "https://schemas.example/own", "$ref": "#/$defs/a", "$defs": {"a": {"type": "string"}}},
+            },
+            "operations": {
+                "one": {"output": {"$ref": format!("#/schemas/{whole}")}},
+                "two": {"output": {"$ref": format!("#/schemas/{own}")}},
+            },
+        }));
+        let places = vec![("one", Place::usual("one")), ("two", Place::usual("two"))];
+        let described = set(&document, places)
+            .unwrap()
+            .describe(&address())
+            .unwrap();
+        let schemas = described.openapi["components"]["schemas"]
+            .as_object()
+            .unwrap();
+        assert_eq!(schemas.keys().collect::<Vec<_>>(), [whole]);
+        let named = |of: &str| {
+            described
+                .notes
+                .iter()
+                .any(|note| note.starts_with(of) && note.contains("$id"))
+        };
+        assert!(!named("one: ") && named("two: "), "{:?}", described.notes);
+    }
 }
 
 /// An item with line ends between its tokens, and a number no double holds.
@@ -384,6 +558,13 @@ fn requests_that_say_no_input_are_refused_with_a_declared_status() {
             .decode(&get(http::Method::GET, target), "/orders", b"", limits())
             .unwrap_err()
     };
+    let path = |path: &str| {
+        let parts = get(http::Method::GET, "/x");
+        let Found::One(one) = all.find(&parts.method, path) else {
+            panic!("{path} is an order's address")
+        };
+        one.decode(&parts, path, b"", limits()).unwrap_err()
+    };
     let order = |body: &[u8], media: &str| {
         let one = all.get("placeOrder").unwrap();
         one.decode(&post("/x", media), "/shops/s/orders", body, limits())
@@ -395,6 +576,13 @@ fn requests_that_say_no_input_are_refused_with_a_declared_status() {
         (search("/x?limit=1&limit=2"), 400),
         (search("/x?SECRET=1"), 400),
         (search("/x?tag=%ff"), 400),
+        (search("/x?tag=%ZZ"), 400),
+        (search("/x?tag=a%4"), 400),
+        (search("/x?%ZZ=1"), 400),
+        (path("/orders/%ff"), 400),
+        (path("/orders/%ZZ"), 400),
+        (path("/orders/a%"), 400),
+        (path("/orders/%%341"), 400),
         (order(b"{", json), 400),
         (order(b"[1]", json), 400),
         (order(b"", json), 400),

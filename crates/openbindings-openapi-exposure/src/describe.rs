@@ -6,6 +6,7 @@ use crate::{
     place::{Body, Stream},
     request::{At, REASON},
     schemas::{Schemas, exact, token, untoken},
+    shape::keywords,
     text::object,
 };
 use openbindings::{ConformantDocument, Document, JsonRef};
@@ -214,6 +215,16 @@ struct Writer<'a> {
     components: BTreeSet<String>,
 }
 
+/// What a description with places repeats of an input object. `propertyNames` and
+/// `additionalProperties` have nothing to say where no other member can come.
+const REPEATED: [&str; 5] = [
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "propertyNames",
+];
+
 impl Writer<'_> {
     /// A copy of a schema for the OpenAPI document, which also needs what it refers to.
     fn schema(&mut self, pointer: &str, what: &str) -> Option<Value> {
@@ -234,14 +245,31 @@ impl Writer<'_> {
         }
         copy.ok()
     }
-    /// One member's own schema, where it needs nothing beside it.
-    fn member(&self, one: &Exposed, member: &str) -> Option<Value> {
+    /// One member's own schema.
+    fn member(&mut self, one: &Exposed, member: &str) -> Option<Value> {
         let own = format!("{}/properties/{}", one.input.as_ref()?, token(member));
-        self.schemas
-            .portable(&own)
-            .ok()
-            .filter(BTreeSet::is_empty)?;
-        exact(&self.moved, &own)
+        self.schema(&own, &format!("{}: {member}", one.key))
+    }
+    /// Names what the input says of all its members together, which no part of a request can say.
+    fn conditions(&mut self, one: &Exposed) {
+        let input = one
+            .input
+            .as_ref()
+            .and_then(|at| self.document.value().at(at));
+        let Some(input) = input else { return };
+        // Without its patterns, `additionalProperties` would mean other members.
+        let patterns = one.body == Body::Rest && input.get("patternProperties").is_some();
+        let left = keywords(input).filter(|name| {
+            !REPEATED.contains(&&**name) || (patterns && name == "additionalProperties")
+        });
+        let left: Vec<_> = left.collect();
+        if !left.is_empty() {
+            self.notes.push(format!(
+                "{}: the input's {} is in the OBI and not in the OpenAPI document, as the members stand in places of their own",
+                one.key,
+                left.join(", ")
+            ));
+        }
     }
 
     fn operation(&mut self, one: &Exposed) -> Value {
@@ -268,7 +296,7 @@ impl Writer<'_> {
             described["parameters"] = parameters.into();
         }
         let schema = match &one.body {
-            Body::Nothing => return described,
+            Body::Nothing => None,
             Body::Whole => self.schema(
                 &format!("/operations/{}/input", token(&one.key)),
                 &format!("{}: the input", one.key),
@@ -280,6 +308,12 @@ impl Writer<'_> {
             Body::Rest => Some(self.rest(one)),
             Body::Member(member) => self.member(one, member),
         };
+        if !one.slots.is_empty() || matches!(one.body, Body::Member(_)) {
+            self.conditions(one);
+        }
+        if one.body == Body::Nothing {
+            return described;
+        }
         described["requestBody"] = json!({"required": one.body_required, "content": {"application/json": content(schema)}});
         described
     }
@@ -299,11 +333,16 @@ impl Writer<'_> {
             .filter_map(|member| Some(member.name.as_str()?.into_owned()))
             .filter(|name| !placed(name))
         {
-            let copy = self.schema(
-                &format!("{at}/properties/{}", token(&name)),
-                &format!("{}: {name}", one.key),
-            );
-            rest["properties"][name] = copy.unwrap_or(json!({}));
+            rest["properties"][&name] = self.member(one, &name).unwrap_or(json!({}));
+        }
+        for name in ["additionalProperties", "propertyNames"] {
+            if name == "additionalProperties" && input.get("patternProperties").is_some() {
+                continue; // Named in `conditions`.
+            }
+            let what = format!("{}: the input's {name}", one.key);
+            if let Some(copy) = self.schema(&format!("{at}/{name}"), &what) {
+                rest[name] = copy;
+            }
         }
         let required = input
             .get("required")
@@ -327,6 +366,13 @@ impl Writer<'_> {
             &format!("/operations/{}/output", token(&one.key)),
             &format!("{}: the output", one.key),
         );
+        if one.several() && output.is_some() {
+            // OpenAPI 3.1 has no word for the schema of one of them.
+            self.notes.push(format!(
+                "{}: what each value is stands in the OBI and not in the OpenAPI document",
+                one.key
+            ));
+        }
         if !self.at.own_reading {
             for (status, text) in refusals(one.body != Body::Nothing, !one.place.except.is_empty())
             {
@@ -346,7 +392,6 @@ impl Writer<'_> {
             return all;
         }
         all[place.success.to_string()] = match place.stream {
-            // OpenAPI 3.1 has no word for the schema of one of them.
             Some(stream) => {
                 json!({"description": "Each value of the operation as it comes. An answer that is cut off is a failure", "content": {(stream.media()): {}}})
             }

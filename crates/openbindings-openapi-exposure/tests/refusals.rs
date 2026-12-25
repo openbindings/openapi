@@ -127,6 +127,23 @@ fn each_shape_is_refused_by_name() {
         "400 refuses a request here",
         PART,
     );
+    for (key, place) in [
+        ("+409", get()),
+        ("0409", get()),
+        ("409", get().outcome(409)),
+    ] {
+        says(
+            &refused(with(text()), place.fails(key, json!({}))),
+            &format!("{key} is no failure"),
+            MAPPING,
+        );
+    }
+    let never = document(json!({"one": {"input": false, "output": false}}));
+    says(
+        &reasons(set(&never, vec![("one", get().outcome(404))])),
+        "its output allows none",
+        MAPPING,
+    );
     says(
         &refused(with(text()), get().fails("200", json!({}))),
         "200 is no failure",
@@ -146,6 +163,34 @@ fn each_shape_is_refused_by_name() {
         &refused(with(text()), Place::usual("one").except("a", &["b"])),
         "which is no text in the path",
         MAPPING,
+    );
+}
+
+/// The kind could carry these members. It is this package that does not look for them.
+#[test]
+fn members_out_of_sight_are_a_limit_of_this_package() {
+    let all = json!([object(json!({"a": {"type": "string"}, "b": {}}), &["a"])]);
+    let put = || Place::at("PUT", "/x/{a}");
+    let bare = refused(json!({"allOf": all}), put());
+    says(&bare, "a is not found: the schema uses allOf", PART);
+    says(&bare, "not all can be seen: the schema uses allOf", PART);
+    let typed = json!({"type": "object", "allOf": all});
+    let typed = [
+        refused(typed.clone(), put().except("a", &["x"])),
+        refused(typed, Place::at("PUT", "/x").body("a")),
+    ]
+    .join("\n");
+    says(&typed, "a is not found: the schema uses allOf", PART);
+    assert!(
+        bare.lines()
+            .chain(typed.lines())
+            .all(|line| line.ends_with(PART)),
+        "{bare}\n{typed}"
+    );
+    says(
+        &refused(json!(true), put()),
+        "its input need not be an object",
+        KIND,
     );
 }
 

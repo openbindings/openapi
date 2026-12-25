@@ -24,12 +24,13 @@ pub(crate) struct Shape {
     pub none: bool,
     /// No member beyond those named.
     pub closed: bool,
-    /// Why something else in the schema could name or ask for a member.
-    pub unseen: Option<String>,
+    /// Where this package does not look, though members could be named or asked for there.
+    pub hidden: Option<String>,
     /// Where the schema stands, once references are followed.
     pub stands_at: Option<String>,
 }
 
+/// Annotations, which ask for nothing.
 const SAYS_NOTHING: [&str; 9] = [
     "title",
     "description",
@@ -76,11 +77,15 @@ fn follow(document: &ConformantDocument, mut at: String) -> Result<String, Strin
     Err("references go in a circle".into())
 }
 
+/// The names of everything a schema says.
+pub(crate) fn keywords(schema: JsonRef<'_>) -> impl Iterator<Item = String> {
+    let all = schema.members().into_iter().flatten();
+    all.filter_map(|member| Some(member.name.as_str()?.into_owned()))
+}
+
 /// A keyword that says something, and is none of these.
 fn other_than(schema: JsonRef<'_>, known: &[&str]) -> Option<String> {
-    let names = schema.members().into_iter().flatten();
-    let mut names = names.filter_map(|member| Some(member.name.as_str()?.into_owned()));
-    names.find(|name| !known.contains(&&**name) && !SAYS_NOTHING.contains(&&**name))
+    keywords(schema).find(|name| !known.contains(&&**name) && !SAYS_NOTHING.contains(&&**name))
 }
 
 /// The one type a schema states beside `null`, and whether it allows `null`.
@@ -138,12 +143,8 @@ impl Member {
 impl Shape {
     pub fn read(document: &ConformantDocument, key: &str) -> Self {
         let start = format!("/operations/{}/input", token(key));
-        let unseen = |why: String| Self {
-            unseen: Some(why),
-            ..Self::default()
-        };
         let Some(input) = document.value().at(&start) else {
-            return unseen("the operation states no input".into());
+            return Self::default();
         };
         if input.as_bool() == Some(false) {
             return Self {
@@ -154,7 +155,12 @@ impl Shape {
         }
         let at = match follow(document, start) {
             Ok(at) => at,
-            Err(why) => return unseen(why),
+            Err(why) => {
+                return Self {
+                    hidden: Some(why),
+                    ..Self::default()
+                };
+            }
         };
         let schema = document.value().at(&at).expect("followed");
         let object = schema
@@ -171,10 +177,7 @@ impl Shape {
                 .get("additionalProperties")
                 .and_then(|it| it.as_bool())
                 == Some(false),
-            unseen: match other_than(schema, &PLAIN) {
-                _ if !object => Some("the input need not be an object".into()),
-                other => other.map(|name| format!("the schema uses {name}")),
-            },
+            hidden: other_than(schema, &PLAIN).map(|name| format!("the schema uses {name}")),
             required: required
                 .filter_map(|it| Some(it.as_str()?.into_owned()))
                 .collect(),
