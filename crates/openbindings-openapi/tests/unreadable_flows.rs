@@ -6,7 +6,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi};
+use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Options, ResourceInput};
 use sdk::{alternatives, selected};
 use serde_json_compat::{Value, json};
 use wire::{Seen, call, challenge, host, source};
@@ -330,5 +330,56 @@ async fn a_held_token_of_a_broken_login_does_not_choose_it() {
             Some(bearer.as_str()),
             "{case}"
         );
+    }
+}
+
+/// Two documents can each hold a broken login at the same pointer. A pull has a note for each,
+/// says which document it means, and keeps the number of flows it does not name.
+#[tokio::test]
+async fn a_pull_tells_two_documents_with_the_same_place_apart() {
+    const SHARED: &str = "https://schemes.example.test/shared.json";
+    let place = "/components/securitySchemes/Login";
+    let schemes = json!({
+        "Login": {"type": "oauth2"},
+        "Other": {"$ref": format!("{SHARED}#{place}")}
+    });
+    let api = description("3.1.2", schemes, json!([{"Login": []}, {"Other": []}]));
+    let unknown: serde_json_compat::Map<_, _> = (0..10)
+        .map(|n| (format!("x{n}"), json!({"scopes": {}})))
+        .collect();
+    for (flows, notes_there, more) in [(None, 1, None), (Some(unknown), 8, Some("2 more of its"))] {
+        let mut login = json!({"type": "oauth2"});
+        if let Some(flows) = flows {
+            login["flows"] = flows.into();
+        }
+        let shared = json!({"openapi": "3.1.2", "info": {"title": "Shared", "version": "1"},
+            "paths": {}, "components": {"securitySchemes": {"Login": login}}});
+        let mut options = Options::default();
+        options
+            .resources
+            .push(ResourceInput::at(SHARED, shared.to_string().into_bytes()).unwrap());
+        let provider = OpenApi::new(options).unwrap();
+        let pulled = sdk::pull_new(&provider, KIND_31, &sdk::source_data(&api, None))
+            .await
+            .ok()
+            .unwrap();
+        let report = sdk::result_json(&pulled.result)["report"].clone();
+        let notes: Vec<_> = report["added"][0]["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|note| note["reasonCode"] == NOTE)
+            .map(|note| note["message"].as_str().unwrap())
+            .collect();
+        let (there, here): (Vec<&str>, Vec<&str>) = notes
+            .iter()
+            .copied()
+            .partition(|note| note.contains(SHARED));
+        assert_eq!((here.len(), there.len()), (1, notes_there), "{report}");
+        assert!(here[0].contains(place), "{report}");
+        assert!(there.iter().all(|note| note.contains(place)), "{report}");
+        if let Some(more) = more {
+            assert!(there.iter().any(|note| note.contains(more)), "{report}");
+        }
     }
 }

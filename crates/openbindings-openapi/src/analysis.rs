@@ -3292,6 +3292,7 @@ fn alternatives(
                         unreadable,
                         flows.is_empty(),
                         edition,
+                        document,
                     ))
                 }
                 _ => None,
@@ -3547,6 +3548,10 @@ pub(crate) struct UnreadableFlows {
     pub more: usize,
     /// Whether the scheme has no other flow.
     pub alone: bool,
+    /// The document the scheme is in. Two can hold a scheme at the same pointer.
+    pub source: usize,
+    /// That document's name when it is not the entry document.
+    pub file: Option<String>,
 }
 pub(crate) struct UnreadableFlow {
     /// What is wrong, and where.
@@ -3561,14 +3566,28 @@ impl UnreadableFlows {
         errors: &[dynamic_openapi_client::Diagnostic],
         alone: bool,
         edition: Kind,
+        document: &Document,
     ) -> Self {
+        let source = scheme.source_context().id;
+        let file = (source != document.root().source_context().id).then(|| {
+            document
+                .resources()
+                .find(|resource| resource.root().source_context().id == source)
+                .and_then(|resource| {
+                    let uri = resource.retrieval_uri()?;
+                    Some(crate::stop::quoted(&crate::needs::display_uri(uri)))
+                })
+                .unwrap_or_else(|| "another supplied file".to_owned())
+        });
         let flows = errors.iter().take(Self::NAMED);
         Self {
             flows: flows
-                .map(|error| UnreadableFlow::read(scheme, error, edition))
+                .map(|error| UnreadableFlow::read(scheme, error, edition, file.as_deref()))
                 .collect(),
             more: errors.len().saturating_sub(Self::NAMED),
             alone,
+            source,
+            file,
         }
     }
 
@@ -3584,7 +3603,12 @@ impl UnreadableFlows {
 }
 impl UnreadableFlow {
     /// Only OpenAPI 3.2 of the 3.x `edition`s defines a flow of its own.
-    fn read(scheme: &Value, error: &dynamic_openapi_client::Diagnostic, edition: Kind) -> Self {
+    fn read(
+        scheme: &Value,
+        error: &dynamic_openapi_client::Diagnostic,
+        edition: Kind,
+        file: Option<&str>,
+    ) -> Self {
         #[cfg(test)]
         FLOWS_EXAMINED.with(|n| n.set(n.get() + 1));
         let place = scheme.location().pointer;
@@ -3641,7 +3665,11 @@ impl UnreadableFlow {
         if faults.is_empty() {
             faults.push(format!("the value at {pointer} is not valid"));
         }
-        let place = flow.map_or(place, |flow| flow.location().pointer);
+        let mut place = flow.map_or(place, |flow| flow.location().pointer);
+        if let Some(file) = file {
+            place.push_str(" in ");
+            place.push_str(file);
+        }
         let cause = format!(
             "Nobody can sign in through the OAuth flow at {place}: {}.",
             faults.join(", and ")

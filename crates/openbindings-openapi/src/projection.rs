@@ -2238,7 +2238,7 @@ impl<'a> Projector<'a> {
         let mut told = BTreeSet::new();
         for broken in profile.security.iter().flat_map(|a| a.unreadable.values()) {
             for (index, flow) in broken.flows.iter().enumerate() {
-                if !told.insert(&flow.pointer) {
+                if !told.insert((broken.source, &flow.pointer)) {
                     continue;
                 }
                 let mut message = flow.cause.clone();
@@ -2249,8 +2249,12 @@ impl<'a> Projector<'a> {
                 if broken.alone {
                     message.push_str(" A call takes a token obtained another way.");
                 }
+                let mut remedy = crate::Remedy::description(flow.pointer.clone());
+                if let Some(file) = &broken.file {
+                    message.push_str(&format!(" Correct {} in {file}.", flow.pointer));
+                    remedy = remedy.stated();
+                }
                 self.charge(message.len())?;
-                let remedy = crate::Remedy::description(flow.pointer.clone());
                 notes.push(("oauth-flow-unreadable", message, Some(remedy)));
             }
         }
