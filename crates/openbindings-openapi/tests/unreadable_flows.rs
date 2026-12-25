@@ -50,10 +50,35 @@ fn broken() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
             KIND_20,
             "2.0",
             json!({"type": "oauth2", "flow": "authorizationCode", "scopes": {}}),
-            vec![r#"/securityDefinitions/Login: it has no valid "flow"."#],
+            vec![
+                r#"/securityDefinitions/Login: "authorizationCode" is no flow that the version of this description defines."#,
+            ],
         ),
     ];
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        // The names of other editions, one of them without `scopes` too.
+        cases.push((
+            kind,
+            version,
+            json!({"type": "oauth2", "flows": {
+                "accessCode": {"scopes": {}}, "application": {"tokenUrl": "x"}
+            }}),
+            vec![
+                r#"/components/securitySchemes/Login/flows/accessCode: "accessCode" is no flow that the version of this description defines."#,
+                r#"/components/securitySchemes/Login/flows/application: "application" is no flow that the version of this description defines, and it has no valid "scopes"."#,
+            ],
+        ));
+        if kind != KIND_32 {
+            cases.push((
+                kind,
+                version,
+                json!({"type": "oauth2", "flows": {"deviceAuthorization": {
+                    "deviceAuthorizationUrl": "https://login.example.test/device",
+                    "tokenUrl": "https://login.example.test/token", "scopes": {}
+                }}}),
+                vec![r#"/flows/deviceAuthorization: "deviceAuthorization" is no flow that"#],
+            ));
+        }
         cases.extend([
             (
                 kind,
@@ -200,6 +225,7 @@ async fn a_broken_flow_leaves_a_sound_one_and_other_alternatives_alone() {
         let text = strings(&challenge(&error));
         assert!(text.contains("https://login.example.test/token"), "{text}");
         assert!(text.contains("/flows/implicit"), "{text}");
+        assert!(!text.contains("obtained another way"), "{text}");
         let key = json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "fixture-key"}}});
         call(&provider, &src, "/things", "get", &["{}"], Some(&key))
             .await
@@ -245,6 +271,64 @@ async fn a_broken_flow_of_a_shared_credential_establishes_no_sign_in() {
                 broken,
                 "{version}: {text}"
             );
+            assert_eq!(
+                text.contains("No single sign-in is established"),
+                broken,
+                "{text}"
+            );
         }
+    }
+}
+
+/// Holding the token of a broken login chooses no more than any credential does, also where a
+/// required parameter shares its field: the call asks which login is meant (OA31-100).
+#[tokio::test]
+async fn a_held_token_of_a_broken_login_does_not_choose_it() {
+    for (kind, version, shared) in [
+        (KIND_20, "2.0", false),
+        // Only Swagger 2.0 lets a declared `Authorization` parameter share the login's field.
+        (KIND_20, "2.0", true),
+        (KIND_30, "3.0.4", false),
+        (KIND_31, "3.1.2", false),
+        (KIND_32, "3.2.0", false),
+    ] {
+        let basic = if kind == KIND_20 {
+            json!({"type": "basic"})
+        } else {
+            json!({"type": "http", "scheme": "basic"})
+        };
+        let schemes = json!({"Login": {"type": "oauth2"}, "Basic": basic});
+        let mut api = description(version, schemes, json!([{"Login": []}, {"Basic": []}]));
+        if shared {
+            api["paths"]["/things"]["get"]["parameters"] = json!([{"name": "Authorization",
+                "in": "header", "type": "string", "required": true}]);
+        }
+        let src = source(kind, &api, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let case = format!("{version}, shared {shared}");
+        let error = call(&provider, &src, "/things", "get", &["{}"], Some(&token()))
+            .await
+            .unwrap_err();
+        assert!(seen.borrow().is_empty(), "{case}");
+        assert_eq!(error.code(), "CONTEXT_REQUIRED", "{case}");
+        let mut names: Vec<_> = (alternatives(&challenge(&error)).iter())
+            .flat_map(selected)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Basic", "Login"], "{case}");
+        let mut chosen = token();
+        chosen["security"] = json!(["Login"]);
+        call(&provider, &src, "/things", "get", &["{}"], Some(&chosen))
+            .await
+            .unwrap();
+        let sent = seen.borrow();
+        assert_eq!(sent.len(), 1, "{case}");
+        let bearer = format!("Bearer {TOKEN}");
+        assert_eq!(
+            sent[0].header("authorization"),
+            Some(bearer.as_str()),
+            "{case}"
+        );
     }
 }

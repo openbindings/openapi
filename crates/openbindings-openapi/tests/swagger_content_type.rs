@@ -939,6 +939,15 @@ fn present_values() -> [Value; 7] {
     ]
 }
 
+/// The refusal of a present value that is not the type of the body. A value that is no string,
+/// number or boolean is refused first, as for every Swagger 2.0 header parameter (OA20-023).
+fn refusal(value: &Value) -> &'static str {
+    match value {
+        Value::Null | Value::Array(_) | Value::Object(_) => "parameter-value-unsendable",
+        _ => UNSENDABLE,
+    }
+}
+
 /// How a call without a body treats `value` as any header parameter's: what the same call
 /// does with a parameter of another name.
 async fn ordinary(value: &Value) -> Option<String> {
@@ -969,15 +978,13 @@ async fn a_supplied_content_type_is_sent_once_or_refused() {
                     if value == JSON {
                         done.json();
                     } else {
-                        done.refused();
+                        done.refused_with(refusal(&value));
                     }
                     let input = supplying(key, value.clone(), false);
                     let done = attempt(format!("{stage} without a body"), call(), &input).await;
                     match ordinary(&value).await {
                         Some(sent) => done.typed(&sent),
-                        None => {
-                            done.refused();
-                        }
+                        None => done.refused_with("parameter-value-unsendable"),
                     }
                 }
             }
@@ -1014,7 +1021,7 @@ async fn a_mapped_content_type_header_names_the_type_of_the_body() {
             if value == JSON {
                 done.json();
             } else {
-                done.refused();
+                done.refused_with(refusal(&value));
             }
         }
         let given = json!({"ct": JSON}).to_string();
@@ -1294,7 +1301,7 @@ async fn an_authored_content_type_slot_is_kept_for_review_and_reported_on_every_
                 if value == JSON {
                     done.json();
                 } else {
-                    done.refused();
+                    done.refused_with(refusal(&value));
                 }
             }
             let payload = format!(r#"{{"payload":{PAYLOAD}}}"#);

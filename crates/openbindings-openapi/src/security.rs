@@ -224,7 +224,7 @@ pub(crate) struct Alternative {
     pub oauth2: BTreeMap<String, OAuth2>,
     pub descriptions: BTreeMap<String, String>,
     /// Each OAuth scheme's flows that cannot be read. They disable nothing.
-    pub unreadable: BTreeMap<String, Vec<crate::analysis::UnreadableFlow>>,
+    pub unreadable: BTreeMap<String, crate::analysis::UnreadableFlows>,
     pub defective: bool,
     pub defects: Vec<crate::analysis::Defect>,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
@@ -942,12 +942,15 @@ fn challenge(
                     token
                 }
                 .unwrap_or(&group[0]);
-                let describe = |name: &String| {
-                    if unestablished && !alt.unreadable.contains_key(name) {
-                        UNESTABLISHED
-                    } else {
+                let describe = |name: &String| -> Cow<'_, str> {
+                    if !unestablished {
                         (alt.descriptions.get(name))
                             .map_or(alt.schemes[name].description(), String::as_str)
+                            .into()
+                    } else if let Some(broken) = alt.unreadable.get(name) {
+                        format!("{UNESTABLISHED}\n\n{}", broken.said()).into()
+                    } else {
+                        UNESTABLISHED.into()
                     }
                 };
                 let mut names = vec![(name.as_str(), describe(name))];

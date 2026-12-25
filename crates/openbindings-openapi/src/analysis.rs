@@ -952,7 +952,7 @@ impl Profile {
                 + kept(a.descriptions.keys(), 64)
                 + kept(a.descriptions.values(), 0)
                 + kept(a.unreadable.keys(), 64)
-                + (a.unreadable.values().flatten())
+                + (a.unreadable.values().flat_map(|broken| &broken.flows))
                     .map(|flow| 48 + flow.cause.len() + flow.pointer.len())
                     .sum::<usize>()
                 + oauth2.sum::<usize>()
@@ -3277,14 +3277,26 @@ fn alternatives(
                 .as_ref()
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty());
-            let mut broken = Vec::new();
-            if let SecurityScheme::OAuth2 { unreadable, .. } = &r.scheme {
-                broken.extend(
-                    (unreadable.iter())
-                        .map(|error| UnreadableFlow::read(&r.declaration.target, error, swagger)),
-                );
-            }
-            if matches!(family, Family::Key(_)) || extra.is_some() || !broken.is_empty() {
+            let broken = match &r.scheme {
+                SecurityScheme::OAuth2 { flows, unreadable } if !unreadable.is_empty() => {
+                    let scheme = &r.declaration.target;
+                    let edition = if swagger {
+                        Kind::Swagger20
+                    } else if v32 {
+                        Kind::OpenApi32
+                    } else {
+                        Kind::OpenApi31
+                    };
+                    Some(UnreadableFlows::read(
+                        scheme,
+                        unreadable,
+                        flows.is_empty(),
+                        edition,
+                    ))
+                }
+                _ => None,
+            };
+            if matches!(family, Family::Key(_)) || extra.is_some() || broken.is_some() {
                 let mut text = if let Family::Key(location) = family {
                     let label = if location == "query" {
                         "query parameter"
@@ -3302,16 +3314,16 @@ fn alternatives(
                     text.push_str("\n\n");
                     text.push_str(extra);
                 }
-                for flow in &broken {
+                if let Some(broken) = &broken {
                     text.push_str("\n\n");
-                    text.push_str(&flow.cause);
-                }
-                if !broken.is_empty() {
-                    text.push_str(" Supply a token obtained another way.");
+                    text.push_str(&broken.said());
+                    if broken.alone {
+                        text.push_str(" Supply a token obtained another way.");
+                    }
                 }
                 alternative.descriptions.insert(r.name.clone(), text);
             }
-            if !broken.is_empty() {
+            if let Some(broken) = broken {
                 alternative.unreadable.insert(r.name.clone(), broken);
             }
             alternative.schemes.insert(r.name.clone(), family);
@@ -3521,72 +3533,119 @@ fn oauth2(
     let scopes = described(&requested, flows.iter());
     crate::security::OAuth2 { endpoints, scopes }
 }
-/// An OAuth flow the description declares and nobody can sign in through as written. A
-/// supplied token needs none of it (OA31-023, OA20-039).
+#[cfg(test)]
+thread_local! {
+    static FLOWS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The flows of one OAuth scheme that nobody can sign in through as written. A supplied token
+/// needs none of them (OA31-023, OA20-039).
+pub(crate) struct UnreadableFlows {
+    /// The first of them, more than any edition defines.
+    pub flows: Vec<UnreadableFlow>,
+    /// How many `flows` leaves out.
+    pub more: usize,
+    /// Whether the scheme has no other flow.
+    pub alone: bool,
+}
 pub(crate) struct UnreadableFlow {
     /// What is wrong, and where.
     pub cause: String,
     pub pointer: String,
 }
+impl UnreadableFlows {
+    const NAMED: usize = 8;
+
+    fn read(
+        scheme: &Value,
+        errors: &[dynamic_openapi_client::Diagnostic],
+        alone: bool,
+        edition: Kind,
+    ) -> Self {
+        let flows = errors.iter().take(Self::NAMED);
+        Self {
+            flows: flows
+                .map(|error| UnreadableFlow::read(scheme, error, edition))
+                .collect(),
+            more: errors.len().saturating_sub(Self::NAMED),
+            alone,
+        }
+    }
+
+    /// What is wrong with each, for the question for a token.
+    pub fn said(&self) -> String {
+        let causes: Vec<_> = self.flows.iter().map(|flow| flow.cause.as_str()).collect();
+        let mut said = causes.join("\n\n");
+        if self.more > 0 {
+            said.push_str(&format!(" {} more of its flows cannot be read.", self.more));
+        }
+        said
+    }
+}
 impl UnreadableFlow {
-    fn read(scheme: &Value, error: &dynamic_openapi_client::Diagnostic, swagger: bool) -> Self {
-        let at = |value: &Value| value.location().pointer;
-        let pointer = (error.location()).map_or_else(|| at(scheme), |at| at.pointer.clone());
-        let within = |value: &Value| {
-            (pointer.strip_prefix(at(value).as_str()))
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        // The flow at fault, and its name.
+    /// Only OpenAPI 3.2 of the 3.x `edition`s defines a flow of its own.
+    fn read(scheme: &Value, error: &dynamic_openapi_client::Diagnostic, edition: Kind) -> Self {
+        #[cfg(test)]
+        FLOWS_EXAMINED.with(|n| n.set(n.get() + 1));
+        let place = scheme.location().pointer;
+        let pointer = (error.location()).map_or_else(|| place.clone(), |at| at.pointer.clone());
+        let swagger = edition == Kind::Swagger20;
+        // The error is at the scheme, at its `flows`, or at one flow or inside it.
+        let within = pointer.strip_prefix(place.as_str());
         let (flow, name) = if swagger {
             let name = scheme.get("flow");
-            let name = name.as_ref().and_then(|v| v.as_str().map(str::to_owned));
+            let name = name.and_then(|name| name.as_str().map(str::to_owned));
             (Some(scheme.clone()), name)
         } else {
-            let flows = scheme.get("flows");
-            let held = flows
-                .as_ref()
-                .and_then(|flows| flows.members()?.find(|(_, flow)| within(flow)));
-            match held {
-                Some((name, flow)) => (Some(flow), Some(name.to_owned())),
-                None => (None, None),
-            }
+            let token = (within.and_then(|rest| rest.strip_prefix("/flows/")))
+                .and_then(|rest| rest.split('/').next());
+            let name = token.map(|token| token.replace("~1", "/").replace("~0", "~"));
+            let flow = (name.as_deref()).and_then(|name| scheme.get("flows")?.get(name));
+            (flow, name)
         };
-        let mut lacking = Vec::new();
-        if let Some(flow) = &flow {
-            let known = match name.as_deref() {
-                Some("implicit") => &["authorizationUrl"][..],
-                Some("password") => &["tokenUrl"],
-                Some("application") if swagger => &["tokenUrl"],
-                Some("clientCredentials") if !swagger => &["tokenUrl"],
-                Some("accessCode") if swagger => &["authorizationUrl", "tokenUrl"],
-                Some("authorizationCode") if !swagger => &["authorizationUrl", "tokenUrl"],
-                Some("deviceAuthorization") if !swagger => &["deviceAuthorizationUrl", "tokenUrl"],
-                _ => &[],
-            };
-            if swagger && known.is_empty() {
-                lacking.push("flow");
+        let required = match name.as_deref() {
+            Some("implicit") => Some(&["authorizationUrl"][..]),
+            Some("password") => Some(&["tokenUrl"][..]),
+            Some("application") if swagger => Some(&["tokenUrl"][..]),
+            Some("accessCode") if swagger => Some(&["authorizationUrl", "tokenUrl"][..]),
+            Some("clientCredentials") if !swagger => Some(&["tokenUrl"][..]),
+            Some("authorizationCode") if !swagger => Some(&["authorizationUrl", "tokenUrl"][..]),
+            Some("deviceAuthorization") if edition == Kind::OpenApi32 => {
+                Some(&["deviceAuthorizationUrl", "tokenUrl"][..])
             }
+            _ => None,
+        };
+        let mut faults = Vec::new();
+        let mut lacking = Vec::new();
+        match (&name, required) {
+            (Some(name), None) => faults.push(format!(
+                "{} is no flow that the version of this description defines",
+                crate::stop::quoted(name)
+            )),
+            (None, _) if swagger => lacking.push("flow"),
+            (None, _) if within.is_some() => lacking.push("flows"),
+            _ => {}
+        }
+        if let Some(flow) = &flow {
             let text = |key: &&str| flow.get(key).is_none_or(|v| v.as_str().is_none());
-            lacking.extend(known.iter().copied().filter(text));
+            lacking.extend(required.unwrap_or_default().iter().copied().filter(text));
             if flow.get("scopes").is_none_or(|v| v.members().is_none()) {
                 lacking.push("scopes");
             }
-        } else {
-            lacking.push("flows");
         }
-        // A sound set of members leaves the value the reader stopped at.
-        let cause = if lacking.is_empty() {
-            format!(
-                "Nobody can sign in through the OAuth flow declared here: the value at {pointer} is not valid."
-            )
-        } else {
-            let place = flow.as_ref().map_or_else(|| at(scheme), at);
+        if !lacking.is_empty() {
             let lacking: Vec<_> = lacking.into_iter().map(crate::stop::quoted).collect();
-            format!(
-                "Nobody can sign in through the OAuth flow at {place}: it has no valid {}.",
-                lacking.join(" or ")
-            )
-        };
+            faults.push(format!("it has no valid {}", lacking.join(" or ")));
+        }
+        // Sound members leave the value the reader stopped at.
+        if faults.is_empty() {
+            faults.push(format!("the value at {pointer} is not valid"));
+        }
+        let place = flow.map_or(place, |flow| flow.location().pointer);
+        let cause = format!(
+            "Nobody can sign in through the OAuth flow at {place}: {}.",
+            faults.join(", and ")
+        );
         Self { cause, pointer }
     }
 }
@@ -3766,6 +3825,50 @@ pub(crate) fn field_value(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    /// A description can hold as many unknown flow names as fit its size. An operation looks at
+    /// a fixed number of them, once each, and says how many are left.
+    #[test]
+    fn unknown_flow_names_cost_each_operation_a_fixed_number_of_lookups() {
+        for unknown in [3, 5_000] {
+            let flows: serde_json_compat::Map<_, _> = (0..unknown)
+                .map(|n| (format!("x{n}"), serde_json_compat::json!({"scopes": {}})))
+                .collect();
+            let document = serde_json_compat::json!({
+                "openapi": "3.1.2",
+                "info": {"title": "T", "version": "1"},
+                "servers": [{"url": "https://a.test"}],
+                "components": {"securitySchemes": {"Login": {"type": "oauth2", "flows": flows}}},
+                "paths": {"/a": {"get": {"security": [{"Login": []}],
+                    "responses": {"204": {"description": "empty"}}}}}
+            });
+            let source =
+                JsonValue::parse(serde_json_compat::json!({"document": document}).to_string())
+                    .unwrap();
+            FLOWS_EXAMINED.with(|n| n.set(0));
+            let prepared = prepare(
+                Kind::OpenApi31,
+                &source,
+                &Options::default(),
+                &openbindings_invocation::CancellationToken::new(),
+                &Cancellation::default(),
+            )
+            .unwrap();
+            let (_, unit) = prepared.unit("/a", "get").unwrap();
+            let broken = &unit.profile.as_ref().unwrap().security[0].unreadable["Login"];
+            let named = unknown.min(UnreadableFlows::NAMED);
+            assert_eq!(FLOWS_EXAMINED.with(std::cell::Cell::get), named);
+            assert_eq!(broken.flows.len(), named);
+            assert_eq!(broken.more, unknown - named);
+            assert!(
+                broken
+                    .flows
+                    .iter()
+                    .all(|flow| flow.cause.contains("is no flow"))
+            );
+            assert_eq!(broken.said().contains("4992 more"), unknown == 5_000);
+        }
+    }
 
     #[test]
     fn resource_and_graph_admission_preserve_the_client_cause() {

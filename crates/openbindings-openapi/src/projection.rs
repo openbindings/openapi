@@ -2236,14 +2236,23 @@ impl<'a> Projector<'a> {
             }
         }
         let mut told = BTreeSet::new();
-        for flow in (profile.security.iter()).flat_map(|a| a.unreadable.values().flatten()) {
-            if !told.insert((&flow.pointer, &flow.cause)) {
-                continue;
+        for broken in profile.security.iter().flat_map(|a| a.unreadable.values()) {
+            for (index, flow) in broken.flows.iter().enumerate() {
+                if !told.insert(&flow.pointer) {
+                    continue;
+                }
+                let mut message = flow.cause.clone();
+                if broken.more > 0 && index + 1 == broken.flows.len() {
+                    let more = format!(" {} more of its flows cannot be read.", broken.more);
+                    message.push_str(&more);
+                }
+                if broken.alone {
+                    message.push_str(" A call takes a token obtained another way.");
+                }
+                self.charge(message.len())?;
+                let remedy = crate::Remedy::description(flow.pointer.clone());
+                notes.push(("oauth-flow-unreadable", message, Some(remedy)));
             }
-            let message = format!("{} A call takes a token obtained another way.", flow.cause);
-            self.charge(message.len())?;
-            let remedy = crate::Remedy::description(flow.pointer.clone());
-            notes.push(("oauth-flow-unreadable", message, Some(remedy)));
         }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(
