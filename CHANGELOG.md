@@ -13,9 +13,10 @@
 
 - Refuse a string for a nested form in a field of an OpenAPI 3.2 whole-query form, unless its schema
   declares a `contentEncoding` (OA32-030). A nested form is written from an object. The string was
-  sent as its own text, as if it were encoded content, and still is where the coding is declared. A
-  field of such a query whose schemas have no type in common is refused too (OA32-020), and so is a
-  list field of a multipart or URL-encoded body whose `prefixItems` schema has none.
+  sent as its own text, as if it were encoded content, and still is where the coding is declared.
+
+- Refuse a list field of an OpenAPI 3.2 form whose item schemas have no type in common, in a body or
+  a whole query (OA32-020). With some values of `contentType` its items were sent.
 
 - Send a `content` parameter of any media type in a path, query, header or cookie: other text as
   text, and the rest as the octets of a Base64 string (OA31-063, OA31-073). Only JSON and
