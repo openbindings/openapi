@@ -36,6 +36,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: python tools/test_attribution.py
       - run: python tools/attribution.py --check
+      - run: python tools/test_packages.py
       - run: python tools/verify-product-labels.py --self-test
       - run: cargo build --locked --offline
       - run: cargo test --locked --offline --no-fail-fast
