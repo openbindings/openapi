@@ -167,8 +167,10 @@ async fn a_pull_offers_the_operation_and_names_the_flow() {
             .map(|note| note["message"].as_str().unwrap())
             .collect();
         assert_eq!(notes.len(), said.len(), "{version} {scheme}: {report}");
-        for (note, said) in notes.iter().zip(said) {
-            assert!(note.contains(said), "{version}: {note}");
+        // A report sorts its notes, so each flow has one, in any order.
+        for said in said {
+            let naming = notes.iter().filter(|note| note.contains(said)).count();
+            assert_eq!(naming, 1, "{version} {said}: {notes:?}");
         }
     }
 }
@@ -206,5 +208,43 @@ async fn a_broken_flow_leaves_a_sound_one_and_other_alternatives_alone() {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].header("x-key"), Some("fixture-key"));
         assert_eq!(sent[0].header("authorization"), None);
+    }
+}
+
+/// Two schemes one token satisfies offer a sign-in only where every flow of both shows the
+/// same authority. A flow that cannot be read shows none, so no address is offered.
+#[tokio::test]
+async fn a_broken_flow_of_a_shared_credential_establishes_no_sign_in() {
+    let sound = json!({
+        "authorizationUrl": "https://login.example.test/authorize",
+        "tokenUrl": "https://login.example.test/token",
+        "scopes": {"read": "Read", "write": "Write"}
+    });
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
+        for broken in [false, true] {
+            let mut other = json!({"authorizationCode": sound.clone()});
+            if broken {
+                other["implicit"] = json!({"scopes": {}});
+            }
+            let schemes = json!({
+                "Login": {"type": "oauth2", "flows": {"authorizationCode": sound.clone()}},
+                "Other": {"type": "oauth2", "flows": other}
+            });
+            let security = json!([{"Login": ["read"], "Other": ["write"]}]);
+            let src = source(kind, &description(version, schemes, security), None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let error = call(&provider, &src, "/things", "get", &["{}"], None)
+                .await
+                .unwrap_err();
+            assert!(seen.borrow().is_empty());
+            let text = strings(&challenge(&error));
+            assert_eq!(text.contains("https://login"), !broken, "{version}: {text}");
+            assert_eq!(
+                text.contains("Other/flows/implicit"),
+                broken,
+                "{version}: {text}"
+            );
+        }
     }
 }
