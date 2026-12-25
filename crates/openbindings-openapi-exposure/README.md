@@ -72,7 +72,7 @@ description calls it, because that name is not sent.
 | Path, query, header | A string, number, integer or boolean. In the query also a list of one of them, as a repeated name |
 | Body | JSON: the whole input, one member (`Place::body`), or every member without another place. With POST, PUT or PATCH and no member placed elsewhere, the whole input is the body at any path: `Place::at("POST", "/orders")`. A call without input then has no body, and `{}` has the body `{}` |
 | Success | One JSON value, no value, or several as JSON Lines or server-sent events. The author chooses each status. An operation that states no output can give a value or none and so has both statuses, and one whose output is `false` has only that of `Place::empty` |
-| Failure | Refusals here are 400, 404 and 415. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares. No failure can have that status here, though a range such as `4XX` or `default` may stand beside it. What `failure` sends is not compared with the Response Object that `fails` states |
+| Failure | Refusals here are 400, 404 and 415. 400 is a request that does not say an input of the operation, also one with a query parameter that the description does not have. 404 is an address that `Place::except` leaves out, and 415 a body that is not marked as JSON. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares. No failure can have that status here, though a range such as `4XX` or `default` may stand beside it. What `failure` sends is not compared with the Response Object that `fails` states |
 | Sign-in | The host's own Security Scheme Object. A key stands in a header |
 
 `Unfit` gives every other shape a reason and says whose limit it is: OpenAPI's, the kind's, this
@@ -116,6 +116,9 @@ members have places of their own, what the input says of all of them together is
   and may be empty, it needs `Loss::Blank`, and so does every list whose items may be `null`.
 - **Callers cannot send a value.** The kind refuses it before anything is sent, such as an empty text
   in a path. It is named in `notes`.
+- **A request has a query parameter that is not described.** It gets 400 and the operation is not
+  called. Ignored, a misspelled `limit` would give the caller another answer than the one asked for, and nobody
+  would notice. A header field that is not described is ignored, because browsers and proxies add their own.
 - **A request fits two operations.** Refused. `/orders/{id}` and `/{id}/events` both fit
   `/orders/events`. With `except` on both sides that request reaches neither and gets 404. A fixed
   path beside a template of the same description is allowed, because OpenAPI matches it first
