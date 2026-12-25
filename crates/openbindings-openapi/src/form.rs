@@ -108,18 +108,24 @@ pub(crate) struct WholeQuery {
 /// member and of its first item, and by the Encoding Object of its part.
 #[derive(Clone, Copy)]
 pub(crate) struct Coded {
-    own: bool,
-    items: bool,
-    part: bool,
+    own: Read,
+    items: Read,
+    part: Read,
 }
+/// What a reading found, or the limit that ended it before it was known.
+type Read = Result<bool, &'static str>;
 impl Coded {
-    fn says(self, array: bool, multipart: bool) -> bool {
-        multipart && self.part || if array { self.items } else { self.own }
+    fn says(self, array: bool, multipart: bool) -> Read {
+        if multipart && self.part? {
+            return Ok(true);
+        }
+        if array { self.items } else { self.own }
     }
 }
 pub(crate) type Codings = BTreeMap<String, Coded>;
 
-/// The members of a 3.2 form whose `contentType` can be a sequence's.
+/// The members of a 3.2 form whose `contentType` can be a sequence's. This is read before anybody
+/// asks for the form, so a limit leaves the coding of its member unknown and ends nothing else.
 pub(crate) fn codings(
     schema: Option<&Value>,
     encoding: Option<&Value>,
@@ -136,11 +142,15 @@ pub(crate) fn codings(
         if !sequence {
             continue;
         }
+        let known = |read: Result<bool, crate::Error>| match read {
+            Ok(coded) => Ok(Ok(coded)),
+            Err(stopped) => stopped.setting().map(Err).ok_or(stopped),
+        };
         let steps = [Step::Member(name.to_owned()), Step::Item(0)];
         let coding = Coded {
-            own: reader.coded([schema, None], &steps[..1], None, &mut work)?,
-            items: reader.coded([schema, None], &steps, None, &mut work)?,
-            part: reader.declares_transfer(&entry, &mut work)?,
+            own: known(reader.coded([schema, None], &steps[..1], None, &mut work))?,
+            items: known(reader.coded([schema, None], &steps, None, &mut work))?,
+            part: known(reader.declares_transfer(&entry, &mut work))?,
         };
         codings.insert(name.to_owned(), coding);
     }
@@ -186,7 +196,7 @@ impl WholeQuery {
                             Ok(true) => None,
                             Ok(false) if sequence => Some(sequence_field(false)),
                             Ok(false) => Some(FORM_STRING.into()),
-                            Err(_) => Some(lists::UNREAD_CODING.into()),
+                            Err(stopped) => Some(lists::unread_coding(&stopped)),
                         }
                     }
                     JsonKind::Null => None,
@@ -2307,6 +2317,10 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Unprojected
             remedy = None;
             (Some(name), why)
         }
+        ProjectionProblem::Unread(why, setting) => {
+            remedy = Some(crate::Remedy::implementation_limit(setting));
+            (None, why)
+        }
         ProjectionProblem::MissingPartMedia(name) => {
             (Some(name), PART_MEDIA_REQUIRED.message.into())
         }
@@ -2334,6 +2348,8 @@ enum ProjectionProblem {
     Member(String, Message),
     /// A part that the kind rules out, whatever the implementation.
     Excluded(String, Message),
+    /// A member of which too little is known, by the limit that ended the reading.
+    Unread(Message, &'static str),
     MissingPartMedia(String),
     MisplacedDialect(Value),
 }
@@ -2478,8 +2494,8 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         // A field of a sequence type is written from an array (OA32-041), which this
         // implementation does not send in a named one. Encoded text is its own.
         let coding = form.codings.and_then(|codings| codings.get(name));
-        let own = coding.is_some_and(|coding| coding.says(array, multipart));
-        let sequence = (rules.openapi32 && !own && !rules.styled(encoding.as_ref()))
+        let own = coding.map_or(Ok(false), |coding| coding.says(array, multipart));
+        let sequence = (rules.openapi32 && own != Ok(true) && !rules.styled(encoding.as_ref()))
             .then(|| {
                 let declared = encoding.as_ref()?.get("contentType")?;
                 let media = chosen.or(declared.as_str())?;
@@ -2535,24 +2551,39 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 ..
             }) => {
                 if let Some(media) = sequence {
-                    let why = message!(
-                        "The form member {:?} has the media type {}, a sequence of items, which this implementation does not send in a named field (OA32-041).",
-                        name,
-                        media
-                    );
+                    let limit = own.err();
+                    let why = match limit {
+                        Some(setting) => message!(
+                            "The form member {:?} has the media type {}, a sequence of items, and is sent only as encoded text (OA32-041). Whether its schemas declare a coding takes more reading than {} allows.",
+                            name,
+                            media,
+                            Message::from(setting)
+                        ),
+                        None => message!(
+                            "The form member {:?} has the media type {}, a sequence of items, which this implementation does not send in a named field (OA32-041).",
+                            name,
+                            media
+                        ),
+                    };
+                    let problem = |why| match limit {
+                        Some(setting) => ProjectionProblem::Unread(why, setting),
+                        None => ProjectionProblem::Member(name.to_owned(), why),
+                    };
                     if requires_member(schema, name) {
-                        return Err(ProjectionProblem::Member(name.to_owned(), why));
+                        return Err(problem(why));
                     }
                     if multipart {
-                        unsendable
-                            .get_or_insert(ProjectionProblem::Member(name.to_owned(), why.clone()));
+                        unsendable.get_or_insert(problem(why.clone()));
                     }
-                    let remedy =
-                        crate::Remedy::implementation("a sequence of items in a named field");
+                    let remedy = limit.map_or_else(
+                        || crate::Remedy::implementation("a sequence of items in a named field"),
+                        crate::Remedy::implementation_limit,
+                    );
                     out.unusable_members.push((name.to_owned(), why, remedy));
                     out.members.push((name.to_owned(), Projected::Omitted));
                     // It makes no part to say anything of.
                     out.headers_left_out.retain(|(field, ..)| field != name);
+                    out.transfer.retain(|(field, _)| field != name);
                     continue;
                 }
                 if multipart
@@ -4709,6 +4740,43 @@ mod tests {
         assert_eq!(
             compact(value.view(), 200, 128, usize::MAX),
             Err(Unwritten::Numeral)
+        );
+    }
+
+    /// A limit leaves a coding unknown; the caller's cancellation ends the reading.
+    #[test]
+    fn a_limit_is_no_cancellation() {
+        let text = br##"{"openapi":"3.2.0","info":{"title":"T","version":"1"},"components":{
+            "schemas":{"S":{"patternProperties":{"^f":{"contentEncoding":"base64"}}}},
+            "mediaTypes":{"M":{"encoding":{"f":{"contentType":"application/jsonl"}}}}}}"##;
+        let document = Document::parse(text, None, Limits::default()).unwrap();
+        let at = |pointer: &str| {
+            let mut names = pointer.split('/');
+            names.try_fold(document.root(), |value, name| value.get(name))
+        };
+        let schema = at("components/schemas/S").unwrap();
+        let encoding = at("components/mediaTypes/M/encoding").unwrap();
+        let cancellation = Default::default();
+        let read = |work: usize, cancelled: bool| {
+            let limits = Limits {
+                schema_fact_work: work,
+                ..Limits::default()
+            };
+            let cancel = openbindings_invocation::CancellationToken::new();
+            if cancelled {
+                cancel.cancel();
+            }
+            let reader = crate::form_schema::Reader {
+                control: &cancel,
+                ..lists::reader(&document, &limits, &cancellation)
+            };
+            codings(Some(&schema), Some(&encoding), &reader).map(|all| all["f"].says(false, true))
+        };
+        assert_eq!(read(500_000, false).unwrap(), Ok(true));
+        assert_eq!(read(500, false).unwrap(), Err("limits.schema_fact_work"));
+        assert_eq!(
+            read(500, true).unwrap_err().kind(),
+            crate::ErrorKind::Cancelled
         );
     }
 }

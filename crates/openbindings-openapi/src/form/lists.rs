@@ -398,10 +398,20 @@ const UNREAD_TEXT: FormProblem = FormProblem::new(
 const UNCODED: &str = "its media type holds nested content or a sequence of items, for which a string is sent only where its schema or its transfer header declares a coding (OA32-030, OA32-041, OA31-084)";
 const TRANSFER: &str = "content-transfer-encoding";
 const OPEN_CODING: &str = "its Encoding Object requires a Content-Transfer-Encoding and lists several codings for it without 7bit (OA32-026)";
-pub(super) const UNREAD_CODING: FormProblem = FormProblem::new(
-    RefusalClass::NotSupported,
-    "which coding its schemas declare takes more reading than this implementation's limits allow",
-);
+/// Why a string is not sent where a limit, which `stopped` names, ended the search for its coding.
+pub(super) fn unread_coding(stopped: &crate::Error) -> ValueProblem {
+    let setting = stopped.setting();
+    let limit = setting.unwrap_or("this implementation");
+    ValueProblem {
+        class: Some(RefusalClass::NotSupported),
+        limit: setting,
+        ..message!(
+            "which coding its schemas declare takes more reading than {} allows",
+            Message::from(limit)
+        )
+        .into()
+    }
+}
 const TEXT_CHARSET: FormProblem = FormProblem::new(RefusalClass::NotSupported, PART_CHARSET);
 
 /// Refuse text that its media type cannot carry (OA31-074). RFC 7578 gives form data UTF-8. An
@@ -663,7 +673,7 @@ impl<'a> Maker<'a> {
         let part = entry.filter(|_| level.multipart);
         let steps = place.steps(&level.steps);
         let read = reader.coded(level.described, &steps, part, &mut self.work);
-        read.map_err(|_| UNREAD_CODING.into())
+        read.map_err(|stopped| unread_coding(&stopped))
     }
 
     /// One part with the media type chosen for it, and its nested content where that holds a
@@ -853,7 +863,7 @@ impl<'a> Maker<'a> {
             Ok(transfer) if transfer.open() => Err(ValueProblem::excluded(OPEN_CODING)
                 .with_remedy(crate::Remedy::description(declaration.location().pointer))),
             Ok(_) => Ok(()),
-            Err(_) => Err(UNREAD_CODING.into()),
+            Err(stopped) => Err(unread_coding(&stopped)),
         }
     }
 

@@ -398,7 +398,10 @@ async fn reading_a_name_against_a_pattern_is_work() {
     assert_eq!(sent(1, 1024, Some(100_000)).await, (None, 1));
     let (why, sent) = sent(4000, 1, Some(100_000)).await;
     let why = why.unwrap();
-    assert!(why.contains("form schema analysis in steps"), "{why}");
+    assert!(
+        why.contains("which coding") && why.contains("limits.schema_fact_work"),
+        "{why}"
+    );
     assert_eq!(sent, 0);
 }
 
@@ -447,6 +450,75 @@ async fn a_pull_offers_a_sequence_field_whose_string_is_encoded() {
             assert!(input.to_string().contains("\"b\""), "{label}");
             assert_eq!(input.to_string().contains("\"f\""), offered, "{label}");
         }
+    }
+}
+
+/// An operation `send` whose form field `f` takes more reading than the limits allow, and `other`,
+/// which has no form.
+fn costly(place: &str, required: bool) -> Value {
+    let patterns = (0..600).map(|n| (format!("^x-{n}$"), json!({"type": "string"})));
+    let mut schema = object(json!({"f": coded(), "b": {"type": "string"}}));
+    schema["patternProperties"] = Value::Object(patterns.collect());
+    if required {
+        schema["required"] = json!(["f"]);
+    }
+    let content = json!({"schema": schema, "encoding": {"f": {"contentType": LINES}}});
+    let mut api = api("3.2.0", place, &content);
+    api["paths"]["/x"]["post"]["requestBody"]["required"] = json!(true);
+    api["paths"]["/y"] = json!({"get": {
+        "operationId": "other", "responses": {"204": {"description": "Empty"}}
+    }});
+    api
+}
+
+/// A field that takes too much reading is left out by the name of the limit, and nothing else is.
+#[tokio::test]
+async fn a_pull_leaves_out_only_the_field_that_takes_too_much_reading() {
+    for (place, required) in [(FORM, false), (URL, false), (FORM, true), (URL, true)] {
+        let data = sdk::source_data(&costly(place, required), None);
+        let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &data).await;
+        let operations = sdk::added_operations(&pulled);
+        let report = sdk::result_json(&pulled)["report"].to_string();
+        let label = format!("{place} {required}: {report}");
+        assert!(operations.contains_key("other"), "{label}");
+        assert_eq!(operations.contains_key("send"), !required, "{label}");
+        assert!(report.contains("raise limits.schema_fact_work"), "{label}");
+        if !required {
+            let input = operations["send"]["input"].to_string();
+            assert!(input.contains("\"b\""), "{label} {input}");
+            assert!(!input.contains("\"f\""), "{label} {input}");
+            assert!(report.contains("form-member-not-sendable"), "{label}");
+            assert!(!report.contains("part-transfer-encoding"), "{label}");
+        }
+    }
+}
+
+/// Only a call that gives the field is refused, since its coding is not known.
+#[tokio::test]
+async fn a_call_without_the_field_that_takes_too_much_reading_is_sent() {
+    for place in [FORM, URL] {
+        let mut api = costly(place, false);
+        api["paths"]["/x"]["post"]["requestBody"]["content"]["application/json"] = json!({});
+        let source = sdk::source_data(&api, None);
+        let call = async |data: Value, input: &Value| {
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let request = sdk::request(KIND_32, &source, &data, None);
+            let (_, why) = sdk::diagnosed(&provider, request, &[&input.to_string()]).await;
+            (why.map(|why| why.to_string()), seen.borrow_mut().pop())
+        };
+        let to = |media: &str| json!({"path": "/x", "method": "post", "media": media});
+        let input = json!({"body": {"f": "YWI="}});
+        let (why, sent) = call(to("application/json"), &input).await;
+        let sent = sent.unwrap_or_else(|| panic!("{place} {why:?}"));
+        assert_eq!(sent.body.as_deref(), Some(r#"{"f":"YWI="}"#));
+        let (why, sent) = call(json!({"path": "/y", "method": "get"}), &json!({})).await;
+        assert!(sent.is_some(), "{place} {why:?}");
+        let (why, sent) = call(to(place), &input).await;
+        assert!(sent.is_none(), "{place} {sent:?}");
+        let why = why.unwrap();
+        assert!(why.contains("which coding"), "{place} {why}");
+        assert!(why.contains("limits.schema_fact_work"), "{place} {why}");
     }
 }
 

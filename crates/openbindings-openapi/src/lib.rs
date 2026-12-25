@@ -318,6 +318,9 @@ impl Error {
     }
     /// The setting that stopped admission, when the budget is known.
     pub fn limit(&self) -> Option<&str> {
+        self.setting()
+    }
+    fn setting(&self) -> Option<&'static str> {
         self.remedy()?.limit_setting()
     }
     /// The next action, when admission was denied.
