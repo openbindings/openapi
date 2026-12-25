@@ -1379,19 +1379,19 @@ async fn a_supplied_set_never_repeats_a_name_that_is_no_login() {
         (json!([]), "set, [], names no usable"),
         (
             json!([STRAY]),
-            "set holds 1 name this operation has no login for, and names no usable",
+            "set holds 1 name this operation has no usable login for, and names no usable",
         ),
         (
             json!(["Key", STRAY]),
-            "set holds 1 name this operation has no login for",
+            "set holds 1 name this operation has no usable login for",
         ),
         (
             json!(["Missing"]),
-            "set holds 1 name this operation has no login for",
+            "set holds 1 name this operation has no usable login for",
         ),
         (
             json!([STRAY, "Missing"]),
-            "set holds 2 names this operation has no login for",
+            "set holds 2 names this operation has no usable login for",
         ),
     ] {
         let error = send(&src, "/things", Some(&json!({"security": set})))

@@ -318,6 +318,37 @@ fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
         })
         .collect()
 }
+/// What a challenge says of a supplied set that is no alternative's. A name the operation has
+/// no usable login for can be a credential put in the wrong place, and hosts show this message,
+/// so such names are only counted.
+fn unmatched(
+    profile: &Profile,
+    set: &BTreeSet<Cow<'_, str>>,
+    work: &dyn WorkControl,
+) -> Result<String, Stop> {
+    let mut logins = BTreeSet::new();
+    for alternative in &profile.security {
+        for (name, family) in &alternative.schemes {
+            if work.is_cancelled() {
+                return Err(InvocationError::cancelled().into());
+            }
+            #[cfg(test)]
+            EXAMINED.with(|e| e.set(e.get() + 1));
+            if *family != Family::Undefined {
+                logins.insert(name.as_str());
+            }
+        }
+    }
+    let said = match set.iter().filter(|name| !logins.contains(&***name)).count() {
+        0 if set.is_empty() => ", [], names".to_owned(),
+        0 => format!(", {}, names", Message::list(set)),
+        1 => " holds 1 name this operation has no usable login for, and names".to_owned(),
+        n => format!(" holds {n} names this operation has no usable login for, and names"),
+    };
+    Ok(format!(
+        "The supplied security set{said} no usable security alternative for "
+    ))
+}
 /// Each distinct scheme set's first alternative, in document order
 /// (OA31-097: alternatives with the same set of names are one).
 pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
@@ -593,23 +624,7 @@ pub(crate) fn select<'p>(
                 .iter()
                 .find(|(names, _)| names.iter().copied().eq(set.iter().map(|name| &**name)))
             else {
-                // A name the operation has no login for can be a credential put in the wrong
-                // place, and hosts show this message, so such names are only counted.
-                let login = |name: &str| {
-                    (profile.security.iter()).any(|alternative| {
-                        (alternative.schemes.get(name)).is_some_and(|f| *f != Family::Undefined)
-                    })
-                };
-                let said = match set.iter().filter(|name| !login(name)).count() {
-                    0 if set.is_empty() => ", [], names".to_owned(),
-                    0 => format!(", {}, names", Message::list(set.iter().map(|name| &**name))),
-                    1 => " holds 1 name this operation has no login for, and names".to_owned(),
-                    n => format!(" holds {n} names this operation has no login for, and names"),
-                };
-                return offer(
-                    &format!("The supplied security set{said} no usable security alternative for "),
-                    None,
-                );
+                return offer(&unmatched(profile, set, work)?, None);
             };
             if !usable(profile, chosen.1, emitted, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
@@ -996,7 +1011,7 @@ fn challenge(
 
 #[cfg(test)]
 thread_local! {
-    /// Scheme sets a call examines to list the alternatives.
+    /// Scheme sets a call examines to list the alternatives, and schemes to name a supplied set.
     static EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1071,6 +1086,22 @@ mod tests {
             examined <= N,
             "{examined} scheme sets examined for {N} alternatives"
         );
+        // A supplied set of as many names reads each scheme once, not once for each name.
+        EXAMINED.with(|e| e.set(0));
+        let stray: BTreeSet<_> = (0..N).map(|i| Cow::from(format!("stray{i}"))).collect();
+        let said = unmatched(profile, &stray, &control).ok().unwrap();
+        assert!(said.contains("holds 2000 names"), "{said}");
+        let examined = EXAMINED.with(std::cell::Cell::get);
+        assert!(
+            examined <= N,
+            "{examined} schemes examined for {N} names and {N} alternatives"
+        );
+        // It stops when the call is cancelled.
+        control.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            unmatched(profile, &stray, &control),
+            Err(Stop::Ended(error)) if error.code() == InvocationError::cancelled().code()
+        ));
     }
 
     #[test]

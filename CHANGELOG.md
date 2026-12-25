@@ -15,7 +15,7 @@
 
 - Say "Give it a value" of a required parameter that a request leaves out
   (`parameter-required-absent`), and name the supplied security set that matches no
-  alternative. A name in it that the operation has no login for is counted, never repeated.
+  alternative. A name in it that the operation has no usable login for is counted, never repeated.
 
 - Let a stream read one record or event at a time go on for as long as the caller wants. The
   limits of 4 MiB, 500,000 JSON values and, for a JSON sequence, 32 MiB of JSON text now hold for
