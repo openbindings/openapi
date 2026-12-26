@@ -761,3 +761,54 @@ async fn a_sign_in_is_described_and_never_checked() {
     assert_eq!(seen.error, None);
     assert_eq!(host.reached.lock().unwrap().len(), 1);
 }
+
+/// A described sign-in without a described 401 would first show when a caller's key is wrong.
+#[test]
+fn a_sign_in_without_a_401_is_named() {
+    let refused = || json!({"description": "No sign-in"});
+    let get = |path: &str| Place::at("GET", path);
+    let named = |places: Vec<(&'static str, Place)>, sign_in: bool| {
+        let all = set(&shop(), places).unwrap();
+        let scheme = json!({"type": "http", "scheme": "bearer"});
+        let at = Address {
+            sign_in: sign_in.then(|| ("caller".into(), scheme)),
+            ..address()
+        };
+        let notes = all.describe(&at).unwrap().notes;
+        assert!(all.notes().iter().all(|note| !note.contains("401")));
+        let notes = notes.into_iter().filter(|note| note.contains("401"));
+        (notes.collect::<Vec<_>>(), all)
+    };
+    let (notes, all) = named(vec![("getOrder", get("/orders/{id}"))], true);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let said =
+        "getOrder: a sign-in is described, and no failure with status 401 at GET /orders/{id}.";
+    assert!(notes[0].starts_with(said), "{notes:?}");
+    // This is the error that the note foretells.
+    let one = all.iter().next().unwrap();
+    let unauthorized = http::StatusCode::UNAUTHORIZED;
+    assert!(one.failure(unauthorized, "text/plain", vec![]).is_err());
+
+    assert!(
+        named(vec![("getOrder", get("/orders/{id}"))], false)
+            .0
+            .is_empty()
+    );
+    for status in ["401", "4XX", "default"] {
+        let place = get("/orders/{id}").fails(status, refused());
+        assert!(
+            named(vec![("getOrder", place)], true).0.is_empty(),
+            "{status}"
+        );
+    }
+    // Only the operation that lacks it.
+    let places = vec![
+        ("getOrder", get("/orders/{id}").fails("401", refused())),
+        ("searchOrders", Place::usual("searchOrders")),
+    ];
+    let (notes, _) = named(places, true);
+    assert!(
+        notes.len() == 1 && notes[0].starts_with("searchOrders: "),
+        "{notes:?}"
+    );
+}

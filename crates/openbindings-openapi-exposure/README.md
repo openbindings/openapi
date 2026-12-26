@@ -73,7 +73,7 @@ description calls it, because that name is not sent.
 | Body | JSON: the whole input, one member (`Place::body`), or every member without another place. With POST, PUT or PATCH and no member placed elsewhere, the whole input is the body at any path: `Place::at("POST", "/orders")`. A call without input then has no body, and `{}` has the body `{}` |
 | Success | One JSON value, no value, or several as JSON Lines or server-sent events. The author chooses each status. An operation that states no output can give a value or none and so has both statuses, and one whose output is `false` has only that of `Place::empty` |
 | Failure | Refusals here are 400, 404 and 415. 400 is a request that does not say an input of the operation, also one with a query parameter that the description does not have. 404 is an address that `Place::except` leaves out, and 415 a body that is not marked as JSON. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares. No failure can have that status here, though a range such as `4XX` or `default` may stand beside it. What `failure` sends is not compared with the Response Object that `fails` states |
-| Sign-in | The host's own Security Scheme Object. A key stands in a header |
+| Sign-in | The host's own Security Scheme Object. A key stands in a header. State the answer 401 for each operation with `fails`: `notes` of the description names each one without it |
 
 `Unfit` gives every other shape a reason and says whose limit it is: OpenAPI's, the kind's, this
 package's, or a mapping that does not fit. OpenAPI 3.0, 3.2 and Swagger 2.0 are called by the
