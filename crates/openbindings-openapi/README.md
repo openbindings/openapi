@@ -1050,7 +1050,8 @@ optional PATCH body under it can still be left out without one, as below.
 For a form field whose `contentType` needs a choice, pull selects the first
 listed concrete type that can write it. A range-only declaration needs a
 matching choice in `partMedia`. Encoded multipart text carries the declared
-`Content-Transfer-Encoding`. Pull names that header and the field.
+`Content-Transfer-Encoding`. Pull names that header and the field, except for a list with
+`prefixItems` and for `items` without a `type` beside them.
 
 When a body is supplied without `media`, its media is the operation's one declared key:
 a concrete key is sent as written, and a single `*/*` or `application/*` normally resolves to
@@ -2266,7 +2267,8 @@ challenge describes.
 
 Some rules of the kinds cannot be applied in full until the pinned client changes. Where
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
-allow; none of these leaves a request unrefused that the kinds would refuse. A followed
+allow; but for the rare shapes named below, none of these leaves a request unrefused that the
+kinds would refuse. A followed
 redirect's next target is no longer among them: the pinned client resolves `Location`
 against the target URL with the URL Standard's parser (`url::Url::join`) and sends its
 serialization, without the fragment, as the kinds do (OA31-114).
@@ -2313,14 +2315,22 @@ serialization, without the fragment, as the kinds do (OA31-114).
   is not a string as an invalid declaration of any part; such parts refuse here before any
   challenge as well. One refusal here goes beyond the client's, which the kinds allow: a
   3.0 part schema with a `nullable` that is not a boolean and no `type`.
-- **Encoded strings in a multipart part.** The client writes no string under a coding such as `base64`
-  in a part whose media type names `charset=us-ascii`, although the encoded text is US-ASCII. It
-  writes no 3.0 part with `format: byte` and no `contentType` where the `type` of the schema
-  contradicts an `anyOf` or `oneOf` beside it, which 3.0 does not read (OA30-017). Both are refused
-  as `notSupported`.
-  In a 3.2 form it still applies a coding that one entry of an `anyOf` or `oneOf` declares beside an
-  entry that states no type, where OA32-020 takes none. Only a string for nested content or a sequence
-  is refused there.
+- **Rare shapes of `anyOf` and `oneOf` in a 3.2 form.** The client reads three shapes otherwise than
+  OA32-020, and the call is sent. Declare the type, or the `items`, outside the `anyOf` to avoid them.
+  Where every entry admits an array and one has no `items`, the rule takes no item schema, and the
+  client takes the other entry's: under `{"anyOf": [{"type": "array"}, {"type": "array", "items":
+  {"type": "object"}}]}` the item `"a"` goes out as JSON, not as text. Where only `items` in an
+  `anyOf` describe an array's items, and state no type, a coding they declare is applied: with
+  `{"anyOf": [{"type": "array", "items": {"contentEncoding": "base64"}}, {"type": "null"}]}` an item
+  goes out as encoded text. So does a string whose coding stands in an entry whose own `type`
+  contradicts an `anyOf` inside it. A pull's note on encoded text follows the rule in all three, so
+  it is missing where the client applies such a coding.
+- **A schema whose `anyOf` or `oneOf` refers back to it, in a 3.2 form.** With an entry such as
+  `{"$ref": "#/components/schemas/A"}` inside `A` itself, and no type beside the `$ref`, OA32-020
+  leaves open whether the keyword is ambiguous. The client sends such a field. This adapter refuses
+  it as `notSupported`, and a pull leaves out the body and reports `request-body-not-sendable`. State
+  the type beside the `$ref`, or leave the entry out, since it adds nothing. A schema that refers
+  back to itself through `items` or `additionalProperties`, or through `allOf` alone, is sent.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
   holding `*` other than a range's own, which RFC 9110 admits. A declared request key or a
   part `contentType` such as `application/x*y` is ineligible as a concrete type (OA31-033),
@@ -2492,7 +2502,7 @@ a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/pl
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, for example when the Media Type schema reference cannot be resolved, or
 in 3.1 when a referenced property has an unsupported dialect or conflicting types. A multipart body can contain encoded text and form members with a choice of media. Pull names
-the coding and its transfer header or proposes a `partMedia` entry for the member. It checks
+the coding and its transfer header, with the two exceptions [above](#request-media), or proposes a `partMedia` entry for the member. It checks
 the names, styles and form schema before offering the body. Another `multipart` type, which the
 kinds before 3.2 exclude, is never written for them. A
 target whose required request body nothing can choose media for is omitted as

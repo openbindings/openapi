@@ -9,6 +9,7 @@ use crate::{
     shape::keywords,
     text::object,
 };
+use http::StatusCode;
 use openbindings::{ConformantDocument, Document, JsonRef};
 use openbindings_invocation::CancellationToken;
 use openbindings_openapi::{DirectLoopback, KIND_31, OpenApi, Options, Preflight};
@@ -35,7 +36,8 @@ pub struct Described {
     pub document: ConformantDocument,
     /// The document of its one source.
     pub openapi: Value,
-    /// Everything in [`Exposures::notes`], and what the OpenAPI document cannot repeat.
+    /// Everything in [`Exposures::notes`], what the OpenAPI document cannot repeat, and each address
+    /// with a described sign-in and no failure that covers 401.
     pub notes: Vec<String>,
 }
 
@@ -77,6 +79,13 @@ impl Exposures {
         for one in &self.all {
             let method = one.method.as_str().to_lowercase();
             paths[one.path()][&method] = writer.operation(one);
+            // The status that tells a caller that its sign-in is missing or wrong (RFC 9110).
+            if at.sign_in.is_some() && !one.declares(StatusCode::UNAUTHORIZED) {
+                writer.notes.push(format!(
+                    "{}: a sign-in is described, and no failure with status 401 at {} {}. `failure` refuses that status until `Place::fails` states it",
+                    one.key, one.method, one.path()
+                ));
+            }
             let mut binding = json!({"operation": one.key, "source": SOURCE, "data": one.data()});
             // The author's order: the first address, then the next.
             let same = self.all.iter().filter(|other| other.key == one.key);

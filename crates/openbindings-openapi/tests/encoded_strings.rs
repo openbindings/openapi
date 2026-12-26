@@ -522,26 +522,24 @@ async fn a_call_without_the_field_that_takes_too_much_reading_is_sent() {
     }
 }
 
-/// 3.0 reads no `anyOf` for a coding or a type (OA30-017), so no rule of the kind refuses this.
+/// 3.0 reads no `anyOf` for a coding or a type (OA30-017), so a contradiction there refuses no part.
 #[tokio::test]
-async fn a_3_0_part_that_the_client_does_not_send_is_not_supported() {
+async fn a_3_0_part_is_sent_whatever_type_an_entry_beside_it_states() {
     let schema = json!({"type": "string", "format": "byte", "anyOf": [{"type": "integer"}]});
-    let content = json!({"schema": object(json!({"f": schema}))});
     let value = json!({"f": "YWI="});
-    let (class, why) = (send_as(KIND_30, "3.0.4", FORM, &content, &value).await).unwrap_err();
-    assert_eq!(class, RefusalClass::NotSupported, "{why}");
-    assert!(!why.contains("OA32"), "{why}");
-    // One media type settles the default, and the part is sent.
-    let mut typed = content.clone();
-    typed["encoding"] = json!({"f": {"contentType": "text/plain"}});
-    let sent = send_as(KIND_30, "3.0.4", FORM, &typed, &value)
-        .await
-        .unwrap();
-    assert!(
-        sent.body
-            .unwrap()
-            .contains("Content-Transfer-Encoding: base64")
-    );
+    for declared in [None, Some("text/plain")] {
+        let mut content = json!({"schema": object(json!({"f": schema}))});
+        if let Some(media) = declared {
+            content["encoding"] = json!({"f": {"contentType": media}});
+        }
+        let sent = send_as(KIND_30, "3.0.4", FORM, &content, &value).await;
+        let part = format!(
+            "Content-Type: {}\r\nContent-Transfer-Encoding: base64\r\n\r\nYWI=\r\n",
+            declared.unwrap_or("application/octet-stream")
+        );
+        let sent = sent.unwrap().body.unwrap();
+        assert!(sent.contains(&part), "{sent}");
+    }
     // In 3.1 a schema that admits no type makes the body unusable (OA31-079).
     let schema = json!({
         "type": "string", "contentEncoding": "base64", "anyOf": [{"type": "integer"}]
@@ -550,4 +548,143 @@ async fn a_3_0_part_that_the_client_does_not_send_is_not_supported() {
     let (class, why) = (send_as(KIND_31, "3.1.2", FORM, &content, &value).await).unwrap_err();
     assert_eq!(class, RefusalClass::Unusable, "{why}");
     assert!(why.contains("OA31-079"), "{why}");
+}
+
+/// An `anyOf` or `oneOf` with an entry that states no type gives neither coding nor items
+/// (OA32-020), so what its entries contradict refuses no field.
+#[tokio::test]
+async fn what_an_ambiguous_alternative_contradicts_refuses_no_field() {
+    let base64url = json!({"contentEncoding": "base64url"});
+    let none = json!({"type": "object", "allOf": [{"type": "string"}]});
+    let beside = json!({
+        "type": "string", "contentEncoding": "base64", "anyOf": [base64url, {"type": "string"}]
+    });
+    let own = "application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nYWI=\r\n";
+    let octets = "application/octet-stream\r\n\r\nab\r\n";
+    let text = "text/plain\r\n\r\nYWI=\r\n";
+    let one = json!("YWI=");
+    for (schema, value, part) in [
+        (beside.clone(), one.clone(), own),
+        (list(beside), json!(["YWI="]), own),
+        (json!({"anyOf": [coded(), base64url]}), one.clone(), octets),
+        (
+            json!({"type": "string", "oneOf": [coded(), base64url]}),
+            one,
+            text,
+        ),
+        (
+            json!({"anyOf": [list(none), {"maxItems": 3}]}),
+            json!(["YWI="]),
+            text,
+        ),
+    ] {
+        let content = json!({"schema": object(json!({"f": schema}))});
+        for (place, written) in [(FORM, part), (URL, "f=YWI%3D")] {
+            let sent = send(place, &content, &json!({"f": value})).await;
+            let sent = sent.unwrap_or_else(|why| panic!("{place} {schema}: {why:?}"));
+            let body = sent.body.unwrap();
+            assert!(body.contains(written), "{place} {schema}: {body}");
+        }
+    }
+    // Where each entry states a type, two codings still leave none.
+    let url = json!({"type": "string", "contentEncoding": "base64url"});
+    let content = json!({"schema": object(json!({"f": {"anyOf": [coded(), url]}}))});
+    for place in [FORM, URL] {
+        let sent = send(place, &content, &json!({"f": "YWI="})).await;
+        assert!(sent.is_err(), "{place}: {sent:?}");
+    }
+}
+
+/// A 3.2 field whose schema is `itself`, declared in `components`, for a body of type `place`.
+fn recursive(place: &str, itself: &Value) -> Value {
+    let content = json!({"schema": object(json!({"f": to("Self"), "b": {"type": "string"}}))});
+    let mut api = api("3.2.0", place, &content);
+    api["components"]["schemas"]["Self"] = itself.clone();
+    api["paths"]["/other"] = json!({"get": {
+        "operationId": "other", "responses": {"204": {"description": "Empty"}}
+    }});
+    api
+}
+
+/// Whether an `anyOf` with an entry that only refers back to it is ambiguous is not settled
+/// (OA32-020), so such a field is refused. A cycle that no entry closes is sent.
+#[tokio::test]
+async fn a_field_whose_alternatives_refer_back_to_it_is_refused() {
+    let text = json!({"type": "string"});
+    let back = to("Self");
+    let mut beside = back.clone();
+    beside["maxLength"] = json!(9);
+    let sent = "Content-Type: text/plain\r\n\r\na\r\n";
+    let own = "Content-Transfer-Encoding: base64\r\n\r\nYWI=\r\n";
+    let nested = json!({"type": "object", "additionalProperties": back});
+    for (itself, value, part) in [
+        (json!({"anyOf": [back, coded()]}), json!("YWI="), None),
+        (json!({"anyOf": [back, text]}), json!("YWI="), None),
+        (json!({"oneOf": [text, back]}), json!("YWI="), None),
+        (json!({"anyOf": [beside, coded()]}), json!("YWI="), None),
+        (
+            json!({"anyOf": [{"allOf": [back]}, text]}),
+            json!("a"),
+            None,
+        ),
+        (
+            json!({"anyOf": [{"anyOf": [back]}, text]}),
+            json!("a"),
+            None,
+        ),
+        // Another entry makes the keyword ambiguous either way.
+        (
+            json!({"type": "string", "anyOf": [back, {"maxLength": 9}]}),
+            json!("a"),
+            Some(sent),
+        ),
+        (json!({"allOf": [back, coded()]}), json!("YWI="), Some(own)),
+        (
+            json!({"anyOf": [text, list(back)]}),
+            json!(["a"]),
+            Some(sent),
+        ),
+        (json!({"anyOf": [text, nested]}), json!("a"), Some(sent)),
+    ] {
+        for place in [FORM, URL] {
+            let case = format!("{place} {itself}");
+            let source = sdk::source_data(&recursive(place, &itself), None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let data = json!({"path": "/x", "method": "post"});
+            let request = sdk::request(KIND_32, &source, &data, None);
+            let input = json!({"body": {"f": value}}).to_string();
+            let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+            let body = seen.borrow_mut().pop().map(|sent| sent.body.unwrap());
+            let Some(part) = part else {
+                assert!(body.is_none(), "{case}: {body:?}");
+                let refusal = sdk::openapi(why.as_ref().unwrap()).refusal().unwrap();
+                assert_eq!(refusal.class(), Some(RefusalClass::NotSupported), "{case}");
+                continue;
+            };
+            let body = body.unwrap_or_else(|| panic!("{case}: {why:?}"));
+            let part = if place == URL { "f=" } else { part };
+            assert!(body.contains(part), "{case}: {body}");
+        }
+    }
+}
+
+/// Such a field ends no pull: the operations beside it are offered, and the report names it.
+#[tokio::test]
+async fn a_pull_goes_on_beside_a_field_whose_alternatives_refer_back_to_it() {
+    for entry in [coded(), json!({"type": "string"})] {
+        for place in [FORM, URL] {
+            let api = recursive(place, &json!({"anyOf": [to("Self"), entry]}));
+            let data = sdk::source_data(&api, None);
+            let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &data).await;
+            let operations = sdk::added_operations(&pulled);
+            let report = sdk::result_json(&pulled)["report"].to_string();
+            assert!(operations.contains_key("other"), "{place}: {report}");
+            assert!(operations.contains_key("send"), "{place}: {report}");
+            assert!(
+                report.contains("request-body-not-sendable"),
+                "{place}: {report}"
+            );
+        }
+    }
 }

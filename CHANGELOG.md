@@ -84,13 +84,30 @@
   whose schema requires one coding does. An `anyOf` or `oneOf` declares none unless each entry states
   types (OA32-020). A string that was sent there by such a coding is refused now.
 
-- Refuse an OpenAPI 3.0 multipart part with `format: byte` and no `contentType`, where the `type` of
-  its schema contradicts an `anyOf` or `oneOf` beside it. The client does not write such a part. The
-  kind reads neither keyword (OA30-017), so this is a limit of the implementation, with class
-  `notSupported`. The part was sent as `application/octet-stream`.
+- Read neither a coding nor item schemas from an `anyOf` or `oneOf` in an OpenAPI 3.2 form where an
+  entry states no type (OA32-020). Requests change. With `{"anyOf": [{"type": "string",
+  "contentEncoding": "base64"}, {"maxLength": 9}]}` a string went out as encoded text with
+  `Content-Transfer-Encoding: base64`. Now its media type alone decides: `text/plain` sends it as
+  text, `application/octet-stream` sends the octets of its Base64, and JSON sends it with its quotes.
+  An item of an array is written by its own JSON type where only such a keyword describes it.
+
+- Send an OpenAPI 3.2 form field that was refused only because of what such a keyword holds: two
+  codings, a coding beside another one outside it, or items with no type in common.
+
+- Pull an OpenAPI 3.2 description where the schema of a form field refers back to itself through
+  `anyOf`, `oneOf` or `allOf`. One such field ended the whole pull at `limits.schema_fact_depth`.
+  The field is sent where the `$ref` stands in `allOf` alone, or has a `type` beside it. Where an
+  entry of `anyOf` or `oneOf` refers back and states no type, the call is still refused, now as
+  `notSupported`, and pull leaves out the body and says so: OA32-020 does not settle what such an
+  entry says.
+
+- Note encoded text in a pull only where a call sends it (OA31-084, OA32-020). The note also stood at
+  a field, or a list, whose coding only such a keyword declares, and at a list whose `items` follow
+  `prefixItems`.
 
 - Send a form part whose `text/*` type names `charset=us-ascii` when its text is US-ASCII (OA31-074).
-  It was refused as not supported. Text with another character still cannot be sent.
+  That includes the text of a string with a content coding. It was refused as not supported. Text with
+  another character still cannot be sent.
 
 - Keep two OpenAPI 3.2 documents that give one URI in `$self`, and refuse only what another
   document refers to by that URI (OA32-010). The adapter was refused when it was made, and with
