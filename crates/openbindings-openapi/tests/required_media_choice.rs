@@ -49,8 +49,8 @@ const MIXED: &[&[&str]] = &[
     SEQUENTIAL_BESIDE,
     &["application/octet-stream", "text/plain; charset=iso-8859-1"],
 ];
-/// Binary beside `multipart/mixed`, which this implementation does not write. The binary key
-/// is not elected for that: every declared key counts (OA32-021, OA32-042).
+/// Binary beside `multipart/mixed`, which only the 3.2 kind sends. The binary key is not
+/// elected for that: every declared key counts (OA32-021, OA32-042).
 const SEQUENTIAL_BESIDE: &[&str] = &["application/octet-stream", "multipart/mixed"];
 /// Two forms, given a schema that admits no object by [`non_object_forms`].
 const FORMS: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data"];

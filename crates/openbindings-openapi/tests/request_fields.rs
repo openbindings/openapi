@@ -615,12 +615,22 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
             format!("{ORIGIN}/spaced?a+b*%7E=c+d*%7E"),
             "{version}"
         );
-        // A required parameter whose media type is a form makes the target unusable; text
-        // other than `text/plain` is this implementation's to refuse.
-        for (path, code) in [
-            ("/form-required", "content-parameter-unusable"),
-            ("/csv", "parameter-representation-unimplemented"),
-        ] {
+        // Other text goes the same way (OA31-063, OA31-073).
+        let wire = send(
+            &src,
+            "/csv",
+            "get",
+            &json!({"query": {"t": "a,\"b\"\n"}}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.target,
+            format!("{ORIGIN}/csv?t=a%2C%22b%22%0D%0A"),
+            "{version}"
+        );
+        // A required parameter whose media type is a form makes the target unusable.
+        for (path, code) in [("/form-required", "content-parameter-unusable")] {
             assert_eq!(
                 send(&src, path, "get", "{}").await.unwrap_err(),
                 "ERR_REFUSED",
@@ -635,6 +645,25 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
             );
         }
     }
+}
+
+/// OpenAPI 3.2 takes no line break conversion from RFC 1866 (OA32-018).
+#[tokio::test]
+async fn a_line_break_in_a_3_2_content_parameter_goes_as_given() {
+    let mut document = document("3.2.0");
+    let param =
+        |name: &str, media: &str| json!({"name": name, "in": "query", "content": {media: {}}});
+    document["paths"]["/lines"] = json!({"get": {
+        "parameters": [param("p", "text/plain"), param("c", "text/csv")],
+        "responses": {"204": {"description": "empty"}}
+    }});
+    let src = source(openbindings_openapi::KIND_32, &document, None);
+    let input = json!({"query": {"p": "a\nb\rc\r\nd", "c": "1\n2\r\n"}}).to_string();
+    let wire = send(&src, "/lines", "get", &input).await.unwrap();
+    assert_eq!(
+        wire.target,
+        format!("{ORIGIN}/lines?p=a%0Ab%0Dc%0D%0Ad&c=1%0A2%0D%0A")
+    );
 }
 
 #[tokio::test]
@@ -2365,4 +2394,78 @@ async fn a_swagger_optional_body_under_mixed_consumes_is_omissible_and_sent_only
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A `content` parameter under a type that is neither JSON nor text is a string in Base64 for
+/// its octets, and `us-ascii` text holds nothing else (OA31-063, OA31-073, OA31-074).
+#[tokio::test]
+async fn content_of_any_media_type_is_sent_in_every_location() {
+    for (kind, version) in KINDS {
+        let param = |name: &str, location: &str, media: &str| json!({"name": name, "in": location, "required": location == "path", "content": {media: {"schema": {"type": "object"}}}});
+        let mut document = document(version);
+        document["paths"]["/octets/{p}"] = json!({"get": {"parameters": [
+            param("p", "path", "image/png"),
+            param("q", "query", "application/cbor"),
+            param("X-H", "header", "application/octet-stream"),
+            param("c", "cookie", "application/octet-stream"),
+            param("a", "query", "text/plain; charset=us-ascii"),
+            param("l", "query", "application/json; charset=us-ascii"),
+            param("X-C", "header", "text/csv")
+        ], "responses": {"204": {"description": "empty"}}}});
+        let src = source(kind, &document, None);
+        let call = |rest: Value| {
+            let mut input = json!({"path": {"p": "/w=="}});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(rest.as_object().unwrap().clone());
+            input.to_string()
+        };
+        let whole = json!({"query": {"q": "oWFhAQ==", "a": "a b", "l": {"b": 1}},
+            "header": {"X-H": "aGkgdQ==", "X-C": "a,b"}, "cookie": {"c": "aGk="}});
+        let wire = send(&src, "/octets/{p}", "get", &call(whole))
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.target,
+            format!("{ORIGIN}/octets/%FF?q=%A1aa%01&a=a+b&l=%7B%22b%22%3A1%7D"),
+            "{version}"
+        );
+        assert_eq!(wire.header("x-h"), Some("hi u"), "{version}");
+        assert_eq!(wire.header("x-c"), Some("a,b"), "{version}");
+        assert_eq!(wire.header("cookie"), Some("c=hi"), "{version}");
+        // Not Base64, not canonical, no string, not ASCII, and octets that a field, a cookie or
+        // a path segment cannot hold.
+        for input in [
+            json!({"query": {"q": "%%"}}),
+            json!({"query": {"q": "/x=="}}),
+            json!({"query": {"q": {"a": 1}}}),
+            json!({"query": {"a": "\u{e9}"}}),
+            json!({"header": {"X-H": "Cg=="}}),
+            json!({"header": {"X-C": "\u{e9}"}}),
+            json!({"cookie": {"c": "IA=="}}),
+            json!({"path": {"p": "Li4="}}),
+        ] {
+            assert_eq!(
+                send(&src, "/octets/{p}", "get", &call(input.clone()))
+                    .await
+                    .unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        // The caller gives a string in Base64, whatever the declared schema says.
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        let key = sdk::binding_for(&pulled, "/octets/{p}", "get").unwrap();
+        let pulled = sdk::result_json(&pulled);
+        let operation = pulled["additions"]["bindings"][&key]["operation"]
+            .as_str()
+            .unwrap();
+        let input = &pulled["additions"]["operations"][operation]["input"];
+        assert_eq!(
+            input["properties"]["q"],
+            json!({"type": "string", "contentEncoding": "base64"}),
+            "{version} {input}"
+        );
+    }
 }

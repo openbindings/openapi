@@ -1,5 +1,9 @@
 use crate::Message;
-use crate::{Error, ErrorKind, Kind, Options, Remedy, binding::FORM_DATA, check, json};
+use crate::{
+    Error, ErrorKind, Kind, Options, Remedy,
+    binding::{FORM_DATA, MediaChoice},
+    check, json,
+};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::{Code, DiagnosticReason},
@@ -253,25 +257,41 @@ pub(crate) fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
         .ok_or_else(|| Error::over_results("result-limit"))?;
     Ok(())
 }
+/// How a `content` parameter's value is written, and by whom.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParameterContent {
+    pub representation: Representation,
+    /// Whether the client writes this media type itself. It takes any other content as octets.
+    pub written: bool,
+}
 /// How a `content` parameter's media type represents its value (OA31-063): as compact JSON
-/// text, or as text, a string's characters or a number's or boolean's text.
+/// text, as text, a string's characters or a number's or boolean's text, or as the octets
+/// that a string holds in Base64 (OA31-073).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Representation {
     Json,
     /// The RFC 9264 model serialized as a single field value (OA32-032).
     Linkset,
-    /// `text/plain`; `utf8` when it carries `charset=utf-8`, without which a non-ASCII
-    /// string cannot be sent in a header or cookie. In a path or query, text with no
-    /// `charset` is sent as UTF-8 (ruling R3-7).
+    /// Text, with the `charset` its type names. Without `charset=utf-8` a non-ASCII string
+    /// cannot be sent in a header or cookie. In a path or query, text with no `charset` is
+    /// sent as UTF-8 (ruling R3-7).
     Text {
-        utf8: bool,
+        charset: Option<&'static str>,
     },
+    /// The items of an array, framed as a 3.2 sequential type says (OA32-041).
+    Sequence {
+        framing: crate::sequence::Framing,
+        charset: Option<&'static str>,
+    },
+    Base64,
 }
-/// A path parameter's style (OAS's `simple`, `label` or `matrix`) and its `explode`.
+/// A path parameter's style (OAS's `simple`, `label` or `matrix`), its `explode`, and whether
+/// it fills a segment alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PathStyle {
     pub style: Style,
     pub explode: bool,
+    pub segment: bool,
 }
 /// The styles a path parameter can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,16 +337,18 @@ impl QueryStyle {
 }
 /// How a Swagger 2.0 non-body array parameter writes its items: its `collectionFormat`,
 /// `csv` when absent, and the character between items. Under `multi` there is none, since
-/// each item is its own query pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// each item is its own query pair. `items` is the array its items are declared to be, which
+/// has a format of its own (OA20-023).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SwaggerArray {
     pub format: &'static str,
     pub delimiter: Option<char>,
+    pub items: Option<Box<Self>>,
 }
 impl SwaggerArray {
     /// `None` for a `collectionFormat` Swagger 2.0 does not define.
-    fn read(parameter: &Value) -> Option<Self> {
-        let declared = parameter.get("collectionFormat");
+    fn read(declaration: &Value) -> Option<Self> {
+        let declared = declaration.get("collectionFormat");
         let (format, delimiter) = match declared.as_ref().map_or(Some("csv"), |v| v.as_str())? {
             "csv" => ("csv", Some(',')),
             "ssv" => ("ssv", Some(' ')),
@@ -335,8 +357,63 @@ impl SwaggerArray {
             "multi" => ("multi", None),
             _ => return None,
         };
-        Some(Self { format, delimiter })
+        let items = match array_items(declaration) {
+            Some(items) => Some(Box::new(Self::read(&items)?)),
+            None => None,
+        };
+        Some(Self {
+            format,
+            delimiter,
+            items,
+        })
     }
+
+    /// Whether `text` holds the character this array writes between its items.
+    pub fn holds_separator(&self, text: &str) -> bool {
+        self.delimiter
+            .is_some_and(|delimiter| text.contains(delimiter))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .items
+                .as_ref()
+                .map_or(0, |items| items.retained_bytes())
+    }
+}
+/// The Items Object of an array's declaration, when its items are arrays themselves.
+fn array_items(declaration: &Value) -> Option<Value> {
+    (declaration.get("items"))
+        .filter(|items| (items.get("type")).is_some_and(|ty| ty.as_str() == Some("array")))
+}
+fn object(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| value.kind() == ValueKind::Object)
+}
+/// Why the Items Objects of an array of arrays make its declaration malformed (OA20-018). The
+/// format of items that are no arrays is never read.
+fn items_defect(declaration: &Value) -> Option<&'static str> {
+    let mut at = array_items(declaration);
+    while let Some(items) = at {
+        if !object(items.get("items").as_ref()) {
+            return Some("has items that are arrays without items of their own (OA20-018)");
+        }
+        match items.get("collectionFormat").as_ref().map(Value::as_str) {
+            None | Some(Some("csv" | "ssv" | "tsv" | "pipes")) => {}
+            Some(Some("multi")) => {
+                return Some(
+                    "has items with collectionFormat \"multi\", which only a parameter can have (OA20-018)",
+                );
+            }
+            Some(_) => {
+                return Some(
+                    "has items with a collectionFormat that Swagger 2.0 does not define (OA20-018)",
+                );
+            }
+        }
+        at = array_items(&items);
+    }
+    None
 }
 pub(crate) const QUOTED_JSON_COOKIE: &str =
     "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
@@ -401,6 +478,16 @@ const UNSENT_FORM_CONTENT: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-063",
     why: "its content media type is a form, whose representation holds its own encoding (OA31-063)",
+};
+const UNSENT_MULTIPART_QUERY: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
+    rule: "OA32-014",
+    why: "its content media type is multipart, and a query has no field to name the boundary (OA32-014)",
+};
+const UNSENT_LINKSET: Unsent = Unsent {
+    class: crate::RefusalClass::Excluded,
+    rule: "OA32-032",
+    why: "its content media type is application/linkset, which this kind sends only in a request body or header parameter (OA32-032)",
 };
 const UNSENT_CHARSET: Unsent = Unsent {
     class: crate::RefusalClass::Excluded,
@@ -498,6 +585,7 @@ fn parameter_defect(
     let defect = |code, sentence| Ok(Some(ProfileFailure::said(code, sentence)));
     let unusable = |sentence| defect(DECLARATION_UNUSABLE, sentence);
     let (mut query, mut whole_queries) = (false, 0);
+    let mut unwritten = None;
     let swagger = document.edition() == Ok(dynamic_openapi_client::inspect::Edition::Swagger20);
     let (mut bodies, mut forms) = (0, 0);
     for (list, entry, parameter, identity) in entries {
@@ -551,23 +639,6 @@ fn parameter_defect(
         let edition32 =
             document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32);
         let whole_query = location == "querystring" && edition32;
-        if whole_query
-            && let Some(content) = parameter.get("content")
-            && let Some(mut entries) = content.members()
-            && let (Some((key, _)), None) = (entries.next(), entries.next())
-            && crate::media::Media::parse(key).is_some_and(|m| {
-                m.concrete() && !m.json() && !m.is("application", "x-www-form-urlencoded")
-            })
-        {
-            return Ok(Some(ProfileFailure::with(
-                "querystring-media-unimplemented",
-                message!(
-                    "The querystring parameter {:?} declares {:?}, where this implementation sends JSON or application/x-www-form-urlencoded (OA32-014).",
-                    name,
-                    key
-                ),
-            )));
-        }
         let known = match location {
             "path" | "query" | "header" => true,
             "cookie" => !swagger,
@@ -633,7 +704,7 @@ fn parameter_defect(
             ));
         }
         if let Some(content) = parameter.get("content").filter(|_| !swagger)
-            && let Some(cause) = content_parameter_defect(&parameter, &content, whole_query)
+            && let Some(cause) = content_parameter_defect(&parameter, &content)
         {
             return unusable(message!(
                 "The {} parameter {:?} at {} {} (OA31-023).",
@@ -642,6 +713,13 @@ fn parameter_defect(
                 at(),
                 cause
             ));
+        }
+        if let Some(content) = parameter.get("content").filter(|_| !swagger)
+            && unwritten.is_none()
+            && (content.members().into_iter().flatten())
+                .any(|(key, _)| crate::media::Media::parse(key).is_some_and(|m| !m.client_reads()))
+        {
+            unwritten = Some(content_unwritten(location, &name, &content));
         }
         if location != "path" {
             continue;
@@ -665,7 +743,24 @@ fn parameter_defect(
             );
         }
     }
-    Ok(None)
+    Ok(unwritten)
+}
+
+/// A parameter's content under a key that the client does not read as a media type.
+fn content_unwritten(location: &str, name: &str, content: &Value) -> ProfileFailure {
+    let keys = content.members().into_iter().flatten().map(|(key, _)| key);
+    let shown = message!(
+        "The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.",
+        Message::word(location),
+        name,
+        Message::list(keys)
+    );
+    ProfileFailure {
+        remedy: Some(Box::new(Remedy::implementation(
+            "the declared parameter media",
+        ))),
+        ..ProfileFailure::with("parameter-representation-unimplemented", shown)
+    }
 }
 
 /// What makes a Swagger 2.0 parameter's declaration malformed (OA20-018). An optional one that
@@ -695,20 +790,12 @@ fn swagger_parameter_defect(parameter: &Value, location: &str) -> Option<Message
         Some("array") if parameter.get("items").is_none() => {
             Some("is an array without items (OA20-018)".into())
         }
-        // Only items that are arrays themselves have a format that is read (OA20-023).
-        Some("array")
-            if parameter.get("items").is_some_and(|items| {
-                let is = |key, value| {
-                    (items.get(key)).is_some_and(|given| given.as_str() == Some(value))
-                };
-                is("type", "array") && is("collectionFormat", "multi")
-            }) =>
-        {
-            Some("has items with collectionFormat \"multi\", which only a parameter can have (OA20-018)".into())
+        Some("array") if !object(parameter.get("items").as_ref()) => {
+            Some("has items that are not an object (OA20-018)".into())
         }
         Some("array") => match text("collectionFormat").as_deref() {
-            None | Some("csv" | "ssv" | "tsv" | "pipes") => None,
-            Some("multi") if form || location == "query" => None,
+            None | Some("csv" | "ssv" | "tsv" | "pipes") => items_defect(parameter).map(Into::into),
+            Some("multi") if form || location == "query" => items_defect(parameter).map(Into::into),
             Some(format) => Some(message!(
                 "declares collectionFormat {:?}, which Swagger 2.0 does not define for it (OA20-018)",
                 format
@@ -735,12 +822,7 @@ pub(crate) fn consumes(document: &Document, operation: &Operation) -> Option<Val
 }
 
 /// A parameter's content must name exactly one media type and takes the place of schema.
-/// `whole_query`: it is a form, so no range is read as text there (OA32-014).
-fn content_parameter_defect(
-    parameter: &Value,
-    content: &Value,
-    whole_query: bool,
-) -> Option<Message> {
+fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Message> {
     if parameter.get("schema").is_some() {
         return Some("declares both schema and content".into());
     }
@@ -756,7 +838,7 @@ fn content_parameter_defect(
     }
     let key = keys.next()?;
     let media = crate::media::Media::parse(key)?;
-    (media.range() && (whole_query || !media.text_range())).then(|| {
+    (media.range() && !media.text_range()).then(|| {
         message!(
             "declares the media range {:?} where content requires a media type",
             key
@@ -901,9 +983,9 @@ pub(crate) struct Profile {
     pub unsendable: BTreeMap<(&'static str, String), Unsent>,
     /// The parameters with `content`, by location and compared name, with how their one
     /// media type represents a value.
-    pub content: BTreeMap<(&'static str, String), Option<Representation>>,
-    /// Each path parameter with a style, by name: its style and whether it explodes. A
-    /// `simple` expansion can be empty.
+    pub content: BTreeMap<(&'static str, String), Option<ParameterContent>>,
+    /// Each parameter with a style that stands in the path, by name. A `simple` expansion can
+    /// be empty.
     pub path_styles: BTreeMap<String, PathStyle>,
     /// Each query parameter with a style, by name: its style, whether it explodes, and
     /// whether it allows reserved characters.
@@ -937,10 +1019,30 @@ pub(crate) struct Profile {
     pub distinct: Vec<usize>,
 }
 impl Profile {
+    /// Whether the call gives the whole query's content as text or Base64, which the kind does
+    /// not write itself (OA32-014).
+    pub fn whole_query_given_as_text(&self) -> bool {
+        let mut contents = self.content.iter();
+        contents.any(|((location, _), content)| {
+            *location == "querystring"
+                && content.is_some_and(|c| {
+                    matches!(
+                        c.representation,
+                        Representation::Text { .. } | Representation::Base64
+                    )
+                })
+        })
+    }
+
     /// Whether a `partMedia` choice fits the body's form, or names a file of a Swagger 2.0
     /// form sent as `multipart/form-data` (OA20-029). It makes no whole query's
     /// (OA32-014).
-    pub(crate) fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
+    pub(crate) fn matches_part_media(
+        &self,
+        media: Option<&str>,
+        name: &str,
+        choice: &MediaChoice<'_>,
+    ) -> bool {
         match &self.form {
             Some(form) => {
                 form.file(name) && form.elect(media, true).is_ok_and(|sent| sent.multipart)
@@ -1016,6 +1118,9 @@ impl Profile {
             + kept(self.parameters.values().flat_map(BTreeMap::keys), 128)
             + kept(self.empty_refused.iter().map(|(_, name)| name), 64)
             + kept(self.swagger_arrays.keys().map(|(_, name)| name), 64)
+            + (self.swagger_arrays.values())
+                .map(SwaggerArray::retained_bytes)
+                .sum::<usize>()
             + self
                 .content_type
                 .as_ref()
@@ -2413,7 +2518,7 @@ fn profile(
         .flatten();
     if kind == Kind::Swagger20 {
         // The client refuses a collectionFormat Swagger 2.0 does not define, and multi outside
-        // a query. This implementation does not write an array inside an array (OA20-023).
+        // a query.
         let fields = form.iter().flat_map(|form| &form.fields);
         let raw = (d.parameters.iter().map(|param| param.resolved().target))
             .chain(fields.map(|field| field.declaration.clone()));
@@ -2434,26 +2539,6 @@ fn profile(
                     ),
                     Remedy::description(raw.location().pointer),
                 ));
-            }
-            if raw.get("type").is_some_and(|v| v.as_str() == Some("array"))
-                && !raw
-                    .get("items")
-                    .and_then(|items| items.get("type"))
-                    .is_some_and(|v| {
-                        matches!(
-                            v.as_str(),
-                            Some("string" | "number" | "boolean" | "integer")
-                        )
-                    })
-            {
-                return Err(ProfileFailure::said(
-                    "swagger-profile-unimplemented",
-                    message!(
-                        "The parameter {:?} is an array whose items are not strings, numbers, integers or booleans, such as an array of arrays. This implementation cannot write it, so it cannot call the operation.",
-                        text("name")
-                    ),
-                )
-                .into());
             }
         }
     }
@@ -2681,7 +2766,7 @@ fn profile(
         {
             query_formats.insert(name.clone(), choice);
         }
-        let json_query = location == "querystring"
+        let form_query = location == "querystring"
             && raw
                 .get("content")
                 .and_then(|c| {
@@ -2689,8 +2774,8 @@ fn profile(
                         .next()
                         .and_then(|(key, _)| crate::media::Media::parse(key))
                 })
-                .is_some_and(|m| m.json());
-        if location == "querystring" && !json_query {
+                .is_some_and(|m| m.is("application", "x-www-form-urlencoded"));
+        if form_query {
             let media = raw
                 .get("content")
                 .and_then(|c| c.members()?.next().map(|(_, v)| v))
@@ -2763,14 +2848,8 @@ fn profile(
                     Remedy::description(raw.location().pointer),
                 ));
             }
-            let representation = representation(&declared, kind == Kind::OpenApi32 && location == "header").ok_or_else(|| {
-                let keys = declared.members().into_iter().flatten().map(|(key, _)| key);
-                ProfileFailure::explained(
-                    "parameter-representation-unimplemented",
-                    message!("The {} parameter {:?} declares content under {}, which this implementation cannot write as a parameter.", Message::word(location), param.name(), Message::list(keys)),
-                    Remedy::implementation("the declared parameter media"),
-                )
-            })?;
+            let representation = representation(&declared, kind, location)
+                .ok_or_else(|| content_unwritten(location, param.name(), &declared))?;
             match representation {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));
@@ -2778,8 +2857,8 @@ fn profile(
                 // A form media type, or text in a charset other than UTF-8 or US-ASCII,
                 // cannot be sent. An optional parameter can be omitted.
                 Err(why) if param.required() => {
-                    let is_structured_form =
-                        declared.members().into_iter().flatten().any(|(k, _)| {
+                    let is_structured_form = location != "querystring"
+                        && declared.members().into_iter().flatten().any(|(k, _)| {
                             crate::media::Media::parse(k).is_some_and(|m| {
                                 m.is("application", "x-www-form-urlencoded")
                                     || m.is("multipart", "form-data")
@@ -2842,21 +2921,29 @@ fn profile(
         }
         if location == "path"
             && styling("content").is_none()
-            && key_path.split('/').any(|segment| {
-                segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(name.as_str())
-            })
+            && template_names(key_path).contains(&name.as_str())
         {
+            let segment = key_path.split('/').any(|segment| {
+                segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(name.as_str())
+            });
             let style = match style.as_deref() {
                 Some("label") => Style::Label,
                 Some("matrix") => Style::Matrix,
                 _ => Style::Simple,
             };
             let explode = explode.unwrap_or(false);
-            path_styles.insert(name.clone(), PathStyle { style, explode });
+            let style = PathStyle {
+                style,
+                explode,
+                segment,
+            };
+            path_styles.insert(name.clone(), style);
         }
         if location == "cookie"
             && param.required()
-            && content.get(&(location, name.clone())) == Some(&Some(Representation::Json))
+            && content
+                .get(&(location, name.clone()))
+                .is_some_and(ParameterContent::json)
         {
             parameter_repairs.insert(
                 (location, name.clone()),
@@ -3029,43 +3116,73 @@ fn profile(
 }
 /// How a `content` parameter's one media type represents its value, or why the kinds say it
 /// cannot be sent: a form media type, whose representation holds its own encoding
-/// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The client
-/// represents JSON in parameters, and `text/plain` without a charset or in UTF-8, as which
-/// the ranges `*/*` and `text/*` are read (OA31-063). In a query the client form-serializes
-/// the name with the value, one pair in one spelling, as the kinds do (R3-6).
-fn representation(
+/// (OA31-063), or text in a charset other than UTF-8 or US-ASCII (OA31-074). The ranges
+/// `*/*` and `text/*` are read as `text/plain` (OA31-063), and a whole query's
+/// `application/jsonpath` as text (OA32-014). In a query the client form-serializes the
+/// name with the value, one pair in one spelling, as the kinds do (R3-6). `None` for a key
+/// that this implementation does not read as a media type.
+pub(crate) fn representation(
     declared: &dynamic_openapi_client::exact::Value,
-    linkset_header: bool,
-) -> Option<Result<Representation, Unsent>> {
+    kind: Kind,
+    location: &str,
+) -> Option<Result<ParameterContent, Unsent>> {
+    use crate::media::Row;
     let mut keys = declared.members()?;
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
         return None;
     };
     let media = crate::media::Media::parse(key)?;
+    let content = |representation, written| {
+        Some(Ok(ParameterContent {
+            representation,
+            written,
+        }))
+    };
     if media.text_range() {
-        return Some(Ok(Representation::Text { utf8: false }));
+        return content(Representation::Text { charset: None }, true);
     }
     if !media.concrete() {
         return None;
     }
+    let (whole, edition32) = (location == "querystring", kind == Kind::OpenApi32);
     let charset = media.parameter("charset");
-    if linkset_header && media.is("application", "linkset") && charset.is_none_or(|c| c == "utf-8")
-    {
-        return Some(Ok(Representation::Linkset));
+    // The client writes JSON, plain text and a linkset only where the type names no other charset.
+    let plain = charset.is_none_or(|c| c == "utf-8");
+    let named = match charset {
+        None => Ok(None),
+        Some("utf-8") => Ok(Some("utf-8")),
+        Some("us-ascii") => Ok(Some("us-ascii")),
+        Some(_) => Err(UNSENT_CHARSET),
+    };
+    let text = |written| match named {
+        Ok(charset) => content(Representation::Text { charset }, written),
+        Err(why) => Some(Err(why)),
+    };
+    if edition32 && let Some(framing) = crate::sequence::Framing::of(&media) {
+        return match named {
+            Ok(charset) => content(Representation::Sequence { framing, charset }, false),
+            Err(why) => Some(Err(why)),
+        };
     }
-    Some(match media.row() {
-        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
-        crate::media::Row::Form | crate::media::Row::Multipart => Err(UNSENT_FORM_CONTENT),
-        crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
-            Err(UNSENT_CHARSET)
-        }
-        crate::media::Row::Text if media.is("text", "plain") && charset != Some("us-ascii") => {
-            Ok(Representation::Text {
-                utf8: charset == Some("utf-8"),
-            })
-        }
-        _ => return None,
-    })
+    match media.row() {
+        Row::Json => content(Representation::Json, plain),
+        Row::Multipart if whole => Some(Err(UNSENT_MULTIPART_QUERY)),
+        Row::Form | Row::Multipart => Some(Err(UNSENT_FORM_CONTENT)),
+        _ if edition32 && media.is("application", "linkset") => match location {
+            "header" if plain => content(Representation::Linkset, true),
+            "header" => text(false),
+            _ => Some(Err(UNSENT_LINKSET)),
+        },
+        Row::Text => text(plain && media.is("text", "plain")),
+        Row::Other if whole && media.is("application", "jsonpath") => text(false),
+        Row::Other => content(Representation::Base64, false),
+    }
+}
+impl ParameterContent {
+    /// Whether a parameter's content is JSON.
+    pub fn json(content: &Option<Self>) -> bool {
+        content.is_some_and(|c| c.representation == Representation::Json)
+    }
 }
 /// The rule that makes a header parameter of this name, in lowercase, make its target
 /// unusable when required: a field a header parameter cannot be sent as (OA31-108), or a
@@ -4206,9 +4323,10 @@ fn described<'a>(
 }
 /// Whether `value` is cookie-octets (RFC 6265 section 4.1.1): US-ASCII characters other
 /// than controls, whitespace, `"`, `,`, `;` and `\`, which a cookie pair carries unchanged.
-pub(crate) fn cookie_octets(value: &str) -> bool {
+pub(crate) fn cookie_octets(value: impl AsRef<[u8]>) -> bool {
     value
-        .bytes()
+        .as_ref()
+        .iter()
         .all(|b| matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E))
 }
 /// Whether `name` is a token (RFC 9110 section 5.6.2).

@@ -148,6 +148,14 @@ impl<K: Into<String>> From<BTreeMap<K, J>> for J {
         Self::Obj(members.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 }
+impl From<crate::binding::MediaChoice<'_>> for J {
+    fn from(choice: crate::binding::MediaChoice<'_>) -> Self {
+        match choice.media().filter(|_| !choice.nested()) {
+            Some(media) => Self::str(&media),
+            None => Self::Shared(choice.text().into()),
+        }
+    }
+}
 impl J {
     fn obj(members: Vec<(&str, J)>) -> Self {
         Self::Obj(
@@ -1999,7 +2007,8 @@ impl<'a> Projector<'a> {
         let value =
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, member, value.view());
-        match crate::request::constants(&native, profile, &self.limits, self.control) {
+        // A pull writes no `querystringEncoded`: only an author knows that content is encoded.
+        match crate::request::constants(&native, profile, false, &self.limits, self.control) {
             Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.cause().to_owned()),
             _ => None,
         }
@@ -2283,6 +2292,7 @@ impl<'a> Projector<'a> {
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
         let mut files = Vec::new();
+        let mut unnamed = Vec::new();
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
@@ -2295,9 +2305,7 @@ impl<'a> Projector<'a> {
                     requested.excluded_choice(binding.and_then(|b| b.media.as_deref()))
             {
                 return Ok(Err(Omission {
-                    code: choice
-                        .unsupported
-                        .unwrap_or("request-representation-excluded"),
+                    code: "request-representation-excluded",
                     message: Some(choice.cause.into()),
                     remedy: choice.remedy,
                 }));
@@ -2324,10 +2332,12 @@ impl<'a> Projector<'a> {
             } else {
                 requested.choose(self.control, &BTreeSet::new())?
             };
-            let non_object_forms = !requested.unusable() && requested.only_non_object_forms();
-            if profile.body_required && non_object_forms {
+            let no_value = (!requested.unusable())
+                .then(|| requested.forms_without_value())
+                .flatten();
+            if let Some(code) = no_value.filter(|_| profile.body_required) {
                 return Ok(Err(Omission::new(
-                    crate::pull::FORM_NON_OBJECT,
+                    code,
                     crate::Remedy::description(declared.declaration.target.location().pointer),
                 )));
             }
@@ -2419,6 +2429,7 @@ impl<'a> Projector<'a> {
             if let Some(form) = &mut projected {
                 legacy_binary = std::mem::take(&mut form.legacy_binary);
                 files = std::mem::take(&mut form.files);
+                unnamed = std::mem::take(&mut form.unnamed);
                 for choice in &form.choices {
                     self.charge(choice.message().len())?;
                 }
@@ -2435,21 +2446,42 @@ impl<'a> Projector<'a> {
             let mut own = Emit::default();
             // The caller supplies the RFC 9264 JSON model, even though the
             // request carries text. Resolve the actual medium for ranges too.
-            let input_row = if self.kind == Kind::OpenApi32
-                && requested
-                    .elect(written.as_deref())
-                    .and_then(|(sent, _)| crate::media::Media::parse(sent))
-                    .is_some_and(|m| m.is("application", "linkset"))
-            {
+            let sent = (requested.elect(written.as_deref()))
+                .and_then(|(sent, _)| Media::parse(sent))
+                .filter(|_| self.kind == Kind::OpenApi32);
+            let framing = sent.as_ref().and_then(crate::sequence::Framing::of);
+            let input_row = if sent.is_some_and(|m| m.is("application", "linkset")) {
                 Row::Json
             } else {
                 row
             };
             let member = match (input_row, schema, projected) {
+                (_, schema, Some(_)) if let Some(framing) = framing => {
+                    let item = (requested.described(index))
+                        .and_then(|at| declared.media.get(at)?.item_schema.as_ref());
+                    let item = item.map(|schema| &schema.value);
+                    Some(self.sequence(schema, item, framing, &mut own)?)
+                }
+                (Row::Multipart, schema, Some(form)) if form.list => {
+                    for name in &form.missing_part_media {
+                        let (message, remedy) = crate::form::part_media_required(name);
+                        self.charge(message.len())?;
+                        notes.push(("part-media-required", message.into(), Some(remedy)));
+                    }
+                    let item = (requested.described(index))
+                        .and_then(|at| declared.media.get(at)?.item_schema.as_ref());
+                    let item = item.map(|schema| &schema.value);
+                    let mut parts = self.array(schema, item, None, &mut own)?;
+                    if let J::Obj(keywords) = &mut parts {
+                        // One item for each part, and at least one (OA32-042).
+                        at_least_one(keywords, "minItems");
+                    }
+                    Some(parts)
+                }
                 (_, _, None) => {
                     body_reason = body_reason.or_else(|| {
-                        if non_object_forms {
-                            let said = crate::reason::of(crate::pull::FORM_NON_OBJECT).said();
+                        if let Some(code) = no_value {
+                            let said = crate::reason::of(code).said();
                             Some((said.to_owned(), None))
                         } else if requested.needs_election()
                             && !requested.all_media_unreadable()
@@ -2672,6 +2704,36 @@ impl<'a> Projector<'a> {
                 let remedy = crate::Remedy::binding_data(slot).stated();
                 notes.push(("file-name-not-given", message, Some(remedy)));
             }
+            for part in unnamed.iter().filter(|_| body.is_some()) {
+                let (mut required, mut other) = (Vec::new(), Vec::new());
+                for (header, declaration) in &part.headers {
+                    // One that does not resolve requires nothing.
+                    let resolved =
+                        analysis::resolved(&self.document, declaration, ReferenceKind::Header);
+                    let Ok(object) = resolved else { continue };
+                    match object.get("required").and_then(|r| r.as_bool()) {
+                        Some(true) => required.push(header.as_str()),
+                        _ => other.push(header.as_str()),
+                    }
+                }
+                if required.is_empty() && other.is_empty() {
+                    continue;
+                }
+                let key = part.at.trim_start_matches('/').replace('/', "_");
+                let member = qualified(crate::binding::PART_HEADERS, &key, &mut taken);
+                for (code, headers) in [
+                    ("part-header-required", required),
+                    ("part-header-not-given", other),
+                ] {
+                    if headers.is_empty() {
+                        continue;
+                    }
+                    let message = part.message(&headers, code == "part-header-required", &member);
+                    self.charge(message.len())?;
+                    let remedy = crate::Remedy::binding_data(part.slot()).stated();
+                    notes.push((code, message, Some(remedy)));
+                }
+            }
         }
         let mut input = vec![
             ("type", J::str("object")),
@@ -2743,7 +2805,7 @@ impl<'a> Projector<'a> {
                 .filter(|(name, media)| {
                     crate::form::check_part_media(query.view(), false, name, media).is_ok()
                 })
-                .map(|(name, media)| (name.into_owned(), J::str(&media)))
+                .map(|(name, media)| (name.into_owned(), J::from(media)))
                 .collect();
             let made = parts.len();
             for (name, choice) in query.open_members(None) {
@@ -2778,11 +2840,11 @@ impl<'a> Projector<'a> {
                 .iter()
                 .map(|part| (part.name.clone(), J::str(&part.media)))
                 .collect();
-            if let Some(authored) = binding.and_then(|b| b.part_media).and_then(|p| p.members()) {
-                parts.extend(authored.filter_map(|p| {
-                    Some((p.name.as_str()?.into_owned(), J::str(&p.value.as_str()?)))
-                }));
-            }
+            let authored = binding.and_then(|b| b.part_media);
+            parts.extend(
+                crate::binding::part_entries(authored)
+                    .map(|(name, choice)| (name.into_owned(), J::from(choice))),
+            );
             data.push(("partMedia", J::Obj(parts)));
         }
         part_choices.extend(query_choices);
@@ -3254,7 +3316,7 @@ impl<'a> Projector<'a> {
         let mut schema = self.emit(declaration, resource, Side::Request, own, 0, false)?;
         if matches!(location, "query" | crate::binding::FORM_DATA) {
             let slot = (location, name.to_owned());
-            let array = profile.swagger_arrays.get(&slot).copied();
+            let array = profile.swagger_arrays.get(&slot);
             if profile.empty_refused.contains(&slot) {
                 nonempty(&mut schema, array);
             } else if array.is_some_and(|array| array.delimiter.is_none())
@@ -3358,7 +3420,10 @@ impl<'a> Projector<'a> {
             }
             let declaration = param.resolved().target;
             if location == "cookie"
-                && profile.content.get(&slot) == Some(&Some(analysis::Representation::Json))
+                && profile
+                    .content
+                    .get(&slot)
+                    .is_some_and(analysis::ParameterContent::json)
                 && let Some(schema) = declaration
                     .get("content")
                     .and_then(|c| c.members()?.next()?.1.get("schema"))
@@ -3585,7 +3650,7 @@ impl<'a> Projector<'a> {
                             }
                         }
                         None => {
-                            let schema = declaration
+                            let media = declaration
                                 .get("content")
                                 .and_then(|c| c.members()?.next().map(|(_, media)| media))
                                 .and_then(|media| {
@@ -3599,12 +3664,28 @@ impl<'a> Projector<'a> {
                                     } else {
                                         Some(media)
                                     }
-                                })
-                                .and_then(|media| media.get("schema"));
+                                });
+                            let schema = media.as_ref().and_then(|media| media.get("schema"));
                             match (schema, profile.content.get(&slot)) {
-                                (Some(schema), Some(Some(representation))) => {
+                                (schema, Some(Some(content)))
+                                    if let analysis::Representation::Sequence {
+                                        framing, ..
+                                    } = content.representation =>
+                                {
+                                    let item = media.and_then(|media| media.get("itemSchema"));
+                                    let (schema, item) = (schema.as_ref(), item.as_ref());
+                                    self.sequence(schema, item, framing, &mut own)?
+                                }
+                                // A caller gives octets in Base64, which no schema describes.
+                                (_, Some(Some(content)))
+                                    if content.representation
+                                        == analysis::Representation::Base64 =>
+                                {
+                                    J::string(true)
+                                }
+                                (Some(schema), Some(Some(content))) => {
                                     if matches!(
-                                        representation,
+                                        content.representation,
                                         analysis::Representation::Text { .. }
                                     ) && self.excludes(&schema, Values::String)?
                                     {
@@ -4049,6 +4130,43 @@ impl<'a> Projector<'a> {
                 .as_ref()
                 .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
+    }
+    /// The array that request content in a sequence format is given as (OA32-041). An event
+    /// without a schema is the object a caller gives for it.
+    fn sequence(
+        &mut self,
+        schema: Option<&Value>,
+        item: Option<&Value>,
+        framing: crate::sequence::Framing,
+        own: &mut Emit,
+    ) -> Result<J, Error> {
+        let event = (framing == crate::sequence::Framing::Events).then_some(event_object as _);
+        self.array(schema, item, event, own)
+    }
+    /// The array that request content in a sequence format, or a list of parts, is given as
+    /// (OA32-041, OA32-042). `schema` says what holds of the whole array and `item` of each item
+    /// in it (OA32-036), which is `otherwise` without it. A `schema` that admits no array says
+    /// nothing of it.
+    fn array(
+        &mut self,
+        schema: Option<&Value>,
+        item: Option<&Value>,
+        otherwise: Option<fn() -> J>,
+        own: &mut Emit,
+    ) -> Result<J, Error> {
+        let whole = match schema {
+            Some(schema) if self.excludes(schema, Values::Array)? => {
+                own.omit(schema);
+                J::any()
+            }
+            Some(schema) => self.root(schema, Side::Request, own)?,
+            None => J::any(),
+        };
+        let items = match item {
+            Some(item) => Some(self.root(item, Side::Request, own)?),
+            None => otherwise.map(|item| item()),
+        };
+        Ok(array_of(whole, items))
     }
     /// One value of a record sequence under [`crate::KIND_32`]: a record, which is what
     /// `itemSchema`, and a whole-sequence schema's plain `items`, say of every record.
@@ -4614,8 +4732,9 @@ fn binary_schema(nullable: bool) -> J {
 /// `minItems: 1` the same way, since an empty array sends no value, and so do its items
 /// `minLength: 1` under `multi`, where each is its own pair. In a joined array an item can be
 /// empty beside others, so its items keep their own constraints; a call still refuses the
-/// sole item `""`. A schema admitting no string keeps its own constraints alone.
-fn nonempty(schema: &mut J, array: Option<analysis::SwaggerArray>) {
+/// sole item `""`. An item that is an array itself is held to the same, by its own format.
+/// A schema admitting no string keeps its own constraints alone.
+fn nonempty(schema: &mut J, array: Option<&analysis::SwaggerArray>) {
     let J::Obj(members) = schema else {
         return;
     };
@@ -4624,7 +4743,7 @@ fn nonempty(schema: &mut J, array: Option<analysis::SwaggerArray>) {
         if array.delimiter.is_none()
             && let Some((_, items)) = members.iter_mut().find(|(key, _)| key == "items")
         {
-            nonempty(items, None);
+            nonempty(items, array.items.as_deref());
         }
         return;
     }
@@ -4807,6 +4926,52 @@ fn unescape(token: &str) -> String {
 thread_local! {
     /// Properties examined while projecting form members as Base64.
     static BASE64_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An array under `whole`, a schema of all of it, and `items`, one more schema for each item.
+fn array_of(whole: J, items: Option<J>) -> J {
+    let mut all = Vec::new();
+    let mut array = match whole {
+        J::Obj(keywords) => keywords,
+        J::Bool(true) => Vec::new(),
+        other => {
+            all.push(other);
+            Vec::new()
+        }
+    };
+    array.retain(|(name, _)| name != "type");
+    array.insert(0, ("type".into(), J::str("array")));
+    if let Some(items) = items {
+        // Beside `prefixItems`, `items` says nothing of the items that those cover.
+        if (array.iter()).any(|(held, _)| held == "items" || held == "prefixItems") {
+            all.push(J::obj(vec![("items", items)]));
+        } else {
+            array.push(("items".into(), items));
+        }
+    }
+    if !all.is_empty() {
+        match array.iter_mut().find(|(name, _)| name == "allOf") {
+            Some((_, J::Arr(held))) => held.extend(all),
+            _ => array.push(("allOf".into(), J::Arr(all))),
+        }
+    }
+    J::Obj(array)
+}
+/// An event as a caller gives it (OA32-038).
+fn event_object() -> J {
+    let retry = vec![("type", J::str("integer")), ("minimum", J::Raw("0".into()))];
+    let members = vec![
+        ("event", J::string(false)),
+        ("data", J::string(false)),
+        ("id", J::string(false)),
+        ("retry", J::obj(retry)),
+    ];
+    J::obj(vec![
+        ("type", J::str("object")),
+        ("properties", J::obj(members)),
+        ("required", J::Arr(vec![J::str("data")])),
+        ("additionalProperties", J::Bool(false)),
+    ])
 }
 
 #[cfg(test)]

@@ -20,7 +20,8 @@ mod through;
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{
-        BindingData, FILE_NAMES, FORM_DATA, QUERY_PART_MEDIA, Slot, part_entries, rest_form,
+        BindingData, FILE_NAMES, FORM_DATA, MediaChoice, PART_HEADERS, QUERY_ENCODED,
+        QUERY_PART_MEDIA, Slot, part_choice, part_entries, rest_form,
     },
     check,
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
@@ -47,7 +48,18 @@ use std::{
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
-pub(crate) const FORM_NON_OBJECT: &str = "form-body-non-object";
+const FORM_NON_OBJECT: &str = "form-body-non-object";
+const FORM_NON_ARRAY: &str = "form-body-non-array";
+/// The reason for a form body whose schema admits no value the form is written from.
+pub(crate) fn form_value(list: bool) -> &'static str {
+    if list {
+        FORM_NON_ARRAY
+    } else {
+        FORM_NON_OBJECT
+    }
+}
+/// That reason for the media a binding chooses, what a report says, and the next step.
+pub(crate) type FormChoice = (&'static str, Message, Remedy);
 /// The reason a target is not offered when its required request body declares a key that is
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
@@ -653,7 +665,7 @@ impl Change {
 #[derive(Default)]
 struct Proposal {
     /// The cause and remedy when the binding's form media leaves its body unjudged.
-    form_choice: Option<(Message, Remedy)>,
+    form_choice: Option<FormChoice>,
     data: Option<JsonValue>,
     /// The proposed input and output.
     sides: [Option<JsonValue>; 2],
@@ -745,17 +757,17 @@ struct Written {
 fn unjudged_notes(
     unjudged: &BTreeMap<String, Why>,
     output: bool,
-    form_choice: Option<&(Message, Remedy)>,
+    form_choice: Option<&FormChoice>,
 ) -> Vec<Unjudged> {
     let side = if output { "output" } else { "input" };
     let mut notes = Vec::new();
-    if let Some((message, remedy)) = form_choice
+    if let Some((code, message, remedy)) = form_choice
         && let Some((member, _)) = unjudged
             .iter()
             .find(|(_, why)| matches!(why, Why::NonObjectForm { .. }))
     {
         notes.push((
-            FORM_NON_OBJECT,
+            *code,
             format!("Pull leaves the operation's input member {member} unjudged. {message}"),
             remedy.clone(),
         ));
@@ -1573,7 +1585,16 @@ impl<'a> Pull<'a> {
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
+                            // One that every call of a map without a slot for it meets.
+                            let headless = code == "part-header-required"
+                                && note.2.as_ref().is_some_and(|remedy| {
+                                    held.as_ref().is_some_and(|data| {
+                                        data.at("/input/body").is_some()
+                                            && data.at(remedy.target()).is_none()
+                                    })
+                                });
                             if wildcard_json
+                                || headless
                                 || matches!(
                                     code,
                                     "paths-key-components"
@@ -2419,19 +2440,27 @@ impl<'a> Pull<'a> {
         {
             // Another choice or implementation is a step. A description that declares no
             // other media type is not wrong.
-            let code = choice.unsupported.unwrap_or(MEDIA_EXCLUDED);
             let remedy = Some(&choice.remedy).filter(|remedy| remedy.kind() != "description");
-            notices.push(notice("code", code, &choice.cause, remedy, Row::new()));
+            notices.push(notice(
+                "code",
+                MEDIA_EXCLUDED,
+                &choice.cause,
+                remedy,
+                Row::new(),
+            ));
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
             Some(Err(reason))
                 if matches!(
                     reason.code,
-                    FORM_NON_OBJECT | CHARSET_UNSENDABLE | "request-media-unchosen"
-                ) && let Some((message, remedy)) = form_choice =>
+                    FORM_NON_OBJECT
+                        | FORM_NON_ARRAY
+                        | CHARSET_UNSENDABLE
+                        | "request-media-unchosen"
+                ) && let Some((code, message, remedy)) = form_choice =>
             {
-                return Ok(Err(unassessed(FORM_NON_OBJECT, &message, &remedy)));
+                return Ok(Err(unassessed(code, &message, &remedy)));
             }
             Some(Err(reason))
                 if reason.code == projection::FORM_UNIMPLEMENTED
@@ -2520,9 +2549,9 @@ impl<'a> Pull<'a> {
             ..Proposal::default()
         };
         if !matches!(body_slot, Some(Slot::Member(_)))
-            && let Some((message, remedy)) = &proposal.form_choice
+            && let Some((code, message, remedy)) = &proposal.form_choice
         {
-            let why = (FORM_NON_OBJECT, message.to_string(), remedy.clone());
+            let why = (*code, message.to_string(), remedy.clone());
             proposal.unassessed(why);
         }
         let chosen = projection.data.get("media").and_then(|m| m.as_str());
@@ -2565,6 +2594,7 @@ impl<'a> Pull<'a> {
                     projection.data.view(),
                     keep_media,
                     keeps_response(&data),
+                    profile.whole_query_given_as_text(),
                     &part_media_for_pull(
                         &data,
                         projection,
@@ -2685,6 +2715,7 @@ impl<'a> Pull<'a> {
                 projection.data.view(),
                 authored_media,
                 own_response,
+                profile.whole_query_given_as_text(),
                 &parts,
                 &query_part_media_for_pull(&data, projection, profile),
             )?;
@@ -4731,16 +4762,14 @@ fn stale_said(
         said.push(data_changes(raw, new.view(), identity));
         for place in ["partMedia", QUERY_PART_MEDIA] {
             for (name, choice) in part_entries(raw.get(place)) {
-                if new
-                    .get(place)
-                    .and_then(|p| p.get(&name)?.as_str())
-                    .as_deref()
-                    != Some(choice.as_ref())
-                {
+                if part_choice(new.get(place), &name) != Some(choice) {
+                    let was = match choice.media().filter(|_| !choice.nested()) {
+                        Some(media) => crate::stop::quoted(&media),
+                        None => choice.text().into_owned(),
+                    };
                     said.push(format!(
-                        "The previous {place} choice for {} was {}.",
+                        "The previous {place} choice for {} was {was}.",
                         crate::stop::quoted(&name),
-                        crate::stop::quoted(&choice)
                     ));
                 }
             }
@@ -4818,6 +4847,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
     let mut parts = Vec::new();
     let members: Vec<String> = CHOICES
         .into_iter()
+        .chain([QUERY_ENCODED])
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
         .collect();
@@ -4828,7 +4858,15 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
     let mut added = Vec::new();
     let mut dropped = Vec::new();
     let mut changed = Vec::new();
-    for location in ["path", "query", "header", "cookie", FORM_DATA, FILE_NAMES] {
+    for location in [
+        "path",
+        "query",
+        "header",
+        "cookie",
+        FORM_DATA,
+        FILE_NAMES,
+        PART_HEADERS,
+    ] {
         let slots = |map: Option<JsonRef<'_>>| -> Vec<(String, JsonValue)> {
             map.and_then(|m| m.get(location))
                 .and_then(|l| l.members())
@@ -5168,8 +5206,9 @@ fn generated_but(
         if location == "body" {
             return member.value.as_str().as_deref() == Some(PAYLOAD_MEMBER);
         }
-        // Pull never writes a file name's slot, so a map holding one is the author's.
-        if location == FILE_NAMES {
+        // Pull writes no slot for a file name or a part's headers, so a map holding one is the
+        // author's.
+        if location == FILE_NAMES || location == PART_HEADERS {
             return false;
         }
         member.value.members().is_some_and(|mut slots| {
@@ -5229,12 +5268,14 @@ fn projected_slot<'v>(
 }
 
 /// What pull would write, keeping the binding's response adaptation and `x-` members, and
-/// its `media` in place of pull's when `media` is the author's.
+/// its `media` in place of pull's when `media` is the author's. `encoded` says whether
+/// `querystringEncoded` still applies.
 fn with_authored(
     data: JsonRef<'_>,
     written: JsonRef<'_>,
     media: bool,
     response_media: bool,
+    encoded: bool,
     parts: &PartMedia<'_>,
     query_parts: &PartMedia<'_>,
 ) -> Result<JsonValue, Error> {
@@ -5243,6 +5284,7 @@ fn with_authored(
         member.name.as_str().is_some_and(|name| {
             name.starts_with("x-")
                 || matches!(&*name, "output" | "failure" | "responseRecords")
+                || encoded && name == QUERY_ENCODED
                 || response_media && name == "responseMedia"
                 || choices
                     .iter()
@@ -5288,7 +5330,7 @@ fn with_authored(
     JsonValue::parse_with_limits(out, crate::admitted_json_limits()).map_err(limit)
 }
 
-type PartMedia<'a> = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
+type PartMedia<'a> = BTreeMap<Cow<'a, str>, MediaChoice<'a>>;
 
 /// Pull's choices for a whole-query form, with the matching authored ones in their place.
 fn query_part_media_for_pull<'a>(
@@ -5338,7 +5380,7 @@ fn part_media_data(parts: &PartMedia<'_>) -> J {
     J::Obj(
         parts
             .iter()
-            .map(|(name, media)| (name.to_string(), J::str(media)))
+            .map(|(name, media)| (name.to_string(), J::from(*media)))
             .collect(),
     )
 }
@@ -5453,8 +5495,9 @@ fn wire(
                 }
                 continue;
             }
-            if location == FILE_NAMES || location == FORM_DATA && rest_form(member.value) {
-                if location == FILE_NAMES || profile.form.is_some() {
+            let of_body = location == FILE_NAMES || location == PART_HEADERS;
+            if of_body || location == FORM_DATA && rest_form(member.value) {
+                if of_body || profile.form.is_some() {
                     locations.push((location, J::Raw(member.value.text().into_owned())));
                 } else {
                     changed = true;
@@ -5554,11 +5597,15 @@ fn wire(
         }),
         _ => crate::binding::file_name_media(profile, media).is_err(),
     };
+    // So do the headers of parts with a body that has parts.
+    let headless = crate::binding::part_headers_media(profile, media).is_err();
     if let Some(J::Obj(locations)) = &mut map_written
-        && unnamed
+        && (unnamed || headless)
     {
         let kept = locations.len();
-        locations.retain(|(location, _)| location != FILE_NAMES);
+        locations.retain(|(location, _)| {
+            !(unnamed && location == FILE_NAMES || headless && location == PART_HEADERS)
+        });
         changed |= locations.len() != kept;
     }
     let formats =
@@ -5581,6 +5628,8 @@ fn wire(
             members.push(("partMedia".into(), part_media_data(&parts)));
         }
     }
+    let query_encoded = data.query_encoded && profile.whole_query_given_as_text();
+    changed |= data.query_encoded != query_encoded;
     let query_parts = query_part_media_for_pull(data, projection, profile);
     changed |= part_entries(data.query_part_media).collect::<PartMedia<'_>>() != query_parts
         || data.query_part_media.is_some() && profile.whole_query.is_none();
@@ -5606,6 +5655,7 @@ fn wire(
             "arrayFormat" => {}
             "partMedia" if content => {}
             QUERY_PART_MEDIA => {}
+            QUERY_ENCODED if !query_encoded => {}
             "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {

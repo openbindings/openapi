@@ -25,7 +25,7 @@ use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
     Error,
     analysis::Profile,
-    binding::{FILE_NAMES, FORM_DATA, OutputMap, Slot, rest_form},
+    binding::{FILE_NAMES, FORM_DATA, OutputMap, PART_HEADERS, Slot, rest_form},
 };
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{
@@ -280,6 +280,11 @@ pub(super) fn input(
                     r#"{"type":"string"}"#
                 };
                 members.add(&member, schema, false, None)?;
+                continue;
+            }
+            // The headers of one part, by name.
+            if location == PART_HEADERS {
+                members.add(&member, r#"{"type":"object"}"#, false, None)?;
                 continue;
             }
             let compared = if location == "header" {

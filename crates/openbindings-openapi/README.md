@@ -285,7 +285,8 @@ The table lists the refusal codes and the facts each message explains.
 | `part-media-unmatched` | The binding's `partMedia` or `querystringPartMedia` entry names no applicable form member or chooses a type outside the declared `contentType` (OA31-078), or `querystringPartMedia` stands beside an operation without a whole-query form (OA32-014) |
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
-| `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
+| `path-segment-empty` | The path parameter whose expansion is empty (OA31-068) |
+| `querystring-encoded-unmatched` | The binding's `querystringEncoded` stands beside an operation without a whole query of text or Base64 content (OA32-014) |
 | `request-body-dialect-unsupported` | The adapter cannot inspect this form schema dialect |
 | `request-body-dialect-unusable` | A misplaced form schema dialect declaration (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
@@ -331,7 +332,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `limits.form_parts` | 1,024 | Emitted form pairs or multipart parts, including each part's headers | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
-| `limits.schema_fact_work` | 500,000 | The steps the adapter takes to read one form body's schema, and separately the client's work reading a form's schemas in one call. In OpenAPI 3.2 the client's work includes compiling each `patternProperties` pattern and matching member names; a pattern with a lookaround or a backreference refuses the call whatever this limit is. Under Swagger 2.0 it also bounds the adapter's pre-dispatch `readOnly` check of a body's supplied properties | `description-limit`; a call is refused |
+| `limits.schema_fact_work` | 500,000 | The steps the adapter takes to read one form body's schema, and separately the client's work reading a form's schemas in one call. In OpenAPI 3.2 both count compiling each `patternProperties` pattern and matching member names. The adapter reads them to learn whether a string is encoded text, where its media type is a sequence or nested content. Where that passes the limit, a pull leaves out the sequence field, or a form that requires it, and a call that gives such a string is refused. A pattern with a lookaround or a backreference refuses the call whatever this limit is. Under Swagger 2.0 it also bounds the adapter's pre-dispatch `readOnly` check of a body's supplied properties | `description-limit`; a call is refused |
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
@@ -419,9 +420,9 @@ SDK's binding invoker with a scripted transport, and the 2.0, 3.0 and 3.2 kinds'
 beside it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 741 vectors give 727 passes and 9 refusals, with 5 known differences,
-the 3.2 delta corpus's 394 vectors give 320 passes and 58 refusals, with 16 known differences,
+the 3.2 delta corpus's 394 vectors give 384 passes and 10 refusals,
 the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
-and the 2.0 delta corpus's 318 vectors give 316 passes and 2 refusals.
+and the 2.0 delta corpus's 318 vectors give 318 passes and 0 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names. Every vector that
 does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, and in the `conformance-20/`, `conformance-30/`
@@ -546,7 +547,8 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
-| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078) |
+| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded member of a form body whose declared list or range needs a choice (OA31-024, OA31-078). Under 3.2 an entry is also a position, `"0"` or `"*"`, where the declaration gives `prefixEncoding` or `itemEncoding` (OA32-042), and a member or part with nested content takes an object of `media`, `partMedia` and `arrayFormat` (OA32-030) |
+| `querystringEncoded` | `true`, in 3.2 | Sends a whole query of text or Base64 content as it is, because it is already percent-encoded ([3.2 requests](#openapi-32-request-representations), OA32-014) |
 | `querystringPartMedia` | In 3.2, an object like `partMedia` | Selects those types for the members of a form that is the whole query (OA32-014) |
 | `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
@@ -602,7 +604,7 @@ each value, the name of the top-level input member that supplies it:
   expression gives no report.
 - A slot naming a parameter the target does not declare in that location, a `body` slot
   for a target without a request body, a `filename` slot where the request is not sent as
-  `multipart/form-data`, two `header` slots equal ignoring ASCII case, a map
+  `multipart/form-data`, a `partHeaders` slot where it is not `multipart/*` (OA32-043), two `header` slots equal ignoring ASCII case, a map
   with no slot for a required parameter, or one with no `body` slot for a required request
   body, make the binding unusable, and every call of it is refused before any request:
   a preflight refuses it too, and a pull's repair proposal must leave none of these.
@@ -624,7 +626,8 @@ each value, the name of the top-level input member that supplies it:
 The input `{"file": "AAE=", "name": "usage.csv"}` then sends the part `file` with
 `filename="usage.csv"`. A name is a string, or for an array member an array of one string or
 `null` per item. Without a name, or with `null`, a binary part goes with `filename="blob"` and
-any other part with none. A Swagger 2.0 form takes the same slot for its `type: file`
+any other part with none. Under 3.2 a form given as an array takes one string for each item, keyed
+by its position from `"0"`. A Swagger 2.0 form takes the same slot for its `type: file`
 parameters, beside `formData` in place of `body` (OA20-029).
 
 A name is sent as given, in UTF-8. A quotation mark or a backslash in it must already have a
@@ -730,8 +733,9 @@ What the request carries:
   output schema, such as one a pull proposes. That schema remains the author's contract
   for each value. A caller can assess input before sending it and output after receiving
   it, and the rules here for representing and dispatching a value still apply.
-- A path value that would be an empty segment cannot be sent: an empty segment names
-  another resource. Nor can a templated path whose expansion, as the URL Standard
+- A path value whose text is empty cannot be sent, whether it fills its segment, as in
+  `/files/{id}`, or only a part of it, as in `/files/{id}.json`: the path would name another
+  resource (OA31-068). Nor can a templated path whose expansion, as the URL Standard
   serializes it, equals a concrete Paths key, since a request matches a concrete key
   first: with `/pets/{id}` and `/pets/mine` declared, `{"path": {"id": "mine"}}` refuses.
 - A value may be a scalar, an array of scalars or an object of scalars, serialized by the
@@ -795,7 +799,8 @@ What the request carries:
   which represents a value as a
   string's characters or a number's or boolean's text. Text with no `charset` is sent as
   UTF-8 in a path or query, which carries its octets percent-encoded, and a non-ASCII
-  string needs `charset=utf-8` in a header or cookie (ruling R3-7). The representation is
+  string needs `charset=utf-8` in a header or cookie (ruling R3-7). Any other type takes a
+  string in Base64 and sends its octets (OA31-073). The representation is
   percent-encoded once in a path, where it cannot
   be empty, `.` or `..`; takes the URL Standard's form serializer in a query, its name
   with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
@@ -805,9 +810,11 @@ What the request carries:
   (`cannotBeSent`, OA31-063). Text in a charset other than UTF-8 or US-ASCII is
   `excluded` (OA31-074, OA31-132). Both refusals use `content-parameter-unusable`
   when the parameter is required. An optional parameter can be left out.
-- Refused for now, before any request: a `content` media type other than JSON and
-  `text/plain`, `text/json` included, or `text/plain` in US-ASCII, which the client does
-  not represent (`parameter-representation-unimplemented`); and a duplicate member name
+- In 3.2, `content` that is a sequence of items, such as JSON Lines, takes an array as a body
+  does (OA32-041). A path or query carries its line breaks, and a header or cookie cannot, so
+  only an empty array is sent there.
+- Refused for now, before any request: a `content` media type with a `*` inside a name, such as
+  `application/x*y` (`parameter-representation-unimplemented`); and a duplicate member name
   anywhere in the value.
   The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
@@ -1113,8 +1120,8 @@ document type (`application/json-patch+json`, `application/json-patch-query+json
 JSON Patch can mean a new resource or a list of changes. A POST declaring JSON Patch alone
 still sends it. In 3.2 the rule also holds for every QUERY body and for a body of a method
 under `additionalOperations`, whose type decides what the request asks, so a sole `*/*`
-there needs `media` too. A 3.2 key this implementation cannot write, such as
-`application/jsonl`, counts among the declared keys. It is never passed over to send
+there needs `media` too. A 3.2 key under which nothing can be sent, such as
+`multipart/mixed`, counts among the declared keys. It is never passed over to send
 another type.
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
@@ -1153,9 +1160,21 @@ media type chosen:
 | --- | --- | --- |
 | JSON: `application/json`, `text/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
 | `application/x-www-form-urlencoded` | An object | Form fields, below |
-| `multipart/form-data` | An object | Form parts, below |
+| `multipart/form-data` | An object, or in 3.2 an array | Form parts, below |
+| Any other `multipart/*` in 3.2 | An array | [Parts without names](#lists-of-parts) |
+| In 3.2, `application/jsonl`, `application/x-ndjson`, `application/json-seq` or a `+json-seq` subtype, and `text/event-stream` | An array of the items | Each item as its format frames it, below (OA32-041) |
 | Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets. The rules below determine the accepted charsets. |
 | Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
+
+In 3.2 a sequence of items is one array. `[{"n":1},null]` under `application/jsonl` sends the
+lines `{"n":1}` and `null`, and an empty array sends no octets. An item of an event stream is an
+object with a string `data` and any `event`, `id` and `retry`. An event that a reader would not
+give back as supplied is refused with class `cannotBeSent`: one without `data`, with another
+member, a negative `retry`, a CR in a value, an LF in `event` or `id`, or U+0000 in `id`. All of
+it is written before the request is sent. The operation takes one input value, so nothing is
+uploaded as it arises (OA32-035). A pull offers an array under the declared `schema`, with
+`itemSchema` for each item (OA32-036). A member of a form in one of these formats is not sent
+yet. The other kinds take such content as text or Base64.
 
 Under `text/plain` with no `charset`, text is sent as UTF-8, and a string holding a
 non-ASCII character is labelled: `Content-Type` is the media type chosen followed by
@@ -1169,7 +1188,7 @@ with no charset is refused if its XML declaration names an encoding other than U
 A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
 `+json` media types, so a PATCH body in either is sent as its JSON text. The client sends
 JSON content only under `application/json` and `+json` types, so a `text/json` body
-reaches it as the octets of the same JSON text. Without a body no media is chosen. A request body whose only keys are `multipart/*` types other than
+reaches it as the octets of the same JSON text. Without a body no media is chosen. In 2.0, 3.0 and 3.1 a request body whose only keys are `multipart/*` types other than
 `multipart/form-data`, which the kinds exclude, cannot be sent. When it is required, its
 target is not offered: a pull reports it `excluded` under rule `OA31-073`, which applies
 that exclusion of OA31-132 (`openbindings.openapi.request-media-excluded`). When it is
@@ -1640,6 +1659,13 @@ a query API key are unavailable for that invocation, including after a
 if another is usable. Otherwise the call is refused. Omitting an optional
 parameter leaves a query API key available.
 
+Text and `application/jsonpath` content goes the same way: the text `a[0]=b` gives
+`?a%5B0%5D%3Db`, and an empty text `?` alone. Content of another type is a string in Base64
+for its octets. Some formats do their own percent-encoding, and a description does not say
+which. A binding with `"querystringEncoded": true` sends the content as it is, with an
+apostrophe as `%27`: `a%5B0%5D=b&c=d` gives `?a%5B0%5D=b&c=d`. Content with a space, a `#` or
+an incomplete percent escape is refused with class `cannotBeSent` (OA32-014).
+
 A `querystring` form sends each member under its one declared or default type. A member whose
 `contentType` is a list or range takes the type the binding's `querystringPartMedia` names,
 as `partMedia` names a body's, and is refused with class `cannotBeSent` without one (OA32-014).
@@ -1653,14 +1679,63 @@ the modeled link set. For example,
 Language tags in `hreflang` and extended titles must have RFC 5646 syntax.
 The writer retains their spelling and performs no registry lookup.
 
-Within a named multipart request, a field may contain a URL-encoded
-object with named encoding rules or a positional `multipart/mixed` part.
-For mixed content an outer array supplies field occurrences. An inner
-array supplies the positions for one occurrence, so `[[1]]` can send
-one JSON number whereas `[1]` lacks a positional array. Each supplied
-position needs a concrete JSON, plain text or octet-stream media type.
-Further nesting, top-level positional requests
-and decoding multipart responses are outside this profile.
+### Lists of parts
+
+A body under `multipart/mixed`, `multipart/related` or any other `multipart/*` type but
+`multipart/form-data` is an array with one item for each part, in order (OA32-042). An object or
+an empty array cannot be sent. The part at a position takes the `prefixEncoding` entry there, else
+`itemEncoding`, and the schemas that `prefixItems`, `items` and `itemSchema` give it. An item that is
+an array is one part. A `null` is sent as JSON, or the call is refused, since leaving it out would
+move the later parts.
+
+A part declared under a sequence format, such as JSON Lines, holds the items of an array, framed as
+in a body of that type (OA32-041).
+
+A string is no form, no list and no sequence. It is sent for such a part only where the part's
+schema declares a `contentEncoding`, or its `Content-Transfer-Encoding` header has a schema that
+requires one coding (OA31-084). It then goes out as its own text with that header. Under `7bit`,
+`8bit` or `binary` it is Base64, and its octets go out without the header. A field of a URL-encoded
+form has no such header: its schema alone declares the coding, and it goes out as its own text
+whatever the coding (OA31-085). An `anyOf` or `oneOf` in which an entry states no type declares no
+coding (OA32-020).
+
+A named field declared under a sequence format is written from an array too (OA32-041), in a
+multipart form, a URL-encoded one and a whole query. This implementation does not send such an array
+yet, so the call is refused, and a pull leaves the field out and reports `form-member-not-sendable`, and a form that requires
+the field is not offered. In a whole query, a pull still describes the field as declared.
+
+A `multipart/form-data` body may be an array too, which keeps the order of its parts and lets a
+name repeat. Each item is an object with one member, the part's name and value:
+`[{"note": "a"}, {"note": "b"}]`.
+
+`partMedia` chooses by position where the declaration has `prefixEncoding` or `itemEncoding`: `"1"`
+is the second part, and `"*"` every part under `itemEncoding` that no key names.
+
+`partHeaders` in the native request gives the headers of parts without names (OA32-043). A key is a
+JSON Pointer into the body, and its value an object of the headers that the part's Encoding Object
+declares. This binding data takes the first part's headers from the input member `links`:
+
+```json
+{"path": "/pages", "method": "post", "input": {"body": "parts", "partHeaders": {"/0": "links"}}}
+```
+
+A header is written like a header parameter. The call is refused when a required header has no
+value, when a key names no such part, and for a header that is not declared. `Content-Type` and
+`Content-Transfer-Encoding` take no value here. A part whose description requires a
+`Content-Transfer-Encoding`, and lists several codings for it without `7bit`, is excluded
+(OA32-026).
+
+A part can hold a form or a list of parts of its own, one level deep (OA32-030). In a named member,
+an array gives one part for each item, so `{"file": [[1, 2]]}` sends one part `file` that holds two.
+Choices inside it go in an object: `{"file": {"partMedia": {"1": "image/png"}}}`. Its headers have
+keys such as `/file/0/1`.
+
+Pull describes such a body as an array, and proposes a type for each position with a list. It names
+each header that a part without a name declares, and gives the `partHeaders` slot and the input
+member that would send it: `part-header-required` where a call is refused without it, and
+`part-header-not-given` where it is optional. It adds neither, since the description has no value
+for them. A refresh says so again only for a required one that the binding's map has no slot for. This
+implementation does not read `multipart` responses.
 
 ## Swagger 2.0 preview
 
@@ -1798,10 +1873,14 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   holding the character that joins the items refuses before any request
   (`parameter-value-unsendable`), a single item included. One string, number or boolean is
   one item (OA20-023). Anything else but an array of them refuses, a `null` included. An empty array is one empty value: an
-  empty header field, or `name=` in a query that permits it and joins its items. A path segment it would leave
-  empty refuses (`path-segment-empty`), as `[""]` and an empty string do. A pull projects
-  the array with its items, and does not state the refused character in the schema. A
-  target declaring an array of arrays is refused (`swagger-profile-unimplemented`).
+  empty header field, or `name=` in a query that permits it and joins its items. In a path it
+  refuses (`path-segment-empty`), as `[""]` and an empty string do, also where the parameter is
+  only a part of its segment. A pull projects
+  the array with its items, and does not state the refused character in the schema.
+- **An array inside an array.** Each array is joined by the `collectionFormat` at its own depth,
+  `csv` by default: `[["a","b"],["c"]]` is `a%7Cb,c` in a query under `csv` with `pipes` in
+  `items`. An item cannot hold the character of its own array or of one around it, so an inner
+  array of two items refuses under the format of an outer one (OA20-025).
 - **OpenAPI 3.x keys on an array.** Any `style`, `explode`,
   `allowReserved` or `content` the declaration also holds is left unread. Swagger 2.0
   defines none of these keys, and the client reads none of them there. The checks of
@@ -2225,8 +2304,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   an optional one without its body; a member the schema does not declare, for which the
   client reads such a schema, is refused when sent, so a schema declaring no member then
   offers no body. The client takes
-  a part, and frames a body, only in UTF-8, so a part whose media type names
-  `charset=us-ascii`, which the kinds send when its text is ASCII, and a body whose
+  a part in UTF-8, or a `text/*` part in US-ASCII, and frames a body only in UTF-8, so a JSON
+  part whose media type names `charset=us-ascii`, and a body whose
   `multipart/form-data` media type names any charset but UTF-8, refuse here before any
   challenge too, and a pull does not offer a multipart body declaring either. Its parser
   refuses a part `contentType` that names a parameter twice or holds a `*` inside its
@@ -2234,6 +2313,14 @@ serialization, without the fragment, as the kinds do (OA31-114).
   is not a string as an invalid declaration of any part; such parts refuse here before any
   challenge as well. One refusal here goes beyond the client's, which the kinds allow: a
   3.0 part schema with a `nullable` that is not a boolean and no `type`.
+- **Encoded strings in a multipart part.** The client writes no string under a coding such as `base64`
+  in a part whose media type names `charset=us-ascii`, although the encoded text is US-ASCII. It
+  writes no 3.0 part with `format: byte` and no `contentType` where the `type` of the schema
+  contradicts an `anyOf` or `oneOf` beside it, which 3.0 does not read (OA30-017). Both are refused
+  as `notSupported`.
+  In a 3.2 form it still applies a coding that one entry of an `anyOf` or `oneOf` declares beside an
+  entry that states no type, where OA32-020 takes none. Only a string for nested content or a sequence
+  is refused there.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
   holding `*` other than a range's own, which RFC 9110 admits. A declared request key or a
   part `contentType` such as `application/x*y` is ineligible as a concrete type (OA31-033),
@@ -2406,7 +2493,8 @@ form-urlencoded body is offered unless this implementation sends nothing under i
 its members, for example when the Media Type schema reference cannot be resolved, or
 in 3.1 when a referenced property has an unsupported dialect or conflicting types. A multipart body can contain encoded text and form members with a choice of media. Pull names
 the coding and its transfer header or proposes a `partMedia` entry for the member. It checks
-the names, styles and form schema before offering the body. Another `multipart` type, which the kinds exclude, is never written. A
+the names, styles and form schema before offering the body. Another `multipart` type, which the
+kinds before 3.2 exclude, is never written for them. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, or `request-media-unimplemented` when a key the client cannot read stands in
@@ -2421,7 +2509,8 @@ kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, as `request-body-dialect-unsupported` for an unsupported dialect, or under the form rule that
 makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
-objects, `form-content-type-unusable`,
+objects, `form-body-non-array` under OA32-042 when it excludes the array that parts without names
+need, `form-content-type-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
@@ -2605,7 +2694,7 @@ message gives the reference, what is wrong with it and, where it can, the correc
 spelling. The pull stays non-exhaustive, since that path was not read. Each
 webhook is reported as `excluded` under rule `OA31-025`. So is a target that needs
 something else the kinds' exclusions table lists (OA31-132), under the rule that applies
-it: a required request body declaring only `multipart/*` types other than
+it: before 3.2, a required request body declaring only `multipart/*` types other than
 `multipart/form-data` under `OA31-073` (`request-media-excluded`), every security
 alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), and every effective server of another scheme than `http` or
@@ -2890,7 +2979,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | Data carrying a JSONata expression, which pull cannot judge since it does not say what it takes or gives | `unassessed`, `input-not-mapped` for an `input` expression and `output-adapted` for the others, with an `obiDocument` remedy identifying the binding to review |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define or a string that is not a JSONata expression | `unassessed`, `binding-data-invalid` |
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice naming the selected media (OA31-105) |
-| A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
+| A binding with selected form media whose body schema excludes objects, or the array that parts without names need | `unassessed`, `form-body-non-object` or `form-body-non-array`, naming the incompatible types and the binding's `/media` |
 | A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |
 | A binding whose target sits under a local Path Item reference that does not resolve, or whose Path Item or method is not an object | `unassessed`, `operation-description-unavailable`, naming the declaration to correct |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |

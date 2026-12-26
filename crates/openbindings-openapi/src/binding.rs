@@ -14,7 +14,7 @@ pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 /// The native request's members, which a member map mirrors.
-pub(crate) const NATIVE: [&str; 8] = [
+pub(crate) const NATIVE: [&str; 9] = [
     "path",
     "query",
     "header",
@@ -23,11 +23,16 @@ pub(crate) const NATIVE: [&str; 8] = [
     "querystring",
     FORM_DATA,
     FILE_NAMES,
+    PART_HEADERS,
 ];
 /// The member that gives a Swagger 2.0 form's parameters (OA20-019).
 pub(crate) const FORM_DATA: &str = "formData";
 /// The member that names the files of a `multipart/form-data` body, by form member (OA31-136).
 pub(crate) const FILE_NAMES: &str = "filename";
+
+/// The member that gives the headers of a body's unnamed parts under 3.2, by JSON Pointer into
+/// the body (OA32-043).
+pub(crate) const PART_HEADERS: &str = "partHeaders";
 
 /// Why binding data cannot be acted on: it is not valid under the kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,15 +70,19 @@ const MEDIA: Unacted = Unacted::invalid(
     "/media",
 );
 const PART_MEDIA: Unacted = Unacted::invalid(
-    "partMedia must map distinct form members to concrete media types",
+    "partMedia must map distinct form members to concrete media types, or under the OpenAPI 3.2 kind to the choices of nested content",
     "/partMedia",
 );
 /// The member that chooses types for the members of a 3.2 whole-query form (OA32-014).
 pub(crate) const QUERY_PART_MEDIA: &str = "querystringPartMedia";
 const QUERY_PART_MEDIA_SHAPE: Unacted = Unacted::invalid(
-    "querystringPartMedia must map distinct form members to concrete media types",
+    "querystringPartMedia must map distinct form members to concrete media types or to the choices of nested content",
     "/querystringPartMedia",
 );
+/// The member that says a whole query's content is already percent-encoded (OA32-014).
+pub(crate) const QUERY_ENCODED: &str = "querystringEncoded";
+const QUERY_ENCODED_SHAPE: Unacted =
+    Unacted::invalid("querystringEncoded takes only true", "/querystringEncoded");
 const RESPONSE_MEDIA: Unacted = Unacted::invalid(
     "responseMedia is not a media type with no *, CR, LF or q parameter",
     "/responseMedia",
@@ -104,6 +113,8 @@ pub(crate) struct BindingData<'a> {
     pub part_media: Option<JsonRef<'a>>,
     /// The media type selected for each named member of a whole-query form.
     pub query_part_media: Option<JsonRef<'a>>,
+    /// Whether the caller gives the whole query's content already percent-encoded (OA32-014).
+    pub query_encoded: bool,
     /// The representation selected for final success content.
     pub response_media: Option<crate::media::Media>,
     /// Whether a final 2xx of records or events gives one value for each (OA31-137).
@@ -179,6 +190,14 @@ impl BindingData<'_> {
                 Remedy::binding_data("/querystringPartMedia").stated(),
             ));
         }
+        if self.query_encoded && !profile.whole_query_given_as_text() {
+            return Some((
+                "querystring-encoded-unmatched",
+                None,
+                "The binding's querystringEncoded says that a whole query is already percent-encoded, and the operation declares none whose content the call gives as text or Base64 (OA32-014). Remove it.".into(),
+                Remedy::binding_data("/querystringEncoded").stated(),
+            ));
+        }
         if let Some((class, said, remedy)) = self
             .input
             .and_then(|map| crate::request::unusable(map, profile))
@@ -189,6 +208,9 @@ impl BindingData<'_> {
             return Some(("member-map-unusable", None, said, remedy));
         }
         if let Some((said, remedy)) = self.misplaced_file_name(profile) {
+            return Some(("member-map-unusable", None, said, remedy));
+        }
+        if let Some((said, remedy)) = self.misplaced_part_headers(profile) {
             return Some(("member-map-unusable", None, said, remedy));
         }
         if let Some(said) = self.unmatched_response(profile) {
@@ -283,6 +305,30 @@ impl BindingData<'_> {
         })
     }
 
+    /// A `partHeaders` slot where the request content is not `multipart/*` (OA32-043).
+    fn misplaced_part_headers(
+        &self,
+        profile: &crate::analysis::Profile,
+    ) -> Option<(Message, Remedy)> {
+        let slot = self.input?.get(PART_HEADERS)?.members()?.next()?;
+        let at = slot.name.as_str()?;
+        let remedy = Remedy::binding_data(format!("/input/{PART_HEADERS}/{}", pointer_token(&at)));
+        Some(match part_headers_media(profile, self.media.as_deref()).err()? {
+            Some(sent) => (
+                message!(
+                    "The binding's partHeaders slot {:?} gives a part headers, and the request body is sent as {:?}, which has no parts (OA32-043).",
+                    &*at,
+                    sent
+                ),
+                remedy,
+            ),
+            None => (
+                "The operation declares no request body for the member map's part header slot (OA31-054). Remove the slot.".into(),
+                remedy.stated(),
+            ),
+        })
+    }
+
     pub(crate) fn rest_body_mismatch(
         &self,
         profile: &crate::analysis::Profile,
@@ -292,7 +338,13 @@ impl BindingData<'_> {
         }
         let body = profile.body.as_ref()?;
         let (sent, _) = body.elect(self.media.as_deref())?;
-        let takes = match crate::media::Media::parse(sent)?.row() {
+        let sent_as = crate::media::Media::parse(sent)?;
+        let takes = match sent_as.row() {
+            _ if profile.kind == crate::Kind::OpenApi32
+                && crate::sequence::Framing::of(&sent_as).is_some() =>
+            {
+                "an array"
+            }
             crate::media::Row::Text => "a string",
             crate::media::Row::Other => "a Base64 string",
             _ => return None,
@@ -330,6 +382,20 @@ pub(crate) fn file_name_media<'p>(
         crate::media::Media::parse(sent).is_some_and(|sent| sent.is("multipart", "form-data"))
     };
     sent.filter(|sent| !form(sent))
+        .map_or(Ok(()), |sent| Err(Some(sent)))
+}
+
+/// Whether a body sent under `media` can have unnamed parts, which take headers (OA32-043), as
+/// [`file_name_media`] says of files.
+pub(crate) fn part_headers_media<'p>(
+    profile: &'p crate::analysis::Profile,
+    media: Option<&'p str>,
+) -> Result<(), Option<&'p str>> {
+    let body = profile.body.as_ref().ok_or(None)?;
+    let sent = body.elect(media).map(|(sent, _)| sent);
+    let parts =
+        |sent| crate::media::Media::parse(sent).is_some_and(|sent| sent.kind() == "multipart");
+    sent.filter(|sent| !parts(sent))
         .map_or(Ok(()), |sent| Err(Some(sent)))
 }
 
@@ -537,15 +603,36 @@ impl<'a> BindingData<'a> {
             ));
         }
         if kind != crate::Kind::OpenApi32 {
+            if part_entries(data.get("partMedia")).any(|(_, choice)| choice.nested()) {
+                return Err(PART_MEDIA);
+            }
+            if data
+                .get("input")
+                .and_then(|m| m.get(PART_HEADERS))
+                .is_some()
+            {
+                return Err(Unacted::member(
+                    "partHeaders is available only under the OpenAPI 3.2 kind",
+                    "/input",
+                    PART_HEADERS,
+                ));
+            }
             if data.get("additionalMethod").is_some() {
                 return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
             }
-            if data.get(QUERY_PART_MEDIA).is_some() {
-                return Err(Unacted::member(
-                    "querystringPartMedia is available only under the OpenAPI 3.2 kind",
-                    "",
+            for (name, why) in [
+                (
                     QUERY_PART_MEDIA,
-                ));
+                    "querystringPartMedia is available only under the OpenAPI 3.2 kind",
+                ),
+                (
+                    QUERY_ENCODED,
+                    "querystringEncoded is available only under the OpenAPI 3.2 kind",
+                ),
+            ] {
+                if data.get(name).is_some() {
+                    return Err(Unacted::member(why, "", name));
+                }
             }
             if data.get("method").and_then(|m| m.as_str()).as_deref() == Some("query") {
                 return Err(METHOD);
@@ -584,6 +671,7 @@ impl<'a> BindingData<'a> {
         let mut response_records = false;
         let mut part_media = None;
         let mut query_part_media = None;
+        let mut query_encoded = false;
         let mut array_format = None;
         let mut expressions = Expressions::default();
         for member in members {
@@ -662,6 +750,9 @@ impl<'a> BindingData<'a> {
                 QUERY_PART_MEDIA => {
                     query_part_media = Some(part_choices(value).ok_or(QUERY_PART_MEDIA_SHAPE)?);
                 }
+                QUERY_ENCODED => {
+                    query_encoded = value.as_bool().filter(|&b| b).ok_or(QUERY_ENCODED_SHAPE)?;
+                }
                 "responseMedia" => {
                     response_media = Some(
                         value
@@ -724,6 +815,7 @@ impl<'a> BindingData<'a> {
             media,
             part_media,
             query_part_media,
+            query_encoded,
             array_format,
             response_media,
             response_records,
@@ -735,8 +827,15 @@ impl<'a> BindingData<'a> {
     }
 }
 
-/// `value` as media choices: distinct form members, each with a concrete media type.
+/// `value` as media choices: distinct form members or positions, each with a concrete media
+/// type or the choices of its nested content.
 fn part_choices(value: JsonRef<'_>) -> Option<JsonRef<'_>> {
+    choices(value, |choice| {
+        concrete(choice) || nested_choices(choice).is_some()
+    })
+}
+
+fn choices<'a>(value: JsonRef<'a>, admits: impl Fn(JsonRef<'a>) -> bool) -> Option<JsonRef<'a>> {
     let mut members = BTreeSet::new();
     value
         .members()?
@@ -745,22 +844,101 @@ fn part_choices(value: JsonRef<'_>) -> Option<JsonRef<'_>> {
                 .name
                 .as_str()
                 .is_some_and(|name| members.insert(name))
-                && choice.value.as_str().is_some_and(|media| {
-                    !media.contains('*') && crate::media::Media::parse(&media).is_some()
-                })
+                && admits(choice.value)
         })
         .then_some(value)
 }
 
-/// The media choices a binding makes, by form member.
+fn concrete(choice: JsonRef<'_>) -> bool {
+    choice
+        .as_str()
+        .is_some_and(|media| !media.contains('*') && crate::media::Media::parse(&media).is_some())
+}
+
+/// The object form of a choice (OA32-030): `partMedia`, `arrayFormat` or both, and beside them
+/// `media`. The nested choices are strings.
+fn nested_choices(choice: JsonRef<'_>) -> Option<()> {
+    let mut names = BTreeSet::new();
+    let mut nested = false;
+    for member in choice.members()? {
+        let name = member.name.as_str()?;
+        let value = member.value;
+        let valid = match &*name {
+            "media" => concrete(value),
+            "partMedia" => {
+                nested = true;
+                choices(value, concrete).is_some()
+            }
+            "arrayFormat" => {
+                nested = true;
+                let known = |format: JsonRef<'_>| {
+                    (format.as_str().as_deref().and_then(crate::formats::parse)).is_some()
+                };
+                choices(value, known).is_some()
+            }
+            _ => false,
+        };
+        if !valid || !names.insert(name) {
+            return None;
+        }
+    }
+    nested.then_some(())
+}
+
+/// What a binding chooses for one form member or position: its media type, and for nested
+/// content the choices inside it (OA32-030).
+#[derive(Clone, Copy)]
+pub(crate) struct MediaChoice<'a>(JsonRef<'a>);
+impl<'a> MediaChoice<'a> {
+    pub fn media(&self) -> Option<Cow<'a, str>> {
+        match self.0.kind() {
+            JsonKind::Object => self.0.get("media")?.as_str(),
+            _ => self.0.as_str(),
+        }
+    }
+    /// Whether this is the object form.
+    pub fn nested(&self) -> bool {
+        self.0.kind() == JsonKind::Object
+    }
+    pub fn parts(&self) -> Option<JsonRef<'a>> {
+        self.0.get("partMedia")
+    }
+    pub fn formats(&self) -> Option<JsonRef<'a>> {
+        self.0.get("arrayFormat")
+    }
+    /// The choice as the binding writes it.
+    pub fn text(&self) -> Cow<'a, str> {
+        self.0.text()
+    }
+}
+impl PartialEq for MediaChoice<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+            || self.0.to_owned().semantic_eq(&other.0.to_owned()) == Some(true)
+    }
+}
+
+/// The media choices a binding makes, by form member or position.
 pub(crate) fn part_entries(
     parts: Option<JsonRef<'_>>,
-) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+) -> impl Iterator<Item = (Cow<'_, str>, MediaChoice<'_>)> {
     parts
         .and_then(|parts| parts.members())
         .into_iter()
         .flatten()
-        .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
+        .filter_map(|part| Some((part.name.as_str()?, MediaChoice(part.value))))
+}
+
+/// The binding's choice for one form member or position.
+pub(crate) fn part_choice<'a>(parts: Option<JsonRef<'a>>, name: &str) -> Option<MediaChoice<'a>> {
+    parts?.get(name).map(MediaChoice)
+}
+
+/// The media type a binding chooses for each form member, where it chooses one.
+pub(crate) fn part_types(
+    parts: Option<JsonRef<'_>>,
+) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    part_entries(parts).filter_map(|(name, choice)| Some((name, choice.media()?)))
 }
 
 /// One slot of a member map: the name of the input member that supplies it, or a literal.
@@ -792,6 +970,13 @@ impl<'a> Slot<'a> {
             _ => None,
         }
     }
+}
+
+/// Whether a member map takes any part's headers from the input, so that its constants alone
+/// do not say which headers a part has.
+pub(crate) fn headers_from_input(map: JsonRef<'_>) -> bool {
+    (map.get(PART_HEADERS).and_then(|slots| slots.members()))
+        .is_some_and(|mut slots| slots.any(|slot| slot.value.as_str().is_some()))
 }
 
 /// Whether a Swagger 2.0 `formData` slot is `"*"`, which gives the form every input member no

@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: openbindings/sdk
-          ref: c3dde3a296c576ffde995c2e167892d02f6b9261
+          ref: f6d772cc67f1c6652d7b611f0541067fd7d7b5f0
           path: target/sdk-source
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5

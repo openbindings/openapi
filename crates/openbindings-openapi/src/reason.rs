@@ -141,8 +141,6 @@ reasons! {
         "A required cookie parameter cannot be sent (OA31-072).";
     "content-parameter-unusable" "OA31-063":
         "A required content parameter's media type cannot be sent (OA31-063, OA31-074).";
-    "querystring-media-unimplemented" NotSupported @ Implementation "the declared whole-query media":
-        "This implementation sends JSON or an application/x-www-form-urlencoded form as a whole query (OA32-014).";
     "deep-object-shape-unusable" "OA31-059":
         "A required deepObject parameter admits no object (OA31-059).";
     "required-style-value-unsendable" "OA31-059":
@@ -173,6 +171,8 @@ reasons! {
         "This implementation cannot send the required form body.";
     "form-body-non-object" "OA31-073":
         "The form body's schema admits no object (OA31-073).";
+    "form-body-non-array" "OA32-042":
+        "Content of parts without names is an array, which the body's schema does not admit (OA32-042).";
     "form-property-schema-unusable" "OA31-079":
         "A form property's schema is unusable (OA31-079).";
     "form-schema-declaration-unusable" "OA31-023":
@@ -190,8 +190,6 @@ reasons! {
         "No effective server is http or https (OA31-093).";
     "base-path-unusable" Unusable:
         "The description's basePath cannot be used.";
-    "swagger-profile-unimplemented" NotSupported @ Implementation "the declared Swagger 2.0 feature":
-        "The current experimental profile cannot realize this Swagger 2.0 operation.";
     "server-profile-unimplemented" @ Implementation "the declared server profile":
         "No effective server can be used.";
     "security-declaration-unusable" Unusable "OA31-023":
@@ -210,6 +208,7 @@ reasons! {
     "member-map-unusable" Unusable;
     "media-unmatched" Unusable;
     "part-media-unmatched" Unusable;
+    "querystring-encoded-unmatched" Unusable;
     "response-media-unmatched" Unusable;
     "array-format-unusable" Unusable;
     "array-format-required" CannotBeSent;

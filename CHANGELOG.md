@@ -2,6 +2,96 @@
 
 ## Working draft
 
+- Send an OpenAPI 3.2 body or `content` parameter that is a sequence of items: JSON Lines, NDJSON,
+  JSON text sequences and event streams (OA32-041). The value is an array of the items. Each was
+  refused as not implemented. Pull offers it.
+
+- Send an OpenAPI 3.2 whole query of text, a JSONPath or any other content (OA32-014). Text goes
+  percent-encoded once, and content that is neither JSON nor text is a string in Base64 for its
+  octets. The new binding member `querystringEncoded: true` sends content that is already
+  percent-encoded. Each of these was refused.
+
+- Refuse a string for a nested form in a field of an OpenAPI 3.2 whole-query form, unless its schema
+  declares a `contentEncoding` (OA32-030). A nested form is written from an object. The string was
+  sent as its own text, as if it were encoded content, and still is where the coding is declared.
+
+- Refuse a list field of an OpenAPI 3.2 form whose item schemas have no type in common, in a body or
+  a whole query (OA32-020). With some values of `contentType` its items were sent.
+
+- Send a `content` parameter of any media type in a path, query, header or cookie: other text as
+  text, and the rest as the octets of a Base64 string (OA31-063, OA31-073). Only JSON and
+  `text/plain` were sent. `application/linkset` outside a header is refused as excluded (OA32-032).
+
+- Send an array inside a Swagger 2.0 array, each joined by the `collectionFormat` at its own depth
+  (OA20-022, OA20-023, OA20-025). A target that declares one was refused, and so was one whose
+  `items` give no known `type`. Pull offers both.
+
+- Read an OpenAPI 3.1 or 3.2 description in which a schema's `$id` is the address of the document
+  (OA32-010). Nothing of it could be pulled or called.
+
+- Take the items of an array in an OpenAPI 3.1 or 3.2 form only from the `anyOf` and `oneOf` entries
+  that admit an array (OA32-020). A list with an entry for null was refused as conflicting in 3.2,
+  and `items` beside another type could refuse a field. A `contentEncoding` in such `items` was
+  applied to the list, and is not any more. Such `items` do not set the default media type of the
+  list either, in OpenAPI 3.0 too. The default can become `application/octet-stream`, so `[1]` in a
+  URL-encoded form of OpenAPI 3.1 can be refused that was sent. A field with a `style`, `explode` or `allowReserved` that only
+  `patternProperties` declares goes out whatever types those schemas have.
+
+- Send a body under any `multipart/*` type in OpenAPI 3.2 from an array with one item for each part,
+  and `multipart/form-data` from an array of objects with one member each, which keeps the order and
+  lets a name repeat (OA32-042). `partMedia` and `filename` then name positions. `partHeaders` in the
+  native request and in a member map gives the headers that the description declares for parts
+  without names (OA32-043), such as `{"partHeaders": {"/0": "links"}, "body": "parts"}`. A part can
+  hold `multipart/*` content with choices and headers of its own (OA32-030), or the items of a
+  sequence such as `application/jsonl` (OA32-041). A string for such a part is sent where a coding is
+  declared for it, and cannot be sent otherwise. Pull describes these bodies as arrays, and names
+  each header a part declares with the `partHeaders` slot for it (`part-header-required`,
+  `part-header-not-given`). They were refused.
+
+- Pull leaves out a required OpenAPI 3.2 body of parts without names whose schema admits no array as
+  `form-body-non-array` (OA32-042). It said that the schema admits no object.
+
+- Send a nested URL-encoded form in an OpenAPI 3.2 form part that declares no `encoding` for it
+  (OA32-030). It was refused as not supported.
+
+- Refuse a string without a declared coding inside a nested form or nested `multipart/*` content of an
+  OpenAPI 3.2 form part, where its media type is a sequence, such as `text/event-stream`, or a form
+  (OA32-030, OA32-041). A field of a nested URL-encoded form was sent as its own text. A part of
+  nested `multipart/*` content was sent as text under a `text/*` type and otherwise as the octets of
+  its Base64, so `[["YWI="]]` under `application/jsonl` went out as `ab`. A number or a boolean under
+  `text/event-stream` was sent as text in both, and an array of such values in a field was sent as
+  one field for each. These are refused too.
+
+- Refuse a part of nested `multipart/*` content in an OpenAPI 3.2 form part whose Encoding Object
+  requires a `Content-Transfer-Encoding` and lists several codings without `7bit` (OA32-026). It was
+  sent under any media type, without a coding.
+
+- Refuse a Swagger 2.0 path parameter with empty text where it is only a part of its segment, as in
+  `/a/p{q}/x` or `/a/{q}.json` (OA31-068). `""`, `[]` and `[""]` were sent to another resource. A
+  parameter that fills its segment refused them already, and so did OpenAPI 3.x, which now gives the
+  code `path-segment-empty` in place of `path-dot-segment`.
+
+- Refuse any value but an array for a named field of an OpenAPI 3.2 form or whole-query form whose
+  media type is a sequence of items (OA32-041). `application/jsonl` sent a string as the octets of its
+  Base64, or as its own text in a URL-encoded form, and `text/event-stream` sent a string, a number or
+  a boolean as text. Pull leaves such a field out of a request body, and the operation where the form
+  requires it.
+
+- In each of these OpenAPI 3.2 places, send a string for which a coding is declared as before
+  (OA31-084, OA31-085). It goes out as its own text, or in a multipart part under `7bit`, `8bit` or
+  `binary` as the octets of its Base64. Its schema declares the coding with `contentEncoding`,
+  wherever OA32-020 finds the schema, or, for a multipart part, a `Content-Transfer-Encoding` header
+  whose schema requires one coding does. An `anyOf` or `oneOf` declares none unless each entry states
+  types (OA32-020). A string that was sent there by such a coding is refused now.
+
+- Refuse an OpenAPI 3.0 multipart part with `format: byte` and no `contentType`, where the `type` of
+  its schema contradicts an `anyOf` or `oneOf` beside it. The client does not write such a part. The
+  kind reads neither keyword (OA30-017), so this is a limit of the implementation, with class
+  `notSupported`. The part was sent as `application/octet-stream`.
+
+- Send a form part whose `text/*` type names `charset=us-ascii` when its text is US-ASCII (OA31-074).
+  It was refused as not supported. Text with another character still cannot be sent.
+
 - Keep two OpenAPI 3.2 documents that give one URI in `$self`, and refuse only what another
   document refers to by that URI (OA32-010). The adapter was refused when it was made, and with
   it every call.
@@ -51,7 +141,7 @@
 - Add the optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
   crate. From one statement of where operations stand it writes an OpenAPI 3.1 description with
   bindings for callers, and reads their requests. The adapter does not depend on it.
-- Use the SDK at `c3dde3a2`, whose names follow the specification's words. A host that uses the
+- Use the SDK at `f6d772cc`, whose names follow the specification's words. A host that uses the
   SDK beside the adapter changes them too; the SDK's changelog lists each one. The adapter's own
   API and its answers are unchanged.
 

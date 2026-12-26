@@ -246,6 +246,27 @@ async fn a_form_that_cannot_be_sent_is_refused_before_a_request() {
         sent(&form, &native, &one).await.1,
         "need=n&many=a+b&joined=7"
     );
+    // An array inside one is joined by its own format (OA20-022).
+    let inner = json!({"type":"array","collectionFormat":"pipes","items":{"type":"string"}});
+    let nested = json!([
+        {"name":"joined","in":"formData","type":"array","items":inner},
+        {"name":"many","in":"formData","type":"array","items":inner,"collectionFormat":"multi"}
+    ]);
+    let input = json!({"formData":{"joined":[["a","b"],["c"]],"many":[["d","e"],"f"]}});
+    let form_of = |media: &str| api(nested.clone(), Some(json!([media])));
+    assert_eq!(
+        sent(&form_of(FORM), &native, &input).await.1,
+        "joined=a%7Cb%2Cc&many=d%7Ce&many=f"
+    );
+    let written = parts(sent(&form_of(PARTS), &native, &input).await);
+    assert_eq!(written.len(), 3);
+    for (part, text) in written.iter().zip(["a|b,c", "d|e", "f"]) {
+        assert!(format!("{part:?}").contains(text), "{part:?}");
+    }
+    for given in [json!([["a,b"]]), json!([[["a"]]]), json!([[]])] {
+        let input = json!({"formData":{"joined":given}});
+        refused(&form_of(FORM), &native, input, value).await;
+    }
     let blank = json!({"formData":{"need":"n","blank":""}});
     assert_eq!(sent(&form, &native, &blank).await.1, "need=n&blank=");
 

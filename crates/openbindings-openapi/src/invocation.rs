@@ -505,7 +505,10 @@ enum Sent {
     Written(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
     Multipart(Vec<crate::form::Field>),
-    Fields(Vec<(String, Value)>),
+    /// A form's named members, and the parts of those whose nested content needs its own.
+    Fields(Vec<(String, Value)>, crate::form::lists::Nested),
+    /// Multipart content given as an array of parts.
+    List(crate::form::lists::List),
 }
 
 /// What the final response is read against, once the request is prepared.
@@ -2259,10 +2262,22 @@ fn refused_constant(
     let exact = !native.stand_in(profile, &stand_ins) && profile.shared_keys.is_empty();
     let (cancel, _relay) = crate::relay(control);
     let input = unit.operation.request().cancellation(cancel.clone());
-    let (mut input, _) =
-        request::parameter_fields(&native, profile, limits, control, input, Some(data)).ok()?;
+    let (mut input, _) = request::parameter_fields(
+        &native,
+        &p.document,
+        profile,
+        limits,
+        control,
+        input,
+        Some(data),
+    )
+    .ok()?;
     if let Some(body) = native.given_body().ok()? {
-        let (media, sent, _) = content(&body, profile, data, limits, None).ok()?;
+        // Headers from the input can refuse the constant body, and can complete it.
+        if data.input.is_some_and(crate::binding::headers_from_input) {
+            return None;
+        }
+        let (media, sent, _) = content(&body, &p.document, profile, data, limits, None).ok()?;
         input = with_body(input, media, sent, &body.names, profile, data);
     }
     input = match elected {
@@ -2301,7 +2316,7 @@ fn refuses_constant(
         }
         context => {
             error.query_form_credential() != Some(true)
-                && (matches!(context, Some(At::FormField { .. }))
+                && (matches!(context, Some(At::FormField { .. } | At::Part { .. }))
                     || matches!(error.reason(), Some(DiagnosticReason::Form(_))))
         }
     }
@@ -2320,7 +2335,13 @@ fn with_body(
         Sent::Json(body) => input.media(media).json_exact(&body),
         Sent::Octets(octets) => input.media(media).raw_body(octets),
         Sent::Written(octets) => input.media(media).serialized_body(octets),
-        Sent::Fields(fields) => form_body(input, media, &fields, names, profile, data),
+        Sent::Fields(fields, nested) => {
+            form_body(input, media, &fields, nested, names, profile, data)
+        }
+        Sent::List(crate::form::lists::List::Unnamed(parts)) => input.media(media).multipart(parts),
+        Sent::List(crate::form::lists::List::FormData(items)) => {
+            input.media(media).form_items(items)
+        }
         // Each media-branch field's parts, which the builder copies as it admits the fields,
         // and each style-branch field's exact value, which the client serializes into parts
         // without `Content-Type`.
@@ -2338,18 +2359,22 @@ fn form_body(
     input: dynamic_openapi_client::RequestBuilder,
     media: Cow<'_, str>,
     fields: &[(String, Value)],
+    nested: crate::form::lists::Nested,
     names: &request::FileNames,
     profile: &analysis::Profile,
     data: &BindingData<'_>,
 ) -> dynamic_openapi_client::RequestBuilder {
     // Each part's chosen media, read here so a choice outlives its lookup.
-    let choices: Vec<_> = crate::binding::part_entries(data.part_media).collect();
+    let choices: Vec<_> = crate::binding::part_types(data.part_media).collect();
     crate::form::send_fields(
         input.media(media),
         None,
         fields,
         |name| crate::form::chosen(&choices, name),
-        Some(names),
+        crate::form::Details {
+            names: Some(names),
+            nested,
+        },
         data.array_format,
         profile.kind == Kind::OpenApi32,
     )
@@ -2529,6 +2554,7 @@ fn prepare_request<T>(
         let input = unit.operation.request().cancellation(cancellation.clone());
         let (mut input, mut totals) = request::parameters(
             &native,
+            &p.document,
             profile,
             &options.limits,
             control,
@@ -2541,10 +2567,12 @@ fn prepare_request<T>(
         let form = profile.form.as_ref().filter(|_| native.form);
         if given.is_none() && form.is_none() {
             (native.file_names()?).none("the request gives no body")?;
+            no_part_headers(&native.part_headers(), "the request gives no body")?;
         }
         let body = match (&given, form) {
             (Some(body), _) => Some(content(
                 body,
+                &p.document,
                 profile,
                 &data,
                 &options.limits,
@@ -2589,7 +2617,8 @@ fn prepare_request<T>(
             Some((media, sent, _)) => {
                 use crate::content_type::Generated;
                 let framed = matches!(sent, Sent::Multipart(_))
-                    || matches!(sent, Sent::Fields(_))
+                    || matches!(sent, Sent::List(_))
+                    || matches!(sent, Sent::Fields(..))
                         && crate::media::Media::parse(media)
                             .is_some_and(|m| m.is("multipart", "form-data"));
                 let generated = if framed {
@@ -2804,15 +2833,10 @@ fn content_media<'p>(
     media: Option<&'p str>,
 ) -> Result<(&'p str, crate::media::Form<'p>), Stop> {
     if let Some(choice) = declared.excluded_choice(media) {
-        let class = if choice.unsupported.is_some() {
-            crate::RefusalClass::NotSupported
-        } else {
-            crate::RefusalClass::Excluded
-        };
         return Err(classified(
             "body-unsendable",
             choice.cause,
-            class,
+            crate::RefusalClass::Excluded,
             choice.remedy,
         ));
     }
@@ -2859,12 +2883,18 @@ fn content_media<'p>(
 /// a refusal of content that cannot be sent names with the media type and the reason.
 fn content<'p>(
     given: &request::GivenBody<'_>,
+    document: &dynamic_openapi_client::Document,
     profile: &'p analysis::Profile,
     data: &'p BindingData<'_>,
     limits: &dynamic_openapi_client::Limits,
     invocation: Option<&BindingRequest>,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
-    let request::GivenBody { body, at, names } = given;
+    let request::GivenBody {
+        body,
+        at,
+        names,
+        headers,
+    } = given;
     let at = *at;
     if profile.trace {
         return Err(refused_because(
@@ -2890,8 +2920,18 @@ fn content<'p>(
             sent
         ))?;
     }
-    if body.view().kind() != openbindings::JsonKind::Object
-        && let Some((sentence, remedy)) =
+    // Under 3.2 the type of the body's value decides whether its parts are a list (OA32-042).
+    let list = form.unnamed
+        || form.openapi32 && multipart && body.view().kind() == openbindings::JsonKind::Array;
+    if !(form.openapi32 && parsed.kind() == "multipart") {
+        no_part_headers(
+            headers,
+            message!("the request body is sent as {}, which has no parts", sent),
+        )?;
+    }
+    if !list
+        && body.view().kind() != openbindings::JsonKind::Object
+        && let Some((_, sentence, remedy)) =
             declared.non_object_form_choice(media, profile.body_required, || body_place(at, ""))
     {
         return Err(classified(
@@ -2901,7 +2941,8 @@ fn content<'p>(
             remedy,
         ));
     }
-    if (multipart || parsed.row() == crate::media::Row::Form)
+    if !list
+        && (multipart || parsed.row() == crate::media::Row::Form)
         && let Some((sentence, remedy)) = crate::form::malformed_content_type(form, multipart)
     {
         return Err(classified(
@@ -2912,7 +2953,7 @@ fn content<'p>(
         ));
     }
     if let Some(parts) = data.part_media {
-        crate::form::check_choices(form, multipart, parts)?;
+        crate::form::check_choices(form, multipart || form.unnamed, parts)?;
         form.part_media = Some(parts);
         // When the fallback writer is needed, it must frame the selected spelling.
         form.adapter_framed |= parts.members().is_some_and(|mut parts| {
@@ -2956,12 +2997,15 @@ fn content<'p>(
         ));
     }
     // A binary-backed string is canonical Base64, ASCII text, which neither advice below
-    // concerns; reading it as text would build that Base64 whatever its size.
-    let native = body.view().native_octets().is_some();
+    // concerns; reading it as text would build that Base64 whatever its size. Nor does either
+    // concern a sequence, whose value is an array.
+    let sequence =
+        profile.kind == Kind::OpenApi32 && crate::sequence::Framing::of(&parsed).is_some();
+    let unadvised = body.view().native_octets().is_some() || sequence;
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
         let mut message = unsendable_message(sent, at, &why);
-        if !native
+        if !unadvised
             && body
                 .view()
                 .as_str()
@@ -2976,7 +3020,7 @@ fn content<'p>(
             ));
         }
         if parsed.row() == crate::media::Row::Text
-            && !native
+            && !unadvised
             && body.view().as_str().is_none()
             && let Some(request) = invocation
             && let Some(binding) = request.interface.binding(&request.binding)
@@ -2988,6 +3032,13 @@ fn content<'p>(
         }
         classified("body-unsendable", message, why.reason.class, remedy)
     };
+    let mut maker = crate::form::lists::Maker::new(body.view(), headers, document, limits);
+    if list {
+        let parts = maker.list(form).map_err(unsendable)?;
+        maker.finish().map_err(unsendable)?;
+        maker.totals.text(sent.len());
+        return Ok((Cow::Borrowed(sent), Sent::List(parts), maker.totals));
+    }
     if (multipart || parsed.row() == crate::media::Row::Form)
         && let Some(fields) = crate::form::logical_fields(
             body.view(),
@@ -2999,13 +3050,21 @@ fn content<'p>(
         )
         .map_err(unsendable)?
     {
-        let mut totals = request::Totals::default();
+        let mut nested = crate::form::lists::Nested::new();
+        for (name, value) in fields.iter().filter(|_| form.openapi32) {
+            let parts = (maker.member(name, value, form, multipart))
+                .map_err(|why| unsendable(crate::content::Unsendable::member(name, why)))?;
+            nested.extend(parts.map(|parts| (name.clone(), parts)));
+        }
+        maker.finish().map_err(unsendable)?;
+        // The headers of nested parts count beside the values that hold them.
+        let mut totals = maker.totals;
         totals.text(sent.len());
         for (name, value) in &fields {
             totals.text(name.len());
             totals.value(value);
         }
-        return Ok((Cow::Borrowed(sent), Sent::Fields(fields), totals));
+        return Ok((Cow::Borrowed(sent), Sent::Fields(fields, nested), totals));
     }
     let content = if profile.kind == Kind::OpenApi32 && parsed.is("application", "linkset") {
         let text = crate::linkset::write(
@@ -3155,6 +3214,26 @@ fn local_body_schema<'a>(
     schema
 }
 
+/// Refuse the headers of a part where nothing sent has one, for `why`.
+fn no_part_headers(
+    headers: &request::PartHeaders<'_>,
+    why: impl Into<Message>,
+) -> Result<(), Stop> {
+    let Some(header) = headers.given.first() else {
+        return Ok(());
+    };
+    Err(classified(
+        "body-unsendable",
+        message!(
+            "The headers given for the part at {:?} cannot be sent: {} (OA32-043).",
+            &*header.at,
+            why.into()
+        ),
+        crate::RefusalClass::CannotBeSent,
+        header.remedy.clone(),
+    ))
+}
+
 fn request_media(sent: &str) -> Result<crate::media::Media, Stop> {
     crate::media::Media::parse(sent)
         .filter(crate::media::Media::client_reads)
@@ -3263,9 +3342,17 @@ pub(crate) fn constant_defects<'d>(
     let (emitted, mut totals) = match data.input {
         Some(map) => {
             let constants = request::mapped(map, None, &options.limits)?;
-            let mut totals = request::constants(&constants, profile, &options.limits, control)?;
-            if let Some(body) = constants.given_body()? {
-                let sent = content(&body, profile, data, &options.limits, None)?;
+            let mut totals = request::constants(
+                &constants,
+                profile,
+                data.query_encoded,
+                &options.limits,
+                control,
+            )?;
+            if let Some(body) = constants.given_body()?
+                && !crate::binding::headers_from_input(map)
+            {
+                let sent = content(&body, &p.document, profile, data, &options.limits, None)?;
                 totals.add(sent.2);
             }
             (
@@ -3297,6 +3384,7 @@ fn input_refusal(error: &crate::Diagnostic, server_chosen: bool) -> bool {
         Some(
             DiagnosticContext::Parameter { .. }
             | DiagnosticContext::FormField { .. }
+            | DiagnosticContext::Part { .. }
             | DiagnosticContext::Body,
         ) => {
             matches!(error.code(), Code::UnsupportedValue | Code::InvalidHeader)
@@ -3316,6 +3404,24 @@ fn unpreparable(
     data: &BindingData<'_>,
     profile: &analysis::Profile,
 ) -> Stop {
+    use crate::diagnostics::{DiagnosticContext, DiagnosticReason};
+    // OA30-017 reads no `anyOf` or `oneOf` for a type, and the client does.
+    if profile.kind == Kind::OpenApi30
+        && let Some(DiagnosticContext::FormField { name, .. }) = diagnostic.context()
+        && let Some(DiagnosticReason::Schema(
+            dynamic_openapi_client::schema::SchemaReason::ConflictingFacts,
+        )) = diagnostic.reason()
+    {
+        return classified(
+            "body-unsendable",
+            message!(
+                "The schemas of the form member {:?} have no type in common, and this client writes no encoded part without a contentType for them.",
+                name
+            ),
+            crate::RefusalClass::NotSupported,
+            Remedy::implementation("encoded parts whose schemas have no type in common"),
+        );
+    }
     unbuildable_where(diagnostic, native, &data.path, |location, field| {
         profile.kind != Kind::OpenApi32
             || location == "query"
@@ -3377,9 +3483,20 @@ fn unbuildable_where(
         Remedy::description(at.unwrap_or_default())
     };
     let query = diagnostic.query_form_credential();
+    // The parts of an array body are named by their index.
+    let array = (native.body.as_ref())
+        .is_some_and(|body| body.view().kind() == openbindings::JsonKind::Array);
+    let position = match diagnostic.context() {
+        Some(At::Part { index }) => Some(*index),
+        Some(At::FormField { index, .. }) if array && query.is_none() => Some(*index),
+        _ => None,
+    };
     let given = |name: &str, item: Option<usize>| {
         let item = item.map_or(String::new(), |item| format!("/{item}"));
-        let member = format!("/{}{item}", request::pointer_token(name));
+        let member = match position {
+            Some(index) => format!("/{index}"),
+            None => format!("/{}{item}", request::pointer_token(name)),
+        };
         match query {
             Some(true) => Remedy::context("/credentials"),
             Some(false) => native
@@ -3450,6 +3567,85 @@ fn unbuildable_where(
                 crate::form::part_media_required(name)
             };
             classified("body-unsendable", message, CannotBeSent, remedy)
+        }
+        (Some(At::Part { index }), Some(Why::Limit { maximum, .. }))
+            if let Some(setting) = crate::diagnostic::client_limit(diagnostic) =>
+        {
+            classified(
+                "body-unsendable",
+                message!(
+                    "Part {} cannot be sent: it passes the client's {}, {}.",
+                    *index,
+                    Message::from(setting),
+                    *maximum
+                ),
+                NotSupported,
+                Remedy::implementation_limit(setting),
+            )
+        }
+        // The client alone sees multipart content under a coding, or as a field of a nested form.
+        (
+            Some(at @ (At::Part { .. } | At::FormField { .. })),
+            Some(Why::Form(FormReason::StructuredMultipart)),
+        ) => {
+            let coded = "holds multipart content that is encoded or lies in a form, which this client does not write (OA31-084, OA32-030).";
+            let message = match at {
+                At::FormField { name, .. } => {
+                    message!("The form member {:?} {}", name, Message::from(coded))
+                }
+                _ => message!("Part {} {}", position.unwrap_or(0), Message::from(coded)),
+            };
+            classified(
+                "body-unsendable",
+                message,
+                NotSupported,
+                Remedy::implementation("multipart content that is encoded or lies in a form"),
+            )
+        }
+        // The client says no more than that a value does not fit. A string that does not is no
+        // Base64.
+        (
+            Some(at @ (At::Part { .. } | At::FormField { .. })),
+            Some(Why::Form(FormReason::ValueShape)),
+        ) if let Some(index) = position => {
+            let value = (native.body.as_ref())
+                .and_then(|body| body.view().elements()?.nth(index))
+                .and_then(|item| match at {
+                    At::FormField { .. } => Some(item.members()?.next()?.value),
+                    _ => Some(item),
+                });
+            let why = match value.map(|value| value.kind()) {
+                Some(openbindings::JsonKind::String) => {
+                    "this media type sends the octets a string in canonical Base64 encodes, and the value is not one"
+                }
+                _ => {
+                    "its value does not fit its media type. Text takes a string, a number or a boolean, and a type that is neither text nor JSON sends the octets a string in canonical Base64 encodes"
+                }
+            };
+            classified(
+                "body-unsendable",
+                message!(
+                    "Part {} cannot be sent: {} (OA32-042, OA31-073, OA31-084).",
+                    index,
+                    Message::from(why)
+                ),
+                CannotBeSent,
+                given("", None),
+            )
+        }
+        (Some(At::Part { index }), Some(Why::Form(reason)))
+            if let Some((why, class)) = part_refusal(*reason) =>
+        {
+            let remedy = match class {
+                CannotBeSent => given("", None),
+                _ => declared(),
+            };
+            classified(
+                "body-unsendable",
+                message!("Part {} {}", *index, Message::from(why)),
+                class,
+                remedy,
+            )
         }
         (Some(At::FormField { name, .. }), Some(Why::Schema(SchemaReason::ConflictingFacts))) => {
             classified(
@@ -3527,6 +3723,18 @@ fn unbuildable_where(
                 given(name, *item),
             )
         }
+        (
+            Some(At::FormField { name, item, .. }),
+            Some(Why::Form(FormReason::UnsupportedCoding)),
+        ) if diagnostic.code() == Code::UnsupportedValue => classified(
+            "body-unsendable",
+            message!(
+                "The form member {:?} holds non-ASCII text, which its media type cannot carry (OA31-074).",
+                name
+            ),
+            CannotBeSent,
+            given(name, *item),
+        ),
         (Some(At::FormField { name, item, .. }), Some(Why::AmbiguousStyleDelimiter))
             if constant(name, *item) =>
         {
@@ -3695,6 +3903,29 @@ fn unbuildable_where(
     }
 }
 
+/// What the client's reason says of a part without a name, and its class.
+fn part_refusal(
+    reason: dynamic_openapi_client::form::FormReason,
+) -> Option<(&'static str, crate::RefusalClass)> {
+    use crate::RefusalClass::*;
+    use dynamic_openapi_client::form::FormReason;
+    Some(match reason {
+        FormReason::TypeIntersection => (
+            "has schemas with no type in common (OA32-020).",
+            CannotBeSent,
+        ),
+        FormReason::PartMediaRequired => (
+            "has no one media type, so the binding's partMedia must choose it (OA31-078).",
+            CannotBeSent,
+        ),
+        FormReason::EmptyMultipart => (
+            "holds multipart content without a part (OA32-042).",
+            CannotBeSent,
+        ),
+        _ => return None,
+    })
+}
+
 fn unbuildable_refusal(
     diagnostic: &dynamic_openapi_client::Diagnostic,
     class: Option<crate::RefusalClass>,
@@ -3859,7 +4090,9 @@ mod tests {
                         body: &body,
                         at: Some("/payload"),
                         names: Default::default(),
+                        headers: Default::default(),
                     },
+                    &prepared.document,
                     profile,
                     &data,
                     limits,
@@ -3962,7 +4195,9 @@ mod tests {
                     body: &request::Body::Value(value.view()),
                     at: Some("/data"),
                     names: Default::default(),
+                    headers: Default::default(),
                 },
+                &prepared.document,
                 profile,
                 &data,
                 &limits,
