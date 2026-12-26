@@ -302,8 +302,8 @@ struct Search<'a> {
     depth: usize,
     /// Whether a cycle left a schema out.
     again: bool,
-    /// Whether to refuse an entry that states no type where a cycle left a schema out of it, which
-    /// can be the one that states it.
+    /// Whether to refuse a keyword with an entry that states no type where a cycle left a schema
+    /// out of it. Whether such an entry makes the keyword ambiguous is not settled.
     closed: bool,
     /// Whether a pattern was needed that cannot be evaluated here.
     unevaluated: bool,
@@ -456,20 +456,21 @@ impl Search<'_> {
     /// ambiguous and says nothing (OA32-020).
     fn alternatives(&mut self, entries: &[Found]) -> Result<Option<Says>, Issue> {
         let mut union: Option<Says> = None;
+        let mut unsettled = false;
         for entry in entries {
             let before = std::mem::take(&mut self.again);
             let says = self.says(entry)?;
             let again = self.again;
             self.again |= before;
+            if self.closed && again && says.as_ref().is_none_or(|says| says.types.is_none()) {
+                unsettled = true;
+                continue;
+            }
             let Some(says) = says else {
                 continue;
             };
             let Some(types) = says.types else {
-                return if self.closed && again {
-                    Err(UNSUPPORTED)
-                } else {
-                    Ok(None)
-                };
+                return Ok(None);
             };
             let union = union.get_or_insert_default();
             union.types = Some(union.types.unwrap_or(0) | types);
@@ -477,6 +478,9 @@ impl Search<'_> {
             if types != 0 {
                 union.notes.add(says.notes);
             }
+        }
+        if unsettled {
+            return Err(UNSUPPORTED);
         }
         Ok(union)
     }

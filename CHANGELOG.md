@@ -92,8 +92,14 @@
   An item of an array is written by its own JSON type where only such a keyword describes it.
 
 - Send an OpenAPI 3.2 form field that was refused only because of what such a keyword holds: two
-  codings, a coding beside another one outside it, or items with no type in common. A field whose
-  schema refers back to itself through `anyOf` or `oneOf` is sent too.
+  codings, a coding beside another one outside it, or items with no type in common.
+
+- Pull an OpenAPI 3.2 description where the schema of a form field refers back to itself through
+  `anyOf`, `oneOf` or `allOf`. One such field ended the whole pull at `limits.schema_fact_depth`.
+  The field is sent where the `$ref` stands in `allOf` alone, or has a `type` beside it. Where an
+  entry of `anyOf` or `oneOf` refers back and states no type, the call is still refused, now as
+  `notSupported`, and pull leaves out the body and says so: OA32-020 does not settle what such an
+  entry says.
 
 - Note encoded text in a pull only where a call sends it (OA31-084, OA32-020). The note also stood at
   a field, or a list, whose coding only such a keyword declares, and at a list whose `items` follow

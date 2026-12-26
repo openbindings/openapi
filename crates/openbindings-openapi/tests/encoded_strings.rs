@@ -593,14 +593,98 @@ async fn what_an_ambiguous_alternative_contradicts_refuses_no_field() {
         let sent = send(place, &content, &json!({"f": "YWI="})).await;
         assert!(sent.is_err(), "{place}: {sent:?}");
     }
-    // A cycle back is left out (OA32-020). Beside it another keyword stands without a type, and
-    // whether that makes the keyword ambiguous is not settled here.
-    let back = |entry: Value| object(json!({"f": {"anyOf": [entry, coded()]}}));
-    let itself = "#/paths/~1x/post/requestBody/content/multipart~1form-data/schema/properties/f";
-    let content = json!({"schema": back(json!({"$ref": itself}))});
-    let sent = send(FORM, &content, &json!({"f": "YWI="})).await.unwrap();
-    assert!(sent.body.unwrap().contains(own));
-    let content = json!({"schema": back(json!({"$ref": itself, "maxLength": 9}))});
-    let (class, why) = (send(FORM, &content, &json!({"f": "YWI="})).await).unwrap_err();
-    assert_eq!(class, RefusalClass::NotSupported, "{why}");
+}
+
+/// A 3.2 field whose schema is `itself`, declared in `components`, for a body of type `place`.
+fn recursive(place: &str, itself: &Value) -> Value {
+    let content = json!({"schema": object(json!({"f": to("Self"), "b": {"type": "string"}}))});
+    let mut api = api("3.2.0", place, &content);
+    api["components"]["schemas"]["Self"] = itself.clone();
+    api["paths"]["/other"] = json!({"get": {
+        "operationId": "other", "responses": {"204": {"description": "Empty"}}
+    }});
+    api
+}
+
+/// Whether an `anyOf` with an entry that only refers back to it is ambiguous is not settled
+/// (OA32-020), so such a field is refused. A cycle that no entry closes is sent.
+#[tokio::test]
+async fn a_field_whose_alternatives_refer_back_to_it_is_refused() {
+    let text = json!({"type": "string"});
+    let back = to("Self");
+    let mut beside = back.clone();
+    beside["maxLength"] = json!(9);
+    let sent = "Content-Type: text/plain\r\n\r\na\r\n";
+    let own = "Content-Transfer-Encoding: base64\r\n\r\nYWI=\r\n";
+    let nested = json!({"type": "object", "additionalProperties": back});
+    for (itself, value, part) in [
+        (json!({"anyOf": [back, coded()]}), json!("YWI="), None),
+        (json!({"anyOf": [back, text]}), json!("YWI="), None),
+        (json!({"oneOf": [text, back]}), json!("YWI="), None),
+        (json!({"anyOf": [beside, coded()]}), json!("YWI="), None),
+        (
+            json!({"anyOf": [{"allOf": [back]}, text]}),
+            json!("a"),
+            None,
+        ),
+        (
+            json!({"anyOf": [{"anyOf": [back]}, text]}),
+            json!("a"),
+            None,
+        ),
+        // Another entry makes the keyword ambiguous either way.
+        (
+            json!({"type": "string", "anyOf": [back, {"maxLength": 9}]}),
+            json!("a"),
+            Some(sent),
+        ),
+        (json!({"allOf": [back, coded()]}), json!("YWI="), Some(own)),
+        (
+            json!({"anyOf": [text, list(back)]}),
+            json!(["a"]),
+            Some(sent),
+        ),
+        (json!({"anyOf": [text, nested]}), json!("a"), Some(sent)),
+    ] {
+        for place in [FORM, URL] {
+            let case = format!("{place} {itself}");
+            let source = sdk::source_data(&recursive(place, &itself), None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let data = json!({"path": "/x", "method": "post"});
+            let request = sdk::request(KIND_32, &source, &data, None);
+            let input = json!({"body": {"f": value}}).to_string();
+            let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+            let body = seen.borrow_mut().pop().map(|sent| sent.body.unwrap());
+            let Some(part) = part else {
+                assert!(body.is_none(), "{case}: {body:?}");
+                let refusal = sdk::openapi(why.as_ref().unwrap()).refusal().unwrap();
+                assert_eq!(refusal.class(), Some(RefusalClass::NotSupported), "{case}");
+                continue;
+            };
+            let body = body.unwrap_or_else(|| panic!("{case}: {why:?}"));
+            let part = if place == URL { "f=" } else { part };
+            assert!(body.contains(part), "{case}: {body}");
+        }
+    }
+}
+
+/// Such a field ends no pull: the operations beside it are offered, and the report names it.
+#[tokio::test]
+async fn a_pull_goes_on_beside_a_field_whose_alternatives_refer_back_to_it() {
+    for entry in [coded(), json!({"type": "string"})] {
+        for place in [FORM, URL] {
+            let api = recursive(place, &json!({"anyOf": [to("Self"), entry]}));
+            let data = sdk::source_data(&api, None);
+            let pulled = sdk::pulled(&OpenApi::default(), KIND_32, &data).await;
+            let operations = sdk::added_operations(&pulled);
+            let report = sdk::result_json(&pulled)["report"].to_string();
+            assert!(operations.contains_key("other"), "{place}: {report}");
+            assert!(operations.contains_key("send"), "{place}: {report}");
+            assert!(
+                report.contains("request-body-not-sendable"),
+                "{place}: {report}"
+            );
+        }
+    }
 }
