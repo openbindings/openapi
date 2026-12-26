@@ -522,26 +522,24 @@ async fn a_call_without_the_field_that_takes_too_much_reading_is_sent() {
     }
 }
 
-/// 3.0 reads no `anyOf` for a coding or a type (OA30-017), so no rule of the kind refuses this.
+/// 3.0 reads no `anyOf` for a coding or a type (OA30-017), so a contradiction there refuses no part.
 #[tokio::test]
-async fn a_3_0_part_that_the_client_does_not_send_is_not_supported() {
+async fn a_3_0_part_is_sent_whatever_type_an_entry_beside_it_states() {
     let schema = json!({"type": "string", "format": "byte", "anyOf": [{"type": "integer"}]});
-    let content = json!({"schema": object(json!({"f": schema}))});
     let value = json!({"f": "YWI="});
-    let (class, why) = (send_as(KIND_30, "3.0.4", FORM, &content, &value).await).unwrap_err();
-    assert_eq!(class, RefusalClass::NotSupported, "{why}");
-    assert!(!why.contains("OA32"), "{why}");
-    // One media type settles the default, and the part is sent.
-    let mut typed = content.clone();
-    typed["encoding"] = json!({"f": {"contentType": "text/plain"}});
-    let sent = send_as(KIND_30, "3.0.4", FORM, &typed, &value)
-        .await
-        .unwrap();
-    assert!(
-        sent.body
-            .unwrap()
-            .contains("Content-Transfer-Encoding: base64")
-    );
+    for declared in [None, Some("text/plain")] {
+        let mut content = json!({"schema": object(json!({"f": schema}))});
+        if let Some(media) = declared {
+            content["encoding"] = json!({"f": {"contentType": media}});
+        }
+        let sent = send_as(KIND_30, "3.0.4", FORM, &content, &value).await;
+        let part = format!(
+            "Content-Type: {}\r\nContent-Transfer-Encoding: base64\r\n\r\nYWI=\r\n",
+            declared.unwrap_or("application/octet-stream")
+        );
+        let sent = sent.unwrap().body.unwrap();
+        assert!(sent.contains(&part), "{sent}");
+    }
     // In 3.1 a schema that admits no type makes the body unusable (OA31-079).
     let schema = json!({
         "type": "string", "contentEncoding": "base64", "anyOf": [{"type": "integer"}]
@@ -550,4 +548,59 @@ async fn a_3_0_part_that_the_client_does_not_send_is_not_supported() {
     let (class, why) = (send_as(KIND_31, "3.1.2", FORM, &content, &value).await).unwrap_err();
     assert_eq!(class, RefusalClass::Unusable, "{why}");
     assert!(why.contains("OA31-079"), "{why}");
+}
+
+/// An `anyOf` or `oneOf` with an entry that states no type gives neither coding nor items
+/// (OA32-020), so what its entries contradict refuses no field.
+#[tokio::test]
+async fn what_an_ambiguous_alternative_contradicts_refuses_no_field() {
+    let base64url = json!({"contentEncoding": "base64url"});
+    let none = json!({"type": "object", "allOf": [{"type": "string"}]});
+    let beside = json!({
+        "type": "string", "contentEncoding": "base64", "anyOf": [base64url, {"type": "string"}]
+    });
+    let own = "application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nYWI=\r\n";
+    let octets = "application/octet-stream\r\n\r\nab\r\n";
+    let text = "text/plain\r\n\r\nYWI=\r\n";
+    let one = json!("YWI=");
+    for (schema, value, part) in [
+        (beside.clone(), one.clone(), own),
+        (list(beside), json!(["YWI="]), own),
+        (json!({"anyOf": [coded(), base64url]}), one.clone(), octets),
+        (
+            json!({"type": "string", "oneOf": [coded(), base64url]}),
+            one,
+            text,
+        ),
+        (
+            json!({"anyOf": [list(none), {"maxItems": 3}]}),
+            json!(["YWI="]),
+            text,
+        ),
+    ] {
+        let content = json!({"schema": object(json!({"f": schema}))});
+        for (place, written) in [(FORM, part), (URL, "f=YWI%3D")] {
+            let sent = send(place, &content, &json!({"f": value})).await;
+            let sent = sent.unwrap_or_else(|why| panic!("{place} {schema}: {why:?}"));
+            let body = sent.body.unwrap();
+            assert!(body.contains(written), "{place} {schema}: {body}");
+        }
+    }
+    // Where each entry states a type, two codings still leave none.
+    let url = json!({"type": "string", "contentEncoding": "base64url"});
+    let content = json!({"schema": object(json!({"f": {"anyOf": [coded(), url]}}))});
+    for place in [FORM, URL] {
+        let sent = send(place, &content, &json!({"f": "YWI="})).await;
+        assert!(sent.is_err(), "{place}: {sent:?}");
+    }
+    // A cycle back is left out (OA32-020). Beside it another keyword stands without a type, and
+    // whether that makes the keyword ambiguous is not settled here.
+    let back = |entry: Value| object(json!({"f": {"anyOf": [entry, coded()]}}));
+    let itself = "#/paths/~1x/post/requestBody/content/multipart~1form-data/schema/properties/f";
+    let content = json!({"schema": back(json!({"$ref": itself}))});
+    let sent = send(FORM, &content, &json!({"f": "YWI="})).await.unwrap();
+    assert!(sent.body.unwrap().contains(own));
+    let content = json!({"schema": back(json!({"$ref": itself, "maxLength": 9}))});
+    let (class, why) = (send(FORM, &content, &json!({"f": "YWI="})).await).unwrap_err();
+    assert_eq!(class, RefusalClass::NotSupported, "{why}");
 }

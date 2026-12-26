@@ -1,8 +1,12 @@
-//! Whether a value in a 3.2 form or list of parts is encoded text, as its own schemas and its
-//! Encoding Object say it (OA32-020, OA31-084). The original schemas are read, since the reduced
-//! copy of a form's schema leaves out what lies further in.
-use super::{DEFECT, Issue, Position, Reader, type_bit, type_index};
-use crate::{Error, analysis};
+//! What the schemas of a value in a 3.2 form or list of parts say of it: its types, its items, and
+//! with its Encoding Object whether it is encoded text (OA32-020, OA31-084). The original schemas
+//! are read. The reduced copy of a form's schema is written from this too, and leaves out what
+//! lies further in.
+use super::{
+    ALL, DEFECT, Issue, Position, Reader, SchemaIssue, TYPE_NAMES, UNSUPPORTED, type_bit,
+    type_index,
+};
+use crate::{Error, analysis, form::indexed, projection::J};
 use dynamic_openapi_client::{Limits, exact::Value, graph::ReferenceKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,19 +73,58 @@ impl Found {
     }
 }
 
-/// What schemas say of a value: the types they leave it, where they constrain them, and whether
-/// they declare a `contentEncoding`.
-#[derive(Clone, Copy, Default)]
+/// What schemas say of a value: the types they leave it, where they constrain them, and their
+/// annotations.
+#[derive(Default)]
 struct Says {
     types: Option<u8>,
-    coded: bool,
+    notes: Notes,
+}
+/// The annotations of a string: every `contentEncoding`, `format: binary` and `contentMediaType`.
+#[derive(Default)]
+struct Notes {
+    codings: Vec<Value>,
+    binary: bool,
+    media: bool,
+}
+impl Notes {
+    fn of(schema: &Value) -> Self {
+        Self {
+            codings: Vec::from_iter(schema.get("contentEncoding")),
+            binary: (schema.get("format")).is_some_and(|format| format.as_str() == Some("binary")),
+            media: schema.get("contentMediaType").is_some(),
+        }
+    }
+    fn add(&mut self, other: Self) {
+        self.codings.extend(other.codings);
+        self.binary |= other.binary;
+        self.media |= other.media;
+    }
+    /// The one coding, as first written, or a refusal where they are several or one is no token.
+    fn coding(&self) -> Result<Option<String>, Issue> {
+        let mut one: Option<String> = None;
+        for coding in &self.codings {
+            let name = coding.as_str().filter(|name| analysis::token(name));
+            let name = name.ok_or(DEFECT)?;
+            match &one {
+                Some(one) if !one.eq_ignore_ascii_case(name) => return Err(DEFECT),
+                Some(_) => {}
+                None => one = Some(name.to_owned()),
+            }
+        }
+        Ok(one)
+    }
 }
 impl Says {
-    fn and(&mut self, types: Option<u8>, coded: bool) {
+    fn and(&mut self, types: Option<u8>, notes: Notes) {
         if let Some(types) = types {
             self.types = Some(self.types.map_or(types, |own| own & types));
         }
-        self.coded |= coded;
+        self.notes.add(notes);
+    }
+    fn admits_array(&self) -> bool {
+        let array = 1 << type_index("array").expect("a type name");
+        self.types.is_none_or(|types| types & array != 0)
     }
 }
 
@@ -108,6 +151,8 @@ impl Reader<'_> {
             position: Position::Body,
             reading: BTreeSet::new(),
             depth: 0,
+            again: false,
+            closed: false,
             unevaluated: false,
         };
         let coded = search.coded(whole, each, steps);
@@ -117,6 +162,31 @@ impl Reader<'_> {
             _ if search.unevaluated => Ok(true),
             coded => Ok(coded.unwrap_or(false)),
         }
+    }
+
+    /// The reduced copy of the schemas in `roots`, which describe one member of a form.
+    pub(super) fn reduced(&self, roots: &[Value], work: &mut usize) -> Result<J, Issue> {
+        let mut shared = SchemaWork {
+            work: *work,
+            patterns: BTreeMap::new(),
+        };
+        let found = Found {
+            all: roots.to_vec(),
+            any: Vec::new(),
+        };
+        let reduced = Search {
+            reader: self,
+            shared: &mut shared,
+            position: Position::Property,
+            reading: BTreeSet::new(),
+            depth: 0,
+            again: false,
+            closed: true,
+            unevaluated: false,
+        }
+        .reduced(&found, &roots[0], true);
+        *work = shared.work;
+        reduced
     }
 
     /// Whether the Encoding Object of a multipart part has a `Content-Transfer-Encoding` header
@@ -230,6 +300,11 @@ struct Search<'a> {
     /// The schemas being read, which say nothing more where a cycle reaches them again.
     reading: BTreeSet<Site>,
     depth: usize,
+    /// Whether a cycle left a schema out.
+    again: bool,
+    /// Whether to refuse an entry that states no type where a cycle left a schema out of it, which
+    /// can be the one that states it.
+    closed: bool,
     /// Whether a pattern was needed that cannot be evaluated here.
     unevaluated: bool,
 }
@@ -248,13 +323,49 @@ impl Search<'_> {
         for step in steps {
             found = match step {
                 Step::Member(name) => self.member(&found, name)?,
-                Step::Item(index) => self.item(&found, *index)?,
+                Step::Item(index) => self.item(&found, Some(*index))?,
             };
             self.position = Position::Property;
             // It describes the items of the body alone, and none further in.
             found.all.extend(each.take());
         }
-        Ok(self.says(&found)?.is_some_and(|says| says.coded))
+        Ok((self.says(&found)?).is_some_and(|says| !says.notes.codings.is_empty()))
+    }
+
+    /// The reduced copy of what `found` says, written `at`. A schema with `prefixItems` says
+    /// nothing of all the items alike.
+    fn reduced(&mut self, found: &Found, at: &Value, items: bool) -> Result<J, Issue> {
+        let says = self.says(found)?.unwrap_or_default();
+        let mut members = BTreeMap::<String, J>::new();
+        // One that leaves a value every type is written like one without `type`.
+        if let Some(types) = says.types.filter(|&types| types != ALL) {
+            let named = (TYPE_NAMES.iter().enumerate()).filter(|(bit, _)| types & (1 << bit) != 0);
+            let mut names: Vec<_> = named.map(|(_, name)| J::Str((*name).into())).collect();
+            let types = match names.len() {
+                0 => return Err(SchemaIssue::empty_types(at, true)),
+                1 => names.remove(0),
+                _ => J::Arr(names),
+            };
+            members.insert("type".into(), types);
+        }
+        if let Some(coding) = says.notes.coding()? {
+            members.insert("contentEncoding".into(), J::Str(coding));
+        }
+        if says.notes.binary {
+            members.insert("format".into(), J::Str("binary".into()));
+        }
+        // Pull only needs the annotation's presence for its binary spelling notice.
+        if says.notes.media {
+            members.insert("contentMediaType".into(), J::Bool(true));
+        }
+        if items && says.admits_array() {
+            let each = self.item(found, None)?;
+            if !each.is_empty() {
+                let at = each.all.first().unwrap_or(at).clone();
+                members.insert("items".into(), self.reduced(&each, &at, false)?);
+            }
+        }
+        Ok(J::Obj(members.into_iter().collect()))
     }
 
     /// The schemas that `$ref` and `allOf` reach, and the groups of alternatives beside them.
@@ -264,8 +375,16 @@ impl Search<'_> {
         while let Some(next) = pending.pop() {
             for part in (self.reader).chain(&next, self.position, &mut self.shared.work)? {
                 let site = site(&part);
-                if self.reading.contains(&site) || !seen.insert(site) {
+                if self.reading.contains(&site) {
+                    self.again = true;
                     continue;
+                }
+                if !seen.insert(site) {
+                    continue;
+                }
+                let entry = self.position == Position::Body || part.location().pointer.is_empty();
+                if !indexed(&part, false, entry) {
+                    return Err(DEFECT);
                 }
                 if let Some(entries) = part.get("allOf") {
                     pending.extend(entries.elements().ok_or(DEFECT)?);
@@ -320,12 +439,12 @@ impl Search<'_> {
         }
         let mut says = Says::default();
         for schema in &read.all {
-            says.and(own_types(schema)?, schema.get("contentEncoding").is_some());
+            says.and(own_types(schema)?, Notes::of(schema));
         }
         self.within(&read, |search| {
             for entries in &read.any {
                 if let Some(union) = search.alternatives(entries)? {
-                    says.and(union.types, union.coded);
+                    says.and(union.types, union.notes);
                 }
             }
             Ok(())
@@ -338,26 +457,37 @@ impl Search<'_> {
     fn alternatives(&mut self, entries: &[Found]) -> Result<Option<Says>, Issue> {
         let mut union: Option<Says> = None;
         for entry in entries {
-            let Some(says) = self.says(entry)? else {
+            let before = std::mem::take(&mut self.again);
+            let says = self.says(entry)?;
+            let again = self.again;
+            self.again |= before;
+            let Some(says) = says else {
                 continue;
             };
             let Some(types) = says.types else {
-                return Ok(None);
+                return if self.closed && again {
+                    Err(UNSUPPORTED)
+                } else {
+                    Ok(None)
+                };
             };
             let union = union.get_or_insert_default();
             union.types = Some(union.types.unwrap_or(0) | types);
             // An entry that no value satisfies supplies none.
-            union.coded |= says.coded && types != 0;
+            if types != 0 {
+                union.notes.add(says.notes);
+            }
         }
         Ok(union)
     }
 
-    /// The schemas of the item at `index`.
-    fn item(&mut self, found: &Found, index: usize) -> Result<Found, Issue> {
+    /// The schemas of the item at `index`, or those that describe every item alike.
+    fn item(&mut self, found: &Found, index: Option<usize>) -> Result<Found, Issue> {
         let read = self.read(found)?;
-        let own = |list: &Value| {
-            let prefix = list.get("prefixItems").and_then(|items| items.at(index));
-            prefix.or_else(|| list.get("items"))
+        let own = |list: &Value| match (list.get("prefixItems"), index) {
+            (Some(_), None) => None,
+            (Some(first), Some(index)) => first.at(index).or_else(|| list.get("items")),
+            (None, _) => list.get("items"),
         };
         let mut items = Found {
             all: read.all.iter().filter_map(own).collect(),
@@ -379,13 +509,12 @@ impl Search<'_> {
     fn entries_items(
         &mut self,
         entries: &[Found],
-        index: usize,
+        index: Option<usize>,
     ) -> Result<Option<Vec<Found>>, Issue> {
-        let array = 1 << type_index("array").expect("a type name");
         let mut supplied = Vec::new();
         for entry in entries {
-            let types = self.says(entry)?.and_then(|says| says.types);
-            if types.is_none_or(|types| types & array == 0) {
+            // One that a cycle reaches again says nothing.
+            if !(self.says(entry)?).is_some_and(|says| says.admits_array()) {
                 continue;
             }
             let items = self.item(entry, index)?;

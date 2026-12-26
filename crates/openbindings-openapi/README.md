@@ -2266,7 +2266,8 @@ challenge describes.
 
 Some rules of the kinds cannot be applied in full until the pinned client changes. Where
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
-allow; none of these leaves a request unrefused that the kinds would refuse. A followed
+allow; but for the rare shapes named below, none of these leaves a request unrefused that the
+kinds would refuse. A followed
 redirect's next target is no longer among them: the pinned client resolves `Location`
 against the target URL with the URL Standard's parser (`url::Url::join`) and sends its
 serialization, without the fragment, as the kinds do (OA31-114).
@@ -2313,14 +2314,16 @@ serialization, without the fragment, as the kinds do (OA31-114).
   is not a string as an invalid declaration of any part; such parts refuse here before any
   challenge as well. One refusal here goes beyond the client's, which the kinds allow: a
   3.0 part schema with a `nullable` that is not a boolean and no `type`.
-- **Encoded strings in a multipart part.** The client writes no string under a coding such as `base64`
-  in a part whose media type names `charset=us-ascii`, although the encoded text is US-ASCII. It
-  writes no 3.0 part with `format: byte` and no `contentType` where the `type` of the schema
-  contradicts an `anyOf` or `oneOf` beside it, which 3.0 does not read (OA30-017). Both are refused
-  as `notSupported`.
-  In a 3.2 form it still applies a coding that one entry of an `anyOf` or `oneOf` declares beside an
-  entry that states no type, where OA32-020 takes none. Only a string for nested content or a sequence
-  is refused there.
+- **Rare shapes of `anyOf` and `oneOf` in a 3.2 form.** The client reads three shapes otherwise than
+  OA32-020, and the call is sent. Declare the type, or the `items`, outside the `anyOf` to avoid them.
+  Where every entry admits an array and one has no `items`, the rule takes no item schema, and the
+  client takes the other entry's: under `{"anyOf": [{"type": "array"}, {"type": "array", "items":
+  {"type": "object"}}]}` the item `"a"` goes out as JSON, not as text. Where `items` stand in an
+  `anyOf` inside an `anyOf`, and state no type, a coding they declare is applied. So is one in an
+  entry whose own `type` contradicts an `anyOf` inside it. A pull's note on encoded text follows the
+  rule in all three, so it is missing where the client applies such a coding. An `anyOf` or `oneOf`
+  entry that refers back to its own schema is refused as `notSupported` where the `$ref` has another
+  keyword beside it, or stands in an `allOf`, and the entry states no type.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
   holding `*` other than a range's own, which RFC 9110 admits. A declared request key or a
   part `contentType` such as `application/x*y` is ineligible as a concrete type (OA31-033),

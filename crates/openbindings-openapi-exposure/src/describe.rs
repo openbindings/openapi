@@ -36,7 +36,8 @@ pub struct Described {
     pub document: ConformantDocument,
     /// The document of its one source.
     pub openapi: Value,
-    /// Everything in [`Exposures::notes`], and what the OpenAPI document cannot repeat.
+    /// Everything in [`Exposures::notes`], what the OpenAPI document cannot repeat, and each address
+    /// with a described sign-in and no failure that covers 401.
     pub notes: Vec<String>,
 }
 

@@ -9,6 +9,7 @@ use openbindings_openapi::{KIND_20, KIND_30, KIND_31, KIND_32, OpenApi, Refusal}
 use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
+const FORM: &str = "multipart/form-data";
 const EMPTY: &str = r#"{"204": {"description": "empty"}}"#;
 
 fn empty() -> Value {
@@ -549,6 +550,64 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
             note["message"],
             r#"The multipart member "f" is sent as encoded text with Content-Transfer-Encoding: base64 (OA31-084, OA30-019)."#
         );
+    }
+}
+
+/// The note on encoded text says what a call sends. In 3.2 an `anyOf` with an entry that states no
+/// type gives no coding (OA32-020), and `items` beside `prefixItems` describe only what follows.
+#[tokio::test]
+async fn a_pull_notes_encoded_text_only_where_a_call_sends_it() {
+    let coded = json!({"type": "string", "contentEncoding": "base64"});
+    let list = |items: &Value| json!({"type": "array", "items": items});
+    let ambiguous = json!({"anyOf": [coded, {"maxLength": 9}]});
+    let nullable = json!({"anyOf": [coded, {"type": "null"}]});
+    let mut first = list(&coded);
+    first["prefixItems"] = json!([{"type": "string"}]);
+    let mut one = json!({"anyOf": [list(&coded), {"maxItems": 3}]});
+    let mut cases = vec![(one.clone(), false)];
+    one["type"] = json!("array");
+    cases.push((one, false));
+    cases.extend([
+        (list(&ambiguous), false),
+        (list(&nullable), true),
+        (list(&coded), true),
+        (first, false),
+        (ambiguous, false),
+        (nullable, true),
+        (coded, true),
+    ]);
+    for (schema, encoded) in cases {
+        for encoding in [json!({}), json!({"f": {"contentType": "text/plain"}})] {
+            let case = format!("{schema} {encoding}");
+            let schema = json!({"type": "object", "properties": {"f": schema}});
+            let content = json!({(FORM): {"schema": schema, "encoding": encoding}});
+            let upload = json!({"requestBody": {"content": content}, "responses": empty()});
+            let api = description("3.2.0", json!({"/upload": {"post": upload}}), json!({}));
+            let rows = report(KIND_32, &api).await;
+            let notes = added(&rows, "post_upload")["lossy"].to_string();
+            let noted = notes.contains("part-transfer-encoding");
+            assert_eq!(noted, encoded, "{case}: {notes}");
+
+            let text = json!("YWI=");
+            let value = match schema["properties"]["f"].to_string().contains("array") {
+                true => json!([text]),
+                false => text,
+            };
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let request = sdk::request(
+                KIND_32,
+                &sdk::source_data(&api, None),
+                &json!({"path": "/upload", "method": "post"}),
+                None,
+            );
+            let input = json!({"body": {"f": value}}).to_string();
+            let (_, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+            assert!(why.is_none(), "{case}: {why:?}");
+            let sent = seen.borrow_mut().pop().unwrap().body.unwrap();
+            let field = sent.contains("Content-Transfer-Encoding: base64");
+            assert_eq!(field, encoded, "{case}: {sent}");
+        }
     }
 }
 

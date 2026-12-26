@@ -181,6 +181,8 @@ fn declares_property(schema: &Value) -> bool {
 }
 
 const TYPE_NAMES: [&str; 6] = ["null", "string", "number", "boolean", "object", "array"];
+/// The bits of every type.
+const ALL: u8 = (1 << TYPE_NAMES.len()) - 1;
 
 /// The bit of a 3.1 or 3.2 `type` name.
 fn type_bit(value: &Value) -> Result<u8, Issue> {
@@ -340,7 +342,10 @@ impl Reader<'_> {
                                 .get("type")
                                 .is_some_and(|t| t.elements().is_some_and(|e| e.len() > 1))))
             };
-            resolve |= resolve_facts(&property) || items.as_ref().is_some_and(resolve_facts);
+            // The `items` beside `prefixItems` say nothing of the items before them.
+            let positions = self.openapi32 && property.get("prefixItems").is_some();
+            resolve |=
+                positions || resolve_facts(&property) || items.as_ref().is_some_and(resolve_facts);
         }
         Ok(resolve)
     }
@@ -877,11 +882,10 @@ impl View<'_, '_> {
         Ok(J::Obj(members))
     }
 
-    /// Intersect the types of reference targets and allOf entries. Within each
+    /// In 3.1, intersect the types of reference targets and allOf entries. Within each
     /// anyOf or oneOf, union the types first. Items and coding annotations are
     /// collected at the original locations before writing the compact wire view.
     fn child31(&mut self, roots: &[Value], position: Position) -> Result<J, Issue> {
-        const ALL: u8 = (1 << TYPE_NAMES.len()) - 1;
         enum Step {
             Read(Value, usize),
             /// How many masks, whether as a union, and for a whole schema how many `items` were
@@ -904,7 +908,7 @@ impl View<'_, '_> {
                     } else {
                         group.fold(ALL, |a, b| a & b)
                     };
-                    // A schema that admits no array says nothing of an array's items (OA32-020).
+                    // A schema that admits no array says nothing of an array's items.
                     if let Some(found) = found
                         && !TYPE_NAMES
                             .iter()
@@ -982,7 +986,6 @@ impl View<'_, '_> {
                             }
                         }
                         if position == Position::Property
-                            && !(self.reader.openapi32 && part.get("prefixItems").is_some())
                             && let Some(v) = part.get("items")
                         {
                             items.push(v);
@@ -1028,7 +1031,7 @@ impl View<'_, '_> {
         }
         let mask = masks[0];
         if mask == 0 {
-            return Err(SchemaIssue::empty_types(&roots[0], self.reader.openapi32));
+            return Err(SchemaIssue::empty_types(&roots[0], false));
         }
         if mask != ALL {
             let mut names: Vec<_> = TYPE_NAMES
@@ -1058,7 +1061,13 @@ impl View<'_, '_> {
         conflict: &mut Conflict,
     ) -> Result<J, Issue> {
         if !self.reader.openapi30 {
-            return match self.child31(roots, position) {
+            let read = if self.reader.openapi32 {
+                self.charge(256)?;
+                self.reader.reduced(roots, &mut self.work)
+            } else {
+                self.child31(roots, position)
+            };
+            return match read {
                 Err(Issue::Detailed(issue)) if issue.reason == "schema-identity-ambiguous" => {
                     conflict.identity_issue = Some(issue);
                     self.adapter_framed = true;
