@@ -2,6 +2,15 @@
 
 ## Working draft
 
+- For a supplied OpenAPI 3.2 URL query form with only one distinct
+  set of required security schemes, check a query key that supplies a
+  nested URL form member. This applies when the member declares only
+  that content type with no other encoding settings, even if another
+  member has a media choice or multiple scheme names share the key.
+  The key supplies text and needs an applicable contentEncoding. A
+  coding beside a dynamic reference still counts for a direct string
+  or a key.
+
 - When an elected API key supplies a JSON header parameter, use the
   parameter's JSON encoding before checking the field bytes. A line
   break in a JSON string becomes escaped data (OA31-071, OA31-098).

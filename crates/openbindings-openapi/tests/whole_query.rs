@@ -1438,3 +1438,96 @@ async fn coding_beside_dynamic_reference_ignores_coding_only_behind_it() {
         assert_eq!(r.remedy().target(), "/querystring/filter/from");
     }
 }
+
+/// OA32-014: choosing a representation for area does not choose one for from.
+#[tokio::test]
+async fn nested_query_parity_with_a_choice_for_another_member() {
+    let mut api = nested_key();
+    let form = &mut api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM];
+    form["schema"]["properties"]["area"] = json!({"type":"string"});
+    form["encoding"]["area"] = json!({"contentType":"text/plain, application/json"});
+    let data =
+        json!({"method":"get","path":"/sales","querystringPartMedia":{"area":"application/json"}});
+    check_nested_suppliers(
+        api,
+        data,
+        json!({"area":"west"}),
+        "https://example.test/sales?area=%22west%22&from=YWI%3D",
+    )
+    .await;
+}
+
+/// OA31-098: the two names in one alternative supply one query field.
+#[tokio::test]
+async fn nested_query_parity_with_another_name_for_the_key() {
+    let mut api = nested_key();
+    api["components"]["securitySchemes"]["Third"] =
+        api["components"]["securitySchemes"]["Second"].clone();
+    api["security"][0]["Third"] = json!([]);
+    check_nested_suppliers(
+        api,
+        json!({"method":"get","path":"/sales"}),
+        json!({}),
+        "https://example.test/sales?from=YWI%3D",
+    )
+    .await;
+}
+
+async fn check_nested_suppliers(mut api: Value, data: Value, fields: Value, target: &str) {
+    let ctx = json!({"credentials":{"https://example.test":{"Second":"YWI="}}});
+    for coded in [true, false] {
+        let from = &mut form_schema(&mut api)["properties"]["from"];
+        *from = json!({"type":"string"});
+        if coded {
+            from["contentEncoding"] = json!("base64");
+        }
+        let source = sdk::source_data(&api, None);
+        for direct in [true, false] {
+            let mut filter = fields.clone();
+            if direct {
+                filter["from"] = json!("YWI=");
+            }
+            let input = json!({"querystring":{"filter":filter},"header":{"Token":"ordinary"}});
+            let req = sdk::request(KIND_32, &source, &data, (!direct).then_some(&ctx));
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+            let calls = seen.borrow();
+            let refusal = why.as_ref().and_then(|d| sdk::openapi(d).refusal());
+            println!(
+                "nested target={target} coded={coded} direct={direct} terminal={:?} refusal={:?} requests={} actual={:?}",
+                result.as_ref().err().map(|e| e.code()),
+                refusal.map(|r| r.code()),
+                calls.len(),
+                calls
+                    .first()
+                    .map(|w| (w.method.as_str(), w.target.as_str()))
+            );
+            assert_eq!(calls.len(), usize::from(coded));
+            if coded {
+                assert!(result.is_ok() && why.is_none(), "{why:?}");
+                assert_eq!(calls[0].method, "GET");
+                assert_eq!(calls[0].target, target);
+                assert_eq!(calls[0].header("token"), Some("ordinary"));
+                assert!(calls[0].body.is_none());
+            } else {
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                let refusal = refusal.unwrap();
+                assert_eq!(refusal.class(), Some(RefusalClass::CannotBeSent));
+                if !direct {
+                    assert_eq!(refusal.code(), "credential-unsendable");
+                    assert_eq!(refusal.remedy().kind(), "ruledLimit");
+                    assert_eq!(refusal.remedy().target(), "OA32-030");
+                    let message = refusal.message().unwrap();
+                    assert!(!message.contains("YWI="));
+                    if api["security"][0].get("Third").is_some() {
+                        assert!(message.contains("from"));
+                        assert!(!message.contains("Second") && !message.contains("Third"));
+                    } else {
+                        assert!(message.contains("Second"));
+                    }
+                }
+            }
+        }
+    }
+}
