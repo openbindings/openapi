@@ -158,6 +158,49 @@ pub(crate) fn codings(
 }
 
 impl WholeQuery {
+    /// Only attribute an existing refusal to the missing boundary slot (OA32-030)
+    /// when the client's location and the declared encoding identify the same
+    /// multipart object. Leave schema resolution and other nesting to the client.
+    pub fn multipart_object(
+        &self,
+        name: &str,
+        at: &dynamic_openapi_client::diagnostics::Location,
+    ) -> bool {
+        // A direct object at each step rules out a coding from another applicable
+        // schema, including a reference, composition or pattern property.
+        fn direct_object(schema: &Value) -> bool {
+            schema.get("type").as_ref().and_then(Value::as_str) == Some("object")
+                && schema.members().is_some_and(|mut entries| {
+                    entries.all(|(key, _)| {
+                        matches!(
+                            key,
+                            "type" | "properties" | "required" | "description" | "title"
+                        )
+                    })
+                })
+        }
+        let Some(entry) = self.encoding.as_ref().and_then(|e| e.get(name)) else {
+            return false;
+        };
+        entry.location() == *at
+            && entry
+                .members()
+                .is_some_and(|mut entries| entries.all(|(key, _)| key == "contentType"))
+            && entry
+                .get("contentType")
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|media| media.eq_ignore_ascii_case("multipart/form-data"))
+            && self.schema.as_ref().is_some_and(|schema| {
+                direct_object(schema)
+                    && schema
+                        .get("properties")
+                        .and_then(|p| p.get(name))
+                        .as_ref()
+                        .is_some_and(direct_object)
+            })
+    }
+
     /// The first member of `value` whose value its media type does not take, and why: a nested form
     /// is written from an object (OA32-030) and a sequence from an array (OA32-041). Only a string
     /// whose schema declares a `contentEncoding` is its own text.

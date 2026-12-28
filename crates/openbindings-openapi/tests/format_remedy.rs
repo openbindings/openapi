@@ -716,3 +716,44 @@ async fn a_url_field_has_no_place_to_declare_a_multipart_boundary() {
         }
     }
 }
+
+/// The same client reason can refer to the contents of a nested URL form,
+/// even when neither field declares multipart content.
+#[tokio::test]
+async fn deeper_url_fields_do_not_need_a_multipart_boundary() {
+    let content = json!({(FORM): {
+        "schema": {"type": "object", "properties": {"outer": {
+            "type": "object", "properties": {"inner": {"type": "object"}}
+        }}},
+        "encoding": {"outer": {"contentType": FORM, "encoding": {"inner": {"contentType": FORM}}}}
+    }});
+    let value = json!({"outer": {"inner": {"note": "example"}}});
+    let (refusal, sent) = call_form("querystring", &content, &value, None).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    let refusal = refusal.expect("the writer supports only one nested form");
+    assert_eq!(
+        refusal.class(),
+        Some(RefusalClass::NotSupported),
+        "{refusal}"
+    );
+    assert_ne!(refusal.remedy().target(), "OA32-026");
+    assert!(
+        !refusal.message().unwrap().contains("boundary"),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn a_multipart_declaration_alone_does_not_prevent_sending_other_fields() {
+    let content = json!({(FORM): {
+        "schema": {"type": "object", "properties": {
+            "field": {"type": "object"}, "keep": {"type": "string"}
+        }},
+        "encoding": {"field": {"contentType": "multipart/form-data"}}
+    }});
+    for value in [json!({"keep":"yes"}), json!({"keep":"yes","field":null})] {
+        let (refusal, sent) = call_form("querystring", &content, &value, None).await;
+        assert!(refusal.is_none(), "{refusal:?}");
+        assert_pairs("querystring", &sent, vec!["keep=yes".to_owned()]);
+    }
+}

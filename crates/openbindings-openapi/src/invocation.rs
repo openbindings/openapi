@@ -3405,6 +3405,40 @@ fn unpreparable(
     profile: &analysis::Profile,
 ) -> Stop {
     use crate::diagnostics::{DiagnosticContext, DiagnosticReason};
+    // StructuredMultipart also covers nested forms and coded parts. It only
+    // identifies this exclusion with the declaration and the supplied field.
+    if profile.kind == Kind::OpenApi32
+        && diagnostic.query_form_credential() == Some(false)
+        && diagnostic.code() == crate::diagnostics::Code::UnsupportedMedia
+        && let Some(DiagnosticReason::Form(
+            dynamic_openapi_client::form::FormReason::StructuredMultipart,
+        )) = diagnostic.reason()
+        && let Some(DiagnosticContext::FormField {
+            name, item: None, ..
+        }) = diagnostic.context()
+        && let Some(at) = diagnostic.location()
+        && data
+            .query_part_media
+            .and_then(|parts| parts.get(name))
+            .is_none()
+        && native
+            .query_field(name)
+            .is_some_and(|v| v.kind() == openbindings::JsonKind::Object)
+        && profile
+            .whole_query
+            .as_ref()
+            .is_some_and(|query| query.multipart_object(name, at))
+    {
+        return classified(
+            "body-unsendable",
+            message!(
+                "The whole-query member {:?} cannot be sent: a URL-encoded field cannot declare a multipart boundary (OA32-030).",
+                name
+            ),
+            crate::RefusalClass::Excluded,
+            Remedy::ruled_limit("OA32-026"),
+        );
+    }
     // OA30-017 reads no `anyOf` or `oneOf` for a type, and the client does.
     if profile.kind == Kind::OpenApi30
         && let Some(DiagnosticContext::FormField { name, .. }) = diagnostic.context()

@@ -710,6 +710,12 @@ impl<'a> Native<'a> {
             .all(|(_, _, _, origin)| matches!(origin, ParameterInput::Constant))
     }
 
+    /// The value of a named field in the supplied whole query, before writing it.
+    pub(crate) fn query_field(&self, field: &str) -> Option<JsonRef<'a>> {
+        let (_, _, value, _) = self.parameters.iter().find(|p| p.0 == "querystring")?;
+        value.get(field)
+    }
+
     pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
         let mut supplied = self.parameters.iter().filter(|(at, key, _, _)| {
             *at == location
