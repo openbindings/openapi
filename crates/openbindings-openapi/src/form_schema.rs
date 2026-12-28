@@ -6,7 +6,7 @@ use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Limits,
     diagnostics::DiagnosticReason,
     exact::{Value, ValueKind},
-    schema::{SchemaDescription, SchemaHandle, SchemaProfile, SchemaReason},
+    schema::{SchemaDescription, SchemaHandle, SchemaProfile, SchemaReason, SchemaReferenceKind},
 };
 use openbindings::WorkControl;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,15 @@ pub(crate) struct Reader<'a> {
     pub cancellation: &'a Cancellation,
     pub openapi30: bool,
     pub openapi32: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum References {
+    Swagger,
+    Form,
+    /// OA32-020, OA32-026. Inspect ordinary references and siblings
+    /// for this coding without reading through a dynamic reference.
+    NestedQueryCoding,
 }
 
 enum Issue {
@@ -399,14 +408,15 @@ impl Reader<'_> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![value.clone()];
         while let Some(next) = pending.pop() {
-            let parts = match self.reference_chain(&next, Position::Body, &mut work, true) {
-                Ok(parts) => parts,
-                Err(Issue::Stopped(error)) => return Err(error),
-                Err(_) => {
-                    resolved = false;
-                    continue;
-                }
-            };
+            let parts =
+                match self.reference_chain(&next, Position::Body, &mut work, References::Swagger) {
+                    Ok(parts) => parts,
+                    Err(Issue::Stopped(error)) => return Err(error),
+                    Err(_) => {
+                        resolved = false;
+                        continue;
+                    }
+                };
             for part in parts {
                 if !seen.insert((part.source_context().id, part.location().start)) {
                     continue;
@@ -430,7 +440,7 @@ impl Reader<'_> {
         position: Position,
         work: &mut usize,
     ) -> Result<Vec<Value>, Issue> {
-        self.reference_chain(value, position, work, false)
+        self.reference_chain(value, position, work, References::Form)
     }
 
     fn reference_chain(
@@ -438,8 +448,9 @@ impl Reader<'_> {
         value: &Value,
         position: Position,
         work: &mut usize,
-        swagger: bool,
+        references: References,
     ) -> Result<Vec<Value>, Issue> {
+        let swagger = references == References::Swagger;
         let reference_object = self.openapi30 || swagger;
         let mut value = value.clone();
         let mut seen = BTreeSet::new();
@@ -460,7 +471,8 @@ impl Reader<'_> {
                 if position != Position::Body {
                     check_child_dialect(&value)?;
                 }
-                if value.get("$dynamicRef").is_some() {
+                if references != References::NestedQueryCoding && value.get("$dynamicRef").is_some()
+                {
                     return Err(UNSUPPORTED);
                 }
                 if ["$id", "$schema", "$anchor", "$dynamicAnchor"]
@@ -501,7 +513,15 @@ impl Reader<'_> {
                 .into());
             }
             let handle = self.handle(&value)?;
-            let edge = handle.references()?.next().ok_or(DEFECT)?;
+            // Edges are in authored order. A dynamic reference can precede the ordinary one.
+            let mut edges = handle.references()?;
+            let edge = match references {
+                References::NestedQueryCoding => {
+                    edges.find(|edge| edge.kind() == SchemaReferenceKind::Ref)
+                }
+                _ => edges.next(),
+            }
+            .ok_or(DEFECT)?;
             let resolved = edge
                 .resolve_static_with_cancellation(self.cancellation)
                 .map_err(|diagnostic| {

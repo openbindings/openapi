@@ -224,3 +224,105 @@ async fn validation_and_serialization_errors_keep_only_the_credential_location()
     let obj = json!({"object":{SECRET:"private"},"list":[{ESCAPED:SECRET}]});
     refusal(&doc, &map, &obj.to_string(), "array-format-required").await;
 }
+
+/// A supplied field replaces what would go on the wire (OA31-098).
+/// The credential at the destination still has to be in its declared form (OA31-127).
+#[tokio::test]
+async fn a_supplied_field_replaces_the_wire_value_but_does_not_change_credential_types() {
+    use openbindings_openapi::{KIND_20, Preflight};
+    let basic = json!({
+        "swagger":"2.0","info":{"title":"Keys","version":"1"},
+        "host":"keys.example","schemes":["https"],
+        "securityDefinitions":{"Access":{"type":"basic"}},"security":[{"Access":[]}],
+        "paths":{"/items":{"post":{"parameters":[{"in":"header","name":"Authorization","type":"string"}],
+            "responses":{"204":{"description":"empty"}}}}}
+    });
+    for (kind, api, field, held, valid) in [
+        (
+            KIND_31,
+            description("header", "/items"),
+            "Key",
+            json!(" not a field value "),
+            true,
+        ),
+        (
+            KIND_20,
+            basic.clone(),
+            "Authorization",
+            json!({"username":"a:b", "password":SECRET}),
+            true,
+        ),
+        (
+            KIND_31,
+            description("header", "/items"),
+            "Key",
+            json!(7),
+            false,
+        ),
+        (
+            KIND_20,
+            basic.clone(),
+            "Authorization",
+            json!(SECRET),
+            false,
+        ),
+        (
+            KIND_20,
+            basic,
+            "Authorization",
+            json!({"username":7,"password":SECRET}),
+            false,
+        ),
+    ] {
+        let context = json!({"credentials":{ORIGIN:{"Access":held}}});
+        let source = sdk::source_data(&api, None);
+        for literal in [false, true] {
+            let mut binding = json!({"method":"post","path":"/items"});
+            let mut input = json!({"header":{field:"provided"}});
+            if literal {
+                binding["input"] = json!({"header":{field:{"const":"provided"}}});
+                input = json!({});
+            }
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let req = sdk::request(kind, &source, &binding, Some(&context));
+            let preflight = sdk::checked_preflight(&provider, &req).unwrap();
+            assert!(seen.borrow().is_empty());
+            let (end, diagnostic) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+            let wire = seen.borrow();
+            if valid {
+                assert!(
+                    matches!(preflight, Preflight::Ready),
+                    "{kind}, literal={literal}"
+                );
+                assert!(end.is_ok(), "{kind}, literal={literal}");
+                assert_eq!(wire.len(), 1);
+                assert_eq!(wire[0].headers.len(), 1);
+                assert_eq!(
+                    wire[0].header(&field.to_ascii_lowercase()),
+                    Some("provided")
+                );
+                continue;
+            }
+            assert!(
+                wire.is_empty(),
+                "{kind}, literal={literal} dispatched despite wrong credential type"
+            );
+            assert_eq!(end.unwrap_err().code(), "ERR_REFUSED");
+            let Preflight::Refused(before) = preflight else {
+                panic!("expected preflight refusal")
+            };
+            let detail = diagnostic.unwrap();
+            let actual = sdk::openapi(&detail).refusal().unwrap();
+            for reason in [&before, actual] {
+                assert_eq!(reason.code(), "credential-form-invalid");
+                assert_eq!(reason.remedy().kind(), "context");
+                assert_eq!(
+                    reason.remedy().target(),
+                    "/credentials/https:~1~1keys.example/Access"
+                );
+                private(reason.message().unwrap());
+            }
+        }
+    }
+}

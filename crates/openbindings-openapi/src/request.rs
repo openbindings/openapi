@@ -15,7 +15,7 @@ use crate::{
     content_type::FIELD,
     stop::{Stop, refused_because},
 };
-use dynamic_openapi_client::{Document, Limits, ParameterLocation, RequestBuilder, exact::Value};
+use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
@@ -714,6 +714,57 @@ impl<'a> Native<'a> {
     pub(crate) fn query_field(&self, field: &str) -> Option<JsonRef<'a>> {
         let (_, _, value, _) = self.parameters.iter().find(|p| p.0 == "querystring")?;
         value.get(field)
+    }
+
+    /// The only alternative needs a query key. When the call supplies
+    /// the URL form but leaves this field to the key, the same checks
+    /// apply as for a direct string (OA32-014, OA31-098).
+    pub(crate) fn check_nested_query_key(
+        &self,
+        profile: &Profile,
+        emitted: &crate::security::SuppliedFields,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut crate::form::QueryRead<'_>,
+    ) -> Result<(), Stop> {
+        // Use the same distinct scheme sets as election (OA31-097).
+        let (Some(form), [index]) = (&profile.whole_query, profile.distinct.as_slice()) else {
+            return Ok(());
+        };
+        let alternative = &profile.security[*index];
+        if parts.is_some()
+            || profile.security_failure.is_some()
+            || alternative.defective
+            || !self
+                .parameters
+                .iter()
+                .any(|(at, _, value, _)| *at == "querystring" && value.kind() == JsonKind::Object)
+        {
+            return Ok(());
+        }
+        for ((location, name), schemes) in &profile.shared_keys {
+            reading.active()?;
+            let [key] = schemes.as_slice() else { continue };
+            if *location == "querystring"
+                && matches!(
+                    alternative.schemes.get(key),
+                    Some(crate::security::Family::Key("query"))
+                )
+                && !emitted.keys.contains(key)
+                && !emitted.open.contains(key)
+                && form.nested_url_object(name, reading)?
+            {
+                return Err(refused_because(
+                    "credential-unsendable",
+                    message!(
+                        "The API key for security scheme {:?} can supply only text for query form member {:?}. No applicable contentEncoding was found for the string. This nested URL form needs an object (OA32-030). A different key value cannot change its type.",
+                        crate::needs::display_uri(key),
+                        name
+                    ),
+                    Remedy::ruled_limit("OA32-030").stated(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
@@ -1438,14 +1489,14 @@ pub(crate) fn emitted(
 /// builder, what the client counts of the parameters ([`Totals`]).
 pub(crate) fn parameters(
     native: &Native<'_>,
-    document: &Document,
+    reading: &mut crate::form::QueryRead<'_>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
     input: RequestBuilder,
     data: Option<&crate::binding::BindingData<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
-    let prepared = parameter_fields(native, document, profile, limits, control, input, data)?;
+    let prepared = parameter_fields(native, reading, profile, limits, control, input, data)?;
     if native.form && profile.form.is_none() {
         return Err(refused_because(
             "body-undeclared",
@@ -1469,7 +1520,7 @@ pub(crate) fn parameters(
 /// cannot provide a body that the operation input will supply.
 pub(crate) fn parameter_fields(
     native: &Native<'_>,
-    document: &Document,
+    reading: &mut crate::form::QueryRead<'_>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
@@ -1498,7 +1549,9 @@ pub(crate) fn parameter_fields(
                 remedy,
             ));
         }
-        if let Some((member, why)) = query.misgiven(*value, query_parts, document, limits) {
+        let problem = query.misgiven(*value, query_parts, reading);
+        reading.active()?;
+        if let Some((member, why)) = problem {
             let remedy = (origin.remedy("querystring", name)).member(&pointer_token(&member));
             return Err(crate::stop::classified(
                 "body-unsendable",
@@ -2021,7 +2074,7 @@ fn checked<'n>(
                 .shared_keys
                 .contains_key(&(*location, slot.key().1.to_string()))
             {
-                why.message = "the credential value cannot be serialized for this parameter".into();
+                why.message = "the supplied value cannot be serialized for this parameter".into();
                 why.remedy = None;
             }
             value_problem(location, declared, why, origin.remedy(location, name))
@@ -3104,7 +3157,12 @@ mod tests {
         assert!(
             parameters(
                 &native,
-                &prepared.document,
+                &mut crate::form::QueryRead::new(
+                    &prepared.document,
+                    &limits,
+                    &control,
+                    &dynamic_openapi_client::Cancellation::default(),
+                ),
                 profile,
                 &limits,
                 &control,

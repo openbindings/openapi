@@ -57,7 +57,10 @@ impl Refusal {
         if let Some(message) = &mut self.message {
             message.mask_values(&sensitive);
         }
-        self.remedy.mask_target(&sensitive);
+        // Fixed rule and feature labels do not come from the supplied values.
+        if !self.remedy.fixed_label() {
+            self.remedy.mask_target(sensitive);
+        }
     }
 
     /// Make this refusal, of a request the binding's `input` expression made, one of the
@@ -77,13 +80,7 @@ impl Refusal {
             );
         }
         // A name made by the expression can also occur in fixed advice.
-        // Keep fixed labels while masking all request values.
-        if let Some(message) = &mut self.message {
-            message.mask_values(&hidden);
-        }
-        if !self.remedy.fixed_label() {
-            self.remedy.mask_target(hidden);
-        }
+        self.mask_values(hidden);
         if input {
             *self.remedy = Remedy::binding_data("/input").stated();
         }
@@ -212,6 +209,23 @@ mod refusal_codes;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fixed_rule_is_not_an_address_derived_from_input() {
+        for (remedy, target) in [
+            (Remedy::ruled_limit("OA32-030"), "OA32-030"),
+            (Remedy::ruled_limit(String::from("OA32-030")), ""),
+            (
+                Remedy::context("/credentials/origin/OA32"),
+                "/credentials/origin",
+            ),
+            (Remedy::context("/OA32/origin"), ""),
+        ] {
+            let mut refusal = Refusal::new("credential-unsendable", "Cannot send.".into(), remedy);
+            refusal.mask_values(|shown| shown.contains("OA32"));
+            assert_eq!(refusal.remedy().target(), target);
+        }
+    }
 
     #[test]
     fn a_denied_source_refuses_only_a_live_call() {

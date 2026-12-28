@@ -102,7 +102,7 @@ impl Family {
             Self::Bearer => "a bearer token must be a b64token",
             Self::Basic => "a user name holds no :, and neither field a control character",
             Self::Key("header") => {
-                "an API key in a header is visible US-ASCII, with no space or tab at either end"
+                "the header value cannot start or end with space or tab, or contain DEL or an ASCII control character other than tab"
             }
             Self::Key("cookie") => "an API key in a cookie must be cookie-octets",
             Self::Key(_) | Self::Excluded | Self::Certificate | Self::Undefined => {
@@ -447,7 +447,33 @@ pub(crate) struct Selected<'p> {
     credentials: Vec<(&'p str, Credential)>,
 }
 
-impl Selected<'_> {
+/// Scheme names actually supplied from context to the client. Once a
+/// header is prepared, sensitivity alone cannot say who supplied its value.
+pub(crate) struct HeaderSources<'p>(BTreeSet<&'p str>);
+
+impl HeaderSources<'_> {
+    pub fn remedy(&self, schemes: &[String], origin: &str) -> Option<crate::Remedy> {
+        let mut used = schemes.iter().filter(|name| self.0.contains(name.as_str()));
+        let first = used.next()?;
+        // Editing one of several equal credentials alone would make them
+        // conflict. Point to their common entry at the actual destination.
+        let target = if used.any(|name| name != first) {
+            format!("/credentials/{}", crate::request::pointer_token(origin))
+        } else {
+            credential_pointer(origin, first)
+        };
+        Some(crate::Remedy::context(target))
+    }
+}
+
+impl<'p> Selected<'p> {
+    pub fn header_sources(&self, profile: &Profile) -> HeaderSources<'p> {
+        if profile.shared_keys.is_empty() {
+            return HeaderSources(BTreeSet::new());
+        }
+        HeaderSources(self.credentials.iter().map(|(name, _)| *name).collect())
+    }
+
     pub fn apply(self, mut input: RequestBuilder) -> RequestBuilder {
         if let Some(index) = self.index {
             input = input.security(index);
@@ -457,6 +483,20 @@ impl Selected<'_> {
         }
         input
     }
+}
+
+/// The same disagreement can be known before a missing peer is supplied
+/// or reported by the client after preparation. Never include the values.
+pub(crate) fn credential_collision(first: &str, second: &str) -> Stop {
+    refused_because(
+        "credential-collision",
+        message!(
+            "The credentials {:?} and {:?} must hold the same value (OA31-098).",
+            display_uri(first),
+            display_uri(second)
+        ),
+        crate::Remedy::context("/credentials"),
+    )
 }
 
 /// Elect an alternative and read its credentials, or the challenge or refusal the kinds give
@@ -512,9 +552,9 @@ pub(crate) fn select<'p>(
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if !emitted.keys.contains(name)
-                    && entry.get(name).is_some_and(|v| !family.in_form(v))
-                {
+                // Replacing a field skips comparison and delivery of its
+                // credential (OA31-098), not the context form check (OA31-127).
+                if entry.get(name).is_some_and(|v| !family.in_form(v)) {
                     return Err(refused_because(
                         "credential-form-invalid",
                         message!(
@@ -534,6 +574,99 @@ pub(crate) fn select<'p>(
     let undecided = |index| Selected {
         index,
         credentials: Vec::new(),
+    };
+    // When another group is missing, building the full request has to
+    // wait. A known credential supplying a declared header can already
+    // rule that request out (OA31-057, OA31-071). Preflight can still
+    // leave the field open, and a direct value takes its place.
+    let check_headers = |index: usize| -> Result<(), Stop> {
+        let (Some(entry), Some(headers)) = (entry, profile.parameters.get("header")) else {
+            return Ok(());
+        };
+        if !emitted.open.is_empty() {
+            return Ok(());
+        }
+        let elected = &profile.security[index].schemes;
+        for (slot, names) in &profile.shared_keys {
+            if work.is_cancelled() {
+                return Err(InvocationError::cancelled().into());
+            }
+            let (location, field) = slot;
+            if *location != "header"
+                || !headers.contains_key(field)
+                || profile.unsendable.contains_key(slot)
+            {
+                continue;
+            }
+            // A slot can have names from other alternatives. Only held,
+            // elected contributors at this destination determine its value.
+            // A disagreement already rules out a send (OA31-098), unless
+            // the input supplies the field in place of the entire group.
+            let mut held = None;
+            let mut several = false;
+            let mut conflict = None;
+            for name in names {
+                if work.is_cancelled() {
+                    return Err(InvocationError::cancelled().into());
+                }
+                if emitted.keys.contains(name) {
+                    held = None;
+                    break;
+                }
+                if conflict.is_some() || !matches!(elected.get(name), Some(Family::Key("header"))) {
+                    continue;
+                }
+                let Some(value) = entry.get(name).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Some((first, ref key)) = held {
+                    if key != &value {
+                        conflict = Some(name);
+                    }
+                    several |= first != name;
+                } else {
+                    held = Some((name, value));
+                }
+            }
+            let Some((name, key)) = held else { continue };
+            if let Some(other) = conflict {
+                return Err(credential_collision(name, other));
+            }
+            use crate::analysis::{ParameterContent, Representation};
+            let invalid = match profile.content.get(slot) {
+                None => !crate::request::ascii_field_value(key.as_bytes()),
+                Some(Some(ParameterContent {
+                    representation,
+                    written: true,
+                })) if field != "cookie" => match representation {
+                    // The client emits JSON quotes and escapes control
+                    // characters. DEL and higher bytes remain unchanged.
+                    Representation::Json => key.bytes().any(|b| b >= 0x7f),
+                    Representation::Text { .. } => {
+                        !crate::request::ascii_field_value(key.as_bytes())
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if invalid {
+                let target = if several {
+                    format!(
+                        "/credentials/{}",
+                        crate::request::pointer_token(&destination.canonical)
+                    )
+                } else {
+                    credential_pointer(&destination.canonical, name)
+                };
+                return Err(crate::request::value_problem(
+                    "header",
+                    profile.declared_name("header", field),
+                    crate::request::FIELD_VALUE.into(),
+                    crate::Remedy::context(target),
+                ));
+            }
+        }
+        Ok(())
     };
     let offer = |message: &str, reason: Option<Message>| -> Result<Selected<'p>, Stop> {
         let usable: Vec<_> = alternatives
@@ -602,6 +735,12 @@ pub(crate) fn select<'p>(
                 .min()
                 .unwrap_or(0),
         )?;
+        if !partial
+            && offers.len() == 1
+            && let Some(index) = offers[0].1
+        {
+            check_headers(index)?;
+        }
         Err(offered(challenge(
             &format!("{stated}{message}"),
             &offers,
@@ -756,6 +895,7 @@ pub(crate) fn select<'p>(
         .collect();
     if !missing.is_empty() {
         check_totals(adds(Some(index)))?;
+        check_headers(index)?;
         // A credential under any name of a group is enough.
         let missing = (missing.into_iter()).map(|g| {
             Message::join(
@@ -781,6 +921,7 @@ pub(crate) fn select<'p>(
     // Every value is in context, so the totals are known before the client is given them,
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
+    let mut json_headers = None;
     for (name, family) in alternative {
         if emitted.keys.contains(name) || credential(name).is_none() {
             continue;
@@ -788,6 +929,56 @@ pub(crate) fn select<'p>(
         // Before a preflight knows the input, a value there can still take the credential's place,
         // so one that cannot be sent refuses nothing yet.
         let open = emitted.open.contains(name);
+        // Under OA31-098 the client supplies this logical string to the
+        // parameter's own writer. A JSON string quotes outer whitespace
+        // and escapes control characters. They are never raw header bytes.
+        // Keep the origin grant and the prepared field checks unchanged.
+        if !open
+            && *family == Family::Key("header")
+            && let Some(text) = credential(name).and_then(|v| v.as_str())
+            && !family.sendable(&text)
+        {
+            let headers = match &json_headers {
+                Some(known) => known,
+                None => json_headers.insert(json_header_schemes(profile, work)?),
+            };
+            if headers.contains(name.as_str()) {
+                if text.bytes().any(|b| b >= 0x7f) {
+                    // This stops before the prepared-header check. As there,
+                    // point to the destination if correcting this name alone
+                    // would leave the same bad value under an elected alias.
+                    let shared = groups(index).any(|group| {
+                        group.contains(name)
+                            && group.iter().any(|peer| {
+                                peer != name
+                                    && !emitted.keys.contains(peer)
+                                    && credential(peer)
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|value| value == text)
+                            })
+                    });
+                    let target = if shared {
+                        format!(
+                            "/credentials/{}",
+                            crate::request::pointer_token(&destination.canonical)
+                        )
+                    } else {
+                        credential_pointer(&destination.canonical, name)
+                    };
+                    return Err(refused_because(
+                        "credential-unsendable",
+                        message!(
+                            "The credential for the security scheme {:?} cannot be sent: its JSON representation contains DEL or a non-ASCII character, which this header cannot carry (OA31-071, OA31-098).",
+                            display_uri(name)
+                        ),
+                        crate::Remedy::context(target),
+                    ));
+                }
+                let key = Credential::api_key(&*text, vec![destination.client.clone()]);
+                selected.credentials.push((name.as_str(), key));
+                continue;
+            }
+        }
         let value = match selected_credential(*family, name, credential(name), destination) {
             Err(_) if open => continue,
             value => value?,
@@ -809,6 +1000,38 @@ pub(crate) fn select<'p>(
             ));
         }
         selected.credentials.push((name.as_str(), value));
+    }
+    Ok(selected)
+}
+
+/// Only parameters that the pinned client itself writes as JSON can
+/// receive a logical credential this way. Never extend the exception to
+/// a raw API key, cookie placement or adapter-supplied octets.
+fn json_header_schemes<'a>(
+    profile: &'a Profile,
+    work: &dyn WorkControl,
+) -> Result<BTreeSet<&'a str>, Stop> {
+    use crate::analysis::{ParameterContent, Representation};
+    let mut selected = BTreeSet::new();
+    for (slot, names) in &profile.shared_keys {
+        if work.is_cancelled() {
+            return Err(InvocationError::cancelled().into());
+        }
+        let (location, field) = slot;
+        if *location == "header"
+            && field != "cookie"
+            && profile.declares("header", field)
+            && !profile.unsendable.contains_key(slot)
+            && matches!(
+                profile.content.get(slot),
+                Some(Some(ParameterContent {
+                    representation: Representation::Json,
+                    written: true
+                }))
+            )
+        {
+            selected.extend(names.iter().map(String::as_str));
+        }
     }
     Ok(selected)
 }

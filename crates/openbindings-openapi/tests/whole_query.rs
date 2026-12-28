@@ -1111,3 +1111,330 @@ async fn an_additional_member_with_a_coding_is_its_own_text() {
     let target = seen.borrow_mut().pop().unwrap().target;
     assert_eq!(target, "https://example.test/sales?from=YWI%3D");
 }
+
+/// A supplied URL form shares the field with its query key (OA32-014,
+/// OA31-098). A key supplies text even when that text looks like Base64.
+fn nested_key() -> Value {
+    let mut api = document_with(FORM);
+    let op = &mut api["paths"]["/sales"]["get"];
+    op["parameters"][0]["required"] = json!(false);
+    op["parameters"][0]["content"][FORM]["schema"] = json!({
+        "type":"object", "properties":{"from":{"type":"object","properties":{"a":{"type":"string"}}}}
+    });
+    op["parameters"].as_array_mut().unwrap().push(json!({
+        "name":"Token", "in":"header", "schema":{"type":"string"}
+    }));
+    api["components"]["securitySchemes"] = json!({
+        "First":{"type":"apiKey","in":"header","name":"Token"},
+        "Second":{"type":"apiKey","in":"query","name":"from"}
+    });
+    api["security"] = json!([{"First":[],"Second":[]}]);
+    api
+}
+
+async fn refused_nested_key(key: Option<&str>) {
+    check_nested_variant(&nested_key(), key).await;
+}
+
+#[tokio::test]
+async fn a_nested_query_key_with_redundant_minimum() {
+    let mut api = nested_key();
+    api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["schema"]["minProperties"] =
+        json!(0);
+    check_nested_variant(&api, Some("YWI=")).await;
+}
+
+#[tokio::test]
+async fn a_nested_query_key_with_duplicate_alternatives() {
+    let mut api = nested_key();
+    api["security"] = json!([{"First":[],"Second":[]},{"First":[],"Second":[]}]);
+    check_nested_variant(&api, Some("YWI=")).await;
+}
+
+async fn check_nested_variant(api: &Value, key: Option<&str>) {
+    let data = json!({"path":"/sales","method":"get"});
+    let source = sdk::source_data(api, None);
+    let context = key.map(|v| json!({"credentials":{"https://example.test":{"Second":v}}}));
+    for marker in ["ordinary", "OA32", "OA32-030"] {
+        let input = json!({"header":{"Token":marker},"querystring":{"filter":{}}});
+        let req = sdk::request(KIND_32, &source, &data, context.as_ref());
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        // Before input, the caller could omit the form or supply an object.
+        assert!(!matches!(
+            sdk::checked_preflight(&provider, &req).unwrap(),
+            openbindings_openapi::Preflight::Refused(_)
+        ));
+        let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+        assert!(seen.borrow().is_empty(), "a string reached the receiver");
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+        assert!(error.data().is_none());
+        let why = why.unwrap();
+        let r = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(r.code(), "credential-unsendable");
+        assert_eq!(r.class(), Some(RefusalClass::CannotBeSent));
+        assert_eq!(r.remedy().kind(), "ruledLimit");
+        assert_eq!(r.remedy().target(), "OA32-030");
+        let message = r.message().unwrap();
+        assert!(message.contains("Second") && message.contains("OA32-030"));
+        assert!(!message.contains("second-marker") && !message.contains("YWI="));
+    }
+}
+
+#[tokio::test]
+async fn a_nested_query_key_cannot_be_sent_as_finished_base64() {
+    refused_nested_key(Some("YWI=")).await;
+}
+
+#[tokio::test]
+async fn a_nested_query_key_refusal_identifies_the_rule() {
+    refused_nested_key(Some("second-marker")).await;
+}
+
+#[tokio::test]
+async fn a_nested_query_key_cannot_be_repaired_by_a_login() {
+    refused_nested_key(None).await;
+}
+
+#[tokio::test]
+async fn a_nested_query_key_leaves_other_representations_alone() {
+    let data = json!({"path":"/sales","method":"get"});
+    let ctx = json!({"credentials":{"https://example.test":{"Second":"YWI="}}});
+    let mut coded = nested_key();
+    coded["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["schema"]["properties"]["from"] =
+        json!({"type":"string","contentEncoding":"base64"});
+    let mut anonymous = nested_key();
+    anonymous["security"] = json!([{"First":[],"Second":[]},{}]);
+    let mut choose = ctx.clone();
+    choose["security"] = json!([]);
+    let direct = json!({"header":{"Token":"ordinary"}});
+    let supplied = json!({"header":{"Token":"ordinary"},"querystring":{"filter":{}}});
+    let object = json!({"header":{"Token":"ordinary"},"querystring":{"filter":{"from":{"a":"1"}}}});
+    for (api, input, context, target) in [
+        (nested_key(), direct, &ctx, "sales?from=YWI%3D"),
+        (nested_key(), object, &ctx, "sales?from=a%3D1"),
+        (coded, supplied.clone(), &ctx, "sales?from=YWI%3D"),
+        (anonymous, supplied, &choose, "sales?"),
+    ] {
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let source = sdk::source_data(&api, None);
+        let req = sdk::request(KIND_32, &source, &data, Some(context));
+        let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+        assert!(result.is_ok() && why.is_none(), "{why:?}");
+        let calls = seen.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].target, format!("https://example.test/{target}"));
+        assert_eq!(calls[0].method, "GET");
+        assert_eq!(calls[0].header("token"), Some("ordinary"));
+        assert!(calls[0].body.is_none());
+    }
+}
+
+fn form_schema(api: &mut Value) -> &mut Value {
+    &mut api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["schema"]
+}
+
+#[tokio::test]
+async fn coding_of_nested_key_is_not_created_by_annotations() {
+    let mut api = nested_key();
+    form_schema(&mut api)["deprecated"] = json!(false);
+    check_nested_variant(&api, Some("YWI=")).await;
+    check_nested_variant(&api, None).await;
+    let mut api = nested_key();
+    form_schema(&mut api)["properties"]["from"]["readOnly"] = json!(false);
+    check_nested_variant(&api, Some("YWI=")).await;
+}
+
+#[tokio::test]
+async fn coding_of_nested_key_follows_the_property_schema() {
+    for schema in [
+        json!({"type":"string"}),
+        json!({"allOf":[{"type":"string"}]}),
+        json!({"type":"array","items":{"contentEncoding":"base64"}}),
+    ] {
+        let mut api = nested_key();
+        api["components"]["schemas"]["Inner"] = schema;
+        form_schema(&mut api)["properties"]["from"] = json!({"$ref":"#/components/schemas/Inner"});
+        check_nested_variant(&api, Some("YWI=")).await;
+    }
+}
+
+#[tokio::test]
+async fn coding_of_nested_key_ignores_unrelated_coding() {
+    let mut api = nested_key();
+    form_schema(&mut api)["properties"]["from"] = json!({"type":"string"});
+    form_schema(&mut api)["patternProperties"] = json!({"^other$":{"contentEncoding":"base64"}});
+    form_schema(&mut api)["additionalProperties"] = json!({"contentEncoding":"base64"});
+    check_nested_variant(&api, Some("YWI=")).await;
+}
+
+#[tokio::test]
+async fn coding_of_nested_key_allows_applicable_coding_for_either_supplier() {
+    for variant in ["ref", "allOf", "pattern", "both-refs"] {
+        let mut api = nested_key();
+        let coded = json!({"type":"string","contentEncoding":"base64"});
+        api["components"]["schemas"]["Inner"] = coded.clone();
+        api["components"]["schemas"]["Plain"] = json!({"type":"string"});
+        let s = form_schema(&mut api);
+        s["properties"]["from"] = match variant {
+            "ref" => json!({"$ref":"#/components/schemas/Inner"}),
+            "both-refs" => json!({
+                "$dynamicRef":"#/components/schemas/Plain",
+                "$ref":"#/components/schemas/Inner"
+            }),
+            "allOf" => json!({"allOf":[coded]}),
+            _ => {
+                s["patternProperties"] = json!({"^from$":coded});
+                json!({"type":"string"})
+            }
+        };
+        let ctx = json!({"credentials":{"https://example.test":{"Second":"YWI="}}});
+        let source = sdk::source_data(&api, None);
+        let data = json!({"method":"get","path":"/sales"});
+        for (fields, context) in [(json!({"from":"YWI="}), None), (json!({}), Some(&ctx))] {
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let input = json!({"querystring":{"filter":fields},"header":{"Token":"ordinary"}});
+            let req = sdk::request(KIND_32, &source, &data, context);
+            let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+            assert!(result.is_ok() && why.is_none(), "{variant}: {why:?}");
+            let calls = seen.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].target, "https://example.test/sales?from=YWI%3D");
+            assert_eq!(calls[0].header("token"), Some("ordinary"));
+            assert_eq!(calls[0].method, "GET");
+            assert!(calls[0].body.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn coding_of_nested_key_preserves_a_stopped_read() {
+    let mut api = nested_key();
+    let s = form_schema(&mut api);
+    s["properties"]["from"] = json!({"type":"string"});
+    s["patternProperties"] = json!({"^f(r?){50}":{"contentEncoding":"base64"}});
+    let ctx = json!({"credentials":{"https://example.test":{"Second":"YWI="}}});
+    let source = sdk::source_data(&api, None);
+    let input = r#"{"header":{"Token":"ordinary"},"querystring":{"filter":{}}}"#;
+    for context in [None, Some(&ctx)] {
+        let mut options = openbindings_openapi::Options::default();
+        options.limits.schema_fact_work = 1024;
+        let seen = wire::Seen::default();
+        let provider = OpenApi::new(options)
+            .unwrap()
+            .with_transport(wire::host(seen.clone()));
+        let data = json!({"method":"get","path":"/sales"});
+        let req = sdk::request(KIND_32, &source, &data, context);
+        let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+        assert!(seen.borrow().is_empty());
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        let detail = sdk::openapi(&why);
+        let r = detail.refusal().unwrap();
+        assert_eq!(r.code(), "description-limit");
+        assert_eq!(r.class(), Some(RefusalClass::NotSupported));
+        assert_eq!(detail.limit(), Some("limits.schema_fact_work"));
+        assert_eq!(r.remedy().kind(), "implementationLimit");
+        assert_eq!(r.remedy().target(), "limits.schema_fact_work");
+        assert!(r.message().unwrap().contains("maximum 1024"));
+    }
+}
+
+/// OA32-026 excludes optional inspection through a dynamic reference.
+/// The coding here is on the property itself, outside that reference.
+async fn check_beside_dynamic_reference(direct: bool, with_reference: bool) {
+    let mut api = nested_key();
+    api["components"]["schemas"]["Inner"] = json!({"type":"string"});
+    let field = &mut api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["schema"]["properties"]
+        ["from"];
+    *field = json!({"type":"string","contentEncoding":"base64"});
+    if with_reference {
+        field["$dynamicRef"] = json!("#/components/schemas/Inner");
+    }
+    let data = json!({"method":"get","path":"/sales"});
+    let ctx = json!({"credentials":{"https://example.test":{"Second":"YWI="}}});
+    let fields = if direct {
+        json!({"from":"YWI="})
+    } else {
+        json!({})
+    };
+    let input = json!({"querystring":{"filter":fields},"header":{"Token":"ordinary"}});
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let source = sdk::source_data(&api, None);
+    let req = sdk::request(KIND_32, &source, &data, (!direct).then_some(&ctx));
+    let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+    let calls = seen.borrow();
+    let refusal = why.as_ref().and_then(|d| sdk::openapi(d).refusal());
+    println!(
+        "dynamic reference={with_reference} direct={direct} terminal={:?} reason={:?} remedy={:?} requests={}",
+        result.as_ref().err().map(|e| e.code()),
+        refusal.map(|r| r.code()),
+        refusal.map(|r| (r.remedy().kind(), r.remedy().target())),
+        calls.len()
+    );
+    assert!(
+        result.is_ok() && why.is_none(),
+        "the property itself declares a coding"
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "GET");
+    assert_eq!(calls[0].target, "https://example.test/sales?from=YWI%3D");
+    assert_eq!(calls[0].header("token"), Some("ordinary"));
+    assert!(calls[0].body.is_none());
+}
+
+#[tokio::test]
+async fn coding_beside_dynamic_reference_direct_control() {
+    check_beside_dynamic_reference(true, false).await;
+}
+
+#[tokio::test]
+async fn coding_beside_dynamic_reference_key_control() {
+    check_beside_dynamic_reference(false, false).await;
+}
+
+#[tokio::test]
+async fn coding_beside_dynamic_reference_direct() {
+    check_beside_dynamic_reference(true, true).await;
+}
+
+#[tokio::test]
+async fn coding_beside_dynamic_reference_key() {
+    check_beside_dynamic_reference(false, true).await;
+}
+
+/// The reverse control. Only an excluded edge leads to a coding, even
+/// when an ordinary reference sits beside it (OA32-020, OA32-026).
+#[tokio::test]
+async fn coding_beside_dynamic_reference_ignores_coding_only_behind_it() {
+    for property in [
+        json!({"type":"string","$dynamicRef":"#/components/schemas/Coded"}),
+        json!({"$dynamicRef":"#/components/schemas/Coded","$ref":"#/components/schemas/Plain"}),
+    ] {
+        let mut api = nested_key();
+        api["components"]["schemas"] = json!({
+            "Plain":{"type":"string"},
+            "Coded":{"type":"string","contentEncoding":"base64"}
+        });
+        form_schema(&mut api)["properties"]["from"] = property;
+        check_nested_variant(&api, Some("YWI=")).await;
+        let input = json!({"header":{"Token":"ordinary"},"querystring":{"filter":{"from":"YWI="}}});
+        let data = json!({"method":"get","path":"/sales"});
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let source = sdk::source_data(&api, None);
+        let req = sdk::request(KIND_32, &source, &data, None);
+        let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+        assert!(seen.borrow().is_empty());
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        let r = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(r.code(), "body-unsendable");
+        assert_eq!(r.remedy().kind(), "input");
+        assert_eq!(r.remedy().target(), "/querystring/filter/from");
+    }
+}
