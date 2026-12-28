@@ -716,6 +716,40 @@ impl<'a> Native<'a> {
         value.get(field)
     }
 
+    fn supplied_query_form(&self) -> bool {
+        self.parameters
+            .iter()
+            .any(|(at, _, value, _)| *at == "querystring" && value.kind() == JsonKind::Object)
+    }
+
+    /// With multiple alternatives check only fields actually supplied by
+    /// the elected credentials. The sole alternative was checked already.
+    pub(crate) fn check_nested_query_choices(
+        &self,
+        profile: &Profile,
+        sources: &crate::security::CredentialSources<'_>,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut crate::form::QueryRead<'_>,
+    ) -> Result<(), Stop> {
+        let Some(form) = &profile.whole_query else {
+            return Ok(());
+        };
+        if profile.distinct.len() == 1 || !self.supplied_query_form() {
+            return Ok(());
+        }
+        for ((location, name), schemes) in &profile.shared_keys {
+            reading.active()?;
+            if *location == "querystring" && sources.supplies(schemes) {
+                let unique = match schemes.as_slice() {
+                    [key] => Some(key.as_str()),
+                    _ => None,
+                };
+                Self::check_key_value(form, name, unique, parts, reading)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The only alternative needs a query key. When the call supplies
     /// the URL form but leaves this field to the key, the same checks
     /// apply as for a direct string (OA32-014, OA31-098).
@@ -733,10 +767,7 @@ impl<'a> Native<'a> {
         let alternative = &profile.security[*index];
         if profile.security_failure.is_some()
             || alternative.defective
-            || !self
-                .parameters
-                .iter()
-                .any(|(at, _, value, _)| *at == "querystring" && value.kind() == JsonKind::Object)
+            || !self.supplied_query_form()
         {
             return Ok(());
         }
@@ -744,7 +775,7 @@ impl<'a> Native<'a> {
             reading.active()?;
             // Part choices are per member. A choice on another field
             // cannot change the representation of this one.
-            if *location != "querystring" || parts.is_some_and(|p| p.get(name).is_some()) {
+            if *location != "querystring" {
                 continue;
             }
             // Aliases share one wire field (OA31-098). Direct input
@@ -758,33 +789,64 @@ impl<'a> Native<'a> {
             let Some(key) = required.next() else {
                 continue;
             };
-            if emitted.keys.contains(key)
-                || emitted.open.contains(key)
-                || !form.nested_url_object(name, reading)?
-            {
+            if emitted.keys.contains(key) || emitted.open.contains(key) {
                 continue;
             }
-            // The rule applies to the field regardless of which alias
-            // supplies it. Avoid naming a particular alias.
-            let reason = if required.next().is_some() {
-                message!(
-                    "The API keys sharing query form member {:?} can supply only text. No applicable contentEncoding was found for the string. This nested URL form needs an object (OA32-030). A different key value cannot change its type.",
-                    name
-                )
-            } else {
-                message!(
-                    "The API key for security scheme {:?} can supply only text for query form member {:?}. No applicable contentEncoding was found for the string. This nested URL form needs an object (OA32-030). A different key value cannot change its type.",
-                    crate::needs::display_uri(key),
-                    name
-                )
-            };
-            return Err(refused_because(
-                "credential-unsendable",
-                reason,
-                Remedy::ruled_limit("OA32-030").stated(),
-            ));
+            let unique = required.next().is_none().then_some(key.as_str());
+            Self::check_key_value(form, name, unique, parts, reading)?;
         }
         Ok(())
+    }
+
+    fn check_key_value(
+        form: &crate::form::WholeQuery,
+        name: &str,
+        unique: Option<&str>,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut crate::form::QueryRead<'_>,
+    ) -> Result<(), Stop> {
+        use crate::form::QueryShape;
+        if crate::binding::part_choice(parts, name).is_some_and(|choice| choice.nested()) {
+            return Err(crate::form::query_nested_form(name));
+        }
+        let Some(shape) = form.missing_shape(name, parts, reading)? else {
+            return Ok(());
+        };
+        let (why, rule) = match shape {
+            QueryShape::NeedsChoice => {
+                let (message, remedy) = crate::form::query_part_media_required(name);
+                return Err(crate::stop::classified(
+                    "body-unsendable",
+                    message,
+                    crate::RefusalClass::CannotBeSent,
+                    remedy,
+                ));
+            }
+            QueryShape::NestedForm => (
+                "This nested URL form needs an object (OA32-030).",
+                "OA32-030",
+            ),
+            QueryShape::Sequence => ("This sequence needs an array (OA32-041).", "OA32-041"),
+        };
+        let reason = if let Some(key) = unique {
+            message!(
+                "The API key for security scheme {:?} can supply only text for query form member {:?}. No applicable contentEncoding was found for the string. {} A different key value cannot change its type.",
+                crate::needs::display_uri(key),
+                name,
+                Message::from(why)
+            )
+        } else {
+            message!(
+                "The API keys sharing query form member {:?} can supply only text. No applicable contentEncoding was found for the string. {} A different key value cannot change its type.",
+                name,
+                Message::from(why)
+            )
+        };
+        Err(refused_because(
+            "credential-unsendable",
+            reason,
+            Remedy::ruled_limit(rule).stated(),
+        ))
     }
 
     pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
@@ -1581,9 +1643,10 @@ pub(crate) fn parameter_fields(
                     why.message
                 ),
                 why.class,
-                match why.remedy.is_some_and(|remedy| remedy.is_stated()) {
-                    true => remedy.stated(),
-                    false => remedy,
+                match why.remedy {
+                    Some(choice) if choice.kind() == "bindingData" => *choice,
+                    Some(stated) if stated.is_stated() => remedy.stated(),
+                    _ => remedy,
                 },
             ));
         }

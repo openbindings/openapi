@@ -2,6 +2,13 @@
 
 ## Working draft
 
+- In a supplied OpenAPI 3.2 URL query form, check nested URL form and
+  sequence fields against the chosen or declared media type. A common
+  text writer alone cannot establish that all alternatives accept a
+  scalar. These checks account for contentEncoding on a string or its
+  original array item. Refuse unsupported nested partMedia or arrayFormat
+  choices even when an elected key supplies the field.
+
 - For a supplied OpenAPI 3.2 URL query form with only one distinct
   set of required security schemes, check a query key that supplies a
   nested URL form member. This applies when the member declares only

@@ -148,7 +148,7 @@ impl Reader<'_> {
         self.schema_coded(whole, each, steps, shared, References::Form)
     }
 
-    /// Read the coding of a nested URL form member in the whole query.
+    /// Read a whole-query member’s coding for a nested form or sequence.
     pub fn nested_query_coded(
         &self,
         whole: Option<&Value>,

@@ -1531,3 +1531,329 @@ async fn check_nested_suppliers(mut api: Value, data: Value, fields: Value, targ
         }
     }
 }
+
+/// OA32-014, OA31-098: filling a shared query member later cannot
+/// remove the binding's choices for the content inside that member.
+#[tokio::test]
+async fn nested_query_choices_still_apply_when_a_key_supplies_the_member() {
+    let mut api = document_with(FORM);
+    api["paths"]["/sales"]["get"]["parameters"][0]["required"] = json!(false);
+    api["components"]["schemas"]["Filter"]["required"] = json!([]);
+    api["components"]["securitySchemes"] =
+        json!({"sample":{"type":"apiKey","in":"query","name":"from"}});
+    api["security"] = json!([{"sample":[]}]);
+    let context = json!({
+        "security":["sample"],
+        "credentials":{"https://example.test":{"sample":"YWI="}}
+    });
+    let data = json!({
+        "method":"get","path":"/sales",
+        "querystringPartMedia":{"from":{"arrayFormat":{"inner":"repeat"}}}
+    });
+    let empty = json!({});
+    let missing = json!({"security":["sample"]});
+    for property in [
+        json!({"type":"string","contentEncoding":"base64"}),
+        json!({"type":"string"}),
+    ] {
+        let coded = property.get("contentEncoding").is_some();
+        api["components"]["schemas"]["Filter"]["properties"]["from"] = property;
+        let source = sdk::source_data(&api, None);
+        for (input, ctx, absent) in [
+            (json!({}), Some(&context), true),
+            (json!({"querystring":{"filter":{}}}), Some(&empty), false),
+            (json!({"querystring":{"filter":{}}}), Some(&missing), false),
+            (json!({"querystring":{"filter":{}}}), Some(&context), false),
+            (
+                json!({"querystring":{"filter":{"from":"YWI="}}}),
+                None,
+                false,
+            ),
+        ] {
+            let req = sdk::request(KIND_32, &source, &data, ctx);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+            let calls = seen.borrow();
+            if absent {
+                assert!(result.is_ok() && why.is_none());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].method, "GET");
+                assert_eq!(calls[0].target, "https://example.test/sales?from=YWI%3D");
+                assert!(calls[0].body.is_none());
+            } else {
+                assert!(calls.is_empty(), "the writer ignored a nested choice");
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                let why = why.unwrap();
+                let r = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(r.code(), "body-unsendable");
+                if ctx.is_none() && !coded {
+                    assert_eq!(r.remedy().kind(), "input");
+                    assert_eq!(r.remedy().target(), "/querystring/filter/from");
+                } else {
+                    assert_eq!(r.remedy().kind(), "implementation");
+                    assert_eq!(r.remedy().target(), "nested form content");
+                }
+                assert!(!r.message().unwrap().contains("YWI="));
+            }
+        }
+    }
+
+    // The same binding still works when no one supplies the member.
+    api["security"] = json!([{}, {"sample":[]}]);
+    let source = sdk::source_data(&api, None);
+    let input = r#"{"querystring":{"filter":{}}}"#;
+    for elected in [false, true] {
+        let anonymous = json!({"security":[]});
+        let choice = if elected { &context } else { &anonymous };
+        let req = sdk::request(KIND_32, &source, &data, Some(choice));
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+        let calls = seen.borrow();
+        if elected {
+            assert!(calls.is_empty());
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let r = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(r.remedy().target(), "nested form content");
+        } else {
+            assert!(result.is_ok() && why.is_none());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].method, "GET");
+            // The whole form is present and has no pairs.
+            assert_eq!(calls[0].target, "https://example.test/sales?");
+            assert!(calls[0].body.is_none());
+        }
+    }
+}
+
+/// A media type's parameters or position in a list do not turn a
+/// string into a nested object or a sequence array (OA32-030, OA32-041).
+#[tokio::test]
+async fn a_query_key_observes_the_chosen_or_declared_field_shape() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    for media in [FORM, "application/jsonl", "text/event-stream"] {
+        for (types, chosen) in [
+            (media.to_string(), false),
+            (format!("{media}; charset=utf-8"), false),
+            (format!("application/octet-stream, {media}"), true),
+            (format!("{media}, application/octet-stream"), true),
+        ] {
+            let mut data = json!({"method":"get","path":"/sales"});
+            if chosen {
+                data["querystringPartMedia"] = json!({"from":media});
+            }
+            let mut api = document_with(&types);
+            api["paths"]["/sales"]["get"]["parameters"][0]["required"] = json!(false);
+            api["components"]["schemas"]["Filter"]["required"] = json!([]);
+            api["components"]["securitySchemes"] =
+                json!({"sample":{"type":"apiKey","in":"query","name":"from"}});
+            for optional in [false, true] {
+                api["security"] = if optional {
+                    json!([{"sample":[]},{}])
+                } else {
+                    json!([{"sample":[]}])
+                };
+                let source = sdk::source_data(&api, None);
+                for ctx in [Some(&context), None] {
+                    if optional && ctx.is_none() {
+                        continue;
+                    }
+                    let req = sdk::request(KIND_32, &source, &data, ctx);
+                    let seen = wire::Seen::default();
+                    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+                    let (result, why) =
+                        sdk::diagnosed(&provider, req, &[r#"{"querystring":{"filter":{}}}"#]).await;
+                    assert!(seen.borrow().is_empty(), "{types} {media}");
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{types} {media}");
+                    let why = why.unwrap();
+                    let r = sdk::openapi(&why).refusal().unwrap();
+                    let message = r.message().unwrap();
+                    assert!(!message.contains("YWI="));
+                    if r.code() == "credential-unsendable" {
+                        assert!(message.contains(if media == FORM {
+                            "OA32-030"
+                        } else {
+                            "OA32-041"
+                        }));
+                    } else {
+                        // The client can reject an unrepresentable list before the key check.
+                        assert_eq!(r.code(), "body-unsendable");
+                        assert!(optional && chosen);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A common text writer neither makes every value an event stream nor
+/// decides which representation the author meant (OA31-078, OA32-041).
+#[tokio::test]
+async fn an_unselected_event_stream_is_not_plain_text() {
+    for types in [
+        "text/plain, text/event-stream",
+        "text/event-stream, text/plain",
+    ] {
+        for (schema, value, plain) in [
+            (json!({"type":"integer"}), json!(7), "from=7"),
+            (json!({"type":"boolean"}), json!(true), "from=true"),
+            (json!({"type":"string"}), json!("x"), "from=x"),
+            (
+                json!({"type":"array","items":{"type":["null","integer"]}}),
+                json!([null, 7, 8]),
+                "from=7&from=8",
+            ),
+        ] {
+            let mut api = document_with(types);
+            api["components"]["schemas"]["Filter"]["properties"]["from"] = schema;
+            let source = sdk::source_data(&api, None);
+            let input = json!({"querystring":{"filter":{"from":value}}});
+            for chosen in [false, true] {
+                let mut data = json!({"method":"get","path":"/sales"});
+                if chosen {
+                    data["querystringPartMedia"] = json!({"from":"text/plain"});
+                }
+                let req = sdk::request(KIND_32, &source, &data, None);
+                let seen = wire::Seen::default();
+                let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+                let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+                let calls = seen.borrow();
+                if chosen {
+                    assert!(result.is_ok() && why.is_none());
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(
+                        calls[0].target,
+                        format!("https://example.test/sales?{plain}")
+                    );
+                } else {
+                    assert!(calls.is_empty());
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                    let why = why.unwrap();
+                    let r = sdk::openapi(&why).refusal().unwrap();
+                    assert_eq!(r.remedy().kind(), "bindingData");
+                    assert_eq!(r.remedy().target(), "/querystringPartMedia/from");
+                }
+            }
+        }
+    }
+}
+
+/// OA32-020, OA32-026 and OA31-085 apply beside a dynamic reference,
+/// even when the selected media type has parameters or names a sequence.
+#[tokio::test]
+async fn sequence_types_keep_the_query_fields_own_coding() {
+    for types in [
+        "application/jsonl, application/x-ndjson",
+        "application/x-ndjson, application/jsonl",
+        "application/x-www-form-urlencoded; charset=utf-8",
+    ] {
+        let mut api = nested_key();
+        api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["encoding"]["from"]["contentType"] =
+            json!(types);
+        let ctx = json!({"credentials":{"https://example.test":{"Second":"YWI="}}});
+        for sibling in [false, true] {
+            let mut field = json!({"type":"string","$dynamicRef":"#/components/schemas/Inner"});
+            let mut inner = json!({"type":"string"});
+            if sibling {
+                field["contentEncoding"] = json!("base64");
+            } else {
+                inner["contentEncoding"] = json!("base64");
+            }
+            api["components"]["schemas"]["Inner"] = inner;
+            form_schema(&mut api)["properties"]["from"] = field;
+            let source = sdk::source_data(&api, None);
+            let data = json!({"method":"get","path":"/sales"});
+            for direct in [false, true] {
+                let fields = if direct {
+                    json!({"from":"YWI="})
+                } else {
+                    json!({})
+                };
+                let input = json!({"header":{"Token":"ordinary"},"querystring":{"filter":fields}});
+                let req = sdk::request(KIND_32, &source, &data, (!direct).then_some(&ctx));
+                let seen = wire::Seen::default();
+                let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+                let (result, why) = sdk::diagnosed(&provider, req, &[&input.to_string()]).await;
+                let calls = seen.borrow();
+                if sibling {
+                    assert!(result.is_ok() && why.is_none(), "{why:?}");
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].target, "https://example.test/sales?from=YWI%3D");
+                    assert_eq!(calls[0].header("token"), Some("ordinary"));
+                    assert!(calls[0].body.is_none());
+                } else {
+                    assert!(calls.is_empty());
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                }
+            }
+        }
+    }
+}
+
+/// A null item contributes no pair. The next item keeps its original
+/// position and its own coding (OA32-019, OA32-020, OA32-026).
+#[tokio::test]
+async fn a_query_items_own_coding_survives_an_omitted_pair() {
+    let data = json!({"method":"get","path":"/sales"});
+    for sibling in [false, true] {
+        let mut api = document_with("application/jsonl, application/x-ndjson");
+        let mut item = json!({"type":"string","$dynamicRef":"#/components/schemas/Inner"});
+        let mut inner = json!({"type":"string"});
+        if sibling {
+            item["contentEncoding"] = json!("base64");
+        } else {
+            inner["contentEncoding"] = json!("base64");
+        }
+        api["components"]["schemas"]["Inner"] = inner;
+        api["components"]["schemas"]["Filter"]["properties"]["from"] =
+            json!({"type":"array","prefixItems":[{"type":"null"},item]});
+        let source = sdk::source_data(&api, None);
+        let req = sdk::request(KIND_32, &source, &data, None);
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let input = r#"{"querystring":{"filter":{"from":[null,"YWI="]}}}"#;
+        let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+        let calls = seen.borrow();
+        if sibling {
+            assert!(result.is_ok() && why.is_none(), "{why:?}");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].method, "GET");
+            assert_eq!(calls[0].target, "https://example.test/sales?from=YWI%3D");
+            assert!(calls[0].body.is_none());
+        } else {
+            assert!(calls.is_empty());
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        }
+    }
+}
+
+/// An object can choose both the outer type and a type inside it.
+/// An unsupported inner choice cannot be repaired by choosing again.
+#[tokio::test]
+async fn an_object_choice_selects_the_outer_query_type() {
+    for types in [format!("{FORM}, text/plain"), format!("text/plain, {FORM}")] {
+        let mut api = document_with(&types);
+        let form = &mut api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM];
+        form["encoding"]["from"]["encoding"] = json!({"a":{"contentType":"text/plain, text/csv"}});
+        api["components"]["schemas"]["Filter"]["properties"]["from"] =
+            json!({"type":"object","properties":{"a":{"type":"string"}}});
+        let source = sdk::source_data(&api, None);
+        let data = json!({"method":"get","path":"/sales","querystringPartMedia":{
+            "from":{"media":FORM,"partMedia":{"a":"text/csv"}}
+        }});
+        let input = r#"{"querystring":{"filter":{"from":{"a":"x"}}}}"#;
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let req = sdk::request(KIND_32, &source, &data, None);
+        let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+        assert!(seen.borrow().is_empty());
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        let r = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(r.remedy().kind(), "implementation", "{r:?}");
+        assert_eq!(r.remedy().target(), "nested form content");
+    }
+}

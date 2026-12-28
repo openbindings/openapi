@@ -449,9 +449,13 @@ pub(crate) struct Selected<'p> {
 
 /// Scheme names actually supplied from context to the client. Once a
 /// header is prepared, sensitivity alone cannot say who supplied its value.
-pub(crate) struct HeaderSources<'p>(BTreeSet<&'p str>);
+pub(crate) struct CredentialSources<'p>(BTreeSet<&'p str>);
 
-impl HeaderSources<'_> {
+impl CredentialSources<'_> {
+    pub fn supplies(&self, schemes: &[String]) -> bool {
+        schemes.iter().any(|name| self.0.contains(name.as_str()))
+    }
+
     pub fn remedy(&self, schemes: &[String], origin: &str) -> Option<crate::Remedy> {
         let mut used = schemes.iter().filter(|name| self.0.contains(name.as_str()));
         let first = used.next()?;
@@ -467,11 +471,11 @@ impl HeaderSources<'_> {
 }
 
 impl<'p> Selected<'p> {
-    pub fn header_sources(&self, profile: &Profile) -> HeaderSources<'p> {
+    pub fn credential_sources(&self, profile: &Profile) -> CredentialSources<'p> {
         if profile.shared_keys.is_empty() {
-            return HeaderSources(BTreeSet::new());
+            return CredentialSources(BTreeSet::new());
         }
-        HeaderSources(self.credentials.iter().map(|(name, _)| *name).collect())
+        CredentialSources(self.credentials.iter().map(|(name, _)| *name).collect())
     }
 
     pub fn apply(self, mut input: RequestBuilder) -> RequestBuilder {
