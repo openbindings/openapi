@@ -2,7 +2,7 @@
 use super::{MessageSpan, Refusal};
 
 // These codes can carry an undetermined cause. A limit, a bad supplied value and a
-// defective declaration have different OA31-135 classes. Check identified causes in
+// defective declaration have different refusal classes. Check identified causes in
 // their own tests, even for a code on this list.
 pub const UNCLASSED: &[&str] = &[
     "resource-admission",

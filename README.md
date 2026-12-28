@@ -95,7 +95,7 @@ beside the unchanged 3.x kinds. It reads documents carrying the original `swagge
 `host`, `basePath` and `schemes`, and no origin is invented when retrieval information is
 missing. It sends `body` parameters under the declared media and `formData` parameters as
 forms, files included. Arrays of arrays outside the body are outside it. It claims no full Swagger 2.0
-conformance, and the totals above count the 3.x kinds only. See the guide's
+conformance. The totals above describe only the vectors tested. See the guide's
 [Swagger 2.0 preview](crates/openbindings-openapi/README.md#swagger-20-preview).
 
 The incremental-auth performance check remains unresolved and deferred with

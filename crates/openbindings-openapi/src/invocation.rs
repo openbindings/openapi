@@ -2964,7 +2964,7 @@ fn content<'p>(
             })
         });
     }
-    // Keep invalid declaration sites distinct from unsupported dialects (OA31-135).
+    // Keep invalid declaration sites distinct from unsupported dialects.
     if let Some(issue) = form.schema_issue.filter(|issue| {
         matches!(
             issue.reason,
@@ -3990,7 +3990,7 @@ fn unbuildable_class(
             _,
         ) => Some(Unusable),
         // Some client codes, such as UnsupportedValue, cover both a kind exclusion and
-        // a limitation of its writer. They do not identify one OA31-135 cause.
+        // a limitation of its writer. They do not identify one refusal class.
         _ => None,
     }
 }

@@ -9,7 +9,7 @@
 use crate::{Message, Remedy};
 use openbindings_invocation::{CancellationToken, InvocationError};
 
-/// A host-side refusal class from OA31-135.
+/// A host-side refusal class used by the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RefusalClass {
@@ -25,7 +25,7 @@ pub enum RefusalClass {
     NotSupported,
 }
 impl RefusalClass {
-    /// The class as named by OA31-135.
+    /// The class name used by the conformance corpus.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotValid => "notValid",
@@ -86,7 +86,7 @@ impl Refusal {
     pub fn code(&self) -> &'static str {
         self.code
     }
-    /// The OA31-135 class, where the adapter can determine it from the cause.
+    /// The refusal class, where the adapter can determine it from the cause.
     pub fn class(&self) -> Option<RefusalClass> {
         self.class
     }

@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Explain the adapter's pull choices and host diagnostics without citing retired
+  rules. The nested form notice names a writer limitation. Its refusal code
+  and class stay the same.
+
 - Use the SDK at `e4ab1341` in the adapter, examples and Worker harness. Refresh
   the conformance copies from specification revision `d472be80`. The coverage
   notes and two references in the 3.1 format description changed. The request

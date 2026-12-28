@@ -191,7 +191,7 @@ pub struct Options {
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the
     /// context, secured or not. No retained-arena/RSS guarantee.
     pub context_bytes: usize,
-    /// Maximum content bytes kept in a host diagnostic (OA31-134). Zero keeps no bytes.
+    /// Maximum content bytes kept in a host diagnostic. Zero keeps no bytes.
     pub diagnostic_content_bytes: usize,
     /// Whether a caller's context may name a base URL of its own (`server.baseUrl`), which
     /// replaces the effective servers of any binding. Allowed by default. With `false`, a
@@ -312,7 +312,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         self.code
     }
-    /// The class a refusal with this cause has (OA31-135), when known.
+    /// The class a refusal with this cause has, when known.
     pub fn class(&self) -> Option<RefusalClass> {
         self.refusal_class
     }

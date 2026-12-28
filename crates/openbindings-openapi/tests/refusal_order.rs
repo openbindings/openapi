@@ -1660,11 +1660,10 @@ async fn a_constant_slot_that_can_never_be_sent_makes_a_preflight_refuse() {
 
 #[tokio::test]
 async fn a_deep_object_pair_name_never_shares_a_usable_api_keys_name() {
-    // OA31-099 refuses a credential sharing a name only the input emits. A `deepObject`
-    // parameter emits `name[member]`, which holds `[` and `]`; an API key whose name is not
-    // a token makes its alternative unusable (OA31-098), so no usable query API key can share
-    // such a name: an alternative naming one is never elected, and the call asks for a usable
-    // one instead, its input notwithstanding.
+    // A `deepObject` parameter emits `name[member]`, which holds `[` and `]`.
+    // An API key's name must be a token for its alternative to be usable
+    // (OA31-098). Neither bracket is allowed in a token. The call therefore
+    // asks for a usable alternative regardless of the input.
     let operation = query(json!([
         {"name": "filter", "in": "query", "style": "deepObject", "explode": true, "schema": {"type": "object"}}
     ]));

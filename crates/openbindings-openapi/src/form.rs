@@ -1625,7 +1625,7 @@ const CONTENT_TYPE_LIST: FormProblem = FormProblem::new(
 );
 const NESTED_FORM: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the writer does not support nested form content (OA31-078, OA31-135)",
+    "the writer does not support nested form content",
 );
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
@@ -4197,13 +4197,13 @@ mod tests {
                 r#"{"contentType":"multipart/form-data"}"#,
                 r#""ok""#,
                 NotSupported,
-                "nested form content (OA31-078, OA31-135)",
+                "the writer does not support nested form content",
             ),
             (
                 r#"{"contentType":"application/x-www-form-urlencoded"}"#,
                 r#""ok""#,
                 NotSupported,
-                "nested form content (OA31-078, OA31-135)",
+                "the writer does not support nested form content",
             ),
         ] {
             let encoding = Value::parse(format!(r#"{{"v":{encoding}}}"#), limits.clone()).unwrap();

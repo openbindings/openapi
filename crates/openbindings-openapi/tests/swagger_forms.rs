@@ -452,7 +452,7 @@ async fn a_pull_writes_a_form_a_call_can_send() {
     );
     let given = json!({"formData_title":"t","photo":"QUI="});
     assert_eq!(parts(sent(&api, &data, &given).await).len(), 3);
-    // Only the author can choose the type of a form without the file (OA20-045).
+    // This puller leaves the type of a form without the file to the author.
     let bare = json!({"formData_title":"t"});
     refused(&api, &data, bare, UNCHOSEN).await;
     assert!(told(&added).contains("a form without a file"), "{added}");

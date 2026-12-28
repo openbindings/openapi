@@ -286,7 +286,7 @@ async fn media_names_a_listed_type() {
 }
 
 /// A pull offers the body under the type the declarations choose, and leaves one they leave
-/// open to the author, in the words of `consumes` (OA20-045).
+/// open to the author, in the words of `consumes`.
 #[tokio::test]
 async fn a_pull_offers_what_the_declarations_choose() {
     for (consumes, schema) in [

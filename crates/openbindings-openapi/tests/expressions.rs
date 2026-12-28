@@ -102,7 +102,7 @@ struct Called {
     sent: Vec<(String, String)>,
 }
 impl Called {
-    /// The terminal code, reason, OA31-135 class and sentence of a call with no result.
+    /// The terminal code, reason, refusal class and sentence of a call with no result.
     fn stopped(&self) -> (&str, &str, Option<&str>, &str) {
         let (code, sentence) = self.said.as_ref().expect("a diagnostic");
         let terminal = self.result.as_ref().unwrap_err().code();

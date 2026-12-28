@@ -836,7 +836,7 @@ async fn invoke_with(
         // Each refusal in the pinned corpus has a determined cause.
         let class = why
             .class()
-            .ok_or_else(|| format!("missing OA31-135 class for {}", refusal.code()))?;
+            .ok_or_else(|| format!("missing refusal class for {}", refusal.code()))?;
         refusal_class = Some(class);
         if let Some(expected) = vector
             .get("expected")
@@ -849,7 +849,7 @@ async fn invoke_with(
                 profile_refusal = Some(refusal.code());
             } else {
                 return Err(format!(
-                    "OA31-135 refusal class {} differs from {expected} ({})",
+                    "refusal class {} differs from {expected} ({})",
                     class.as_str(),
                     refusal.code()
                 ));
