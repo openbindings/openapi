@@ -1967,7 +1967,10 @@ fn member(
             Some(declared) => {
                 let declared = declared.as_str().ok_or(MALFORMED_CONTENT_TYPE)?;
                 let types = media::list(declared);
-                if chosen_media.is_none() && choice_required(&types, multipart) {
+                if chosen_media.is_none()
+                    && (choice_required(&types, multipart)
+                        || (rules.openapi32 && !multipart && mixed_nested_forms(&types)))
+                {
                     return Err(PART_MEDIA_REQUIRED);
                 }
                 let text = chosen_media.unwrap_or_else(|| {
@@ -2794,6 +2797,27 @@ fn needs_part_media(types: &[&str]) -> bool {
         || types
             .first()
             .is_some_and(|text| Media::parse(text).is_some_and(|m| m.range()))
+}
+
+/// In a 3.2 URL field, a nested URL form has a representation and multipart
+/// has no place for its boundary. Neither gets a simple content_type here.
+/// The order of those alternatives cannot select one of them (OA31-078).
+fn mixed_nested_forms(types: &[&str]) -> bool {
+    if types.len() < 2 {
+        return false;
+    }
+    let mut form = false;
+    let mut multipart = false;
+    for text in types {
+        if let Some(media) = Media::parse(text).filter(Media::concrete) {
+            form |= media.is("application", "x-www-form-urlencoded");
+            multipart |= media.kind() == "multipart";
+            if form && multipart {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn choice_required(types: &[&str], multipart: bool) -> bool {
