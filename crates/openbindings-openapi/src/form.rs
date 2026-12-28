@@ -1518,12 +1518,16 @@ fn readable(
 pub(crate) struct FormProblem {
     message: &'static str,
     class: Option<RefusalClass>,
+    /// A feature missing from the writer. Changing the member's value
+    /// cannot make that feature available.
+    implementation: Option<&'static str>,
 }
 impl FormProblem {
     const fn new(class: RefusalClass, message: &'static str) -> Self {
         Self {
             message,
             class: Some(class),
+            implementation: None,
         }
     }
     pub(crate) fn unresolved(class: Option<RefusalClass>) -> Self {
@@ -1536,6 +1540,7 @@ impl FormProblem {
     pub(crate) fn unread_schema(class: Option<RefusalClass>) -> Self {
         Self {
             class,
+            implementation: None,
             message: "its Media Type schema is one this implementation does not read",
         }
     }
@@ -1546,7 +1551,9 @@ impl From<FormProblem> for ValueProblem {
             message: why.message.into(),
             class: why.class,
             limit: None,
-            remedy: None,
+            remedy: why
+                .implementation
+                .map(|feature| Box::new(crate::Remedy::implementation(feature))),
         }
     }
 }
@@ -1623,10 +1630,12 @@ const CONTENT_TYPE_LIST: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
     "its Encoding Object declares a contentType list or range (OA31-078)",
 );
-const NESTED_FORM: FormProblem = FormProblem::new(
-    RefusalClass::NotSupported,
-    "the writer does not support nested form content",
-);
+const NESTED_FORM_FEATURE: &str = "nested form content";
+const NESTED_FORM: FormProblem = FormProblem {
+    class: Some(RefusalClass::NotSupported),
+    message: "the writer does not support nested form content",
+    implementation: Some(NESTED_FORM_FEATURE),
+};
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
     "its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078)",
@@ -2906,7 +2915,7 @@ pub(crate) fn query_nested_form(name: &str) -> Stop {
             Message::from(NESTED_FORM.message)
         ),
         NESTED_FORM.class,
-        crate::Remedy::implementation("nested form content"),
+        crate::Remedy::implementation(NESTED_FORM_FEATURE),
     )
 }
 
@@ -4221,6 +4230,28 @@ mod tests {
                 .expect("form refusal");
                 assert_eq!(error.reason.class, Some(class), "{error:?}");
                 assert!(error.reason.message.contains(cause), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsupported_nested_form_calls_for_a_writer_that_can_send_it() {
+        let limits = Limits::default();
+        let input = JsonValue::parse(r#"{"v":"ok"}"#).unwrap();
+        for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+            let encoding = Value::parse(
+                format!(r#"{{"v":{{"contentType":"{media}"}}}}"#),
+                limits.clone(),
+            )
+            .unwrap();
+            for error in [
+                multipart(input.view(), form(None, Some(&encoding)), &limits).err(),
+                urlencoded(input.view(), form(None, Some(&encoding)), &limits).err(),
+            ] {
+                let reason = error.expect("form refusal").reason;
+                let remedy = reason.remedy.expect("writer limitation");
+                assert_eq!(remedy.kind(), "implementation");
+                assert_eq!(remedy.target(), "nested form content");
             }
         }
     }

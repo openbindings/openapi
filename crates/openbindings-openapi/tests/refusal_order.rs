@@ -1662,8 +1662,8 @@ async fn a_constant_slot_that_can_never_be_sent_makes_a_preflight_refuse() {
 async fn a_deep_object_pair_name_never_shares_a_usable_api_keys_name() {
     // A `deepObject` parameter emits `name[member]`, which holds `[` and `]`.
     // An API key's name must be a token for its alternative to be usable
-    // (OA31-098). Neither bracket is allowed in a token. The call therefore
-    // asks for a usable alternative regardless of the input.
+    // (OA31-098). Neither bracket is allowed in a token. For this otherwise
+    // sendable input the call asks for a usable alternative.
     let operation = query(json!([
         {"name": "filter", "in": "query", "style": "deepObject", "explode": true, "schema": {"type": "object"}}
     ]));
