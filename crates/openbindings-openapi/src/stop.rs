@@ -76,7 +76,14 @@ impl Refusal {
                 .fixed(" Correct the expression at /input, or the value it reads."),
             );
         }
-        self.mask_values(hidden);
+        // A name made by the expression can also occur in fixed advice.
+        // Keep the writer's feature label, still masking all request values.
+        if let Some(message) = &mut self.message {
+            message.mask_values(&hidden);
+        }
+        if !self.remedy.fixed_feature() {
+            self.remedy.mask_target(hidden);
+        }
         if input {
             *self.remedy = Remedy::binding_data("/input").stated();
         }
