@@ -507,6 +507,7 @@ pub(crate) fn credential_collision(first: &str, second: &str) -> Stop {
 /// instead, without a request: what a call applies, and what a preflight predicts.
 pub(crate) fn select<'p>(
     selection: Selection<'p>,
+    explicit_choice: &mut Option<usize>,
     options: &Options,
     work: &dyn WorkControl,
 ) -> Result<Selected<'p>, Stop> {
@@ -878,6 +879,9 @@ pub(crate) fn select<'p>(
         }
     };
     let (names, index) = chosen;
+    // Only the caller's explicit election survives every possible input.
+    // A parameter supplied later can change automatic selection (OA31-100).
+    *explicit_choice = supplied.security.as_ref().and(*index);
     let mut selected = undecided(*index);
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(selected);

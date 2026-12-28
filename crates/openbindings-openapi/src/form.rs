@@ -292,6 +292,10 @@ impl WholeQuery {
         }
     }
 
+    pub(crate) fn sequence_field(&self, name: &str, parts: Option<JsonRef<'_>>) -> bool {
+        matches!(self.shape(name, parts), Some(QueryShape::Sequence))
+    }
+
     /// A key supplies one string, never an array item. A declared
     /// contentEncoding lets that string stand for the encoded content.
     pub fn missing_shape(

@@ -1678,6 +1678,12 @@ The entries are checked when a call supplies the form. Pull chooses the first co
 a list. It withholds an operation that must send a member with only a range, and otherwise says
 that the member needs a choice.
 
+A member of a `querystring` form can itself hold a URL-encoded form (OA32-030). For
+example, when `o` holds such a form, `{"o":{"a":"1","b":"2"}}` gives `?o=a%3D1%26b%3D2`.
+This adapter cannot apply `partMedia` or `arrayFormat` choices inside that nested form.
+For an otherwise valid request with either choice in `querystringPartMedia` for that
+object, the adapter refuses before sending a request, with class `notSupported`.
+
 For a Link header or body declared with `application/linkset`, supply
 the modeled link set. For example,
 `{"linkset":[{"next":[{"href":"/more"}]}]}` gives `</more>; rel="next"`.

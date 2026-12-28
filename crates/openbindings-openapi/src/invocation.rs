@@ -2151,8 +2151,16 @@ fn predict(
             .unwrap_or(stop)
     };
     // What the client refuses of the constants, as far as the server and security are known.
-    let refused = |elected: Option<&Elected<'_, '_>>, selected| {
-        let refusal = refused_constant(&data, &p, unit, elected, selected, options, control);
+    let refused = |elected: Option<&Elected<'_, '_>>, selected, explicit_choice| {
+        let refusal = refused_constant(
+            &data,
+            &p,
+            unit,
+            elected,
+            (selected, explicit_choice),
+            options,
+            control,
+        );
         if control.is_cancelled() {
             return Err(InvocationError::cancelled().into());
         }
@@ -2162,7 +2170,7 @@ fn predict(
         Ok(elected) => elected,
         Err(stop) => {
             if asks_for_context(&stop) {
-                refused(None, None)?;
+                refused(None, None, None)?;
             }
             return Err(stop);
         }
@@ -2170,6 +2178,7 @@ fn predict(
     // Every call counts the base URL with its values, as the constants are counted.
     totals.text(elected.destination.base.len());
     totals.check(&options.limits)?;
+    let mut explicit_choice = None;
     let selected = security::select(
         security::Selection {
             profile,
@@ -2179,6 +2188,7 @@ fn predict(
             emitted: &emitted,
             totals,
         },
+        &mut explicit_choice,
         options,
         control,
     );
@@ -2218,10 +2228,10 @@ fn predict(
         }
     }
     match selected {
-        Ok(selected) => refused(Some(&elected), Some(selected)),
+        Ok(selected) => refused(Some(&elected), Some(selected), explicit_choice),
         Err(stop) => {
             if asks_for_context(&stop) {
-                refused(Some(&elected), None)?;
+                refused(Some(&elected), None, explicit_choice)?;
             }
             Err(stop)
         }
@@ -2236,17 +2246,18 @@ fn asks_for_context(stop: &Stop) -> bool {
     matches!(stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
 }
 
-/// The refusal every call of a member map meets because the client cannot write one of its
-/// constants. The client alone decides that, so it prepares the request a call would, with
-/// the constants, whatever server and credentials are known, and a stand-in for each required
-/// parameter the input gives. Nothing is sent. `None` when the client refuses no constant or
-/// stops at something else first, though every call may still be refused.
+/// Check whether a constant prevents every call of this member map.
+/// The client prepares a request with known server and credential data
+/// and stand-ins for required inputs. Separately, a fixed query form may
+/// require a field that no available key can supply. Never infer that
+/// requirement from a stand-in. Nothing is sent. An inconclusive check
+/// returns `None` even if the call might still fail.
 fn refused_constant(
     data: &BindingData<'_>,
     p: &analysis::Prepared,
     unit: &analysis::Unit,
     elected: Option<&Elected<'_, '_>>,
-    selected: Option<security::Selected<'_>>,
+    (selected, explicit_choice): (Option<security::Selected<'_>>, Option<usize>),
     options: &crate::Options,
     control: &CancellationToken,
 ) -> Option<Stop> {
@@ -2257,6 +2268,16 @@ fn refused_constant(
     if native.is_empty() {
         return None;
     }
+    // A constant whole form fixes all its members. A stand-in for an
+    // unknown form must never be used to prove a credential impossible.
+    let fixed = if profile.whole_query.is_some()
+        && native.supplied_query_form()
+        && !profile.shared_keys.is_empty()
+    {
+        Some(request::emitted(Some(&native), true, profile, &data.path).ok()?)
+    } else {
+        None
+    };
     // A stand-in, or a credential where the input may give its value instead, can add to what
     // a limit counts, so a limit passed beside one proves nothing of every call.
     let exact = !native.stand_in(profile, &stand_ins) && profile.shared_keys.is_empty();
@@ -2292,11 +2313,23 @@ fn refused_constant(
     if let Some(selected) = selected {
         input = selected.apply(input);
     }
-    let diagnostic = input.prepare().err()?;
-    ((settled || input_refusal(&diagnostic, elected.is_some()))
+    if let Err(diagnostic) = input.prepare()
+        && (settled || input_refusal(&diagnostic, elected.is_some()))
         && (exact || diagnostic.code() != crate::diagnostics::Code::Limit)
-        && refuses_constant(&diagnostic, &native, profile))
-    .then(|| unpreparable(&diagnostic, &native, data, profile))
+        && refuses_constant(&diagnostic, &native, profile)
+    {
+        return Some(unpreparable(&diagnostic, &native, data, profile));
+    }
+    let fixed = fixed?;
+    native
+        .check_nested_query_key(
+            profile,
+            &fixed,
+            explicit_choice,
+            data.query_part_media,
+            &mut reading,
+        )
+        .err()
 }
 
 /// Whether the client refused a constant of `native`, which holds constants and stand-ins: a
@@ -2657,8 +2690,14 @@ fn prepare_request<T>(
         }
         // Keep existing refusals, including the path probes, ahead of a
         // field that rules out both sending and asking for more context.
-        let mut check_query = || {
-            native.check_nested_query_key(profile, &emitted, data.query_part_media, &mut reading)
+        let mut check_query = |explicit_choice| {
+            native.check_nested_query_key(
+                profile,
+                &emitted,
+                explicit_choice,
+                data.query_part_media,
+                &mut reading,
+            )
         };
         let elected = match destination(&p, profile, &supplied, options) {
             Ok(server) => server,
@@ -2669,7 +2708,7 @@ fn prepare_request<T>(
                     {
                         return Err(unpreparable(&diagnostic, &native, &data, profile));
                     }
-                    check_query()?;
+                    check_query(None)?;
                 }
                 return Err(stop);
             }
@@ -2687,6 +2726,7 @@ fn prepare_request<T>(
             applied,
             ..
         } = elected;
+        let mut explicit_choice = None;
         let selected = security::select(
             security::Selection {
                 profile,
@@ -2696,6 +2736,7 @@ fn prepare_request<T>(
                 emitted: &emitted,
                 totals,
             },
+            &mut explicit_choice,
             options,
             control,
         );
@@ -2709,19 +2750,31 @@ fn prepare_request<T>(
                         // A credential cannot repair a path that selects another operation.
                         return Err(unpreparable(&error, &native, &data, profile));
                     }
-                    check_query()?;
+                    check_query(explicit_choice)?;
                 }
                 return Err(stop);
             }
         };
-        check_query()?;
+        if profile.distinct.len() == 1 {
+            check_query(None)?;
+        }
         let sources = selected.credential_sources(profile);
         input = selected.apply(input);
         // The client refuses a request it cannot build within its limits or from what it was
         // given.
-        let prepared = dynamic_openapi_client::advanced::prepare(input)
-            .0
-            .map_err(|diagnostic| unpreparable(&diagnostic, &native, &data, profile))?;
+        let prepared = match dynamic_openapi_client::advanced::prepare(input).0 {
+            Ok(prepared) => prepared,
+            Err(diagnostic) => {
+                native.check_rejected_query_key(
+                    &diagnostic,
+                    profile,
+                    &sources,
+                    data.query_part_media,
+                    &mut reading,
+                )?;
+                return Err(unpreparable(&diagnostic, &native, &data, profile));
+            }
+        };
         native.check_nested_query_choices(
             profile,
             &sources,

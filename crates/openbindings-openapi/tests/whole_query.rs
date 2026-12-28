@@ -981,19 +981,47 @@ async fn an_encoded_whole_query_is_sent_as_it_is() {
         );
     }
 
-    // A map's constant is judged before any input.
+    // OA31-043 rejects an unknown slot before OA32-014 checks any query value.
+    let source = sdk::source_data(&whole("text/plain"), None);
+    let preflight = |slot: Value| {
+        let mut binding = data.clone();
+        binding["input"] = json!({"querystring":{"q":slot}});
+        let request = sdk::request(KIND_32, &source, &binding, None);
+        sdk::checked_preflight(&OpenApi::default(), &request).unwrap()
+    };
+    use openbindings_openapi::Preflight;
+    for (slot, class, code, target) in [
+        (
+            json!({"value":"a b"}),
+            RefusalClass::NotValid,
+            "binding-data-invalid",
+            "/input/querystring/q",
+        ),
+        (
+            json!({"const":"a b"}),
+            RefusalClass::CannotBeSent,
+            "parameter-value-unsendable",
+            "/input/querystring/q/const",
+        ),
+    ] {
+        let outcome = preflight(slot);
+        let Preflight::Refused(why) = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert_eq!(why.class(), Some(class));
+        assert_eq!(why.code(), code);
+        assert_eq!(why.remedy().kind(), "bindingData");
+        assert_eq!(why.remedy().target(), target);
+    }
+
+    // A valid constant is already encoded. No second pass escapes its percent sign.
+    let encoded = json!({"const":"a%20b"});
+    assert!(matches!(preflight(encoded.clone()), Preflight::Ready));
     let mut constant = data.clone();
-    constant["input"] = json!({"querystring":{"q":{"value":"a b"}}});
-    let request = sdk::request(
-        KIND_32,
-        &sdk::source_data(&whole("text/plain"), None),
-        &constant,
-        None,
-    );
-    let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
-    assert!(
-        matches!(preflight, openbindings_openapi::Preflight::Refused(_)),
-        "{preflight:?}"
+    constant["input"] = json!({"querystring":{"q":encoded}});
+    assert_eq!(
+        whole_call(KIND_32, &whole("text/plain"), &constant, &json!({})).await,
+        Ok("https://example.test/items?a%20b".to_owned())
     );
 }
 
@@ -2107,5 +2135,225 @@ async fn an_object_choice_selects_the_outer_query_type() {
         let r = sdk::openapi(&why).refusal().unwrap();
         assert_eq!(r.remedy().kind(), "implementation", "{r:?}");
         assert_eq!(r.remedy().target(), "nested form content");
+    }
+}
+
+fn query_alternatives(mut security: Value, reverse: bool) -> Value {
+    let mut api = document_with("application/jsonl");
+    api["paths"]["/sales"]["get"]["parameters"][0]["required"] = json!(false);
+    api["components"]["schemas"]["Filter"]["required"] = json!([]);
+    api["components"]["securitySchemes"] = json!({
+        "A":{"type":"apiKey","in":"query","name":"from"},
+        "B":{"type":"apiKey","in":"query","name":"from"},
+        "C":{"type":"apiKey","in":"query","name":"other"}
+    });
+    if reverse {
+        security.as_array_mut().unwrap().reverse();
+    }
+    api["security"] = security;
+    api
+}
+
+/// Count alternatives that need the field, not names in an alias group (OA31-057, OA31-098).
+#[tokio::test]
+async fn a_query_key_that_cannot_supply_a_sequence_is_not_requested() {
+    use openbindings_openapi::Preflight;
+    let choose_a = json!({"security":["A"]});
+    let choose_c = json!({"security":["C"],"credentials":{"https://example.test":{"C":"ok"}}});
+    for reverse in [false, true] {
+        let aliases = json!([{"A":[],"B":[]},{"C":[]}]);
+        for (security, context, outcome) in [
+            (json!([{"A":[],"B":[]},{"A":[]}]), None, "refuse"),
+            (json!([{"A":[]},{"C":[]}]), Some(&choose_a), "refuse"),
+            (aliases.clone(), None, "ask"),
+            (aliases, Some(&choose_c), "send"),
+        ] {
+            let source = sdk::source_data(&query_alternatives(security, reverse), None);
+            for fixed in [false, true] {
+                let mut data = json!({"method":"get","path":"/sales"});
+                let input = if fixed {
+                    data["input"] = json!({"querystring":{"filter":{"const":{}}}});
+                    "{}"
+                } else {
+                    r#"{"querystring":{"filter":{}}}"#
+                };
+                let req = sdk::request(KIND_32, &source, &data, context);
+                let seen = wire::Seen::default();
+                let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+                let pre = sdk::checked_preflight(&provider, &req).unwrap();
+                assert!(seen.borrow().is_empty());
+                match (&pre, outcome) {
+                    (Preflight::Refused(r), "refuse") if fixed => {
+                        assert_eq!(r.code(), "credential-unsendable");
+                        assert_eq!(r.remedy().target(), "OA32-041");
+                    }
+                    (Preflight::Challenge(_), "refuse") if !fixed => {}
+                    (Preflight::Challenge(_), "ask") | (Preflight::Ready, "send") => {}
+                    _ => panic!("fixed={fixed}, expected {outcome}, got {pre:?}"),
+                }
+                let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+                let calls = seen.borrow();
+                if outcome == "send" {
+                    assert!(result.is_ok() && why.is_none());
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].method, "GET");
+                    assert_eq!(calls[0].target, "https://example.test/sales?other=ok");
+                    assert!(calls[0].body.is_none());
+                } else {
+                    assert!(calls.is_empty());
+                    let error = result.unwrap_err();
+                    if outcome == "ask" {
+                        let choices = sdk::alternatives(&sdk::challenge(&error));
+                        assert!(choices.iter().any(|a| sdk::credentials(a) == ["C"]));
+                    } else {
+                        assert_eq!(error.code(), "ERR_REFUSED");
+                        let why = why.unwrap();
+                        let r = sdk::openapi(&why).refusal().unwrap();
+                        assert_eq!(r.code(), "credential-unsendable");
+                        assert_eq!(r.class(), Some(RefusalClass::CannotBeSent));
+                        assert_eq!(r.remedy().target(), "OA32-041");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A direct header can win step 2 before a held key wins step 3 (OA31-100, OA32-023).
+#[tokio::test]
+async fn a_fixed_query_does_not_fix_the_login_before_input() {
+    use openbindings_openapi::Preflight;
+    let data = json!({"method":"get","path":"/sales","input":{
+        "querystring":{"filter":{"const":{}}},"header":{"X-Alt":"x"}
+    }});
+    let context = json!({"credentials":{"https://example.test":{"A":"held"}}});
+    for reverse in [false, true] {
+        let mut api = query_alternatives(json!([{"A":[]},{"C":[]}]), reverse);
+        api["components"]["securitySchemes"]["C"] =
+            json!({"type":"apiKey","in":"header","name":"X-Alt","deprecated":true});
+        let params = &mut api["paths"]["/sales"]["get"]["parameters"];
+        params.as_array_mut().unwrap().push(json!({
+            "in":"header","name":"X-Alt","schema":{"type":"string"}
+        }));
+        let source = sdk::source_data(&api, None);
+        for (input, sends) in [("{}", false), (r#"{"x":"ok"}"#, true)] {
+            let req = sdk::request(KIND_32, &source, &data, Some(&context));
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let pre = sdk::checked_preflight(&provider, &req).unwrap();
+            assert!(!matches!(pre, Preflight::Refused(_)), "{pre:?}");
+            assert!(seen.borrow().is_empty());
+            let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+            let calls = seen.borrow();
+            if sends {
+                assert!(result.is_ok() && why.is_none());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].method, "GET");
+                assert_eq!(calls[0].target, "https://example.test/sales?");
+                assert_eq!(calls[0].header("x-alt"), Some("ok"));
+                assert!(calls[0].header("authorization").is_none());
+                assert!(calls[0].body.is_none());
+            } else {
+                assert!(calls.is_empty());
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                let why = why.unwrap();
+                let r = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(r.code(), "credential-unsendable");
+                assert_eq!(r.remedy().target(), "OA32-041");
+            }
+        }
+    }
+}
+
+/// Only a compulsory field warrants looking up its coding before a question.
+/// A stopped read cannot establish that the field is uncoded (OA32-026).
+#[tokio::test]
+async fn a_shared_query_field_respects_the_schema_work_limit() {
+    for reverse in [false, true] {
+        for (security, compulsory) in [
+            (json!([{"A":[]},{"B":[]}]), true),
+            (json!([{"A":[],"B":[]},{"C":[]}]), false),
+        ] {
+            let mut api = query_alternatives(security, reverse);
+            api["components"]["schemas"]["Filter"]["patternProperties"] =
+                json!({"^f(r?){50}":{"contentEncoding":"base64"}});
+            let source = sdk::source_data(&api, None);
+            let mut options = openbindings_openapi::Options::default();
+            options.limits.schema_fact_work = 1024;
+            let seen = wire::Seen::default();
+            let provider = OpenApi::new(options)
+                .unwrap()
+                .with_transport(wire::host(seen.clone()));
+            let data = json!({"method":"get","path":"/sales"});
+            let req = sdk::request(KIND_32, &source, &data, None);
+            let (result, why) =
+                sdk::diagnosed(&provider, req, &[r#"{"querystring":{"filter":{}}}"#]).await;
+            assert!(seen.borrow().is_empty());
+            let error = result.unwrap_err();
+            if compulsory {
+                assert_eq!(error.code(), "ERR_REFUSED");
+                let why = why.unwrap();
+                let detail = sdk::openapi(&why);
+                let refusal = detail.refusal().unwrap();
+                assert_eq!(refusal.code(), "description-limit");
+                assert_eq!(refusal.class(), Some(RefusalClass::NotSupported));
+                assert_eq!(detail.limit(), Some("limits.schema_fact_work"));
+                assert_eq!(refusal.remedy().kind(), "implementationLimit");
+                assert_eq!(refusal.remedy().target(), "limits.schema_fact_work");
+            } else {
+                let choices = sdk::alternatives(&sdk::challenge(&error));
+                assert!(choices.iter().any(|a| sdk::credentials(a) == ["C"]));
+            }
+        }
+    }
+}
+
+/// A key can supply Base64 text (OA31-085), never an uncoded sequence (OA32-041).
+#[tokio::test]
+async fn changing_the_query_key_can_only_repair_the_octet_field() {
+    let data = json!({"method":"get","path":"/sales"});
+    let input = r#"{"querystring":{"filter":{}}}"#;
+    for media in ["application/jsonl", "application/octet-stream"] {
+        let mut api = query_alternatives(json!([{"A":[]},{"C":[]}]), false);
+        let form = &mut api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM];
+        form["encoding"]["from"]["contentType"] = json!(media);
+        let source = sdk::source_data(&api, None);
+        for key in ["YQ..", "YQ=="] {
+            let context =
+                json!({"security":["A"],"credentials":{"https://example.test":{"A":key}}});
+            let req = sdk::request(KIND_32, &source, &data, Some(&context));
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+            let calls = seen.borrow();
+            if media == "application/octet-stream" && key == "YQ==" {
+                assert!(result.is_ok() && why.is_none());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].method, "GET");
+                assert_eq!(calls[0].target, "https://example.test/sales?from=YQ%3D%3D");
+                assert!(calls[0].body.is_none());
+                assert!(calls[0].header("authorization").is_none());
+                continue;
+            }
+            assert!(calls.is_empty());
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED");
+            assert!(error.data().is_none());
+            let why = why.unwrap();
+            let r = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(r.class(), Some(RefusalClass::CannotBeSent));
+            let message = r.message().unwrap();
+            assert!(!message.contains(key) && !message.contains("YQ%3D%3D"));
+            if media == "application/jsonl" {
+                assert_eq!(r.code(), "credential-unsendable");
+                assert_eq!(r.remedy().kind(), "ruledLimit");
+                assert_eq!(r.remedy().target(), "OA32-041");
+                assert!(message.contains("from") && message.contains("array"));
+            } else {
+                assert_eq!(r.code(), "body-unsendable");
+                assert_eq!(r.remedy().kind(), "context");
+                assert_eq!(r.remedy().target(), "/credentials");
+            }
+        }
     }
 }
