@@ -188,16 +188,18 @@ impl<'a> QueryRead<'a> {
     }
 
     fn coded(&mut self, query: &WholeQuery, steps: &[Step]) -> Result<bool, crate::Error> {
-        if let [Step::Member(name)] = steps
-            && query.bare_nested_url(name)
-        {
-            return self
-                .reader
-                .nested_query_coded(query.schema.as_ref(), steps, &mut self.work);
-        }
+        // Keep an applicable coding beside a dynamic reference on
+        // the member or the particular item that contributes text.
         self.reader
-            .coded([query.schema.as_ref(), None], steps, None, &mut self.work)
+            .nested_query_coded(query.schema.as_ref(), steps, &mut self.work)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QueryShape {
+    NestedForm,
+    Sequence,
+    NeedsChoice,
 }
 
 impl WholeQuery {
@@ -250,35 +252,54 @@ impl WholeQuery {
             })
     }
 
-    fn bare_nested_url(&self, name: &str) -> bool {
-        self.encoding
-            .as_ref()
-            .and_then(|e| e.get(name))
-            .is_some_and(|entry| {
-                entry
-                    .members()
-                    .is_some_and(|mut entries| entries.all(|(key, _)| key == "contentType"))
-                    && entry
-                        .get("contentType")
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .is_some_and(|media| {
-                            media.eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                        })
-            })
+    /// The same chosen or declared field representation applies whether
+    /// a direct value or an elected key supplies it. Style has its own rules.
+    fn shape(&self, name: &str, parts: Option<JsonRef<'_>>) -> Option<QueryShape> {
+        let entry = self.encoding.as_ref()?.get(name)?;
+        if self.view().rules(false).styled(Some(&entry)) {
+            return None;
+        }
+        let chosen = part_choice(parts, name).and_then(|choice| choice.media());
+        let declared = entry.get("contentType")?;
+        // Equal byte writers do not imply equal admitted values. A list
+        // of sequence types still needs an array. Combining a sequence
+        // with a type accepting text does not choose that other type.
+        let mut sequence_type = false;
+        let mut nested = false;
+        let mut other = false;
+        for text in media::list(chosen.as_deref().or(declared.as_str())?) {
+            let sent = Media::parse(text)?;
+            if sequence(&sent) {
+                sequence_type = true;
+            } else if url_form(&sent) {
+                nested = true;
+            } else {
+                other = true;
+            }
+        }
+        match (sequence_type, nested, other) {
+            (false, false, _) => None,
+            (true, false, false) => Some(QueryShape::Sequence),
+            (false, true, false) => Some(QueryShape::NestedForm),
+            _ => Some(QueryShape::NeedsChoice),
+        }
     }
 
-    /// A key supplies one string, never an array item. Use the same
-    /// effective coding as a direct string. Keep the check confined to a
-    /// bare nested URL form with no other encoding settings.
-    pub fn nested_url_object(&self, name: &str, reading: &mut QueryRead<'_>) -> Result<bool, Stop> {
-        if !self.bare_nested_url(name) {
-            return Ok(false);
-        }
+    /// A key supplies one string, never an array item. A declared
+    /// contentEncoding lets that string stand for the encoded content.
+    pub fn missing_shape(
+        &self,
+        name: &str,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut QueryRead<'_>,
+    ) -> Result<Option<QueryShape>, Stop> {
+        let Some(shape) = self.shape(name, parts) else {
+            return Ok(None);
+        };
         let coded = reading.coded(self, &[Step::Member(name.to_owned())]);
         reading.active()?;
         match coded {
-            Ok(coded) => Ok(!coded),
+            Ok(coded) => Ok((!coded).then_some(shape)),
             Err(error) => Err(match error.refusal() {
                 Some(reason) => Stop::Refused(reason),
                 None => openbindings_invocation::InvocationError::cancelled().into(),
@@ -297,33 +318,31 @@ impl WholeQuery {
     ) -> Option<(Cow<'a, str>, ValueProblem)> {
         value.members()?.find_map(|member| {
             let name = member.name.as_str()?;
-            let entry = self.encoding.as_ref()?.get(&name)?;
-            if self.view().rules(false).styled(Some(&entry)) {
-                return None;
-            }
-            let chosen = parts.and_then(|parts| parts.get(&name)?.as_str());
-            let declared = entry.get("contentType")?;
-            let sent = Media::parse(chosen.as_deref().or(declared.as_str())?)?;
-            let sequence = sequence(&sent);
-            if !sequence && !url_form(&sent) {
-                return None;
-            }
+            let shape = self.shape(&name, parts)?;
             let mut refused = |value: JsonRef<'_>, item: Option<usize>| -> Option<ValueProblem> {
-                match value.kind() {
-                    JsonKind::String => {
-                        let steps: Vec<_> = [Step::Member(name.to_string())]
-                            .into_iter()
-                            .chain(item.map(Step::Item))
-                            .collect();
-                        match reading.coded(self, &steps) {
-                            Ok(true) => None,
-                            Ok(false) if sequence => Some(sequence_field(false)),
-                            Ok(false) => Some(FORM_STRING.into()),
-                            Err(stopped) => Some(lists::unread_coding(&stopped)),
-                        }
+                let kind = value.kind();
+                if kind == JsonKind::Null {
+                    return None;
+                }
+                if kind == JsonKind::String {
+                    let steps: Vec<_> = [Step::Member(name.to_string())]
+                        .into_iter()
+                        .chain(item.map(Step::Item))
+                        .collect();
+                    match reading.coded(self, &steps) {
+                        Ok(true) => return None,
+                        Ok(false) => (),
+                        Err(stopped) => return Some(lists::unread_coding(&stopped)),
                     }
-                    JsonKind::Null => None,
-                    kind => sequence.then(|| sequence_field(kind == JsonKind::Array)),
+                }
+                match shape {
+                    QueryShape::NeedsChoice => {
+                        let (_, remedy) = query_part_media_required(&name);
+                        Some(ValueProblem::from("its media alternatives do not agree on the required shape (OA31-078)").with_remedy(remedy))
+                    }
+                    QueryShape::Sequence => Some(sequence_field(kind == JsonKind::Array)),
+                    QueryShape::NestedForm if kind == JsonKind::String => Some(FORM_STRING.into()),
+                    QueryShape::NestedForm => None,
                 }
             };
             let why = match member.value.elements() {
@@ -3078,9 +3097,8 @@ pub(crate) fn query_nested_form(name: &str) -> Stop {
     crate::stop::classified(
         "body-unsendable",
         message!(
-            "The whole-query member {:?} cannot be sent: {}.",
-            name,
-            Message::from(NESTED_FORM.message)
+            "This writer cannot apply nested partMedia or arrayFormat choices inside whole-query member {:?}.",
+            name
         ),
         NESTED_FORM.class,
         crate::Remedy::implementation(NESTED_FORM_FEATURE),

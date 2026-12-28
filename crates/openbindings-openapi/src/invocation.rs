@@ -2715,13 +2715,19 @@ fn prepare_request<T>(
             }
         };
         check_query()?;
-        let sources = selected.header_sources(profile);
+        let sources = selected.credential_sources(profile);
         input = selected.apply(input);
         // The client refuses a request it cannot build within its limits or from what it was
         // given.
         let prepared = dynamic_openapi_client::advanced::prepare(input)
             .0
             .map_err(|diagnostic| unpreparable(&diagnostic, &native, &data, profile))?;
+        native.check_nested_query_choices(
+            profile,
+            &sources,
+            data.query_part_media,
+            &mut reading,
+        )?;
         if reframed {
             crate::content_type::after_framing(profile, &prepared, data.media.as_deref())?;
         }
