@@ -663,3 +663,41 @@ async fn current_behavior_an_exploded_string_map_has_no_entry_to_state() {
         assert_eq!(refusal.code(), "array-format-unusable", "{refusal}");
     }
 }
+
+#[tokio::test]
+async fn a_url_field_has_no_place_to_declare_a_multipart_boundary() {
+    for location in ["body", "querystring"] {
+        for member in ["field", "form"] {
+            let content = json!({(FORM): {
+                "schema": {"type": "object", "properties": {(member): {"type": "object","properties":{"note":{"type":"string"}}}}},
+                "encoding": {(member): {"contentType": "multipart/form-data"}}
+            }});
+            let form = json!({(member):{"note":"example"}});
+            let (refusal, sent) = call_form(location, &content, &form, None).await;
+            assert!(sent.is_empty(), "{location} {sent:?}");
+            let refusal = refusal.expect("multipart cannot be a URL field");
+            assert_eq!(refusal.code(), "body-unsendable", "{location} {refusal}");
+            assert_eq!(
+                refusal.class(),
+                Some(RefusalClass::Excluded),
+                "{location} {refusal}"
+            );
+            assert_eq!(
+                refusal.remedy().kind(),
+                "ruledLimit",
+                "{location} {refusal}"
+            );
+            assert_eq!(
+                refusal.remedy().target(),
+                "OA32-026",
+                "{location} {refusal}"
+            );
+            let message = refusal.message().unwrap();
+            assert!(message.contains("boundary"), "{location} {message}");
+            assert!(
+                !message.contains("Use an implementation"),
+                "{location} {message}"
+            );
+        }
+    }
+}
