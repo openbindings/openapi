@@ -198,6 +198,7 @@ impl<'a> QueryRead<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum QueryShape {
     NestedForm,
+    Multipart,
     Sequence,
     NeedsChoice,
 }
@@ -266,6 +267,7 @@ impl WholeQuery {
         // with a type accepting text does not choose that other type.
         let mut sequence_type = false;
         let mut nested = false;
+        let mut multipart = false;
         let mut other = false;
         for text in media::list(chosen.as_deref().or(declared.as_str())?) {
             let sent = Media::parse(text)?;
@@ -273,14 +275,19 @@ impl WholeQuery {
                 sequence_type = true;
             } else if url_form(&sent) {
                 nested = true;
+            } else if sent.kind() == "multipart" && sent.concrete() {
+                // A key supplied later can look like valid Base64 for
+                // another alternative. It cannot supply a boundary.
+                multipart = true;
             } else {
                 other = true;
             }
         }
-        match (sequence_type, nested, other) {
-            (false, false, _) => None,
-            (true, false, false) => Some(QueryShape::Sequence),
-            (false, true, false) => Some(QueryShape::NestedForm),
+        match (sequence_type, nested, multipart, other) {
+            (false, false, false, _) => None,
+            (true, false, false, false) => Some(QueryShape::Sequence),
+            (false, true, false, false) => Some(QueryShape::NestedForm),
+            (false, false, true, false) => Some(QueryShape::Multipart),
             _ => Some(QueryShape::NeedsChoice),
         }
     }
@@ -324,7 +331,9 @@ impl WholeQuery {
                 if kind == JsonKind::Null {
                     return None;
                 }
-                if kind == JsonKind::String {
+                // The writer already has the media choice for a direct
+                // multipart field and checks the boundary itself.
+                if kind == JsonKind::String && !matches!(shape, QueryShape::Multipart) {
                     let steps: Vec<_> = [Step::Member(name.to_string())]
                         .into_iter()
                         .chain(item.map(Step::Item))
@@ -342,7 +351,7 @@ impl WholeQuery {
                     }
                     QueryShape::Sequence => Some(sequence_field(kind == JsonKind::Array)),
                     QueryShape::NestedForm if kind == JsonKind::String => Some(FORM_STRING.into()),
-                    QueryShape::NestedForm => None,
+                    QueryShape::NestedForm | QueryShape::Multipart => None,
                 }
             };
             let why = match member.value.elements() {

@@ -1689,6 +1689,149 @@ async fn a_query_key_observes_the_chosen_or_declared_field_shape() {
     }
 }
 
+fn multipart_key(types: &str) -> Value {
+    let mut api = document_with(types);
+    api["paths"]["/sales"]["get"]["parameters"][0]["required"] = json!(false);
+    api["components"]["schemas"]["Filter"]["required"] = json!([]);
+    api["components"]["securitySchemes"] =
+        json!({"sample":{"type":"apiKey","in":"query","name":"from"}});
+    api["security"] = json!([{"sample":[]}]);
+    api
+}
+
+async fn check_multipart_key(
+    api: &Value,
+    media: Option<&str>,
+    input: &str,
+    context: &Value,
+    expected: Result<&str, (&str, &str)>,
+) {
+    let source = sdk::source_data(api, None);
+    let mut data = json!({"method":"get","path":"/sales"});
+    if let Some(media) = media {
+        data["querystringPartMedia"] = json!({"from":media});
+    }
+    let req = sdk::request(KIND_32, &source, &data, Some(context));
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+    let calls = seen.borrow();
+    match expected {
+        Ok(target) => {
+            assert!(result.is_ok() && why.is_none(), "{why:?}");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].method, "GET");
+            assert_eq!(calls[0].target, target);
+            assert!(calls[0].body.is_none());
+        }
+        Err((kind, target)) => {
+            assert!(calls.is_empty(), "unexpected request for {media:?}");
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let r = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(r.code(), "body-unsendable");
+            assert_eq!((r.remedy().kind(), r.remedy().target()), (kind, target));
+            if target == "OA32-026" {
+                assert_eq!(r.class(), Some(RefusalClass::Excluded));
+            }
+            assert!(!r.message().unwrap().contains("YWI="));
+        }
+    }
+}
+
+/// An API key can be valid Base64 for one choice and still cannot supply a
+/// multipart boundary in a URL field (OA32-014, OA32-030, OA31-098).
+#[tokio::test]
+async fn a_query_key_cannot_choose_octets_in_place_of_multipart() {
+    const OCTET: &str = "application/octet-stream";
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let direct = r#"{"querystring":{"filter":{"from":"YQ=="}}}"#;
+    let key = Ok("https://example.test/sales?from=YWI%3D");
+    let excluded = Err(("ruledLimit", "OA32-026"));
+    for media in ["multipart/form-data", "multipart/mixed; boundary=x"] {
+        for first in [true, false] {
+            let types = if first {
+                format!("{OCTET}, {media}")
+            } else {
+                format!("{media}, {OCTET}")
+            };
+            let mut api = multipart_key(&types);
+            check_multipart_key(&api, Some(media), empty, &context, excluded).await;
+            check_multipart_key(
+                &api,
+                None,
+                empty,
+                &context,
+                Err(("bindingData", "/querystringPartMedia/from")),
+            )
+            .await;
+            // The key is independent when the optional form is absent.
+            check_multipart_key(&api, Some(media), "{}", &context, key).await;
+            check_multipart_key(
+                &api,
+                Some(OCTET),
+                direct,
+                &context,
+                Ok("https://example.test/sales?from=YQ%3D%3D"),
+            )
+            .await;
+            if first {
+                check_multipart_key(&api, Some(OCTET), empty, &context, key).await;
+                // With alternatives the check follows actual election.
+                api["security"] = json!([{}, {"sample":[]}]);
+                check_multipart_key(&api, Some(media), empty, &context, excluded).await;
+                let anonymous = json!({"security":[]});
+                check_multipart_key(
+                    &api,
+                    Some(media),
+                    empty,
+                    &anonymous,
+                    Ok("https://example.test/sales?"),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Coding beside a dynamic reference lets the key supply text. A coding
+/// reached only through that reference does not (OA32-020, OA31-085).
+#[tokio::test]
+async fn a_query_key_distinguishes_multipart_from_coded_text() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let mut api = multipart_key("multipart/form-data; boundary=x, application/octet-stream");
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let choice = Some("multipart/form-data; boundary=x");
+    api["components"]["schemas"]["Inner"] = json!({"type":"string","contentEncoding":"base64"});
+    api["components"]["schemas"]["Filter"]["properties"]["from"] =
+        json!({"type":"string","$dynamicRef":"#/components/schemas/Inner"});
+    check_multipart_key(
+        &api,
+        choice,
+        empty,
+        &context,
+        Err(("ruledLimit", "OA32-026")),
+    )
+    .await;
+    api["components"]["schemas"]["Filter"]["properties"]["from"]["contentEncoding"] =
+        json!("base64");
+    // The writer still declines the fixed boundary, for its own reason.
+    check_multipart_key(
+        &api,
+        choice,
+        empty,
+        &context,
+        Err((
+            "implementation",
+            "multipart content that is encoded or lies in a form",
+        )),
+    )
+    .await;
+}
+
 /// A common text writer neither makes every value an event stream nor
 /// decides which representation the author meant (OA31-078, OA32-041).
 #[tokio::test]
