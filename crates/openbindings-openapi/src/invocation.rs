@@ -3413,30 +3413,43 @@ fn unpreparable(
         && let Some(DiagnosticReason::Form(
             dynamic_openapi_client::form::FormReason::StructuredMultipart,
         )) = diagnostic.reason()
-        && let Some(DiagnosticContext::FormField {
-            name, item: None, ..
-        }) = diagnostic.context()
-        && let Some(at) = diagnostic.location()
-        && data
-            .query_part_media
-            .and_then(|parts| parts.get(name))
-            .is_none()
-        && native
-            .query_field(name)
-            .is_some_and(|v| v.kind() == openbindings::JsonKind::Object)
-        && profile
-            .whole_query
-            .as_ref()
-            .is_some_and(|query| query.multipart_object(name, at))
+        && let Some(DiagnosticContext::FormField { name, item, .. }) = diagnostic.context()
     {
+        if item.is_none()
+            && let Some(at) = diagnostic.location()
+            && data
+                .query_part_media
+                .and_then(|parts| parts.get(name))
+                .is_none()
+            && native
+                .query_field(name)
+                .is_some_and(|v| v.kind() == openbindings::JsonKind::Object)
+            && profile
+                .whole_query
+                .as_ref()
+                .is_some_and(|query| query.multipart_object(name, at))
+        {
+            return classified(
+                "body-unsendable",
+                message!(
+                    "The whole-query member {:?} cannot be sent: a URL-encoded field cannot declare a multipart boundary (OA32-030).",
+                    name
+                ),
+                crate::RefusalClass::Excluded,
+                Remedy::ruled_limit("OA32-026"),
+            );
+        }
+        // The client can also report this for a URL form inside another
+        // nested URL form. No multipart content need be present, and a
+        // different implementation cannot remove a limit of the kind.
         return classified(
             "body-unsendable",
             message!(
-                "The whole-query member {:?} cannot be sent: a URL-encoded field cannot declare a multipart boundary (OA32-030).",
+                "This client cannot encode the whole-query member {:?}. Check the field encoding and nesting against OA32-030.",
                 name
             ),
-            crate::RefusalClass::Excluded,
-            Remedy::ruled_limit("OA32-026"),
+            None,
+            Remedy::implementation("whole-query field encoding").stated(),
         );
     }
     // OA30-017 reads no `anyOf` or `oneOf` for a type, and the client does.

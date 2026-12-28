@@ -668,10 +668,15 @@ async fn current_behavior_an_exploded_string_map_has_no_entry_to_state() {
 async fn a_url_field_has_no_place_to_declare_a_multipart_boundary() {
     for location in ["body", "querystring"] {
         for member in ["field", "form"] {
-            let content = json!({(FORM): {
+            let mut content = json!({(FORM): {
                 "schema": {"type": "object", "properties": {(member): {"type": "object","properties":{"note":{"type":"string"}}}}},
                 "encoding": {(member): {"contentType": "multipart/form-data"}}
             }});
+            if member == "form" {
+                content[FORM]["schema"]["additionalProperties"] = json!(false);
+                content[FORM]["schema"]["properties"][member]["examples"] =
+                    json!([{"note":"example"}]);
+            }
             let form = json!({(member):{"note":"example"}});
             let (refusal, sent) = call_form(location, &content, &form, None).await;
             assert!(sent.is_empty(), "{location} {sent:?}");
@@ -730,15 +735,14 @@ async fn deeper_url_fields_do_not_need_a_multipart_boundary() {
     let value = json!({"outer": {"inner": {"note": "example"}}});
     let (refusal, sent) = call_form("querystring", &content, &value, None).await;
     assert!(sent.is_empty(), "{sent:?}");
-    let refusal = refusal.expect("the writer supports only one nested form");
-    assert_eq!(
-        refusal.class(),
-        Some(RefusalClass::NotSupported),
-        "{refusal}"
-    );
-    assert_ne!(refusal.remedy().target(), "OA32-026");
+    let refusal = refusal.expect("OA32-026 excludes nesting below the first level");
+    let message = refusal.message().unwrap();
+    assert!(message.contains("outer"), "{message}");
+    for claim in ["boundary", "multipart", "Use an implementation"] {
+        assert!(!message.contains(claim), "{message}");
+    }
     assert!(
-        !refusal.message().unwrap().contains("boundary"),
+        !refusal.remedy().target().contains("multipart"),
         "{refusal}"
     );
 }

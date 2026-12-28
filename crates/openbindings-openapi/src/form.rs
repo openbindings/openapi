@@ -174,7 +174,13 @@ impl WholeQuery {
                     entries.all(|(key, _)| {
                         matches!(
                             key,
-                            "type" | "properties" | "required" | "description" | "title"
+                            "type"
+                                | "properties"
+                                | "required"
+                                | "description"
+                                | "title"
+                                | "examples"
+                                | "additionalProperties"
                         )
                     })
                 })
