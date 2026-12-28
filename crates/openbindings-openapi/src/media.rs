@@ -842,7 +842,7 @@ impl RequestMedia {
                 Some(schemas.map(|schema| schema.as_ref().map(|schema| &schema.value)))
             });
         }
-        // Nor does pull choose what a Swagger body's entries leave open (OA20-045).
+        // This puller leaves an open choice of Swagger body type to the author.
         if media.by_format.is_some() || swagger {
             media.hold_election();
         }

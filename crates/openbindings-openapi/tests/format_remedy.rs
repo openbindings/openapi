@@ -663,3 +663,130 @@ async fn current_behavior_an_exploded_string_map_has_no_entry_to_state() {
         assert_eq!(refusal.code(), "array-format-unusable", "{refusal}");
     }
 }
+
+#[tokio::test]
+async fn a_url_field_has_no_place_to_declare_a_multipart_boundary() {
+    for location in ["body", "querystring"] {
+        for member in ["field", "form"] {
+            let mut content = json!({(FORM): {
+                "schema": {"type": "object", "properties": {(member): {"type": "object","properties":{"note":{"type":"string"}}}}},
+                "encoding": {(member): {"contentType": "multipart/form-data"}}
+            }});
+            if member == "form" {
+                content[FORM]["schema"]["additionalProperties"] = json!(false);
+                content[FORM]["schema"]["properties"][member]["examples"] =
+                    json!([{"note":"example"}]);
+            }
+            let form = json!({(member):{"note":"example"}});
+            let (refusal, sent) = call_form(location, &content, &form, None).await;
+            assert!(sent.is_empty(), "{location} {sent:?}");
+            let refusal = refusal.expect("multipart cannot be a URL field");
+            assert_eq!(refusal.code(), "body-unsendable", "{location} {refusal}");
+            assert_eq!(
+                refusal.class(),
+                Some(RefusalClass::Excluded),
+                "{location} {refusal}"
+            );
+            assert_eq!(
+                refusal.remedy().kind(),
+                "ruledLimit",
+                "{location} {refusal}"
+            );
+            assert_eq!(
+                refusal.remedy().target(),
+                "OA32-026",
+                "{location} {refusal}"
+            );
+            let message = refusal.message().unwrap();
+            assert!(message.contains("boundary"), "{location} {message}");
+            assert!(
+                !message.contains("Use an implementation"),
+                "{location} {message}"
+            );
+
+            // A nested URL form has a representation. A writer without that
+            // feature must distinguish its own limitation from an exclusion.
+            let mut allowed = content.clone();
+            allowed[FORM]["encoding"][member]["contentType"] = json!(FORM);
+            let (refusal, sent) = call_form(location, &allowed, &form, None).await;
+            if let Some(refusal) = refusal {
+                assert_eq!(location, "body", "{refusal}");
+                assert!(sent.is_empty());
+                assert_eq!(refusal.class(), Some(RefusalClass::NotSupported));
+                assert_eq!(refusal.remedy().kind(), "implementation");
+                assert_eq!(refusal.remedy().target(), "nested form content");
+            } else {
+                assert_pairs(location, &sent, vec![format!("{member}=note%3Dexample")]);
+            }
+        }
+    }
+}
+
+/// The same client reason can refer to the contents of a nested URL form,
+/// even when neither field declares multipart content.
+#[tokio::test]
+async fn deeper_url_fields_do_not_need_a_multipart_boundary() {
+    let content = json!({(FORM): {
+        "schema": {"type": "object", "properties": {"outer": {
+            "type": "object", "properties": {"inner": {"type": "object"}}
+        }}},
+        "encoding": {"outer": {"contentType": FORM, "encoding": {"inner": {"contentType": FORM}}}}
+    }});
+    let value = json!({"outer": {"inner": {"note": "example"}}});
+    let (refusal, sent) = call_form("querystring", &content, &value, None).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    let refusal = refusal.expect("OA32-026 excludes nesting below the first level");
+    assert!(refusal.class().is_none(), "{refusal}");
+    assert_eq!(refusal.remedy().target(), "whole-query field encoding");
+    let message = refusal.message().unwrap();
+    assert!(message.contains("outer"), "{message}");
+    for claim in ["boundary", "multipart", "Use an implementation"] {
+        assert!(!message.contains(claim), "{message}");
+    }
+    assert!(
+        !refusal.remedy().target().contains("multipart"),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn a_multipart_declaration_alone_does_not_prevent_sending_other_fields() {
+    let content = json!({(FORM): {
+        "schema": {"type": "object", "properties": {
+            "field": {"type": "object"}, "keep": {"type": "string"}
+        }},
+        "encoding": {"field": {"contentType": "multipart/form-data"}}
+    }});
+    for value in [json!({"keep":"yes"}), json!({"keep":"yes","field":null})] {
+        let (refusal, sent) = call_form("querystring", &content, &value, None).await;
+        assert!(refusal.is_none(), "{refusal:?}");
+        assert_pairs("querystring", &sent, vec!["keep=yes".to_owned()]);
+    }
+}
+
+#[tokio::test]
+async fn a_mixed_url_field_needs_a_media_choice_in_either_order() {
+    const MULTI: &str = "multipart/form-data";
+    for types in [format!("{MULTI}, {FORM}"), format!("{FORM}, {MULTI}")] {
+        let content = json!({(FORM): {
+            "schema":{"type":"object","properties":{"v":{"type":"object","properties":{"note":{"type":"string"}}}}},
+            "encoding":{"v":{"contentType":types}}
+        }});
+        let form = json!({"v":{"note":"x"}});
+        let (refusal, sent) = call_form("body", &content, &form, None).await;
+        assert!(sent.is_empty(), "{types} {sent:?}");
+        let refusal = refusal.expect("no selection");
+        assert_eq!(
+            refusal.remedy().target(),
+            "/partMedia/v",
+            "expected to be asked for partMedia for {types}: {refusal}"
+        );
+        assert_eq!(refusal.class(), Some(RefusalClass::CannotBeSent));
+        assert!(refusal.message().unwrap().contains("OA31-078"));
+
+        // Omitting an optional member requires no choice.
+        let (refusal, sent) = call_form("body", &content, &json!({}), None).await;
+        assert!(refusal.is_none(), "{types} {refusal:?}");
+        assert_eq!(sent.len(), 1);
+    }
+}

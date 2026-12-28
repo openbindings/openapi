@@ -221,7 +221,7 @@ impl OpenApiDiagnostic {
         }
     }
 
-    /// The refusal's OA31-135 class when known.
+    /// The refusal's class when known.
     pub fn class(&self) -> Option<RefusalClass> {
         self.refusal().and_then(Refusal::class)
     }
@@ -254,7 +254,7 @@ impl OpenApiDiagnostic {
         self.stopped_hop.as_ref()?.0.as_deref()
     }
 
-    /// Facts about the response that ended the call (OA31-134).
+    /// Facts about the response that ended the call.
     pub fn response(&self) -> Option<&ResponseDiagnostics> {
         self.response.as_ref()
     }

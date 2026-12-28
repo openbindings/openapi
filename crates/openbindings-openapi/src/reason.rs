@@ -4,7 +4,7 @@ use crate::RefusalClass;
 /// One reason: its code, and what holds in every case that gives it.
 pub(crate) struct Reason {
     pub code: &'static str,
-    /// The OA31-135 class, unless the causes of one code have several.
+    /// The refusal class, unless the causes of one code have several.
     pub class: Option<RefusalClass>,
     /// The rule of the kinds that leaves a target out, the first when several decide it.
     /// A reason without one is this implementation's, or names its rule where it arises.

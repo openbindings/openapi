@@ -3044,8 +3044,8 @@ fn profile(
     if query && request_body.is_none() {
         return Err(QUERY_BODY_EXCLUDED.into());
     }
-    // What is malformed comes first: such a binding is unusable, and this one only cannot be
-    // sent (OA31-135).
+    // Report a malformed binding as unusable before reporting a request
+    // that cannot be sent.
     let empty_literal = empty_literal.map(|name| ProfileFailure {
         class: Some(crate::RefusalClass::CannotBeSent),
         rule: Some("OA20-024"),

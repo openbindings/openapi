@@ -158,6 +158,55 @@ pub(crate) fn codings(
 }
 
 impl WholeQuery {
+    /// Only attribute an existing refusal to the missing boundary slot (OA32-030)
+    /// when the client's location and the declared encoding identify the same
+    /// multipart object. Leave schema resolution and other nesting to the client.
+    pub fn multipart_object(
+        &self,
+        name: &str,
+        at: &dynamic_openapi_client::diagnostics::Location,
+    ) -> bool {
+        // A direct object at each step rules out a coding from another applicable
+        // schema, including a reference, composition or pattern property.
+        fn direct_object(schema: &Value) -> bool {
+            schema.get("type").as_ref().and_then(Value::as_str) == Some("object")
+                && schema.members().is_some_and(|mut entries| {
+                    entries.all(|(key, _)| {
+                        matches!(
+                            key,
+                            "type"
+                                | "properties"
+                                | "required"
+                                | "description"
+                                | "title"
+                                | "examples"
+                                | "additionalProperties"
+                        )
+                    })
+                })
+        }
+        let Some(entry) = self.encoding.as_ref().and_then(|e| e.get(name)) else {
+            return false;
+        };
+        entry.location() == *at
+            && entry
+                .members()
+                .is_some_and(|mut entries| entries.all(|(key, _)| key == "contentType"))
+            && entry
+                .get("contentType")
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|media| media.eq_ignore_ascii_case("multipart/form-data"))
+            && self.schema.as_ref().is_some_and(|schema| {
+                direct_object(schema)
+                    && schema
+                        .get("properties")
+                        .and_then(|p| p.get(name))
+                        .as_ref()
+                        .is_some_and(direct_object)
+            })
+    }
+
     /// The first member of `value` whose value its media type does not take, and why: a nested form
     /// is written from an object (OA32-030) and a sequence from an array (OA32-041). Only a string
     /// whose schema declares a `contentEncoding` is its own text.
@@ -1518,12 +1567,20 @@ fn readable(
 pub(crate) struct FormProblem {
     message: &'static str,
     class: Option<RefusalClass>,
+    /// Why changing a supplied value cannot make this encoding available.
+    limit: Option<FormLimit>,
+}
+#[derive(Clone, Copy, Debug)]
+enum FormLimit {
+    Writer(&'static str),
+    Rule(&'static str),
 }
 impl FormProblem {
     const fn new(class: RefusalClass, message: &'static str) -> Self {
         Self {
             message,
             class: Some(class),
+            limit: None,
         }
     }
     pub(crate) fn unresolved(class: Option<RefusalClass>) -> Self {
@@ -1536,6 +1593,7 @@ impl FormProblem {
     pub(crate) fn unread_schema(class: Option<RefusalClass>) -> Self {
         Self {
             class,
+            limit: None,
             message: "its Media Type schema is one this implementation does not read",
         }
     }
@@ -1546,7 +1604,12 @@ impl From<FormProblem> for ValueProblem {
             message: why.message.into(),
             class: why.class,
             limit: None,
-            remedy: None,
+            remedy: why.limit.map(|limit| {
+                Box::new(match limit {
+                    FormLimit::Writer(feature) => crate::Remedy::implementation(feature),
+                    FormLimit::Rule(rule) => crate::Remedy::ruled_limit(rule),
+                })
+            }),
         }
     }
 }
@@ -1623,10 +1686,12 @@ const CONTENT_TYPE_LIST: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
     "its Encoding Object declares a contentType list or range (OA31-078)",
 );
-const NESTED_FORM: FormProblem = FormProblem::new(
-    RefusalClass::NotSupported,
-    "the writer does not support nested form content (OA31-078, OA31-135)",
-);
+const NESTED_FORM_FEATURE: &str = "nested form content";
+const NESTED_FORM: FormProblem = FormProblem {
+    class: Some(RefusalClass::NotSupported),
+    message: "the writer does not support nested form content",
+    limit: Some(FormLimit::Writer(NESTED_FORM_FEATURE)),
+};
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
     "its contentType is a list or range, so the binding's partMedia must choose its type (OA31-078)",
@@ -1902,7 +1967,10 @@ fn member(
             Some(declared) => {
                 let declared = declared.as_str().ok_or(MALFORMED_CONTENT_TYPE)?;
                 let types = media::list(declared);
-                if chosen_media.is_none() && choice_required(&types, multipart) {
+                if chosen_media.is_none()
+                    && (choice_required(&types, multipart)
+                        || (rules.openapi32 && !multipart && mixed_nested_forms(&types)))
+                {
                     return Err(PART_MEDIA_REQUIRED);
                 }
                 let text = chosen_media.unwrap_or_else(|| {
@@ -1924,6 +1992,20 @@ fn member(
                         return Err(lists::NESTED_BOUNDARY);
                     }
                     return Ok(Plan::NestedForm);
+                }
+                // The URL field has no media header for a boundary. The
+                // encoding is excluded even for a writer with nesting support.
+                if rules.openapi32
+                    && !multipart
+                    && let Some(media) = Media::parse(text)
+                    && media.concrete()
+                    && media.kind() == "multipart"
+                {
+                    return Err(FormProblem {
+                        message: "a URL-encoded field cannot declare a multipart boundary (OA32-030)",
+                        class: Some(RefusalClass::Excluded),
+                        limit: Some(FormLimit::Rule("OA32-026")),
+                    });
                 }
                 let kind = content_type(text)?;
                 // The client parses a part's declared media type more strictly than the
@@ -2717,6 +2799,27 @@ fn needs_part_media(types: &[&str]) -> bool {
             .is_some_and(|text| Media::parse(text).is_some_and(|m| m.range()))
 }
 
+/// In a 3.2 URL field, a nested URL form has a representation and multipart
+/// has no place for its boundary. Neither gets a simple content_type here.
+/// The order of those alternatives cannot select one of them (OA31-078).
+fn mixed_nested_forms(types: &[&str]) -> bool {
+    if types.len() < 2 {
+        return false;
+    }
+    let mut form = false;
+    let mut multipart = false;
+    for text in types {
+        if let Some(media) = Media::parse(text).filter(Media::concrete) {
+            form |= media.is("application", "x-www-form-urlencoded");
+            multipart |= media.kind() == "multipart";
+            if form && multipart {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn choice_required(types: &[&str], multipart: bool) -> bool {
     if multipart {
         return needs_part_media(types);
@@ -2906,7 +3009,7 @@ pub(crate) fn query_nested_form(name: &str) -> Stop {
             Message::from(NESTED_FORM.message)
         ),
         NESTED_FORM.class,
-        crate::Remedy::implementation("nested form content"),
+        crate::Remedy::implementation(NESTED_FORM_FEATURE),
     )
 }
 
@@ -4197,13 +4300,13 @@ mod tests {
                 r#"{"contentType":"multipart/form-data"}"#,
                 r#""ok""#,
                 NotSupported,
-                "nested form content (OA31-078, OA31-135)",
+                "the writer does not support nested form content",
             ),
             (
                 r#"{"contentType":"application/x-www-form-urlencoded"}"#,
                 r#""ok""#,
                 NotSupported,
-                "nested form content (OA31-078, OA31-135)",
+                "the writer does not support nested form content",
             ),
         ] {
             let encoding = Value::parse(format!(r#"{{"v":{encoding}}}"#), limits.clone()).unwrap();
@@ -4221,6 +4324,28 @@ mod tests {
                 .expect("form refusal");
                 assert_eq!(error.reason.class, Some(class), "{error:?}");
                 assert!(error.reason.message.contains(cause), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsupported_nested_form_calls_for_a_writer_that_can_send_it() {
+        let limits = Limits::default();
+        let input = JsonValue::parse(r#"{"v":"ok"}"#).unwrap();
+        for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+            let encoding = Value::parse(
+                format!(r#"{{"v":{{"contentType":"{media}"}}}}"#),
+                limits.clone(),
+            )
+            .unwrap();
+            for error in [
+                multipart(input.view(), form(None, Some(&encoding)), &limits).err(),
+                urlencoded(input.view(), form(None, Some(&encoding)), &limits).err(),
+            ] {
+                let reason = error.expect("form refusal").reason;
+                let remedy = reason.remedy.expect("writer limitation");
+                assert_eq!(remedy.kind(), "implementation");
+                assert_eq!(remedy.target(), "nested form content");
             }
         }
     }

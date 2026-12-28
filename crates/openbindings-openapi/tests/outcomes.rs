@@ -639,7 +639,7 @@ async fn a_redirect_that_cannot_be_followed_is_final_whatever_the_ceiling() {
     }
 }
 
-/// What a host was given as one invocation's diagnostics (OA31-134): the origin, status,
+/// What a host was given as one invocation's diagnostics: the origin, status,
 /// `Retry-After` value and content.
 type Given = (String, u16, Option<String>, Option<Vec<u8>>);
 async fn diagnosed(

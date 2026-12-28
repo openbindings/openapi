@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Explain the adapter's pull choices and host diagnostics without citing retired
+  rules. When the writer lacks support for a nested form, the remedy now
+  identifies that limitation. A multipart field in a URL-encoded OpenAPI
+  3.2 body has no place for its boundary. Its refusal now identifies the
+  exclusion and the applicable rule. Neither case changes what is sent.
+
 - Use the SDK at `e4ab1341` in the adapter, examples and Worker harness. Refresh
   the conformance copies from specification revision `d472be80`. The coverage
   notes and two references in the 3.1 format description changed. The request
@@ -828,7 +834,7 @@
 - A concrete path collision names both Paths keys and points to the parameter
   value. An unsendable input refuses before a server or credential question.
   OpenAPI 3.2 references to duplicate schema identifiers refuse only where used
-  (OA31-027, OA31-135, OA32-010, OA32-013).
+  (OA31-027, OA32-010, OA32-013).
 - Hosts can set JSON limits for descriptions, checked source entries and pull
   results apart from the limits on service requests and responses.
 
@@ -959,7 +965,7 @@
 
 - Host refusal classes identify the cause of an unsendable parameter, form or request.
   A body needing a media choice gives `cannotBeSent`; a binding selecting no matching
-  declared media gives `unusable` (OA31-033, OA31-132, OA31-135).
+  declared media gives `unusable` (OA31-033, OA31-132).
 
 - Pull excludes malformed parameter content declarations under OA31-023. When no effective server can be used, the omission names the servers and their causes.
 
@@ -998,7 +1004,7 @@
 
 - A response missing a selected charset names the shorter `responseMedia` to set. An unreadable text charset names OA31-121. Matching parameters stay in the selector (OA31-105).
 
-- Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (OA31-132, OA31-135).
+- Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (OA31-132).
 
 - Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (AL-140).
 

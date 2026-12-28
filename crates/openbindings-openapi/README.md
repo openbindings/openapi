@@ -152,15 +152,19 @@ When the adapter has a reason for failure, the returned error's `Display` gives 
 sentence for people. A context challenge carries its own portable data. Cancellation and
 an absent binding have no adapter diagnostic.
 
+The adapter uses the project's [informative refusal classes](https://github.com/openbindings/spec/blob/d472be80e4d48c2e91e02ab6a1f3135ade236bf2/binding-specs/openapi-3.1/realization.md#refusal-classes).
+These classes and the response diagnostics are for the host. They do not appear in the
+portable error frame.
+
 A host's OpenAPI module can downcast the error to `OpenApiDiagnostic`. Its `refusal()`
-gives the refusal code, `class()` gives the OA31-135 class when known, and `limit()`
+gives the refusal code, `class()` gives the refusal class when known, and `limit()`
 names a bound that stopped the call. The error's `source()` gives the structured client
 diagnostic when the transport or redirect step supplied one. The diagnostic names DNS
 resolution failure, connection refusal or TLS establishment failure when the native
 client identifies the cause. Other connect-stage failures share one sentence.
 
 For an unmapped status or an unreadable final response, `response()` gives the
-OA31-134 facts. For a successful response, `OpenApiDiagnostic::response_reason()`
+response facts. For a successful response, `OpenApiDiagnostic::response_reason()`
 distinguishes malformed JSON (`malformed-json`), a mismatch with declared media
 (`response-media-mismatch`), and a type the description does not declare for that status
 (`response-media-undeclared`). It also says why an `output` or `failure` expression gave no
@@ -238,7 +242,7 @@ A target this implementation has no profile for refuses with the reason a pull g
 out, and says what the pull's report says ([reports](#reports)); a source the adapter cannot
 prepare refuses with its source check code, such as `source-limit`, and the check's message.
 The table lists the refusal codes and the facts each message explains.
-`class()` gives the OA31-135 class when known.
+`class()` gives the refusal class when known.
 
 | Code | What the message names |
 | --- | --- |
@@ -430,7 +434,7 @@ and `conformance-32/` folders beside it for the other editions.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
 destination the answer names, carrying the credentials it supplies. The replay reads each refusal diagnostic from the call that
-produced the frames. It checks the OA31-135 class against the vector when the adapter
+produced the frames. It checks the refusal class against the vector when the adapter
 can identify it. All five classes reach the host.
 
 ### Source data
@@ -1776,9 +1780,9 @@ corpus it passes: no full Swagger 2.0 conformance is claimed.
   listed (OA20-048). A JSON body is the value, a `text/*` body the string itself, and any
   other the octets of a Base64 string. The types of forms count for nothing, and a body is
   never written as a form (OA20-030). An operation that requires a body and lists no other
-  type is not offered (`request-body-form-excluded`). Where `consumes` leaves the type open, a
-  pull writes no `media`. It names the types listed, and offers the operation without an
-  optional body and not at all with a required one (OA20-045). An entry listed twice
+  type is not offered (`request-body-form-excluded`). Where `consumes` leaves the type open,
+  this adapter's pull writes no `media`. It names the types listed and offers the operation
+  without an optional body. It skips the operation if the body is required. An entry listed twice
   counts once, and one that is no media type is passed over beside others. Where it is the only
   entry, a body or form needs the binding's `media`, which then supplies the type (OA20-027).
   When a PATCH
@@ -2250,7 +2254,7 @@ the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disa
 that alternative. When every alternative names an excluded scheme, pull reports
 `excluded` under OA31-098 and OA31-132 (`openbindings.openapi.security-scheme-excluded`).
 At invocation, `security-scheme-excluded` has class `unusable` because the operation
-has no usable security alternative (OA31-100, OA31-135, Q176). A
+has no usable security alternative (OA31-100, Q176). A
 defect a kind rule names disables only its alternative: two credentials at one name of a
 location (header names compared ignoring case), an API key whose name is not a token, a
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), a scheme

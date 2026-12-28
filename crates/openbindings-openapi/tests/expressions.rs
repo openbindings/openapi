@@ -102,7 +102,7 @@ struct Called {
     sent: Vec<(String, String)>,
 }
 impl Called {
-    /// The terminal code, reason, OA31-135 class and sentence of a call with no result.
+    /// The terminal code, reason, refusal class and sentence of a call with no result.
     fn stopped(&self) -> (&str, &str, Option<&str>, &str) {
         let (code, sentence) = self.said.as_ref().expect("a diagnostic");
         let terminal = self.result.as_ref().unwrap_err().code();
@@ -599,6 +599,51 @@ async fn only_an_explicit_transform_discards_a_value_with_a_false_schema() {
                 "{kind} {reply:?} {transform:?}"
             );
             assert_eq!(sent.borrow().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fixed_writer_feature_survives_a_matching_expression_member() {
+    use openbindings_openapi::RefusalClass;
+    let forms = ["multipart/form-data", "application/x-www-form-urlencoded"];
+    let binding = json!({"path":"/accept","method":"post","input":"{'body': parcel}"});
+    for member in ["field", "form", "content"] {
+        let input = json!({"parcel":{(member):{"note":"example"}}}).to_string();
+        for outer in forms {
+            for inner in forms {
+                let api = json!({
+                    "openapi":"3.1.2", "info":{"title":"Forms","version":"1"},
+                    "servers":[{"url": ORIGIN}],
+                    "paths":{"/accept":{"post":{
+                        "requestBody":{"required":true,"content":{(outer):{
+                            "schema":{"type":"object","properties":{(member):{"type":"object","properties":{"note":{"type":"string"}}}}},
+                            "encoding":{(member):{"contentType":inner}}
+                        }}},
+                        "responses":{"200":{"description":"Received"}}
+                    }}}
+                });
+                let sent = Sent::default();
+                let request = sdk::request(KIND_31, &sdk::source_data(&api, None), &binding, None);
+                let (result, why) =
+                    sdk::diagnosed(&answering(json_reply(200, "{}"), &sent), request, &[&input])
+                        .await;
+                assert!(sent.borrow().is_empty(), "{member} {outer} {inner}");
+                assert!(result.is_err(), "{member} {outer} {inner}");
+                let refusal = sdk::openapi(why.as_ref().unwrap()).refusal().unwrap();
+                assert_eq!(refusal.code(), "body-unsendable");
+                assert_eq!(refusal.class(), Some(RefusalClass::NotSupported));
+                assert_eq!(refusal.remedy().kind(), "implementation");
+                let message = refusal.message().unwrap();
+                assert!(message.contains("member at [redacted]"), "{message}");
+                assert!(!message.contains(&format!("/body/{member}")), "{message}");
+                assert!(!message.contains("example"), "{message}");
+                assert_eq!(
+                    refusal.remedy().target(),
+                    "nested form content",
+                    "{member} {outer} {inner}"
+                );
+            }
         }
     }
 }

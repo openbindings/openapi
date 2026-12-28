@@ -90,6 +90,15 @@ impl Remedy {
         }
     }
 
+    /// Borrowed feature labels and rule numbers are fixed in the adapter. Appending a member
+    /// or deriving a target from the request instead gives an owned string.
+    pub(crate) fn fixed_label(&self) -> bool {
+        matches!(
+            (self.kind, &self.target),
+            (Kind::Implementation | Kind::RuledLimit, Cow::Borrowed(_))
+        )
+    }
+
     pub(crate) fn mask_target(&mut self, sensitive: impl Fn(&str) -> bool) {
         while sensitive(&self.target) {
             // Keep the closest addressable ancestor that does not identify the credential.

@@ -2670,7 +2670,7 @@ impl<'a> Projector<'a> {
             properties.push((PAYLOAD_MEMBER.into(), schema.clone()));
         }
         if let Some(form) = &profile.form {
-            // Only the author can choose what the declarations leave open (OA20-045).
+            // This puller leaves the choice of media to the author.
             media = binding
                 .and_then(|b| b.media.clone())
                 .map(std::borrow::Cow::into_owned);
