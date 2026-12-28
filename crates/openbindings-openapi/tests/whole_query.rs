@@ -1832,6 +1832,115 @@ async fn a_query_key_distinguishes_multipart_from_coded_text() {
     .await;
 }
 
+/// A null contributes no pair, but the following item still uses the
+/// reference at index one (OA32-019, OA32-020, OA32-030).
+#[tokio::test]
+async fn a_query_item_after_null_uses_its_referenced_coding() {
+    let context = json!({"security":["sample"],
+        "credentials":{"https://example.test":{"sample":"YQ=="}}});
+    let input = r#"{"querystring":{"filter":{"from":[null,"YWI="]}}}"#;
+    let mut api = multipart_key(&format!("{FORM}, multipart/form-data"));
+    api["components"]["schemas"]["Encoded"] =
+        json!({"type":["string","null"],"contentEncoding":"base64"});
+    api["components"]["schemas"]["Plain"] = json!({"type":["string","null"]});
+    // An uncoded string cannot supply a nested URL form. The same text
+    // with an applicable coding writes one value and supplies the key.
+    for (second, other) in [("Encoded", "Plain"), ("Plain", "Encoded")] {
+        let item = json!({"$ref":format!("#/components/schemas/{second}")});
+        let fallback = json!({"$ref":format!("#/components/schemas/{other}")});
+        let field = &mut api["components"]["schemas"]["Filter"]["properties"]["from"];
+        *field = json!({"type":"array","prefixItems":[{"type":"null"},item],"items":fallback});
+        let expected = if second == "Encoded" {
+            Ok("https://example.test/sales?from=YWI%3D")
+        } else {
+            Err(("input", "/querystring/filter/from"))
+        };
+        check_multipart_key(&api, Some(FORM), input, &context, expected).await;
+        // If every item is omitted, a late key is one string. Neither
+        // the second item's coding nor the fallback applies to it.
+        check_multipart_key(
+            &api,
+            Some("multipart/form-data"),
+            r#"{"querystring":{"filter":{"from":[null,null]}}}"#,
+            &context,
+            Err(("ruledLimit", "OA32-026")),
+        )
+        .await;
+    }
+}
+
+/// The same canonical Base64 does not establish its own coding. An
+/// applicable contentEncoding makes it text in the URL field (OA31-085).
+#[tokio::test]
+async fn a_coded_query_key_can_send_text_with_a_multipart_choice() {
+    let context = json!({"security":["sample"],
+        "credentials":{"https://example.test":{"sample":"YWI="}}});
+    let mut api = multipart_key("application/octet-stream, multipart/form-data");
+    api["components"]["schemas"]["Filter"]["properties"]["from"] =
+        json!({"$ref":"#/components/schemas/Field"});
+    let input = r#"{"querystring":{"filter":{}}}"#;
+    let media = Some("multipart/form-data");
+    api["components"]["schemas"]["Field"] = json!({"type":"string"});
+    check_multipart_key(
+        &api,
+        media,
+        input,
+        &context,
+        Err(("ruledLimit", "OA32-026")),
+    )
+    .await;
+    api["components"]["schemas"]["Field"]["contentEncoding"] = json!("base64");
+    check_multipart_key(
+        &api,
+        media,
+        input,
+        &context,
+        Ok("https://example.test/sales?from=YWI%3D"),
+    )
+    .await;
+}
+
+/// Asking for a credential cannot repair a prohibited member. Without
+/// a configured alternative an anonymous call can omit it (OA31-057, OA31-100).
+#[tokio::test]
+async fn an_impossible_query_key_does_not_prompt_or_prevent_anonymous_access() {
+    let data = json!({"method":"get","path":"/sales",
+        "querystringPartMedia":{"from":"multipart/form-data"}});
+    let input = r#"{"querystring":{"filter":{}}}"#;
+    let mut api = multipart_key("application/octet-stream, multipart/form-data");
+    for anonymous in [false, true] {
+        if anonymous {
+            api["security"] = json!([{"sample":[]},{}]);
+        }
+        let source = sdk::source_data(&api, None);
+        let request = sdk::request(KIND_32, &source, &data, None);
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        // Before input the optional form could still be omitted.
+        assert!(!matches!(
+            sdk::checked_preflight(&provider, &request).unwrap(),
+            openbindings_openapi::Preflight::Refused(_)
+        ));
+        assert!(seen.borrow().is_empty());
+        let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+        let calls = seen.borrow();
+        if anonymous {
+            assert!(result.is_ok() && why.is_none(), "{why:?}");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].method, "GET");
+            assert_eq!(calls[0].target, "https://example.test/sales?");
+            assert!(calls[0].body.is_none());
+        } else {
+            assert!(calls.is_empty());
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let r = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(r.class(), Some(RefusalClass::Excluded));
+            assert_eq!(r.remedy().target(), "OA32-026");
+        }
+    }
+}
+
 /// A common text writer neither makes every value an event stream nor
 /// decides which representation the author meant (OA31-078, OA32-041).
 #[tokio::test]
