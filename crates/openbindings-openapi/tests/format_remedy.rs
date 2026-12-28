@@ -763,3 +763,30 @@ async fn a_multipart_declaration_alone_does_not_prevent_sending_other_fields() {
         assert_pairs("querystring", &sent, vec!["keep=yes".to_owned()]);
     }
 }
+
+#[tokio::test]
+async fn a_mixed_url_field_needs_a_media_choice_in_either_order() {
+    const MULTI: &str = "multipart/form-data";
+    for types in [format!("{MULTI}, {FORM}"), format!("{FORM}, {MULTI}")] {
+        let content = json!({(FORM): {
+            "schema":{"type":"object","properties":{"v":{"type":"object","properties":{"note":{"type":"string"}}}}},
+            "encoding":{"v":{"contentType":types}}
+        }});
+        let form = json!({"v":{"note":"x"}});
+        let (refusal, sent) = call_form("body", &content, &form, None).await;
+        assert!(sent.is_empty(), "{types} {sent:?}");
+        let refusal = refusal.expect("no selection");
+        assert_eq!(
+            refusal.remedy().target(),
+            "/partMedia/v",
+            "expected to be asked for partMedia for {types}: {refusal}"
+        );
+        assert_eq!(refusal.class(), Some(RefusalClass::CannotBeSent));
+        assert!(refusal.message().unwrap().contains("OA31-078"));
+
+        // Omitting an optional member requires no choice.
+        let (refusal, sent) = call_form("body", &content, &json!({}), None).await;
+        assert!(refusal.is_none(), "{types} {refusal:?}");
+        assert_eq!(sent.len(), 1);
+    }
+}
