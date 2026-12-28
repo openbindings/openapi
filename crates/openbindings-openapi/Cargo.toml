@@ -16,11 +16,11 @@ workspace = true
 
 [dependencies]
 openbindings-jsonata = { version = "=0.2.0-alpha.1", path = "../openbindings-jsonata" }
-openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0" }
-openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0" }
-openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0" }
-openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0" }
-openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0" }
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "e4ab134163571de59d07c4f1ec6966b922386e0c" }
+openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "e4ab134163571de59d07c4f1ec6966b922386e0c" }
+openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "e4ab134163571de59d07c4f1ec6966b922386e0c" }
+openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "e4ab134163571de59d07c4f1ec6966b922386e0c" }
+openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "e4ab134163571de59d07c4f1ec6966b922386e0c" }
 dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "ece3145e933bdee43f674022297a8791ceb76bc2", version = "=0.0.0" }
 jsonschema-regex = "=0.58.6"
 regex = "1.13.1"
@@ -38,4 +38,4 @@ futures-core = "0.3.32"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1.53.2", features = ["rt", "macros", "time", "net", "io-util"] }
 dynamic-openapi-client-reqwest = { git = "https://github.com/openbindings/openapi-client", rev = "ece3145e933bdee43f674022297a8791ceb76bc2", version = "=0.0.0" }
-openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "f6d772cc67f1c6652d7b611f0541067fd7d7b5f0" }
+openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "e4ab134163571de59d07c4f1ec6966b922386e0c" }

@@ -1,7 +1,7 @@
 # Conformance corpus provenance
 
 These files are byte-identical to those of `binding-specs/openapi-3.2/conformance/` at OpenBindings
-specification commit `9f8ed3517fee217217d5758e53319e4ff8874823`. `COVERAGE.txt` is this adapter's own.
+specification commit `d472be80e4d48c2e91e02ab6a1f3135ade236bf2`. `COVERAGE.txt` is this adapter's own.
 `README.md` is the specification's account of the corpus, and its relative references refer to the
 specification's repository, not to this folder.
 
