@@ -716,7 +716,7 @@ impl<'a> Native<'a> {
         value.get(field)
     }
 
-    fn supplied_query_form(&self) -> bool {
+    pub(crate) fn supplied_query_form(&self) -> bool {
         self.parameters
             .iter()
             .any(|(at, _, value, _)| *at == "querystring" && value.kind() == JsonKind::Object)
@@ -750,25 +750,118 @@ impl<'a> Native<'a> {
         Ok(())
     }
 
-    /// The only alternative needs a query key. When the call supplies
-    /// the URL form but leaves this field to the key, the same checks
-    /// apply as for a direct string (OA32-014, OA31-098).
+    /// An uncoded sequence always needs an array. If the writer first rejected
+    /// the elected key's text, changing that text cannot help (OA32-041).
+    pub(crate) fn check_rejected_query_key(
+        &self,
+        diagnostic: &dynamic_openapi_client::Diagnostic,
+        profile: &Profile,
+        sources: &crate::security::CredentialSources<'_>,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut crate::form::QueryRead<'_>,
+    ) -> Result<(), Stop> {
+        use crate::diagnostics::{Code, DiagnosticContext, DiagnosticReason};
+        use dynamic_openapi_client::form::FormReason;
+        if profile.kind == Kind::OpenApi32
+            && profile.distinct.len() > 1
+            && diagnostic.query_form_credential() == Some(true)
+            && diagnostic.code() == Code::UnsupportedValue
+            && matches!(
+                diagnostic.reason(),
+                Some(DiagnosticReason::Form(FormReason::ValueShape))
+            )
+            && let Some(DiagnosticContext::FormField {
+                name, item: None, ..
+            }) = diagnostic.context()
+            && self.supplied_query_form()
+            && let Some(form) = &profile.whole_query
+            && let Some(schemes) = profile.shared_keys.get(&("querystring", name.to_string()))
+            && sources.supplies(schemes)
+            && !crate::binding::part_choice(parts, name).is_some_and(|choice| choice.nested())
+            && form.sequence_field(name, parts)
+        {
+            let unique = match schemes.as_slice() {
+                [key] => Some(key.as_str()),
+                _ => None,
+            };
+            Self::check_key_value(form, name, unique, parts, reading)?;
+        }
+        Ok(())
+    }
+
+    /// Before asking for context, check a missing field only when every
+    /// answer would still need to supply it as text (OA31-057, OA32-014).
+    /// Do not elect an alternative or remove any choices here.
     pub(crate) fn check_nested_query_key(
         &self,
         profile: &Profile,
         emitted: &crate::security::SuppliedFields,
+        explicit_choice: Option<usize>,
         parts: Option<JsonRef<'_>>,
         reading: &mut crate::form::QueryRead<'_>,
     ) -> Result<(), Stop> {
         // Use the same distinct scheme sets as election (OA31-097).
-        let (Some(form), [index]) = (&profile.whole_query, profile.distinct.as_slice()) else {
+        let Some(form) = &profile.whole_query else {
+            return Ok(());
+        };
+        let choices = explicit_choice.as_slice();
+        let choices = if choices.is_empty() {
+            profile.distinct.as_slice()
+        } else {
+            choices
+        };
+        if profile.security_failure.is_some() || choices.is_empty() || !self.supplied_query_form() {
+            return Ok(());
+        }
+        let [index] = choices else {
+            // Count alternatives, not aliases. Index each scheme once, then
+            // visit the requirements in each distinct set once. An anonymous
+            // alternative or one needing another field can defeat the proof.
+            let mut names = BTreeMap::new();
+            for ((location, name), schemes) in &profile.shared_keys {
+                reading.active()?;
+                if *location == "querystring" {
+                    for key in schemes {
+                        reading.active()?;
+                        if !emitted.keys.contains(key) && !emitted.open.contains(key) {
+                            names.insert(key, name);
+                        }
+                    }
+                }
+            }
+            if names.is_empty() {
+                return Ok(());
+            }
+            let mut counts = BTreeMap::new();
+            for &i in choices {
+                reading.active()?;
+                let alternative = &profile.security[i];
+                if alternative.defective || alternative.schemes.is_empty() {
+                    return Ok(());
+                }
+                for (key, family) in &alternative.schemes {
+                    reading.active()?;
+                    if matches!(family, crate::security::Family::Key("query"))
+                        && let Some(&name) = names.get(key)
+                    {
+                        let (last, count) = counts.entry(name).or_insert((None, 0usize));
+                        if *last != Some(i) {
+                            *last = Some(i);
+                            *count += 1;
+                        }
+                    }
+                }
+            }
+            for (name, (_, count)) in counts {
+                reading.active()?;
+                if count == choices.len() {
+                    Self::check_key_value(form, name, None, parts, reading)?;
+                }
+            }
             return Ok(());
         };
         let alternative = &profile.security[*index];
-        if profile.security_failure.is_some()
-            || alternative.defective
-            || !self.supplied_query_form()
-        {
+        if alternative.defective {
             return Ok(());
         }
         for ((location, name), schemes) in &profile.shared_keys {
@@ -837,7 +930,7 @@ impl<'a> Native<'a> {
             )
         } else {
             message!(
-                "The API keys sharing query form member {:?} can supply only text. No applicable contentEncoding was found for the string. {} A different key value cannot change its type.",
+                "An API key can supply only text for query form member {:?}. No applicable contentEncoding was found for the string. {} A different key value cannot change its type.",
                 name,
                 Message::from(why)
             )
