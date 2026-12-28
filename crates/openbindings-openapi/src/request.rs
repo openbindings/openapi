@@ -731,8 +731,7 @@ impl<'a> Native<'a> {
             return Ok(());
         };
         let alternative = &profile.security[*index];
-        if parts.is_some()
-            || profile.security_failure.is_some()
+        if profile.security_failure.is_some()
             || alternative.defective
             || !self
                 .parameters
@@ -743,26 +742,47 @@ impl<'a> Native<'a> {
         }
         for ((location, name), schemes) in &profile.shared_keys {
             reading.active()?;
-            let [key] = schemes.as_slice() else { continue };
-            if *location == "querystring"
-                && matches!(
-                    alternative.schemes.get(key),
+            // Part choices are per member. A choice on another field
+            // cannot change the representation of this one.
+            if *location != "querystring" || parts.is_some_and(|p| p.get(name).is_some()) {
+                continue;
+            }
+            // Aliases share one wire field (OA31-098). Direct input
+            // supplies the entire group regardless of the alias used.
+            let mut required = schemes.iter().filter(|key| {
+                matches!(
+                    alternative.schemes.get(*key),
                     Some(crate::security::Family::Key("query"))
                 )
-                && !emitted.keys.contains(key)
-                && !emitted.open.contains(key)
-                && form.nested_url_object(name, reading)?
+            });
+            let Some(key) = required.next() else {
+                continue;
+            };
+            if emitted.keys.contains(key)
+                || emitted.open.contains(key)
+                || !form.nested_url_object(name, reading)?
             {
-                return Err(refused_because(
-                    "credential-unsendable",
-                    message!(
-                        "The API key for security scheme {:?} can supply only text for query form member {:?}. No applicable contentEncoding was found for the string. This nested URL form needs an object (OA32-030). A different key value cannot change its type.",
-                        crate::needs::display_uri(key),
-                        name
-                    ),
-                    Remedy::ruled_limit("OA32-030").stated(),
-                ));
+                continue;
             }
+            // The rule applies to the field regardless of which alias
+            // supplies it. Avoid naming a particular alias.
+            let reason = if required.next().is_some() {
+                message!(
+                    "The API keys sharing query form member {:?} can supply only text. No applicable contentEncoding was found for the string. This nested URL form needs an object (OA32-030). A different key value cannot change its type.",
+                    name
+                )
+            } else {
+                message!(
+                    "The API key for security scheme {:?} can supply only text for query form member {:?}. No applicable contentEncoding was found for the string. This nested URL form needs an object (OA32-030). A different key value cannot change its type.",
+                    crate::needs::display_uri(key),
+                    name
+                )
+            };
+            return Err(refused_because(
+                "credential-unsendable",
+                reason,
+                Remedy::ruled_limit("OA32-030").stated(),
+            ));
         }
         Ok(())
     }
