@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Use the SDK at `e4ab1341` in the adapter, examples and Worker harness. Refresh
+  the conformance copies from specification revision `d472be80`. The coverage
+  notes and two references in the 3.1 format description changed. The request
+  and response cases are unchanged.
+
 - Send an OpenAPI 3.2 body or `content` parameter that is a sequence of items: JSON Lines, NDJSON,
   JSON text sequences and event streams (OA32-041). The value is an array of the items. Each was
   refused as not implemented. Pull offers it.
