@@ -736,6 +736,8 @@ async fn deeper_url_fields_do_not_need_a_multipart_boundary() {
     let (refusal, sent) = call_form("querystring", &content, &value, None).await;
     assert!(sent.is_empty(), "{sent:?}");
     let refusal = refusal.expect("OA32-026 excludes nesting below the first level");
+    assert!(refusal.class().is_none(), "{refusal}");
+    assert_eq!(refusal.remedy().target(), "whole-query field encoding");
     let message = refusal.message().unwrap();
     assert!(message.contains("outer"), "{message}");
     for claim in ["boundary", "multipart", "Use an implementation"] {

@@ -28,8 +28,21 @@ pub fn check_class(why: &Refusal) {
                 )
             })
         });
+    // Several distinct field encoding failures arrive with the same
+    // client reason. The exact cause and hence the class can be unknown.
+    let query_encoding = why.code() == "body-unsendable"
+        && why.remedy().kind() == "implementation"
+        && why.remedy().target() == "whole-query field encoding"
+        && why.message_spans().is_some_and(|spans| {
+            matches!(
+                spans.first(),
+                Some(MessageSpan::Fixed(
+                    "This client cannot encode the whole-query member "
+                ))
+            )
+        });
     assert!(
-        why.class().is_some() || UNCLASSED.contains(&why.code()) || unread_schema,
+        why.class().is_some() || UNCLASSED.contains(&why.code()) || unread_schema || query_encoding,
         "unclassed refusal: {why}"
     );
 }
