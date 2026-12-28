@@ -2262,9 +2262,10 @@ fn refused_constant(
     let exact = !native.stand_in(profile, &stand_ins) && profile.shared_keys.is_empty();
     let (cancel, _relay) = crate::relay(control);
     let input = unit.operation.request().cancellation(cancel.clone());
+    let mut reading = crate::form::QueryRead::new(&p.document, limits, control, &cancel);
     let (mut input, _) = request::parameter_fields(
         &native,
-        &p.document,
+        &mut reading,
         profile,
         limits,
         control,
@@ -2552,9 +2553,11 @@ fn prepare_request<T>(
             native.accept = request::client_value(&text, &options.limits).ok();
         }
         let input = unit.operation.request().cancellation(cancellation.clone());
+        let mut reading =
+            crate::form::QueryRead::new(&p.document, &options.limits, control, cancellation);
         let (mut input, mut totals) = request::parameters(
             &native,
-            &p.document,
+            &mut reading,
             profile,
             &options.limits,
             control,
@@ -2652,14 +2655,21 @@ fn prepare_request<T>(
         if let Some(accept) = accept {
             input = input.header(accept);
         }
+        // Keep existing refusals, including the path probes, ahead of a
+        // field that rules out both sending and asking for more context.
+        let mut check_query = || {
+            native.check_nested_query_key(profile, &emitted, data.query_part_media, &mut reading)
+        };
         let elected = match destination(&p, profile, &supplied, options) {
             Ok(server) => server,
             Err(stop) => {
-                if asks_for_context(&stop)
-                    && let Err(diagnostic) = input.base_url(UNCHOSEN_SERVER).prepare()
-                    && input_refusal(&diagnostic, false)
-                {
-                    return Err(unpreparable(&diagnostic, &native, &data, profile));
+                if asks_for_context(&stop) {
+                    if let Err(diagnostic) = input.base_url(UNCHOSEN_SERVER).prepare()
+                        && input_refusal(&diagnostic, false)
+                    {
+                        return Err(unpreparable(&diagnostic, &native, &data, profile));
+                    }
+                    check_query()?;
                 }
                 return Err(stop);
             }
@@ -2692,16 +2702,20 @@ fn prepare_request<T>(
         let selected = match selected {
             Ok(selected) => selected,
             Err(stop) => {
-                if asks_for_context(&stop)
-                    && let Err(error) = input.prepare()
-                    && input_refusal(&error, true)
-                {
-                    // A credential cannot repair a path that selects another operation.
-                    return Err(unpreparable(&error, &native, &data, profile));
+                if asks_for_context(&stop) {
+                    if let Err(error) = input.prepare()
+                        && input_refusal(&error, true)
+                    {
+                        // A credential cannot repair a path that selects another operation.
+                        return Err(unpreparable(&error, &native, &data, profile));
+                    }
+                    check_query()?;
                 }
                 return Err(stop);
             }
         };
+        check_query()?;
+        let sources = selected.header_sources(profile);
         input = selected.apply(input);
         // The client refuses a request it cannot build within its limits or from what it was
         // given.
@@ -2716,13 +2730,18 @@ fn prepare_request<T>(
         if let Some(header) = prepared.headers().iter().find(|h| {
             profile.declares("header", h.name()) && !request::ascii_field_value(h.value())
         }) {
-            let lower = header.name().to_ascii_lowercase();
-            let name = profile.declared_name("header", &lower);
+            let slot = ("header", header.name().to_ascii_lowercase());
+            let name = profile.declared_name(slot.0, &slot.1);
+            let remedy = profile
+                .shared_keys
+                .get(&slot)
+                .and_then(|schemes| sources.remedy(schemes, &destination.canonical))
+                .unwrap_or_else(|| native.parameter_remedy("header", Some(name)));
             return Err(request::value_problem(
                 "header",
                 name,
                 request::FIELD_VALUE.into(),
-                native.parameter_remedy("header", Some(name)),
+                remedy,
             ));
         }
         check_serialized_target(prepared.target(), &native)?;
@@ -3843,15 +3862,9 @@ fn unbuildable_where(
             "an item or member holds ., the delimiter of the label style (OA31-067)".into(),
             native.parameter_remedy("path", Some(name)),
         ),
-        (_, Some(Why::ConflictingCredentials { first, second })) => refused_because(
-            "credential-collision",
-            message!(
-                "The credentials {:?} and {:?} must hold the same value (OA31-098).",
-                first,
-                second
-            ),
-            Remedy::context("/credentials"),
-        ),
+        (_, Some(Why::ConflictingCredentials { first, second })) => {
+            security::credential_collision(first, second)
+        }
         (context, Some(Why::ArrayFormatRequired { field })) => {
             let location = match context {
                 Some(At::Parameter {

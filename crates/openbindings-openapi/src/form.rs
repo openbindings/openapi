@@ -157,6 +157,49 @@ pub(crate) fn codings(
     Ok(codings)
 }
 
+/// One coding budget and pattern cache per whole query, including
+/// strings supplied after the direct fields have been checked.
+pub(crate) struct QueryRead<'a> {
+    reader: crate::form_schema::Reader<'a>,
+    work: SchemaWork,
+}
+
+impl<'a> QueryRead<'a> {
+    pub fn new(
+        document: &'a Document,
+        limits: &'a Limits,
+        control: &'a dyn openbindings::WorkControl,
+        cancellation: &'a dynamic_openapi_client::Cancellation,
+    ) -> Self {
+        Self {
+            reader: crate::form_schema::Reader {
+                control,
+                ..lists::reader(document, limits, cancellation)
+            },
+            work: SchemaWork::new(limits),
+        }
+    }
+
+    pub fn active(&self) -> Result<(), Stop> {
+        if self.reader.control.is_cancelled() || self.reader.cancellation.is_cancelled() {
+            return Err(openbindings_invocation::InvocationError::cancelled().into());
+        }
+        Ok(())
+    }
+
+    fn coded(&mut self, query: &WholeQuery, steps: &[Step]) -> Result<bool, crate::Error> {
+        if let [Step::Member(name)] = steps
+            && query.bare_nested_url(name)
+        {
+            return self
+                .reader
+                .nested_query_coded(query.schema.as_ref(), steps, &mut self.work);
+        }
+        self.reader
+            .coded([query.schema.as_ref(), None], steps, None, &mut self.work)
+    }
+}
+
 impl WholeQuery {
     /// Only attribute an existing refusal to the missing boundary slot (OA32-030)
     /// when the client's location and the declared encoding identify the same
@@ -207,6 +250,42 @@ impl WholeQuery {
             })
     }
 
+    fn bare_nested_url(&self, name: &str) -> bool {
+        self.encoding
+            .as_ref()
+            .and_then(|e| e.get(name))
+            .is_some_and(|entry| {
+                entry
+                    .members()
+                    .is_some_and(|mut entries| entries.all(|(key, _)| key == "contentType"))
+                    && entry
+                        .get("contentType")
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .is_some_and(|media| {
+                            media.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                        })
+            })
+    }
+
+    /// A key supplies one string, never an array item. Use the same
+    /// effective coding as a direct string. Keep the check confined to a
+    /// bare nested URL form with no other encoding settings.
+    pub fn nested_url_object(&self, name: &str, reading: &mut QueryRead<'_>) -> Result<bool, Stop> {
+        if !self.bare_nested_url(name) {
+            return Ok(false);
+        }
+        let coded = reading.coded(self, &[Step::Member(name.to_owned())]);
+        reading.active()?;
+        match coded {
+            Ok(coded) => Ok(!coded),
+            Err(error) => Err(match error.refusal() {
+                Some(reason) => Stop::Refused(reason),
+                None => openbindings_invocation::InvocationError::cancelled().into(),
+            }),
+        }
+    }
+
     /// The first member of `value` whose value its media type does not take, and why: a nested form
     /// is written from an object (OA32-030) and a sequence from an array (OA32-041). Only a string
     /// whose schema declares a `contentEncoding` is its own text.
@@ -214,12 +293,8 @@ impl WholeQuery {
         &self,
         value: JsonRef<'a>,
         parts: Option<JsonRef<'_>>,
-        document: &Document,
-        limits: &Limits,
+        reading: &mut QueryRead<'_>,
     ) -> Option<(Cow<'a, str>, ValueProblem)> {
-        let cancellation = Default::default();
-        let reader = lists::reader(document, limits, &cancellation);
-        let mut work = SchemaWork::new(limits);
         value.members()?.find_map(|member| {
             let name = member.name.as_str()?;
             let entry = self.encoding.as_ref()?.get(&name)?;
@@ -240,8 +315,7 @@ impl WholeQuery {
                             .into_iter()
                             .chain(item.map(Step::Item))
                             .collect();
-                        let whole = [self.schema.as_ref(), None];
-                        match reader.coded(whole, &steps, None, &mut work) {
+                        match reading.coded(self, &steps) {
                             Ok(true) => None,
                             Ok(false) if sequence => Some(sequence_field(false)),
                             Ok(false) => Some(FORM_STRING.into()),

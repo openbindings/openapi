@@ -3,8 +3,8 @@
 //! are read. The reduced copy of a form's schema is written from this too, and leaves out what
 //! lies further in.
 use super::{
-    ALL, DEFECT, Issue, Position, Reader, SchemaIssue, TYPE_NAMES, UNSUPPORTED, type_bit,
-    type_index,
+    ALL, DEFECT, Issue, Position, Reader, References, SchemaIssue, TYPE_NAMES, UNSUPPORTED,
+    type_bit, type_index,
 };
 use crate::{Error, analysis, form::indexed, projection::J};
 use dynamic_openapi_client::{Limits, exact::Value, graph::ReferenceKind};
@@ -145,8 +145,30 @@ impl Reader<'_> {
         {
             return Ok(true);
         }
+        self.schema_coded(whole, each, steps, shared, References::Form)
+    }
+
+    /// Read the coding of a nested URL form member in the whole query.
+    pub fn nested_query_coded(
+        &self,
+        whole: Option<&Value>,
+        steps: &[Step],
+        shared: &mut SchemaWork,
+    ) -> Result<bool, Error> {
+        self.schema_coded(whole, None, steps, shared, References::NestedQueryCoding)
+    }
+
+    fn schema_coded(
+        &self,
+        whole: Option<&Value>,
+        each: Option<&Value>,
+        steps: &[Step],
+        shared: &mut SchemaWork,
+        references: References,
+    ) -> Result<bool, Error> {
         let mut search = Search {
             reader: self,
+            references,
             shared,
             position: Position::Body,
             reading: BTreeSet::new(),
@@ -176,6 +198,7 @@ impl Reader<'_> {
         };
         let reduced = Search {
             reader: self,
+            references: References::Form,
             shared: &mut shared,
             position: Position::Property,
             reading: BTreeSet::new(),
@@ -295,6 +318,7 @@ fn own_types(schema: &Value) -> Result<Option<u8>, Issue> {
 
 struct Search<'a> {
     reader: &'a Reader<'a>,
+    references: References,
     shared: &'a mut SchemaWork,
     position: Position,
     /// The schemas being read, which say nothing more where a cycle reaches them again.
@@ -373,7 +397,12 @@ impl Search<'_> {
         let (mut all, mut any) = (Vec::new(), found.any.clone());
         let (mut pending, mut seen) = (found.all.clone(), BTreeSet::new());
         while let Some(next) = pending.pop() {
-            for part in (self.reader).chain(&next, self.position, &mut self.shared.work)? {
+            for part in self.reader.reference_chain(
+                &next,
+                self.position,
+                &mut self.shared.work,
+                self.references,
+            )? {
                 let site = site(&part);
                 if self.reading.contains(&site) {
                     self.again = true;

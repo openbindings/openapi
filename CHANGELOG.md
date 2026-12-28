@@ -2,6 +2,20 @@
 
 ## Working draft
 
+- When an elected API key supplies a JSON header parameter, use the
+  parameter's JSON encoding before checking the field bytes. A line
+  break in a JSON string becomes escaped data (OA31-071, OA31-098).
+- Refuse a known invalid or conflicting shared header before asking
+  for a separate credential that cannot fix it. Direct input can still
+  replace that header. Mask URI query values in the names shown when
+  two credentials disagree.
+
+- Refuse a credential of the wrong type for an effective security scheme at
+  the destination even when a parameter supplies the field (OA31-127).
+  Previously such a request could be sent after preflight had refused it.
+  A parameter still replaces a credential of the correct type. The adapter
+  does not compare or send the replaced value (OA31-098).
+
 - Explain the adapter's pull choices and host diagnostics without citing retired
   rules. When the writer lacks support for a nested form, the remedy now
   identifies that limitation. A multipart field in a URL-encoded OpenAPI
