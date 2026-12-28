@@ -919,6 +919,17 @@ impl<'a> Native<'a> {
                 "This nested URL form needs an object (OA32-030).",
                 "OA32-030",
             ),
+            QueryShape::Multipart => {
+                return Err(crate::stop::classified(
+                    "body-unsendable",
+                    message!(
+                        "The whole-query member {:?} cannot be sent: a URL-encoded field cannot declare a multipart boundary (OA32-030).",
+                        name
+                    ),
+                    crate::RefusalClass::Excluded,
+                    Remedy::ruled_limit("OA32-026"),
+                ));
+            }
             QueryShape::Sequence => ("This sequence needs an array (OA32-041).", "OA32-041"),
         };
         let reason = if let Some(key) = unique {
