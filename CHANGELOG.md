@@ -3,9 +3,10 @@
 ## Working draft
 
 - Explain the adapter's pull choices and host diagnostics without citing retired
-  rules. When the writer cannot send a nested form, the remedy now calls
-  for an implementation that supports it. The notice still identifies
-  the member, and the refusal code and class stay the same.
+  rules. When the writer lacks support for a nested form, the remedy now
+  identifies that limitation. A multipart field in a URL-encoded OpenAPI
+  3.2 body has no place for its boundary. Its refusal now identifies the
+  exclusion and the applicable rule. Neither case changes what is sent.
 
 - Use the SDK at `e4ab1341` in the adapter, examples and Worker harness. Refresh
   the conformance copies from specification revision `d472be80`. The coverage

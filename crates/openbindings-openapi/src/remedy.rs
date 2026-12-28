@@ -90,12 +90,12 @@ impl Remedy {
         }
     }
 
-    /// A borrowed feature label is fixed in the adapter. Appending a member
+    /// Borrowed feature labels and rule numbers are fixed in the adapter. Appending a member
     /// or deriving a target from the request instead gives an owned string.
-    pub(crate) fn fixed_feature(&self) -> bool {
+    pub(crate) fn fixed_label(&self) -> bool {
         matches!(
             (self.kind, &self.target),
-            (Kind::Implementation, Cow::Borrowed(_))
+            (Kind::Implementation | Kind::RuledLimit, Cow::Borrowed(_))
         )
     }
 

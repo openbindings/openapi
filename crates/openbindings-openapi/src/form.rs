@@ -1518,16 +1518,20 @@ fn readable(
 pub(crate) struct FormProblem {
     message: &'static str,
     class: Option<RefusalClass>,
-    /// A feature missing from the writer. Changing the member's value
-    /// cannot make that feature available.
-    implementation: Option<&'static str>,
+    /// Why changing a supplied value cannot make this encoding available.
+    limit: Option<FormLimit>,
+}
+#[derive(Clone, Copy, Debug)]
+enum FormLimit {
+    Writer(&'static str),
+    Rule(&'static str),
 }
 impl FormProblem {
     const fn new(class: RefusalClass, message: &'static str) -> Self {
         Self {
             message,
             class: Some(class),
-            implementation: None,
+            limit: None,
         }
     }
     pub(crate) fn unresolved(class: Option<RefusalClass>) -> Self {
@@ -1540,7 +1544,7 @@ impl FormProblem {
     pub(crate) fn unread_schema(class: Option<RefusalClass>) -> Self {
         Self {
             class,
-            implementation: None,
+            limit: None,
             message: "its Media Type schema is one this implementation does not read",
         }
     }
@@ -1551,9 +1555,12 @@ impl From<FormProblem> for ValueProblem {
             message: why.message.into(),
             class: why.class,
             limit: None,
-            remedy: why
-                .implementation
-                .map(|feature| Box::new(crate::Remedy::implementation(feature))),
+            remedy: why.limit.map(|limit| {
+                Box::new(match limit {
+                    FormLimit::Writer(feature) => crate::Remedy::implementation(feature),
+                    FormLimit::Rule(rule) => crate::Remedy::ruled_limit(rule),
+                })
+            }),
         }
     }
 }
@@ -1634,7 +1641,7 @@ const NESTED_FORM_FEATURE: &str = "nested form content";
 const NESTED_FORM: FormProblem = FormProblem {
     class: Some(RefusalClass::NotSupported),
     message: "the writer does not support nested form content",
-    implementation: Some(NESTED_FORM_FEATURE),
+    limit: Some(FormLimit::Writer(NESTED_FORM_FEATURE)),
 };
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::CannotBeSent,
@@ -1933,6 +1940,20 @@ fn member(
                         return Err(lists::NESTED_BOUNDARY);
                     }
                     return Ok(Plan::NestedForm);
+                }
+                // The URL field has no media header for a boundary. The
+                // encoding is excluded even for a writer with nesting support.
+                if rules.openapi32
+                    && !multipart
+                    && let Some(media) = Media::parse(text)
+                    && media.concrete()
+                    && media.kind() == "multipart"
+                {
+                    return Err(FormProblem {
+                        message: "a URL-encoded field cannot declare a multipart boundary (OA32-030)",
+                        class: Some(RefusalClass::Excluded),
+                        limit: Some(FormLimit::Rule("OA32-026")),
+                    });
                 }
                 let kind = content_type(text)?;
                 // The client parses a part's declared media type more strictly than the
