@@ -23,6 +23,8 @@ enum Kind {
     Input,
     /// An input value that is missing, not wrong.
     MissingInput,
+    /// The operation may rule out changing this input to match the binding.
+    EncodedQueryInput,
     RuledLimit,
     ImplementationLimit,
     Implementation,
@@ -84,7 +86,7 @@ impl Remedy {
             Kind::BindingData => "bindingData",
             Kind::ObiDocument => "obiDocument",
             Kind::Context => "context",
-            Kind::Input | Kind::MissingInput => "input",
+            Kind::Input | Kind::MissingInput | Kind::EncodedQueryInput => "input",
             Kind::RuledLimit => "ruledLimit",
             Kind::ImplementationLimit => "implementationLimit",
             Kind::Implementation => "implementation",
@@ -150,6 +152,14 @@ impl Remedy {
         self
     }
 
+    /// A constant keeps its binding pointer and the usual binding correction.
+    pub(crate) fn encoded_query(mut self) -> Self {
+        if self.kind == Kind::Input {
+            self.kind = Kind::EncodedQueryInput;
+        }
+        self
+    }
+
     pub(crate) fn limit_setting(&self) -> Option<&'static str> {
         match (self.kind, &self.target) {
             (Kind::ImplementationLimit, Cow::Borrowed(setting)) => Some(*setting),
@@ -179,6 +189,10 @@ impl Remedy {
             Kind::ObiDocument => ("Correct the OBI document at ", "."),
             Kind::Context => ("Set context at ", "."),
             Kind::Input => ("Correct the invocation input at ", "."),
+            Kind::EncodedQueryInput => (
+                "Check ",
+                ". If no encoding fits the operation, review the binding.",
+            ),
             Kind::MissingInput => ("Give it a value in the invocation input at ", "."),
             Kind::RuledLimit => ("Keep the request within ", "."),
             Kind::ImplementationLimit => ("Reduce the work or raise ", "."),

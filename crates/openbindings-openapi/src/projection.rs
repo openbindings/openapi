@@ -63,6 +63,8 @@ enum Values {
     Boolean,
     Number,
     Integer,
+    /// A number under text parameter content, including an integer (OA31-063).
+    TextNumber,
     String,
     Array,
     Object,
@@ -78,7 +80,7 @@ impl Values {
         match self {
             Self::Null | Self::OctetNull => ("null", ValueKind::Null),
             Self::Boolean => ("boolean", ValueKind::Boolean),
-            Self::Number => ("number", ValueKind::Number),
+            Self::Number | Self::TextNumber => ("number", ValueKind::Number),
             Self::Integer => ("integer", ValueKind::Number),
             Self::String => ("string", ValueKind::String),
             Self::Array | Self::OctetNullItem => ("array", ValueKind::Array),
@@ -86,6 +88,9 @@ impl Values {
         }
     }
 }
+/// A text parameter can carry 7 even when one conjunct requires a number and
+/// another requires an integer. Test those overlapping types together.
+const TEXT_PARAMETER: [Values; 3] = [Values::String, Values::Boolean, Values::TextNumber];
 /// The values a style can write as one text.
 const SCALARS: [Values; 4] = [
     Values::String,
@@ -1761,16 +1766,20 @@ impl<'a> Projector<'a> {
                             })
                             .and_then(|v| v.as_bool())
                             == Some(true) => {}
-                "required" => match required(&member, &removed) {
+                // In a modern match test, a marked property's presence can
+                // select or exclude a branch or change the number of matches.
+                // Keep its requirement even when suppressing its samples.
+                "required" => match required(&member, |key| {
+                    (thirty || matches!(side, Side::Request | Side::Response))
+                        && removed.contains(key)
+                }) {
                     // A list the side's removals empty is left out.
                     Some(J::Arr(names)) if names.is_empty() && !removed.is_empty() => {}
                     written => members.extend(written.map(|names| (name.into(), names))),
                 },
                 "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
-                    let nested = if matches!(name, "not" | "if")
-                        || (name == "contains" && value.get("maxContains").is_some())
-                    {
+                    let nested = if matches!(name, "not" | "if" | "contains") {
                         side.predicate()
                     } else {
                         side
@@ -1841,7 +1850,7 @@ impl<'a> Projector<'a> {
                         if name == "oneOf" && !self.loss(&item, resource, Reach::Assertions)? {
                             known.push(written.len());
                         }
-                        let nested = if name == "oneOf" {
+                        let nested = if name == "oneOf" || (!thirty && name == "anyOf") {
                             side.predicate()
                         } else {
                             side
@@ -3380,6 +3389,10 @@ impl<'a> Projector<'a> {
         *work -= 1;
         let reference = schema.get("$ref").is_some();
         let (name, kind) = values.typed();
+        let admits = |ty: &Value| {
+            ty.as_str() == Some(name)
+                || (values == Values::TextNumber && ty.as_str() == Some("integer"))
+        };
         let matches = |v: &Value| {
             v.kind() == kind
                 && (values != Values::EmptyObject || v.members().is_some_and(|m| m.len() == 0))
@@ -3391,10 +3404,10 @@ impl<'a> Projector<'a> {
                     !(self.kind.draft4_subset()
                         && name == "null"
                         && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
-                        && ty.as_str() != Some(name)
+                        && !admits(&ty)
                         && !ty
                             .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+                            .is_some_and(|mut names| names.any(|n| admits(&n)))
                 })
                 || values == Values::EmptyObject
                     && (schema
@@ -3840,7 +3853,7 @@ impl<'a> Projector<'a> {
                                     if matches!(
                                         content.representation,
                                         analysis::Representation::Text { .. }
-                                    ) && self.excludes(&schema, Values::String)?
+                                    ) && self.excludes_all(&schema, &TEXT_PARAMETER)?
                                     {
                                         own.unread = true;
                                         own.needs.text_parameter(&schema.location().pointer);
@@ -4019,6 +4032,11 @@ impl<'a> Projector<'a> {
                 .flat_map(|h| h.members().into_iter().flatten())
             {
                 check(self.control)?;
+                // The OpenAPI 3.x Response Object ignores this declaration. The
+                // response view still exposes a Content-Type field received on the wire.
+                if self.kind != Kind::Swagger20 && name.eq_ignore_ascii_case("Content-Type") {
+                    continue;
+                }
                 if name.eq_ignore_ascii_case("Set-Cookie") {
                     set_cookie = true;
                     continue;
@@ -4978,12 +4996,12 @@ fn type_value(member: &Value, nullable: bool) -> Option<J> {
 }
 /// A `required` list without the removed properties and repeats. `None` when it is not a
 /// list of strings.
-fn required(member: &Value, removed: &BTreeSet<String>) -> Option<J> {
+fn required(member: &Value, remove: impl Fn(&str) -> bool) -> Option<J> {
     let mut seen = BTreeSet::new();
     let mut names = Vec::new();
     for item in member.elements()? {
         let name = item.as_str()?;
-        if !removed.contains(name) && seen.insert(name.to_owned()) {
+        if !remove(name) && seen.insert(name.to_owned()) {
             names.push(J::Str(name.to_owned()));
         }
     }
@@ -4998,7 +5016,7 @@ fn admitted(name: &str, value: &Value, thirty: bool) -> bool {
     let boolean = || value.kind() == ValueKind::Boolean;
     match name {
         "type" => type_value(value, false).is_some(),
-        "required" => required(value, &BTreeSet::new()).is_some(),
+        "required" => required(value, |_| false).is_some(),
         "patternProperties" => value.members().is_some_and(|mut members| {
             members.all(|(pattern, _)| unicode_pattern(pattern, thirty).is_some())
         }),

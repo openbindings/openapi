@@ -396,6 +396,60 @@ async fn a_chain_of_hops_follows_each_location_in_turn() {
 }
 
 #[tokio::test]
+async fn redirect_limits_belong_to_the_host_and_never_authorize_a_retry() {
+    use openbindings_openapi::{KIND_20, KIND_32};
+
+    let swagger = json!({
+        "swagger": "2.0", "info": {"title": "Redirects", "version": "1"},
+        "host": "api.example.test", "schemes": ["https"],
+        "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}}
+    });
+    for src in [
+        Source {
+            kind: KIND_20,
+            data: json!({"document": swagger.to_string()}).to_string(),
+        },
+        source(KIND_30, "3.0.4"),
+        source(KIND_31, "3.1.2"),
+        source(KIND_32, "3.2.1"),
+    ] {
+        for configured in [0, 2, 20, 25] {
+            let mut options = Options::default();
+            options.limits.redirects = configured;
+            let limit = configured.min(20);
+            let replies = (0..=limit)
+                .map(|n| Reply::to(307, &format!("/hop/{n}")))
+                .collect();
+            let (result, log) = run_with(options, &src, "/items", "get", "{}", None, replies).await;
+            failed(result);
+            assert_eq!(log.executed(), limit + 1);
+            let hops = log.dispatched();
+            assert_eq!(hops.len(), limit + 1);
+            assert_eq!(hops[0].target, format!("{ORIGIN}/items"));
+            for (n, hop) in hops[1..].iter().enumerate() {
+                assert_eq!(hop.target, format!("{ORIGIN}/hop/{n}"));
+            }
+            let reported = log.diagnostic.borrow();
+            let why = sdk::openapi(reported.as_ref().unwrap());
+            assert_eq!(why.limit(), Some("limits.redirects"));
+            assert_eq!(why.remedy().kind(), "implementationLimit");
+            assert_eq!(why.remedy().target(), "limits.redirects");
+            let message = why.to_string();
+            assert!(message.contains(&format!("more than {limit} redirects")));
+            if limit == 20 {
+                assert!(message.contains("more than 20 redirects (OA31-113)"));
+                assert!(message.contains("adapter sets the host limit at 20"));
+                assert!(message.contains("shorten the redirect chain"));
+                assert!(!message.contains("raise"));
+            } else {
+                assert!(!message.contains("OA31-113"));
+                assert!(message.contains("raise limits.redirects up to 20"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
     for (kind, version) in KINDS {
         let src = source(kind, version);
@@ -457,7 +511,7 @@ async fn a_host_limit_above_twenty_is_held_at_twenty() {
             replies.push(Reply::ok());
             replies
         };
-        // The kinds follow at most 20 redirects; a higher host setting does not raise it.
+        // This adapter follows at most 20 redirects even with a higher host setting.
         for limit in [21, 1000, usize::MAX] {
             let mut options = Options::default();
             options.limits.redirects = limit;

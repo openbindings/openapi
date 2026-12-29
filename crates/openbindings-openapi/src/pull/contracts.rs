@@ -180,6 +180,73 @@ impl Pull<'_> {
         })
     }
 
+    /// A tighter predicate under one negation or a zero-match limit admits more
+    /// inputs. Keep this proof local to leaves and to paths whose use we know.
+    /// Visit each held contract at most once per kind of use. A positive or
+    /// unknown use of the same name prevents discarding its breaking judgment.
+    pub(super) fn reversed_input_leaves(&self) -> Result<BTreeSet<String>, Error> {
+        let ReferenceReport::Complete { references } = self.reference_report() else {
+            check(self.control)?;
+            return Ok(BTreeSet::new());
+        };
+        let mut links = BTreeMap::<_, Vec<_>>::new();
+        let mut pending = Vec::new();
+        let document = self.interface.document().value();
+        for reference in references {
+            check(self.control)?;
+            let ReferenceResolution::Located {
+                target,
+                dynamic_lookup: false,
+            } = &reference.resolution
+            else {
+                return Ok(BTreeSet::new());
+            };
+            let (Some(site), Some(to)) =
+                (reference.location.pointer.as_str(), target.pointer.as_str())
+            else {
+                return Ok(BTreeSet::new());
+            };
+            if reference.resource_root.is_some()
+                || target.retrieval_uri.is_some()
+                || !to.starts_with("/schemas/")
+                || contract_pointer(to) != to
+            {
+                return Ok(BTreeSet::new());
+            }
+            let parent = contract_pointer(site);
+            let reversed = document
+                .at(parent)
+                .and_then(|schema| reverses(schema, &site[parent.len()..]));
+            if parent.starts_with("/schemas/") {
+                links.entry(parent).or_default().push((to, reversed));
+            } else {
+                let input = parent.starts_with("/operations/") && parent.ends_with("/input");
+                pending.push((to, if input { reversed } else { None }));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some((name, usage)) = pending.pop() {
+            check(self.control)?;
+            if seen.insert((name, usage))
+                && let Some(edges) = links.get(name)
+            {
+                for &(target, flip) in edges {
+                    pending.push((target, usage.zip(flip).map(|(a, b)| a ^ b)));
+                }
+            }
+        }
+        Ok(seen
+            .iter()
+            .filter(|&&(name, usage)| {
+                usage == Some(true)
+                    && !links.contains_key(name)
+                    && !seen.contains(&(name, None))
+                    && !seen.contains(&(name, Some(false)))
+            })
+            .map(|&(name, _)| name.to_owned())
+            .collect())
+    }
+
     pub(super) fn schema_name_conflicts(
         &mut self,
         schemas: &[SchemaEntry],
@@ -487,4 +554,37 @@ fn removes(proposal: JsonRef<'_>, side: &str) -> bool {
         .get("remove")
         .and_then(JsonRef::elements)
         .is_some_and(|mut items| items.any(|value| value.as_str().as_deref() == Some(side)))
+}
+
+/// Whether this path reverses inclusion. A property name can itself be
+/// "not" or "contains". Consume the name as data, never as a keyword.
+fn reverses(mut schema: JsonRef<'_>, mut path: &str) -> Option<bool> {
+    let mut reversed = false;
+    loop {
+        let size = schema.members()?.len();
+        if path == "/$ref" && size == 1 {
+            return Some(reversed);
+        }
+        if let Some(rest) = path.strip_prefix("/properties/") {
+            let (name, _) = rest.split_once('/')?;
+            schema = plain_properties(schema)?.at(&format!("/{name}"))?;
+            path = &rest[name.len()..];
+            continue;
+        }
+        let keyword =
+            if path.starts_with("/not/") && size == 1 + usize::from(schema.get("type").is_some()) {
+                "not"
+            } else if path.starts_with("/contains/")
+                && size == 3 + usize::from(schema.get("type").is_some())
+                && schema.get("minContains")?.text() == "0"
+                && schema.get("maxContains")?.text() == "0"
+            {
+                "contains"
+            } else {
+                return None;
+            };
+        schema = schema.get(keyword)?;
+        path = &path[1 + keyword.len()..];
+        reversed = !reversed;
+    }
 }

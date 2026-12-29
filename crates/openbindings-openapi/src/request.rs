@@ -2337,16 +2337,20 @@ fn checked<'n>(
         } else {
             &mut fields
         };
-        let unsendable = |mut why: ValueProblem| {
+        let problem = |mut why: ValueProblem, check_encoding: bool| {
+            let mut remedy = origin.remedy(location, name);
             if profile
                 .shared_keys
                 .contains_key(&(*location, slot.key().1.to_string()))
             {
                 why.message = "the supplied value cannot be serialized for this parameter".into();
                 why.remedy = None;
+            } else if check_encoding {
+                remedy = remedy.encoded_query();
             }
-            value_problem(location, declared, why, origin.remedy(location, name))
+            value_problem(location, declared, why, remedy)
         };
+        let unsendable = |why| problem(why, false);
         if !decodes(*value) {
             return Err(unsendable(SURROGATE.into()));
         }
@@ -2367,7 +2371,8 @@ fn checked<'n>(
             )
             .map_err(unsendable)?;
             let given = if encoded && *location == "querystring" {
-                Given::Encoded(encoded_query(written.octets()).map_err(unsendable)?)
+                let bad_encoding = |why| problem(why, true);
+                Given::Encoded(encoded_query(written.octets()).map_err(bad_encoding)?)
             } else if content.written {
                 let value = written
                     .json()
@@ -3299,11 +3304,11 @@ fn encoded_query(content: &[u8]) -> Result<String, ValueProblem> {
         rest = match (first, tail) {
             (b'%', [a, b, tail @ ..]) if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => tail,
             (b'%', _) => {
-                return Err("it holds a % that starts no percent-encoded octet, and the binding's querystringEncoded says that it is already encoded (OA32-014)".into());
+                return Err("invalid % escape, yet the binding's querystringEncoded says that it is already encoded (OA32-014)".into());
             }
             (b, tail) if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(b) => tail,
             _ => {
-                return Err("it holds a character that a query cannot carry unencoded, and the binding's querystringEncoded says that it is already encoded (OA32-014)".into());
+                return Err("an unescaped character, yet the binding's querystringEncoded says that it is already encoded (OA32-014)".into());
             }
         };
     }

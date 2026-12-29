@@ -1670,6 +1670,10 @@ for its octets. Some formats do their own percent-encoding, and a description do
 which. A binding with `"querystringEncoded": true` sends the content as it is, with an
 apostrophe as `%27`: `a%5B0%5D=b&c=d` gives `?a%5B0%5D=b&c=d`. Content with a space, a `#` or
 an incomplete percent escape is refused with class `cannotBeSent` (OA32-014).
+The input pointer identifies the value the adapter could not send. If the operation
+requires that exact text, ask the binding author to check whether the format already
+encodes the query. Changing `a b` to `a%20b` in the input would violate a schema
+that requires `a b`. With ordinary encoding the adapter sends that space as `%20` itself.
 
 For a `querystring` form, `querystringPartMedia` selects a member's type. A range or
 a list of types that write different representations requires a choice (OA32-014,
@@ -2493,9 +2497,12 @@ A path `id` stays `id` and a
 query `id` becomes `query_id` (then `query_id_2` should that be taken too); a parameter is
 never renamed because of another's qualified name. A declared request body is the member
 `payload`, required when the Request Body Object is, and a parameter named `payload` is
-qualified beside it. A required parameter whose schema admits exactly one value, a
-`const` (3.1) or an `enum` of one item, is no member: its slot is that constant, as an
-`api-version` usually is, when a call would send it: one a call would refuse, such as
+qualified beside it. A whole query declared with `content` remains a caller input
+even when its text schema permits only one string. For a required parameter that
+takes its value from the caller and declares its schema at the parameter level,
+pull can fill the slot with a constant. A `const` (3.1 or 3.2) or a single-item
+`enum` supplies the constant if a call could send that value.
+An example is a fixed `api-version`. A value a call would refuse, such as
 `null` for a required parameter or an empty string for a path parameter, stays a member,
 and so does every constant of a schema in a dialect this implementation does not read.
 The `parameter-bound-as-constant` disclosure names each required parameter the binding
@@ -2642,11 +2649,16 @@ omit those properties. Response schemas omit `writeOnly` properties and their re
 A schema that changes directly or through a reference can get a `<key>-Input` or
 `<key>-Output` copy.
 
-A property constraint can decide which branch matches under `oneOf`, `not`, `if` or
-`contains` with `maxContains`. Removing the constraint there could exclude a valid
-instance. Pull keeps the constraints needed to test the match and suppresses samples
-and defaults from properties it would otherwise omit. References in these checks
-can use separate copies with suffixes such as `-InputCheck` and `-OutputGuard`.
+In 3.1 and 3.2, pull preserves property requirements inside the tests for
+`oneOf`, `anyOf`, `not`, `if` and `contains`. For example, a test requiring an integer
+`id` marked `writeOnly` still fails on an empty response object. That object passes
+the negation of the test. It fails a choice between that test and another requiring
+a string `id`. Earlier pulls could give the opposite answers. Compare both inputs
+and outputs before adopting a new description for an existing operation.
+
+Pull suppresses samples and defaults from properties it would otherwise omit.
+References in these checks can use separate copies with suffixes such as
+`-InputCheck` and `-OutputGuard`.
 When a nested resource declares a schema dialect pull cannot interpret, pull reports
 the loss and leaves its contents unconstrained. The enclosing schema can still
 require the property.
@@ -2679,9 +2691,10 @@ when a string output cannot carry the full success schema (a plain string alone 
 warning), or when a media range leaves the output open;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for each
 parameter left out because its value could not be sent, naming it, with `details` holding
-its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose
-one admitted value a call would refuse, such as `null` or an empty path segment, kept as a
-member rather than a constant; `parameter-range-reading` for each parameter whose content
+its `in`, `name` and rule. For a required parameter whose parameter-level schema allows
+only a value a call would refuse, such as `null` or an empty path segment,
+`parameter-constant-unsendable` explains why the value stays a member.
+Other disclosures include `parameter-range-reading` for each parameter whose content
 range is read as `text/plain`; `cookie-header-placement` for a header parameter named
 `Cookie`, whose value goes first in the field; `content-coding-values` for a
 `Content-Encoding` parameter, which must be `gzip` or `identity` with text, JSON or form
@@ -2694,9 +2707,14 @@ names a scheme the kinds exclude (OA31-093), offered because a base URL of the c
 (`server.baseUrl`) reaches it, which a call without one refuses rather than asks for.
 
 A disclosure says what pull did or what a caller should know. It carries `details.remedy`
-only where an action makes a declared part work: a declaration to correct, or binding
-data or context to supply. A parameter or optional body left out by a kind rule, such as
-`Content-Length` (OA31-104), carries none, and one whose declaration is malformed does.
+for a declaration to correct, binding data or context to supply, or the text format check
+below. A parameter or optional body left out by a kind rule, such as `Content-Length`
+(OA31-104), carries none, and one whose declaration is malformed does.
+
+When the message asks you to check a text parameter's format, the `description` target
+identifies the schema to compare with the service's actual format. Change that declaration
+only if it misstates the format. The kind can write strings, numbers and booleans as text
+parameter content (OA31-063).
 
 When a success response declares `Set-Cookie`, `response-headers-not-projected` explains
 that the cookie never reaches the operation's output (OA31-123) and says whether the
@@ -3046,7 +3064,13 @@ A proposal never carries the operation's `description`, the binding's
 under a key a report entry relies on is listed too. A `stale` named schema includes the
 proposed schema and the JSON Pointers that differ. A named schema uses the directions of
 the projected slots that reach it, including through another named schema. An incompatible
-verdict in either applicable direction is `breaking`. Identity comparisons follow the
+verdict in either applicable direction is `breaking` when it establishes a risk to a caller.
+For example, in 3.1 and 3.2, adding only a required list to a plain named object can
+make its only consuming input wider. If the object is used only under `not` or a
+zero-match constraint (`minContains: 0` and `maxContains: 0`), fewer matching
+objects can admit more inputs. Pull reports this case as `dangerous` when it can
+establish that reversal through the input properties and references. A second use
+that really restricts input keeps the proposal `breaking`. Identity comparisons follow the
 comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's

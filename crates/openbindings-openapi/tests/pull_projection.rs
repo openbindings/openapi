@@ -1994,6 +1994,107 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
 }
 
 #[tokio::test]
+async fn response_content_type_declarations_do_not_create_a_missing_header_notice() {
+    let required = json!({"schema":{"type":"string"},"required":true});
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut paths = serde_json_compat::Map::new();
+        for (op, headers) in [
+            ("plain", json!({})),
+            ("media", json!({"Content-Type":required})),
+            (
+                "alias",
+                json!({"CoNtEnT-TyPe":{"$ref":"#/components/headers/Field"}}),
+            ),
+            (
+                "optional",
+                json!({"content-type":{"schema":{"type":"string"}}}),
+            ),
+            ("etag", json!({"ETag":required})),
+            ("similar", json!({"X-Content-Type":required})),
+            ("both", json!({"Content-Type":required,"ETag":required})),
+            ("cookie", json!({"Set-Cookie":required})),
+            (
+                "mixed",
+                json!({"Content-Type":required,"Set-Cookie":required}),
+            ),
+        ] {
+            paths.insert(format!("/{op}"),json!({"get":{"operationId":op,"responses":{"200":{"description":"OK","headers":headers}}}}));
+        }
+        let api = json!({"openapi":version,"info":{"title":"Metadata","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"headers":{"Field":required}}});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        let loss = "openbindings.openapi.response-headers-not-projected";
+        assert_eq!(offer.losses("etag"), [loss]);
+        assert_eq!(
+            offer.loss_entries("etag")[0]["details"]["remedy"]["target"],
+            "/output/header"
+        );
+        assert_eq!(offer.loss_entries("both"), offer.loss_entries("etag"));
+        assert_eq!(offer.loss_entries("similar"), offer.loss_entries("etag"));
+        assert_eq!(offer.losses("cookie"), [loss]);
+        assert!(offer.loss_entries("cookie")[0]["details"]["remedy"].is_null());
+        assert_eq!(offer.loss_entries("mixed"), offer.loss_entries("cookie"));
+        for op in ["plain", "media", "alias", "optional"] {
+            assert!(offer.loss_entries(op).is_empty(), "{version} {op}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mapped_content_type_uses_the_actual_response_without_a_presence_guarantee() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let document = |name: &str, output: Value| {
+            let declared = if name == "Content-Type" {
+                "cOntEnT-tYpe"
+            } else {
+                name
+            };
+            let api = json!({
+                "openapi":version,"info":{"title":"Metadata","version":"1"},
+                "servers":[{"url":"https://example.test"}],
+                "components":{"headers":{"Field":{"schema":{"type":"string"},"required":true}}},
+                "paths":{"/read":{"get":{"operationId":"read","responses":{"200":{
+                    "description":"OK","headers":{(declared):{"$ref":"#/components/headers/Field"}}
+                }}}}}
+            });
+            sdk::conformant(&json!({
+                "openbindings":"0.2.0",
+                "operations":{"read":{"input":{"type":"object","properties":{},"additionalProperties":false},"output":output}},
+                "sources":{"api":{"kind":kind,"data":{"document":api.to_string()}}},
+                "bindings":{"read.api":{"operation":"read","source":"api","data":{
+                    "path":"/read","method":"get","input":{},"output":{"header":{(name):"field"}}
+                }}}
+            }).to_string())
+        };
+        let optional = json!({"type":"object","properties":{"field":{"type":"string"}},"additionalProperties":false});
+        let mut required = optional.clone();
+        required["required"] = json!(["field"]);
+        let mapped = document("Content-Type", optional.clone());
+        for (media, expected) in [
+            (None, json!({})),
+            (Some("text/plain"), json!({"field":"text/plain"})),
+        ] {
+            let (wire, values) = run(&mapped, "read", "{}", None, reply(200, media, "")).await;
+            assert_eq!(wire.target, "https://example.test/read");
+            assert_eq!(values.len(), 1);
+            assert_eq!(parse(&values[0]), expected);
+        }
+        let (result, _) = report(document("X-Note", required.clone())).await;
+        assert_eq!(entry(&result, "read.api")["status"], "current");
+        let (result, _) = report(document("X-Note", optional.clone())).await;
+        assert_eq!(entry(&result, "read.api")["proposal"]["output"], required);
+        let (result, _) = report(mapped).await;
+        assert_eq!(entry(&result, "read.api")["status"], "current");
+        let (result, _) = report(document("Content-Type", required)).await;
+        let held = entry(&result, "read.api");
+        assert_eq!(held["status"], "stale");
+        assert_eq!(held["change"], "breaking");
+        assert_eq!(held["proposal"]["output"], optional);
+    }
+}
+
+#[tokio::test]
 async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     let mut api = json!({
         "openapi": "3.1.2",
@@ -2413,6 +2514,114 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
             }
         }
     }
+}
+
+/// The held operation determines the effect of a proposed edit to a named schema.
+/// Check membership before reading a single label. In particular a second use
+/// can supply a genuine witness even when the first one reverses inclusion.
+async fn named_predicate_change(
+    upper_zero: bool,
+    positive_use: bool,
+    replace_type: bool,
+    double: bool,
+) {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let alias = json!({"$ref":"#/components/schemas/Alias"});
+        let mut predicate = if upper_zero {
+            json!({"type":"array","contains":alias,"minContains":0,"maxContains":0})
+        } else {
+            json!({"type":"object","not":alias})
+        };
+        if double {
+            predicate = json!({"type":"object","not":predicate});
+        }
+        let post = |name: &str, schema: Value| {
+            json!({
+                "post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok"}}}
+            })
+        };
+        let mut api = json!({"openapi":version,"info":{"title":"Predicates","version":"1"},
+        "servers":[{"url":"https://example.test"}],
+        "paths":{"/inspect":post("inspect",json!({"$ref":"#/components/schemas/Outer"}))},
+        "components":{"schemas":{
+            "Outer":{"type":"object","properties":{"record":predicate},"required":["record"]},
+            "Alias":{"$ref":"#/components/schemas/A"},
+            "A":{"type":"object","properties":{"id":{"type":"integer"}}}
+        }}});
+        if positive_use {
+            api["paths"]["/use"] = post("consume", json!({"$ref":"#/components/schemas/A"}));
+        }
+        let held = adopted(kind, &api.to_string()).await;
+        api["components"]["schemas"]["A"]["required"] = json!(["id"]);
+        if replace_type {
+            api["components"]["schemas"]["A"]["properties"]["id"]["type"] = json!("string");
+        }
+        let fresh = adopted(kind, &api.to_string()).await;
+        let accepts = |doc: &ConformantDocument, x: Value| {
+            let record = if upper_zero { json!([x]) } else { x };
+            satisfies(
+                doc,
+                "inspect",
+                false,
+                &json!({"payload":{"record":record}}).to_string(),
+            )
+        };
+        for (sample, before, after) in [
+            (json!({}), double, !double),
+            (json!({"id":1}), double, double != replace_type),
+            (json!({"id":"x"}), !double, double == replace_type),
+        ] {
+            assert_eq!(accepts(&held, sample.clone()), before, "{version} held");
+            assert_eq!(accepts(&fresh, sample), after, "{version} fresh");
+        }
+        if positive_use {
+            assert!(satisfies(&held, "consume", false, r#"{"payload":{}}"#));
+            assert!(!satisfies(&fresh, "consume", false, r#"{"payload":{}}"#));
+        }
+        let (result, prospective) = report(described(&held, &api)).await;
+        assert_eq!(accepts(&prospective.document, json!({})), double);
+        assert_eq!(entry(&result, "inspect.api")["status"], "current");
+        let row = entry(&result, "A");
+        assert_eq!(row["status"], "stale", "{version} {row}");
+        assert_eq!(row["proposal"]["schema"]["required"], json!(["id"]));
+        let expected = if positive_use || replace_type || double {
+            "breaking"
+        } else {
+            "dangerous"
+        };
+        assert_eq!(row["change"], expected, "{version} {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_required_member_only_under_negation_widens_input() {
+    named_predicate_change(false, false, false, false).await;
+}
+
+#[tokio::test]
+async fn a_required_member_only_under_zero_matches_widens_input() {
+    named_predicate_change(true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn another_positive_use_keeps_a_breaking_named_proposal() {
+    for zero in [false, true] {
+        named_predicate_change(zero, true, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_changed_property_type_can_still_break_negated_input() {
+    for zero in [false, true] {
+        named_predicate_change(zero, false, true, false).await;
+    }
+}
+
+#[tokio::test]
+async fn nested_negations_keep_a_breaking_named_proposal() {
+    named_predicate_change(false, false, false, true).await;
 }
 
 #[tokio::test]
@@ -3117,6 +3326,139 @@ async fn exact_and_range_success_media_take_precedence_over_default_in_both_kind
             }
         }
     }
+}
+
+#[tokio::test]
+async fn text_content_loss_explains_the_representation_without_presuming_a_source_error() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for (schema, input) in [
+            (json!({"type":"object"}), r#"{"p":{}}"#),
+            (
+                json!({"type":"array","items":{"type":"string"}}),
+                r#"{"p":[]}"#,
+            ),
+        ] {
+            let api = json!({"openapi":version,"info":{"title":"View","version":"1"},
+              "servers":[{"url":"https://view.example.test"}],
+              "paths":{"/read":{"parameters":[{"in":"query","name":"p","required":true,
+                "content":{"text/plain":{"schema":schema}}}],
+                "get":{"operationId":"view","responses":{"204":{"description":"empty"}}}}}});
+            let result = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let [loss] = offer.loss_entries("view") else {
+                panic!("one loss expected")
+            };
+            let pointer = "/paths/~1read/parameters/0/content/text~1plain/schema";
+            assert_eq!(
+                loss["reasonCode"],
+                "openbindings.openapi.schema-not-projected"
+            );
+            assert_eq!(
+                loss["details"],
+                json!({"remedy":{"kind":"description","target":pointer}})
+            );
+            let message = loss["message"].as_str().unwrap();
+            assert!(message.contains(pointer));
+            assert!(message.contains("excludes strings"));
+            assert!(
+                message.contains("Text parameters carry strings, numbers or booleans (OA31-063).")
+            );
+            assert!(message.ends_with("Check the service's text format. Revise the schema only if it misstates that format."));
+            assert!(!message.contains("Correct the description"));
+            assert_eq!(
+                offer.operation("view")["input"]["properties"]["p"],
+                json!({})
+            );
+            let seen = Seen::default();
+            let provider =
+                OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+            let request = BindingRequest::new(result.document, "view.api");
+            let (out, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            assert_eq!(out.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            assert_eq!(
+                sdk::openapi(&why).refusal().unwrap().code(),
+                "parameter-value-unsendable"
+            );
+            assert!(seen.borrow().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_text_declaration_to_check_survives_a_shortened_pull_report() {
+    let parameters: Vec<_> = (0..12).map(|i| {
+        let name = format!("p{i:02}");
+        if matches!(i, 2 | 10 | 11) {
+            json!({"name":name,"in":"query","content":{"text/plain":{"schema":{"type":"object"}}}})
+        } else {
+            json!({"name":name,"in":"query","schema":{"type":"string"}})
+        }
+    }).collect();
+    let api = json!({"openapi":"3.1.2","info":{"title":"View","version":"1"},
+        "servers":[{"url":"https://view.example.test"}],
+        "paths":{"/view":{"get":{"operationId":"view","parameters":parameters,
+        "responses":{"204":{"description":"empty"}}}}}});
+    let offer = Offer::new(&pulled(KIND_31, &api.to_string()).await);
+    let [loss] = offer.loss_entries("view") else {
+        panic!("one text loss expected")
+    };
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.schema-not-projected"
+    );
+    let target = "/paths/~1view/get/parameters/2/content/text~1plain/schema";
+    assert_eq!(
+        loss["details"],
+        json!({"remedy":{"kind":"description","target":target}})
+    );
+    let text = loss["message"].as_str().unwrap();
+    assert_eq!(text.matches(target).count(), 1);
+    assert_eq!(text.matches("/parameters/10/").count(), 1);
+    assert!(!text.contains("/parameters/11/"));
+    assert_eq!(text.matches("There is one more.").count(), 1);
+    assert_eq!(text.matches("Check the service's text format.").count(), 1);
+    assert!(!text.contains("Correct the description"));
+}
+
+#[tokio::test]
+async fn inherited_text_target_remains_visible_beside_two_local_parameters() {
+    let parameter = |name: &str| {
+        json!({
+            "name":name,"in":"query","content":{"text/plain":{"schema":{"type":"object"}}}
+        })
+    };
+    let api = json!({"openapi":"3.1.2","info":{"title":"Read","version":"1"},
+        "servers":[{"url":"https://view.example.test"}],
+        "paths":{"/read":{"parameters":[parameter("p")],
+            "get":{"operationId":"read","parameters":[parameter("q"),parameter("r")],
+                "responses":{"204":{"description":"empty"}}}}}});
+    let offer = Offer::new(&pulled(KIND_31, &api.to_string()).await);
+    assert_eq!(
+        offer.operation("read")["input"]["properties"],
+        json!({"p":{},"q":{},"r":{}})
+    );
+    let [loss] = offer.loss_entries("read") else {
+        panic!("one text loss expected")
+    };
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.schema-not-projected"
+    );
+    let p = "/paths/~1read/parameters/0/content/text~1plain/schema";
+    let q = "/paths/~1read/get/parameters/0/content/text~1plain/schema";
+    let r = "/paths/~1read/get/parameters/1/content/text~1plain/schema";
+    assert_eq!(
+        loss["details"],
+        json!({"remedy":{"kind":"description","target":p}})
+    );
+    let text = loss["message"].as_str().unwrap();
+    assert_eq!(text.matches(p).count(), 1);
+    assert_eq!(text.matches(q).count(), 1);
+    assert!(!text.contains(r));
+    assert_eq!(text.matches("There is one more.").count(), 1);
+    assert_eq!(text.matches("Check the service's text format.").count(), 1);
+    assert!(!text.contains("Correct the description"));
 }
 
 #[tokio::test]
@@ -8463,6 +8805,126 @@ fn follow_schema<'a>(offer: &'a Offer, mut schema: &'a Value) -> &'a Value {
 }
 
 #[tokio::test]
+async fn modern_matches_keep_the_source_requirements_in_both_directions() {
+    let mut issues = Vec::new();
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for flag in ["readOnly", "writeOnly"] {
+            let mut id = json!({"type":"integer","default":7,"examples":[8]});
+            id[flag] = json!(true);
+            let a = json!({"type":"object","required":["id"],"properties":{"id":id}});
+            let left = json!({"$ref":"#/components/schemas/A"});
+            let b =
+                json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+            let mut bag = json!({"type":"object","required":["inner"],"properties":{"inner":id}});
+            bag[flag] = json!(true);
+            let mut paths = serde_json_compat::Map::new();
+            for (name, schema) in [
+                ("plain", left.clone()),
+                ("either", json!({"type":"object","anyOf":[left,b]})),
+                ("forward", json!({"type":"object","oneOf":[left,{}]})),
+                ("reverse", json!({"type":"object","oneOf":[{},left]})),
+                (
+                    "switch",
+                    json!({"type":"object","if":left,"then":{"required":["t"]},"else":{"required":["e"]}}),
+                ),
+                ("some", json!({"type":"array","contains":left})),
+                (
+                    "two",
+                    json!({"type":"array","contains":left,"minContains":2}),
+                ),
+                (
+                    "zero",
+                    json!({"type":"array","contains":left,"minContains":0,"maxContains":0}),
+                ),
+                (
+                    "split",
+                    json!({"type":"object","not":{"allOf":[{"properties":{"id":id}},{"required":["id"]}]}}),
+                ),
+                (
+                    "guard",
+                    json!({"type":"object","not":{"required":["bag"],"properties":{"bag":bag}}}),
+                ),
+            ] {
+                paths.insert(format!("/{name}"),json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+            }
+            let source = json!({"openapi":version,"info":{"title":"Matches","version":"1"},
+                "servers":[{"url":"https://example.test"}],"paths":paths,
+                "components":{"schemas":{"A":a}}});
+            let result = pulled(kind, &source.to_string()).await;
+            assert!(result.complete(), "{version} {flag}");
+            let offer = Offer::new(&result);
+            for output in [false, true] {
+                let root = |name| {
+                    let op = offer.operation(name);
+                    if output {
+                        &op["output"]
+                    } else {
+                        &op["input"]["properties"]["payload"]
+                    }
+                };
+                let relaxed = output == (flag == "writeOnly");
+                let plain = follow_schema(&offer, root("plain"));
+                assert_eq!(plain["properties"].get("id").is_none(), output && relaxed);
+                for schema in [&root("either")["anyOf"][0], &root("some")["contains"]] {
+                    let tested = follow_schema(&offer, schema);
+                    let field = &tested["properties"]["id"];
+                    assert_eq!(field["type"], "integer");
+                    assert_eq!(field.get("default").is_none(), output && relaxed);
+                    assert_eq!(field.get("examples").is_none(), output && relaxed);
+                }
+                let mut check = |name: &str, value: Value, expected| {
+                    let instance = if output {
+                        value
+                    } else {
+                        json!({"payload":value})
+                    };
+                    if satisfies(&result.document, name, output, &instance.to_string()) != expected
+                    {
+                        issues.push(format!(
+                            "{version} {flag} {name} output={output} {instance} expected={expected}"
+                        ));
+                    }
+                };
+                check("plain", json!({}), relaxed);
+                check("either", json!({}), false);
+                check("either", json!({"id":7}), true);
+                check("either", json!({"id":"7"}), true);
+                check("either", json!({"id":false}), false);
+                for name in ["forward", "reverse", "split"] {
+                    check(name, json!({}), true);
+                    check(name, json!({"id":7}), false);
+                    check(name, json!({"id":"7"}), true);
+                }
+                check("switch", json!({"t":1}), false);
+                check("switch", json!({"e":1}), true);
+                check("switch", json!({"t":1,"e":1}), true);
+                check("switch", json!({}), false);
+                check("switch", json!({"id":7,"t":1}), true);
+                check("switch", json!({"id":7,"e":1}), false);
+                for (array, count) in [
+                    (json!([]), 0),
+                    (json!([{}]), 0),
+                    (json!([{"id":"7"}]), 0),
+                    (json!([{},{"id":7}]), 1),
+                    (json!([{"id":7},{"id":8}]), 2),
+                ] {
+                    check("some", array.clone(), count >= 1);
+                    check("two", array.clone(), count >= 2);
+                    check("zero", array, count == 0);
+                }
+                check("guard", json!({}), true);
+                check("guard", json!({"bag":{}}), true);
+                check("guard", json!({"bag":{"inner":7}}), false);
+                check("guard", json!({"bag":{"inner":false}}), true);
+            }
+        }
+    }
+    assert!(issues.is_empty(), "{}", issues.join("\n"));
+}
+
+#[tokio::test]
 async fn directional_predicates_keep_assertions_without_promoting_samples() {
     let mut issues = Vec::new();
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
@@ -8570,7 +9032,9 @@ async fn directional_predicates_keep_assertions_without_promoting_samples() {
                         check(json!({"text":"x","id":{}}), true);
                     } else {
                         let negated = name == "negated";
-                        check(json!({"text":"x"}), relaxed != negated);
+                        // The 3.0 directional exception still applies. In 3.1
+                        // and 3.2 neither alternative matches without id.
+                        check(json!({"text":"x"}), (kind == KIND_30 && relaxed) != negated);
                         check(json!({"id":1,"text":"x"}), !negated && name != "overlap");
                         check(json!({"id":0,"text":"x"}), negated || name == "overlap");
                         check(json!({"id":"blue","text":"x"}), name != "overlap");
@@ -8627,7 +9091,8 @@ async fn a_reference_sibling_only_controls_the_dialects_that_read_it() {
         assert_eq!(leaf.get("default").is_some(), kind == KIND_30);
         assert_eq!(leaf.get("examples").is_some(), kind == KIND_30);
         for (value, want) in [
-            ("{}", kind == KIND_30),
+            // The negated schema requires id, even beside a modern writeOnly.
+            ("{}", true),
             (r#"{"id":1}"#, kind != KIND_30),
             (r#"{"id":2}"#, false),
             (r#"{"id":false}"#, true),
@@ -8687,4 +9152,128 @@ async fn embedded_resources_keep_their_own_dialect_during_projection() {
         }
         assert!(!offer.losses("opaque").is_empty());
     }
+}
+
+fn text_search(version: &str, location: &str, schema: Value, required: bool) -> Value {
+    json!({
+        "openapi":version,"info":{"title":"Numbers","version":"1"},
+        "servers":[{"url":"https://numbers.example.test"}],
+        "paths":{"/find":{"get":{"operationId":"find","parameters":[{
+            "in":location,"name":"q","required":required,
+            "content":{"text/plain":{"schema":schema}}
+        }],"responses":{"204":{"description":"empty"}}}}}
+    })
+}
+
+#[tokio::test]
+async fn a_text_query_keeps_the_operations_numeric_and_boolean_choices() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let number = json!({"type":"number"});
+        let integer = json!({"type":"integer"});
+        let boolean = json!({"type":"boolean"});
+        let choice = json!({"oneOf":[integer,boolean]});
+        for (schema, value, outside) in [
+            (json!({"type":"integer","enum":[7]}), "7", "8"),
+            (json!({"allOf":[number,integer]}), "7", "2.5"),
+            (json!({"allOf":[integer,number]}), "7", "2.5"),
+            (json!({"type":"number","enum":[2.5]}), "2.5", "7"),
+            (boolean, "false", "0"),
+            (choice.clone(), "true", "2.5"),
+            (choice, "7", "2.5"),
+        ] {
+            let api = text_search(version, "query", schema.clone(), true);
+            let result = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let member = &offer.operation("find")["input"]["properties"]["q"];
+            assert_eq!(member, &schema, "{version} text query {value}");
+            assert!(offer.losses("find").is_empty());
+            assert_eq!(offer.data("find")["input"], json!({"query":{"q":"q"}}));
+            let doc = &result.document;
+            let input = format!(r#"{{"q":{value}}}"#);
+            let wrong = format!(r#"{{"q":{outside}}}"#);
+            assert!(satisfies(doc, "find", false, &input));
+            assert!(!satisfies(doc, "find", false, &wrong));
+            assert!(!satisfies(doc, "find", false, "{}"));
+            let (wire, _) = run(doc, "find", &input, None, reply(204, None, "")).await;
+            let target = format!("https://numbers.example.test/find?q={value}");
+            assert_eq!(wire.target, target);
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_still_refuses_containers_and_keeps_mixed_choices() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let object = json!({"type":"object"});
+        let array = json!({"type":"array","items":{"type":"string"}});
+        for (schema, input, scalar) in [
+            (object.clone(), r#"{"q":{}}"#, false),
+            (array.clone(), r#"{"q":[]}"#, false),
+            (json!({"oneOf":[array,object]}), r#"{"q":[]}"#, false),
+            (
+                json!({"oneOf":[object,{"type":"boolean"}]}),
+                r#"{"q":{}}"#,
+                true,
+            ),
+        ] {
+            let api = text_search(version, "query", schema.clone(), false);
+            let result = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let member = &offer.operation("find")["input"]["properties"]["q"];
+            if scalar {
+                assert_eq!(member, &schema, "{version} mixed text query");
+                assert!(offer.losses("find").is_empty());
+                assert!(satisfies(&result.document, "find", false, "{}"));
+                let given = r#"{"q":false}"#;
+                let doc = &result.document;
+                let (wire, _) = run(doc, "find", given, None, reply(204, None, "")).await;
+                assert_eq!(wire.target, "https://numbers.example.test/find?q=false");
+            } else {
+                assert_eq!(member, &json!({}));
+                let expected = "openbindings.openapi.schema-not-projected";
+                assert_eq!(offer.losses("find"), [expected]);
+            }
+            let seen = Seen::default();
+            let provider =
+                OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+            let request = BindingRequest::new(result.document, "find.api");
+            let (out, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            assert_eq!(out.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let reason = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(reason.code(), "parameter-value-unsendable");
+            assert!(seen.borrow().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn whole_query_text_and_swagger_inline_types_keep_their_own_shapes() {
+    use openbindings_openapi::KIND_20;
+    let fixed = json!({"type":"boolean","const":true});
+    let api = text_search("3.2.1", "querystring", fixed.clone(), true);
+    let result = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&result);
+    let member = &offer.operation("find")["input"]["properties"]["q"];
+    assert_eq!(member, &fixed, "whole text query");
+    assert!(offer.losses("find").is_empty());
+    let doc = &result.document;
+    assert!(!satisfies(doc, "find", false, r#"{"q":false}"#));
+    let input = r#"{"q":true}"#;
+    let (wire, _) = run(doc, "find", input, None, reply(204, None, "")).await;
+    assert_eq!(wire.target, "https://numbers.example.test/find?true");
+
+    let legacy = json!({
+        "swagger":"2.0","info":{"title":"Numbers","version":"1"},
+        "host":"numbers.example.test","schemes":["https"],
+        "paths":{"/find":{"get":{"operationId":"find","parameters":[{
+            "in":"query","name":"q","required":true,"type":"integer","enum":[7,8]
+        }],"responses":{"204":{"description":"empty"}}}}}
+    });
+    let doc = adopted(KIND_20, &legacy.to_string()).await;
+    assert!(!satisfies(&doc, "find", false, r#"{"q":9}"#));
+    let input = r#"{"q":7}"#;
+    assert!(satisfies(&doc, "find", false, input));
+    let (wire, _) = run(&doc, "find", input, None, reply(204, None, "")).await;
+    assert_eq!(wire.target, "https://numbers.example.test/find?q=7");
 }

@@ -1374,21 +1374,22 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         cause,
                     }) => Some((origin, reason, remedy, cause)),
                     Err(redirect::End::Limit(maximum, cause)) => {
-                        let mut why = OpenApiDiagnostic::failure(
+                        let reason = if maximum == redirect::MAX {
                             message!(
-                                "The response would take more than {} redirects{}.",
+                                "The response would take more than {} redirects (OA31-113). This adapter sets the host limit at {}. Ask the service to shorten the redirect chain.",
                                 maximum,
-                                Message::from(if maximum == redirect::MAX {
-                                    " (OA31-113)"
-                                } else {
-                                    ", limits.redirects"
-                                })
-                            ),
-                            if maximum == redirect::MAX {
-                                Remedy::ruled_limit("OA31-113").stated()
-                            } else {
-                                Remedy::implementation_limit("limits.redirects")
-                            },
+                                redirect::MAX
+                            )
+                        } else {
+                            message!(
+                                "The response would take more than {} redirects. The host can raise limits.redirects up to {}.",
+                                maximum,
+                                redirect::MAX
+                            )
+                        };
+                        let mut why = OpenApiDiagnostic::failure(
+                            reason,
+                            Remedy::implementation_limit("limits.redirects").stated(),
                         );
                         why.limit = Some("limits.redirects");
                         why.cause = Some(Box::new(cause));

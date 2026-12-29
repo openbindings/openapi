@@ -141,6 +141,8 @@ pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<Fact>,
     first_pointer: Option<String>,
+    /// A text representation to check only when no other declaration needs repair.
+    text_pointer: Option<String>,
     /// Whether a keyword was left out.
     pub(crate) omitted_constraint: bool,
     /// Fragment-free resource names at unresolved external edges.
@@ -300,11 +302,15 @@ impl Needs {
             pointer
         ));
     }
+    fn text_fact(pointer: &str) -> Message {
+        message!(
+            "Pull leaves out the text parameter's schema at {}, which excludes strings.",
+            quoted_pointer(pointer)
+        )
+    }
     pub fn text_parameter(&mut self, pointer: &str) {
-        self.first_pointer.get_or_insert_with(|| pointer.to_owned());
-        self.fact(
-            message!("Pull leaves out the text parameter's schema at {:?}, which excludes strings (OA31-063).", pointer),
-        );
+        self.text_pointer.get_or_insert_with(|| pointer.to_owned());
+        self.fact(Self::text_fact(pointer));
     }
     pub fn omitted(&mut self, pointer: &str) {
         self.omitted_constraint = true;
@@ -319,6 +325,9 @@ impl Needs {
         if self.first_pointer.is_none() {
             self.first_pointer.clone_from(&other.first_pointer);
         }
+        if self.text_pointer.is_none() {
+            self.text_pointer.clone_from(&other.text_pointer);
+        }
         self.omitted_constraint |= other.omitted_constraint;
         self.resources.extend(other.resources.iter().cloned());
     }
@@ -326,20 +335,47 @@ impl Needs {
     pub fn resource_remedy(&self) -> Option<crate::Remedy> {
         self.resources.first().map(crate::Remedy::resource)
     }
-    /// Supply what is missing, or correct the first declaration named.
+    /// A text parameter alone points to the representation to check. It does
+    /// not establish that the description needs correction.
     pub fn remedy(&self) -> Option<crate::Remedy> {
-        self.resource_remedy()
-            .or_else(|| Some(crate::Remedy::description(self.pointer()?.to_owned())))
+        self.resource_remedy().or_else(|| {
+            let location = crate::Remedy::description(self.pointer()?.to_owned());
+            Some(if self.first_pointer.is_none() {
+                location.stated()
+            } else {
+                location
+            })
+        })
     }
     pub fn pointer(&self) -> Option<&str> {
-        self.first_pointer.as_deref()
+        self.first_pointer
+            .as_deref()
+            .or(self.text_pointer.as_deref())
     }
-    /// The first two facts, and how many more there are.
+    /// Show two facts and count the rest. For a conditional text remedy the
+    /// fact itself is the only place the reader sees the target.
     pub fn sentence(&self) -> Option<Message> {
         const SHOWN: usize = 2;
-        let mut said = Message::join(self.facts.iter().take(SHOWN).map(|f| f.0.clone()), " ");
-        if self.facts.len() > SHOWN {
+        let review = self
+            .text_pointer
+            .as_deref()
+            .filter(|_| self.first_pointer.is_none() && self.resources.is_empty());
+        let target = review
+            .filter(|_| self.facts.len() > SHOWN)
+            .map(|pointer| Fact(Self::text_fact(pointer)))
+            .filter(|chosen| !self.facts.iter().take(SHOWN).any(|fact| fact == chosen));
+        let shown = target.iter().chain(&self.facts).take(SHOWN);
+        let mut said = Message::join(shown.map(|f| f.0.clone()), " ");
+        if review.is_some() && self.facts.len() == SHOWN + 1 {
+            said.push_str(" There is one more.");
+        } else if self.facts.len() > SHOWN {
             said.push(&message!(" There are {} more.", self.facts.len() - SHOWN));
+        }
+        if self.text_pointer.is_some() {
+            said.push_str(" Text parameters carry strings, numbers or booleans (OA31-063).");
+            if review.is_some() {
+                said.push_str(" Check the service's text format. Revise the schema only if it misstates that format.");
+            }
         }
         (!said.is_empty()).then_some(said)
     }

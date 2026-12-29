@@ -19,8 +19,8 @@ use dynamic_openapi_client::{
     uri,
 };
 
-/// The most redirects the kinds follow in one invocation, the Fetch standard's limit. A
-/// host's lower `Limits::redirects` still applies; a higher one is held here.
+/// This adapter caps `Limits::redirects` at the Fetch standard's limit. OA31-112
+/// leaves the number of redirects to the host.
 pub(crate) const MAX: usize = 20;
 
 /// How a received outcome ends the chain of requests when no redirect is followed.
