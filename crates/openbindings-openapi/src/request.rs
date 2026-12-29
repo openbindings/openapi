@@ -1800,9 +1800,19 @@ pub(crate) fn parameter_fields(
         if let Some(parts) = query_parts {
             crate::form::check_choices(query.view(), false, parts)?;
         }
-        query.check_direct_choices(*value, query_parts, reading)?;
         let problem = query.misgiven(*value, query_parts, reading);
         reading.active()?;
+        // A concrete shape mismatch can already prove a choice is needed
+        // (for example, a number with text and event-stream alternatives).
+        // An inconclusive coding analysis must not obscure that remedy.
+        let needs_choice = problem.as_ref().is_some_and(|(_, why)| {
+            why.remedy
+                .as_ref()
+                .is_some_and(|r| r.kind() == "bindingData")
+        });
+        if !needs_choice {
+            query.check_direct_choices(*value, query_parts, reading)?;
+        }
         if let Some((member, why)) = problem {
             let remedy = (origin.remedy("querystring", name)).member(&pointer_token(&member));
             return Err(crate::stop::classified(
