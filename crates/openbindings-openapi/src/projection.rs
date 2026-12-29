@@ -866,7 +866,7 @@ pub(crate) struct Projector<'a> {
     /// Whether a schema is written wider than its source, along either kind of edge.
     losses: BTreeMap<ReachNode, bool>,
     /// Directional annotations reachable along a property's chain of references.
-    flags: BTreeMap<(usize, usize, usize, Side), bool>,
+    flags: BTreeMap<(usize, usize, usize, &'static str), bool>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
     differs: [BTreeMap<Identity, bool>; 4],
     /// Keys claimed and not yet written, with what they relocate.
@@ -1223,7 +1223,7 @@ impl<'a> Projector<'a> {
             // Follow the same authored reference on each visit. Once a position
             // recurs without a flag the remaining cycle cannot supply one.
             let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
-            let position = (resource, value.source_context().id, offset, side);
+            let position = (resource, value.source_context().id, offset, side.flag());
             if let Some(result) = self.flags.get(&position) {
                 break *result;
             }
