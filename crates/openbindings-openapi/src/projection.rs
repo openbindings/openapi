@@ -5221,6 +5221,52 @@ mod tests {
     }
 
     #[test]
+    fn annotation_walk_charges_once_per_alias_and_direction_and_terminates_on_cycles() {
+        const N: usize = 128;
+        let mut schemas = serde_json_compat::Map::new();
+        for index in 0..N {
+            schemas.insert(
+                format!("S{index}"),
+                json!({"$ref":format!("#/components/schemas/S{}",index+1)}),
+            );
+        }
+        schemas.insert(format!("S{N}"), json!({"type":"integer","readOnly":true}));
+        schemas.insert("A".into(), json!({"$ref":"#/components/schemas/B"}));
+        schemas.insert(
+            "B".into(),
+            json!({"$ref":"#/components/schemas/A","writeOnly":true}),
+        );
+        let prepared = prepared(&posting(json!({"type":"object"}), schemas));
+        let root = prepared.document.entry_resource().root();
+        let schemas = root.get("components").unwrap().get("schemas").unwrap();
+        let first = schemas.get("S0").unwrap();
+        let cycle = schemas.get("A").unwrap();
+        let cancellation = Cancellation::default();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut short =
+            Projector::new(&prepared, &never, &cancellation, N - 1, &Default::default());
+        let err = short.flagged(&first, 0, Side::Request).unwrap_err();
+        assert_eq!(err.code(), "pull-result-limit");
+        assert!(short.flags.is_empty());
+        let mut full = Projector::new(
+            &prepared,
+            &never,
+            &cancellation,
+            2 * N + 3,
+            &Default::default(),
+        );
+        for index in 0..N {
+            let alias = schemas.get(&format!("S{index}")).unwrap();
+            assert!(full.flagged(&alias, 0, Side::Request).unwrap());
+            assert!(!full.flagged(&alias, 0, Side::Response).unwrap());
+        }
+        assert_eq!(full.budget, 3);
+        assert!(!full.flagged(&cycle, 0, Side::Request).unwrap());
+        assert!(full.flagged(&cycle, 0, Side::Response).unwrap());
+        assert_eq!(full.budget, 0);
+    }
+
+    #[test]
     fn a_wide_request_schema_leaves_out_read_only_and_repeated_requirements() {
         // Twenty thousand properties, every other one read-only, each required twice.
         const WIDE: usize = 20_000;
