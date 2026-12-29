@@ -1924,6 +1924,34 @@ async fn unsupported_sequence_writing_is_not_an_input_error() {
     }
 }
 
+/// OA31-078. An encoded scalar does not resolve a media range.
+#[tokio::test]
+async fn a_coded_scalar_does_not_choose_a_concrete_sequence_from_a_range() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    for types in [
+        "application/*, application/jsonl",
+        "application/jsonl, application/*",
+    ] {
+        let mut api = multipart_key(types);
+        api["components"]["schemas"]["Filter"]["properties"]["from"]["contentEncoding"] =
+            json!("base64");
+        for input in [
+            r#"{"querystring":{"filter":{"from":"YWI="}}}"#,
+            r#"{"querystring":{"filter":{}}}"#,
+        ] {
+            check_multipart_key(
+                &api,
+                None,
+                input,
+                &context,
+                Err(("bindingData", "/querystringPartMedia/from")),
+            )
+            .await;
+        }
+    }
+}
+
 /// A key is a string, but the binding must cover every admitted value
 /// under OA31-078. The two alternatives disagree on uncoded items.
 #[tokio::test]

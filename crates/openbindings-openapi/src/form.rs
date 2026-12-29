@@ -374,12 +374,22 @@ impl WholeQuery {
             return Ok(());
         };
         let types = media::list(text);
-        if key
-            && types
-                .iter()
-                .any(|t| Media::parse(t).is_some_and(|m| m.range()))
+        // A range cannot establish a concrete writer, even when every
+        // admitted occurrence is encoded text (OA31-078).
+        if types
+            .iter()
+            .any(|t| Media::parse(t).is_some_and(|m| m.range()))
         {
-            return Err(query_key_media_required(name, None));
+            if key {
+                return Err(query_key_media_required(name, None));
+            }
+            let (message, remedy) = query_part_media_required(name);
+            return Err(crate::stop::classified(
+                "body-unsendable",
+                message,
+                RefusalClass::CannotBeSent,
+                remedy,
+            ));
         }
         let special = different_query_shapes(&types);
         let distinct_rows = choice_required(&types, false);
