@@ -884,3 +884,81 @@ async fn a_generated_content_type_must_respect_its_pattern() {
         assert_eq!(wires[0].header("content-type"), Some(actual));
     }
 }
+
+/// A missing API key cannot change a multipart boundary or make an
+/// unsupported pattern evaluable. The probe must never contact the host.
+#[tokio::test]
+async fn a_generated_multipart_field_is_checked_before_a_credential_challenge() {
+    const INPUT: &str = r#"{"formData":{"note":"abc"}}"#;
+    let target = |pattern: &str| {
+        let mut api = description(
+            "2.0",
+            "post",
+            &["multipart/form-data"],
+            true,
+            Ask::Credential,
+        );
+        api["paths"]["/items"]["post"]["parameters"] = json!([
+            {"name":"note","in":"formData","required":true,"type":"string"},
+            {"name":"Content-Type","in":"header","type":"string","pattern":pattern}
+        ]);
+        bind(KIND_20, api, "post", false, None)
+    };
+    let context = answer(Ask::Credential).unwrap();
+    for (pattern, class) in [
+        ("[x]", RefusalClass::NotSupported),
+        ("^multipart/form-data$", RefusalClass::CannotBeSent),
+    ] {
+        let t = target(pattern);
+        let why = refused(pattern, t.request(None), Some(INPUT)).await;
+        assert_eq!(why.0, UNSENDABLE);
+        assert_eq!(why.1, Some(class));
+        assert_eq!(
+            refused(pattern, t.request(Some(&context)), Some(INPUT)).await,
+            why
+        );
+    }
+    let t = target("^multipart/form-data; boundary=.+$");
+    assert_eq!(t.checked(None), Flight::Challenge);
+    let requests = sent("matching", t.request(Some(&context)), INPUT).await;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .header("content-type")
+            .unwrap()
+            .starts_with("multipart/form-data; boundary=")
+    );
+}
+
+/// The input can affect the charset, but it cannot make an unavailable
+/// pattern implementation available. Optional bodies can still be omitted.
+#[tokio::test]
+async fn a_required_text_body_with_an_unsupported_header_pattern_never_needs_a_key() {
+    let target = |required, pattern: &str| {
+        let mut api = description("2.0", "post", &["text/plain"], required, Ask::Credential);
+        api["paths"]["/items"]["post"]["parameters"] = json!([
+            {"name":"value","in":"body","required":required,"schema":{"type":"string"}},
+            {"name":"Content-Type","in":"header","type":"string","pattern":pattern}
+        ]);
+        bind(KIND_20, api, "post", false, None)
+    };
+    let required = target(true, "^[t]ext/");
+    let why = refused("ascii", required.request(None), Some(r#"{"body":"abc"}"#)).await;
+    assert_eq!(why.0, UNSENDABLE);
+    assert_eq!(why.1, Some(RefusalClass::NotSupported));
+    let labelled = refused("utf8", required.request(None), Some(r#"{"body":"été"}"#)).await;
+    assert_eq!(labelled, why);
+    let expected = Flight::Refused(why);
+    assert_eq!(required.checked(None), expected);
+    assert_eq!(required.checked(answer(Ask::Credential).as_ref()), expected);
+    assert_eq!(required.prepared(&CancellationToken::new()), expected);
+    assert_eq!(
+        required.portable(None, CancellationToken::new()).await,
+        Flight::Ended(REFUSED.into())
+    );
+    assert_eq!(target(false, "^[t]ext/").checked(None), Flight::Challenge);
+    assert_eq!(
+        target(true, "^text/plain$").checked(None),
+        Flight::Challenge
+    );
+}
