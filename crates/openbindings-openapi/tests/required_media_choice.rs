@@ -849,6 +849,16 @@ async fn a_generated_content_type_must_respect_its_pattern() {
         let why = refused(pattern, t.request(None), Some(input)).await;
         assert_eq!(why.0, UNSENDABLE);
         assert_eq!(why.1, Some(RefusalClass::CannotBeSent));
+        let note = why.4.as_deref().expect("pattern conflict message");
+        assert!(note.contains("For this body and media choice"));
+        for misleading in [
+            "Change either",
+            "cannot both",
+            "Correct the description",
+            "Leave the body out",
+        ] {
+            assert!(!note.contains(misleading), "{note}");
+        }
         assert!(why.3.ends_with("/pattern"));
     }
     let blocked = target(UTF, RESTRICT, Ask::Credential);

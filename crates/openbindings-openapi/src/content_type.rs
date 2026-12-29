@@ -302,6 +302,15 @@ impl Declared {
             ),
             (None, None) => message!("which the request media {} give", keys),
         };
+        if conflict.pointer.ends_with("/pattern") {
+            return message!(
+                "For this body and media choice, the generated Content-Type {:?}, {}, does not match the pattern for header parameter {:?} at {:?}. Check the field that the selected media and body produce against this constraint (OA20-031).",
+                generated.shown(),
+                source,
+                &self.name,
+                &conflict.pointer
+            );
+        }
         message!(
             "The request body would be sent with the Content-Type {:?}, {}, but the header parameter {:?} at {:?} {}, so the two declarations cannot both be respected. The parameter chooses no format, and no other type is sent.",
             generated.shown(),
@@ -337,6 +346,14 @@ impl Declared {
         body_required: bool,
     ) -> Stop {
         let mut message = self.explain(conflict, generated, media, keys);
+        if conflict.pointer.ends_with("/pattern") {
+            return classified(
+                "body-unsendable",
+                message,
+                crate::RefusalClass::CannotBeSent,
+                Remedy::description(conflict.pointer.clone()).stated(),
+            );
+        }
         message.push(&Message::from(if body_required {
             " Change either declaration."
         } else {
@@ -363,6 +380,12 @@ impl Declared {
         let conflict = self.check_field(generated).ok()??;
         let message = self.explain(&conflict, generated, media, keys);
         let message = message.fixed(" A call that sends a body through this binding refuses.");
+        if conflict.pointer.ends_with("/pattern") {
+            return Some((
+                message.into(),
+                Remedy::description(conflict.pointer).stated(),
+            ));
+        }
         Some((message.into(), Remedy::description(conflict.pointer)))
     }
 }
