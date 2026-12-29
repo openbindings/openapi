@@ -95,13 +95,8 @@ fn names(given: openbindings::JsonRef<'_>, sent: &str) -> bool {
 /// The field is a single ASCII line. No flags, assertions other than ^ and $,
 /// character sets, counted repeats, backreferences, or engine-specific escapes.
 /// Bound compilation and matching separately. None never authorizes sending.
-fn text_pattern(pattern: &str, field: &str) -> Option<bool> {
-    if pattern.len() > 512
-        || field.len() > 16384
-        || !pattern.is_ascii()
-        || !field.is_ascii()
-        || field.contains(['\r', '\n'])
-    {
+fn compile_pattern(pattern: &str) -> Option<regex::Regex> {
+    if pattern.len() > 512 || !pattern.is_ascii() {
         return None;
     }
     let mut rest = pattern.as_bytes().iter().copied().peekable();
@@ -120,12 +115,18 @@ fn text_pattern(pattern: &str, field: &str) -> Option<bool> {
     if !jsonschema_regex::is_valid_ecma_regex(pattern) {
         return None;
     }
-    let expression = regex::RegexBuilder::new(pattern)
+    regex::RegexBuilder::new(pattern)
         .nest_limit(64)
         .size_limit(256 * 1024)
         .dfa_size_limit(256 * 1024)
         .build()
-        .ok()?;
+        .ok()
+}
+
+fn matches_field(expression: &regex::Regex, field: &str) -> Option<bool> {
+    if field.len() > 16384 || !field.is_ascii() || field.contains(['\r', '\n']) {
+        return None;
+    }
     Some(expression.is_match(field))
 }
 
@@ -248,17 +249,11 @@ impl Declared {
         None
     }
 
-    /// Keep a proven conflict distinct from an unevaluated pattern. A
-    /// client-generated boundary is only available after preparation.
-    fn check_field(&self, generated: Generated<'_>) -> Result<Option<Conflict>, Stop> {
-        if let Some(conflict) = self.judge(generated) {
-            return Ok(Some(conflict));
-        }
+    // Whether this implementation can evaluate the declaration does not
+    // depend on the eventual charset, multipart boundary or credentials.
+    fn pattern(&self) -> Result<Option<regex::Regex>, Stop> {
         let d = &self.declaration;
         let Some(pattern) = d.get("pattern") else {
-            return Ok(None);
-        };
-        let Generated::Exact(field) = generated else {
             return Ok(None);
         };
         if !d
@@ -267,10 +262,25 @@ impl Declared {
         {
             return Err(unsupported_pattern());
         }
-        let matched = pattern
+        pattern
             .as_str()
-            .and_then(|p| text_pattern(p, field))
-            .ok_or_else(unsupported_pattern)?;
+            .and_then(compile_pattern)
+            .map(Some)
+            .ok_or_else(unsupported_pattern)
+    }
+
+    fn check_field(&self, generated: Generated<'_>) -> Result<Option<Conflict>, Stop> {
+        if let Some(conflict) = self.judge(generated) {
+            return Ok(Some(conflict));
+        }
+        let Some(pattern) = self.pattern()? else {
+            return Ok(None);
+        };
+        let Generated::Exact(field) = generated else {
+            return Ok(None);
+        };
+        let d = &self.declaration;
+        let matched = matches_field(&pattern, field).ok_or_else(unsupported_pattern)?;
         Ok((!matched).then(|| Conflict {
             pointer: format!("{}/pattern", d.location().pointer),
             said: Message::from("requires a pattern that the generated field does not match"),
@@ -499,7 +509,9 @@ pub(crate) fn foreseen(
         let at = format!("/input/header/{}", crate::request::pointer_token(&name));
         return Some(declared.other(sent, Remedy::binding_data(at)));
     }
-    let generated = foreseeable(sent)?;
+    let Some(generated) = foreseeable(sent) else {
+        return declared.pattern().err();
+    };
     let conflict = match declared.check_field(generated) {
         Ok(value) => value?,
         Err(stop) => return Some(stop),
@@ -516,6 +528,9 @@ mod tests {
 
     #[test]
     fn string_patterns_use_the_actual_header_value() {
+        fn text_pattern(pattern: &str, field: &str) -> Option<bool> {
+            matches_field(&compile_pattern(pattern)?, field)
+        }
         let text = "text/plain; charset=utf-8";
         for (pattern, expected) in [
             ("plain", Some(true)),
