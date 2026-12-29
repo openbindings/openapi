@@ -8697,6 +8697,126 @@ fn follow_schema<'a>(offer: &'a Offer, mut schema: &'a Value) -> &'a Value {
 }
 
 #[tokio::test]
+async fn modern_matches_keep_the_source_requirements_in_both_directions() {
+    let mut issues = Vec::new();
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for flag in ["readOnly", "writeOnly"] {
+            let mut id = json!({"type":"integer","default":7,"examples":[8]});
+            id[flag] = json!(true);
+            let a = json!({"type":"object","required":["id"],"properties":{"id":id}});
+            let left = json!({"$ref":"#/components/schemas/A"});
+            let b =
+                json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+            let mut bag = json!({"type":"object","required":["inner"],"properties":{"inner":id}});
+            bag[flag] = json!(true);
+            let mut paths = serde_json_compat::Map::new();
+            for (name, schema) in [
+                ("plain", left.clone()),
+                ("either", json!({"type":"object","anyOf":[left,b]})),
+                ("forward", json!({"type":"object","oneOf":[left,{}]})),
+                ("reverse", json!({"type":"object","oneOf":[{},left]})),
+                (
+                    "switch",
+                    json!({"type":"object","if":left,"then":{"required":["t"]},"else":{"required":["e"]}}),
+                ),
+                ("some", json!({"type":"array","contains":left})),
+                (
+                    "two",
+                    json!({"type":"array","contains":left,"minContains":2}),
+                ),
+                (
+                    "zero",
+                    json!({"type":"array","contains":left,"minContains":0,"maxContains":0}),
+                ),
+                (
+                    "split",
+                    json!({"type":"object","not":{"allOf":[{"properties":{"id":id}},{"required":["id"]}]}}),
+                ),
+                (
+                    "guard",
+                    json!({"type":"object","not":{"required":["bag"],"properties":{"bag":bag}}}),
+                ),
+            ] {
+                paths.insert(format!("/{name}"),json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+            }
+            let source = json!({"openapi":version,"info":{"title":"Matches","version":"1"},
+                "servers":[{"url":"https://example.test"}],"paths":paths,
+                "components":{"schemas":{"A":a}}});
+            let result = pulled(kind, &source.to_string()).await;
+            assert!(result.complete(), "{version} {flag}");
+            let offer = Offer::new(&result);
+            for output in [false, true] {
+                let root = |name| {
+                    let op = offer.operation(name);
+                    if output {
+                        &op["output"]
+                    } else {
+                        &op["input"]["properties"]["payload"]
+                    }
+                };
+                let relaxed = output == (flag == "writeOnly");
+                let plain = follow_schema(&offer, root("plain"));
+                assert_eq!(plain["properties"].get("id").is_none(), output && relaxed);
+                for schema in [&root("either")["anyOf"][0], &root("some")["contains"]] {
+                    let tested = follow_schema(&offer, schema);
+                    let field = &tested["properties"]["id"];
+                    assert_eq!(field["type"], "integer");
+                    assert_eq!(field.get("default").is_none(), output && relaxed);
+                    assert_eq!(field.get("examples").is_none(), output && relaxed);
+                }
+                let mut check = |name: &str, value: Value, expected| {
+                    let instance = if output {
+                        value
+                    } else {
+                        json!({"payload":value})
+                    };
+                    if satisfies(&result.document, name, output, &instance.to_string()) != expected
+                    {
+                        issues.push(format!(
+                            "{version} {flag} {name} output={output} {instance} expected={expected}"
+                        ));
+                    }
+                };
+                check("plain", json!({}), relaxed);
+                check("either", json!({}), false);
+                check("either", json!({"id":7}), true);
+                check("either", json!({"id":"7"}), true);
+                check("either", json!({"id":false}), false);
+                for name in ["forward", "reverse", "split"] {
+                    check(name, json!({}), true);
+                    check(name, json!({"id":7}), false);
+                    check(name, json!({"id":"7"}), true);
+                }
+                check("switch", json!({"t":1}), false);
+                check("switch", json!({"e":1}), true);
+                check("switch", json!({"t":1,"e":1}), true);
+                check("switch", json!({}), false);
+                check("switch", json!({"id":7,"t":1}), true);
+                check("switch", json!({"id":7,"e":1}), false);
+                for (array, count) in [
+                    (json!([]), 0),
+                    (json!([{}]), 0),
+                    (json!([{"id":"7"}]), 0),
+                    (json!([{},{"id":7}]), 1),
+                    (json!([{"id":7},{"id":8}]), 2),
+                ] {
+                    check("some", array.clone(), count >= 1);
+                    check("two", array.clone(), count >= 2);
+                    check("zero", array, count == 0);
+                }
+                check("guard", json!({}), true);
+                check("guard", json!({"bag":{}}), true);
+                check("guard", json!({"bag":{"inner":7}}), false);
+                check("guard", json!({"bag":{"inner":false}}), true);
+            }
+        }
+    }
+    assert!(issues.is_empty(), "{}", issues.join("\n"));
+}
+
+#[tokio::test]
 async fn directional_predicates_keep_assertions_without_promoting_samples() {
     let mut issues = Vec::new();
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
@@ -8804,7 +8924,9 @@ async fn directional_predicates_keep_assertions_without_promoting_samples() {
                         check(json!({"text":"x","id":{}}), true);
                     } else {
                         let negated = name == "negated";
-                        check(json!({"text":"x"}), relaxed != negated);
+                        // The 3.0 directional exception still applies. In 3.1
+                        // and 3.2 neither alternative matches without id.
+                        check(json!({"text":"x"}), (kind == KIND_30 && relaxed) != negated);
                         check(json!({"id":1,"text":"x"}), !negated && name != "overlap");
                         check(json!({"id":0,"text":"x"}), negated || name == "overlap");
                         check(json!({"id":"blue","text":"x"}), name != "overlap");
@@ -8861,7 +8983,8 @@ async fn a_reference_sibling_only_controls_the_dialects_that_read_it() {
         assert_eq!(leaf.get("default").is_some(), kind == KIND_30);
         assert_eq!(leaf.get("examples").is_some(), kind == KIND_30);
         for (value, want) in [
-            ("{}", kind == KIND_30),
+            // The negated schema requires id, even beside a modern writeOnly.
+            ("{}", true),
             (r#"{"id":1}"#, kind != KIND_30),
             (r#"{"id":2}"#, false),
             (r#"{"id":false}"#, true),

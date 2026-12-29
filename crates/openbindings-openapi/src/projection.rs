@@ -1766,16 +1766,20 @@ impl<'a> Projector<'a> {
                             })
                             .and_then(|v| v.as_bool())
                             == Some(true) => {}
-                "required" => match required(&member, &removed) {
+                // In a modern match test, a marked property's presence can
+                // select or exclude a branch or change the number of matches.
+                // Keep its requirement even when suppressing its samples.
+                "required" => match required(&member, |key| {
+                    (thirty || matches!(side, Side::Request | Side::Response))
+                        && removed.contains(key)
+                }) {
                     // A list the side's removals empty is left out.
                     Some(J::Arr(names)) if names.is_empty() && !removed.is_empty() => {}
                     written => members.extend(written.map(|names| (name.into(), names))),
                 },
                 "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
-                    let nested = if matches!(name, "not" | "if")
-                        || (name == "contains" && value.get("maxContains").is_some())
-                    {
+                    let nested = if matches!(name, "not" | "if" | "contains") {
                         side.predicate()
                     } else {
                         side
@@ -1846,7 +1850,7 @@ impl<'a> Projector<'a> {
                         if name == "oneOf" && !self.loss(&item, resource, Reach::Assertions)? {
                             known.push(written.len());
                         }
-                        let nested = if name == "oneOf" {
+                        let nested = if name == "oneOf" || (!thirty && name == "anyOf") {
                             side.predicate()
                         } else {
                             side
@@ -4992,12 +4996,12 @@ fn type_value(member: &Value, nullable: bool) -> Option<J> {
 }
 /// A `required` list without the removed properties and repeats. `None` when it is not a
 /// list of strings.
-fn required(member: &Value, removed: &BTreeSet<String>) -> Option<J> {
+fn required(member: &Value, remove: impl Fn(&str) -> bool) -> Option<J> {
     let mut seen = BTreeSet::new();
     let mut names = Vec::new();
     for item in member.elements()? {
         let name = item.as_str()?;
-        if !removed.contains(name) && seen.insert(name.to_owned()) {
+        if !remove(name) && seen.insert(name.to_owned()) {
             names.push(J::Str(name.to_owned()));
         }
     }
@@ -5012,7 +5016,7 @@ fn admitted(name: &str, value: &Value, thirty: bool) -> bool {
     let boolean = || value.kind() == ValueKind::Boolean;
     match name {
         "type" => type_value(value, false).is_some(),
-        "required" => required(value, &BTreeSet::new()).is_some(),
+        "required" => required(value, |_| false).is_some(),
         "patternProperties" => value.members().is_some_and(|mut members| {
             members.all(|(pattern, _)| unicode_pattern(pattern, thirty).is_some())
         }),

@@ -2649,11 +2649,16 @@ omit those properties. Response schemas omit `writeOnly` properties and their re
 A schema that changes directly or through a reference can get a `<key>-Input` or
 `<key>-Output` copy.
 
-A property constraint can decide which branch matches under `oneOf`, `not`, `if` or
-`contains` with `maxContains`. Removing the constraint there could exclude a valid
-instance. Pull keeps the constraints needed to test the match and suppresses samples
-and defaults from properties it would otherwise omit. References in these checks
-can use separate copies with suffixes such as `-InputCheck` and `-OutputGuard`.
+In 3.1 and 3.2, pull preserves property requirements inside the tests for
+`oneOf`, `anyOf`, `not`, `if` and `contains`. For example, a test requiring an integer
+`id` marked `writeOnly` still fails on an empty response object. That object passes
+the negation of the test. It fails a choice between that test and another requiring
+a string `id`. Earlier pulls could give the opposite answers. Compare both inputs
+and outputs before adopting a new description for an existing operation.
+
+Pull suppresses samples and defaults from properties it would otherwise omit.
+References in these checks can use separate copies with suffixes such as
+`-InputCheck` and `-OutputGuard`.
 When a nested resource declares a schema dialect pull cannot interpret, pull reports
 the loss and leaves its contents unconstrained. The enclosing schema can still
 require the property.
