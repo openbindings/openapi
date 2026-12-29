@@ -436,12 +436,13 @@ async fn redirect_limits_belong_to_the_host_and_never_authorize_a_retry() {
             assert_eq!(why.remedy().target(), "limits.redirects");
             let message = why.to_string();
             assert!(message.contains(&format!("more than {limit} redirects")));
-            assert!(!message.contains("OA31-113"));
             if limit == 20 {
-                assert!(message.contains("adapter"));
+                assert!(message.contains("more than 20 redirects (OA31-113)"));
+                assert!(message.contains("adapter sets the host limit at 20"));
                 assert!(message.contains("shorten the redirect chain"));
                 assert!(!message.contains("raise"));
             } else {
+                assert!(!message.contains("OA31-113"));
                 assert!(message.contains("raise limits.redirects up to 20"));
             }
         }
@@ -510,7 +511,7 @@ async fn a_host_limit_above_twenty_is_held_at_twenty() {
             replies.push(Reply::ok());
             replies
         };
-        // The kinds follow at most 20 redirects; a higher host setting does not raise it.
+        // This adapter follows at most 20 redirects even with a higher host setting.
         for limit in [21, 1000, usize::MAX] {
             let mut options = Options::default();
             options.limits.redirects = limit;
