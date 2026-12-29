@@ -792,6 +792,22 @@ async fn a_charset_repair_respects_the_effective_content_type() {
         assert!(!why.4.unwrap().contains("to select UTF-8"));
         refused("header conflict", request(UTF), Some(value)).await;
     }
+    // The writer does not decide these constraints. It cannot assert that
+    // changing only the media respects them, even for a permissive pattern.
+    for constraint in [
+        json!({"pattern":"^application/json$"}),
+        json!({"pattern":".*"}),
+        json!({"format":"date"}),
+    ] {
+        let mut header = open.clone();
+        header
+            .as_object_mut()
+            .unwrap()
+            .extend(constraint.as_object().unwrap().clone());
+        let why = refused("unproven", target(ISO, header).request(None), Some(BODY)).await;
+        assert_eq!((why.2.as_str(), why.3.as_str()), ("ruledLimit", "OA31-074"));
+        assert!(!why.4.unwrap().contains("to select UTF-8"));
+    }
     let why = refused(
         "usable",
         target(ISO, open.clone()).request(None),

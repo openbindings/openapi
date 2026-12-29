@@ -94,15 +94,21 @@ fn names(given: openbindings::JsonRef<'_>, sent: &str) -> bool {
 }
 
 impl Declared {
-    /// Would a media-only repair for text contradict this parameter or the
-    /// value the request already gives it? Use the same checks as before_context.
-    pub(crate) fn conflicts_with_text(
+    /// A suggested change of media must be consistent with the header left
+    /// in place. An unevaluated constraint cannot establish that it is.
+    /// This is only advice. It does not change the checks used for dispatch.
+    pub(crate) fn permits_text_advice(
         &self,
         given: Option<openbindings::JsonRef<'_>>,
         media: &str,
     ) -> bool {
-        given.is_some_and(|value| !names(value, media))
-            || self.judge(Generated::Exact(media)).is_some()
+        let d = &self.declaration;
+        d.get("type")
+            .is_some_and(|ty| ty.as_str() == Some("string"))
+            && d.get("pattern").is_none()
+            && d.get("format").is_none()
+            && given.is_none_or(|value| names(value, media))
+            && self.judge(Generated::Exact(media)).is_none()
     }
 
     pub(crate) fn read(

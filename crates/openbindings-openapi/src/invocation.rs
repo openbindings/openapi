@@ -3085,7 +3085,7 @@ fn content<'p>(
         profile
             .content_type
             .as_ref()
-            .is_none_or(|header| !header.conflicts_with_text(*content_type, media))
+            .is_none_or(|header| header.permits_text_advice(*content_type, media))
     };
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
