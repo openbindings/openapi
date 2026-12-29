@@ -8327,3 +8327,68 @@ async fn an_unrecognized_dialect_does_not_supply_directional_annotations() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[tokio::test]
+async fn whole_query_media_choice_follows_requirements_at_the_same_instance() {
+    let member = json!({"required":["area"]});
+    let alias = json!({"$ref":"#/components/schemas/Mandatory"});
+    for (rule, unavoidable) in [
+        (json!({"allOf":[member]}), true),
+        (json!({"allOf":[{},member]}), true),
+        (json!({"allOf":[{"allOf":[member]}]}), true),
+        (json!({"allOf":[alias]}), true),
+        (json!({"allOf":[alias,alias]}), true),
+        (json!({"allOf":[{"anyOf":[{},member]}]}), false),
+        (json!({"allOf":[{"properties":{"other":member}}]}), false),
+        (json!({"allOf":[true,{}]}), false),
+    ] {
+        for (required, media) in [(true, "text/*"), (false, "text/*"), (true, "text/plain")] {
+            let mut schema = rule.clone();
+            schema["type"] = json!("object");
+            schema["properties"] = json!({"area":{"type":"string"}});
+            let api = json!({"openapi":"3.2.1","info":{"title":"Area","version":"1"},
+                "servers":[{"url":"https://example.test"}],"components":{"schemas":{"Mandatory":member}},
+                "paths":{"/work":{"get":{"operationId":"work","parameters":[{
+                    "in":"querystring","name":"filter","required":required,
+                    "content":{"application/x-www-form-urlencoded":{"encoding":{"area":{"contentType":media}},"schema":schema}}
+                }],"responses":{"204":{"description":"done"}}}}}});
+            let result = sdk::result_json(
+                &sdk::pulled(&OpenApi::default(), KIND_32, &sdk::source_data(&api, None)).await,
+            );
+            let offered = result["additions"]["bindings"]["work.api"].is_object();
+            assert_eq!(
+                offered,
+                !(unavoidable && required && media == "text/*"),
+                "{rule} {result}"
+            );
+            assert_eq!(
+                result["report"]
+                    .to_string()
+                    .contains("/querystringPartMedia/area"),
+                media == "text/*",
+                "{rule} {result}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_without_a_schema_does_not_report_an_omitted_schema_as_fact() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Range","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":{"/work":{"get":{"operationId":"work",
+        "responses":{"200":{"description":"done","content":{"*/*":{}}}}}}}});
+    let result = sdk::result_json(
+        &sdk::pulled(&OpenApi::default(), KIND_31, &sdk::source_data(&api, None)).await,
+    );
+    let loss = result["report"]["added"][0]["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["reasonCode"] == "openbindings.openapi.response-schema-not-projected")
+        .unwrap();
+    let message = loss["message"].as_str().unwrap();
+    assert!(
+        message.contains("media") && message.contains("if a schema"),
+        "{message}"
+    );
+}
