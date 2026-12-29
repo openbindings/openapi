@@ -825,6 +825,8 @@ pub(crate) struct Projector<'a> {
     facts: BTreeMap<Identity, Facts>,
     /// Whether a schema is written wider than its source, along either kind of edge.
     losses: BTreeMap<ReachNode, bool>,
+    /// Directional annotations reachable along a property's chain of references.
+    flags: BTreeMap<(usize, usize, usize, Side), bool>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
     differs: [BTreeMap<Identity, bool>; 2],
     /// Keys claimed and not yet written, with what they relocate.
@@ -873,6 +875,7 @@ impl<'a> Projector<'a> {
             variants: BTreeMap::new(),
             facts: BTreeMap::new(),
             losses: BTreeMap::new(),
+            flags: BTreeMap::new(),
             differs: Default::default(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
@@ -1149,31 +1152,45 @@ impl<'a> Projector<'a> {
 
     /// Whether a property's schema carries this side's flag, itself or through the
     /// references it starts with.
-    fn flagged(&self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
+    fn flagged(&mut self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
         let (mut value, mut resource) = (value.clone(), resource);
-        for _ in 0..32 {
+        let mut path = BTreeSet::new();
+        let flagged = loop {
+            check(self.control)?;
             let reference = value.get("$ref").is_some();
             let siblings_count = !(self.kind.draft4_subset() && reference);
             if siblings_count && value.get(side.flag()).and_then(|v| v.as_bool()) == Some(true) {
-                return Ok(true);
+                break true;
             }
             if !reference {
-                return Ok(false);
+                break false;
             }
+            // Follow the same authored reference on each visit. Once a position
+            // recurs without a flag the remaining cycle cannot supply one.
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            let position = (resource, value.source_context().id, offset, side);
+            if let Some(result) = self.flags.get(&position) {
+                break *result;
+            }
+            if !path.insert(position) {
+                break false;
+            }
+            self.charge(1)?;
             let Some(handle) = self.handle_at(resource, &value) else {
-                return Ok(false);
+                break false;
             };
             let Some(target) = self.target(&handle)? else {
-                return Ok(false);
+                break false;
             };
             resource = self.resource(&target);
             value = target.authored();
-        }
-        Ok(false)
+        };
+        self.flags.extend(path.into_iter().map(|at| (at, flagged)));
+        Ok(flagged)
     }
     /// Flagged properties whose declaration or requirement changes on this side.
     fn changed_properties(
-        &self,
+        &mut self,
         value: &Value,
         resource: usize,
         side: Side,
@@ -1231,7 +1248,7 @@ impl<'a> Projector<'a> {
     }
     /// Collect one schema's own facts, not crossing references.
     fn walk(
-        &self,
+        &mut self,
         value: &Value,
         resource: usize,
         facts: &mut Facts,
