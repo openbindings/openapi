@@ -1762,7 +1762,31 @@ impl RequestMedia {
         }
         let selector = sent.with_utf8()?;
         let (index, row) = self.selection(Some(&selector))?;
-        (row == Row::Text && self.keys[index].excluded.is_none()).then_some(selector)
+        if row != Row::Text || self.keys[index].excluded.is_some() {
+            return None;
+        }
+        let original = self.applicable(sent).ok()??;
+        // Swagger keys share the body's schema. Across 3.x keys require
+        // the same schema and itemSchema. A form-capable range can have a
+        // resolved wire schema instead of the author's declaration.
+        if original != index && !self.swagger {
+            let comparable = |at: usize| {
+                let form = self.form(at);
+                (!form_read(&self.keys[at].media)
+                    && form.unreadable.is_none()
+                    && form.schema_issue.is_none())
+                .then_some(form.schema)
+            };
+            if !same_schema(comparable(original)?, comparable(index)?)
+                || !same_schema(
+                    self.keys[original].item_schema.as_ref(),
+                    self.keys[index].item_schema.as_ref(),
+                )
+            {
+                return None;
+            }
+        }
+        Some(selector)
     }
     /// Whether the binding sends the representation pull projected under the same key.
     /// Parameters may differ, as with `text/plain; charset=utf-8` for `text/plain`.

@@ -659,6 +659,28 @@ async fn an_excluded_body_charset_cannot_be_repaired_by_changing_the_text() {
             assert_eq!(wires[0].header("content-type"), Some(UTF), "{version}");
             assert_eq!(wires[0].body.as_deref(), Some("abc"), "{version}");
         }
+        if kind != KIND_20 {
+            let mut changed = body(&[ISO, UTF], false, Some(ISO));
+            let content = &mut changed.api["paths"]["/items"]["post"]["requestBody"]["content"];
+            content[ISO]["schema"] = json!({"type":"string"});
+            content[UTF]["schema"] = json!({"type":"string","pattern":"^z"});
+            let why = refused(version, changed.request(None), Some(r#"{"body":"abc"}"#)).await;
+            assert_eq!(why.1, Some(RefusalClass::Excluded), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("ruledLimit", "OA31-074"),
+                "{version}"
+            );
+            assert!(!why.4.unwrap().contains("to select UTF-8"), "{version}");
+            let content = &mut changed.api["paths"]["/items"]["post"]["requestBody"]["content"];
+            content[UTF]["schema"] = json!({"type":"string"});
+            let why = refused(version, changed.request(None), Some(r#"{"body":"abc"}"#)).await;
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("bindingData", "/media"),
+                "{version}"
+            );
+        }
         let ascii = body(&[ASCII], false, None);
         let why = refused(version, ascii.request(None), Some(r#"{"body":"résumé"}"#)).await;
         assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{version}");
