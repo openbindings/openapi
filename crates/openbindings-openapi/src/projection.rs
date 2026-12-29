@@ -1153,6 +1153,15 @@ impl<'a> Projector<'a> {
     /// Whether a property's schema carries this side's flag, itself or through the
     /// references it starts with.
     fn flagged(&mut self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
+        // A property may itself introduce a dialect. Do not interpret a
+        // familiar spelling from a schema whose keywords we cannot read.
+        if value.get("$schema").is_some()
+            && self
+                .handle_at(resource, value)
+                .is_none_or(|h| !h.keywords_supported())
+        {
+            return Ok(false);
+        }
         let (mut value, mut resource) = (value.clone(), resource);
         let mut path = BTreeSet::new();
         let flagged = loop {
@@ -1182,6 +1191,9 @@ impl<'a> Projector<'a> {
             let Some(target) = self.target(&handle)? else {
                 break false;
             };
+            if !target.keywords_supported() {
+                break false;
+            }
             resource = self.resource(&target);
             value = target.authored();
         };
