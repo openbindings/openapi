@@ -550,7 +550,13 @@ fn plan(
     Ok((place, answers, required, params))
 }
 #[derive(Default)]
-struct Parameters(BTreeMap<(String, String), (String, bool, bool)>);
+struct Parameters(BTreeMap<(String, String), Parameter>);
+struct Parameter {
+    ty: String,
+    list: bool,
+    required: bool,
+    pipe_delimited: bool,
+}
 fn parameters(
     api: &Value,
     item: &Value,
@@ -623,8 +629,14 @@ fn parameters(
             let ty = schema["type"]
                 .as_str()
                 .ok_or("a parameter needs a known scalar representation")?;
-            if p.get("style").is_some_and(|v| v != default)
-                || (array && (location != "query" || p["explode"] == false))
+            let pipe_delimited = p["style"] == "pipeDelimited";
+            let supported = if pipe_delimited {
+                location == "query" && array && p.get("explode").is_none_or(|v| v == false)
+            } else {
+                p.get("style").is_none_or(|v| v == default)
+                    && (!array || (location == "query" && p["explode"] != false))
+            };
+            if !supported
                 || p.get("content").is_some()
                 || p["allowReserved"] == true
                 || p["allowEmptyValue"] == true
@@ -633,7 +645,12 @@ fn parameters(
             }
             slots.0.insert(
                 (location.to_owned(), name.clone()),
-                (ty.into(), array, p["required"] == true),
+                Parameter {
+                    ty: ty.into(),
+                    list: array,
+                    required: p["required"] == true,
+                    pipe_delimited,
+                },
             );
             let pair = (name.clone(), member.to_owned());
             match location {
@@ -657,30 +674,31 @@ fn parameters(
     Ok(slots)
 }
 impl Parameters {
-    fn verify(&self, route: &Exposed) -> Result<(), Vec<Unfit>> {
-        for slot in &route.slots {
+    fn verify(&self, route: &mut Exposed) -> Result<(), Vec<Unfit>> {
+        for slot in &mut route.slots {
             let wire = (slot.at.name().to_owned(), slot.wire.clone());
-            let Some((ty, list, required)) = self.0.get(&wire) else {
+            let Some(parameter) = self.0.get(&wire) else {
                 return Err(vec![Unfit::new(
                     &route.key,
                     Limit::Package,
                     "an inferred parameter has no declaration",
                 )]);
             };
-            if ty != slot.scalar.name() || *list != slot.list {
+            if parameter.ty != slot.scalar.name() || parameter.list != slot.list {
                 return Err(vec![Unfit::new(
                     &route.key,
                     Limit::Mapping,
                     "the parameter and its input member need different representations",
                 )]);
             }
-            if *required != slot.required {
+            if parameter.required != slot.required {
                 return Err(vec![Unfit::new(
                     &route.key,
                     Limit::Mapping,
                     "the parameter and its input member disagree on requiredness",
                 )]);
             }
+            slot.pipe_delimited = parameter.pipe_delimited;
         }
         Ok(())
     }

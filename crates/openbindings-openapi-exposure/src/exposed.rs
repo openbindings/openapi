@@ -17,6 +17,7 @@ pub(crate) struct Slot {
     pub member: String,
     pub scalar: Scalar,
     pub list: bool,
+    pub pipe_delimited: bool,
     pub required: bool,
     /// Texts that it never has here.
     pub except: Vec<String>,
@@ -358,6 +359,7 @@ impl Check<'_> {
             member,
             scalar,
             list,
+            pipe_delimited: false,
             required,
             except: vec![],
         });

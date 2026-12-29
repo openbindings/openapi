@@ -141,6 +141,15 @@ raw bytes it reads the single media entry in each direction and checks the
 operation schema and any explicit media choice. An ambiguous mapping or a
 choice between several representations needs a different reader.
 
+A query array declared with `style: pipeDelimited` and omitted or false
+`explode` arrives in one pair. For example, `color=blue%7Cblack` supplies
+`["blue","black"]`. The reader decodes the query once, so `color=%257C`
+supplies `["%7C"]`. The separator cannot also stand for a pipe in an item.
+Check the bytes your client sends. Swagger Client 3.38.0 can send
+`color=blue%7Cblack` for the single item `"blue|black"`. The receiver must
+read two items. For new addresses that need literal pipes, use repeated
+names (`style: form`, `explode: true`).
+
 Send a body without `Content-Encoding`. For an unsupported content coding the default
 415 response includes `Accept-Encoding: identity`. A 415 for the media type alone
 omits this header. A host that decodes the representation before calling `decode`
@@ -151,7 +160,7 @@ must supply headers matching the decoded bytes.
 | | |
 | --- | --- |
 | Address | `POST /<key>` with the input as the JSON body, or a method (GET, PUT, POST, DELETE, PATCH) and a path. Each part of a path is fixed text or one `{member}`, and the name in braces is always the member's own |
-| Path, query, header | A string, number, integer or boolean. In the query also a list of one of them, as a repeated name |
+| Path, query, header | A string, number, integer or boolean. In the query also a list of one of them, as a repeated name or, for an existing binding, a pipe-delimited array as above |
 | Body | Whole text or binary as above. With JSON, the whole input, one member (`Place::body`), or every member without another place. With POST, PUT or PATCH and no member placed elsewhere, the whole input is the body at any path: `Place::at("POST", "/orders")`. A call without input then has no body, and `{}` has the body `{}` |
 | Success | One text, binary or JSON value, no value, or several as JSON Lines or server-sent events. The author chooses each status. An operation that states no output can give a value or none and so has both statuses, and one whose output is `false` has only that of `Place::empty` |
 | Failure | Refusals here are 400, 404 and 415. 400 is a request that does not say an input of the operation, also one with a query parameter that the description does not have. 404 is an address that `Place::except` leaves out, and 415 a body with an unsupported media type or content coding. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares. No failure can have that status here, though a range such as `4XX` or `default` may stand beside it. What `failure` sends is not compared with the Response Object that `fails` states |
@@ -164,7 +173,7 @@ adapter and not written or served here.
 **What cannot be said with this crate,** though OpenAPI or the kind may allow it:
 
 - input in cookies or in the whole query string, objects in the path, query or header, lists
-  outside the query and the body, and lists in any form but a repeated name
+  outside the query and the body, and other query array styles
 - a part of a path that mixes text and a field, such as `{id}.json`
 - a member in two places, or a constant that the caller does not see
 - a place for a member that the input's schema names only under `allOf`, `anyOf` and the like

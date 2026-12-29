@@ -212,19 +212,26 @@ impl Exposed {
             .split('&')
             .filter(|pair| !pair.is_empty())
         {
+            let has_equals = pair.contains('=');
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             let text = |raw: &str| decoded(&raw.replace('+', " "));
             let pair = text(name)
                 .zip(text(value))
                 .ok_or_else(|| Refused::new(At::Query, "the query is no percent-encoded UTF-8"))?;
-            if !self
+            let Some(slot) = self
                 .slots
                 .iter()
-                .any(|slot| slot.at == At::Query && slot.wire == pair.0)
-            {
+                .find(|slot| slot.at == At::Query && slot.wire == pair.0)
+            else {
                 return Err(Refused::new(
                     At::Query,
                     "the query names a parameter that is not there",
+                ));
+            };
+            if slot.pipe_delimited && (!has_equals || value.contains(['|', '+'])) {
+                return Err(Refused::new(
+                    At::Query,
+                    "a pipe-delimited array needs one name=value pair with percent-encoded separators and data",
                 ));
             }
             found.push(pair);
@@ -237,8 +244,20 @@ impl Slot {
     /// The JSON text of a member, from every text that the request has for it.
     fn read(&self, texts: &[String]) -> Result<Option<String>, &'static str> {
         let mut values = Vec::new();
-        for text in texts {
-            values.push(self.scalar.read(text).ok_or("is not of its type")?);
+        let read = |text: &str| self.scalar.read(text).ok_or("is not of its type");
+        if self.pipe_delimited && !texts.is_empty() {
+            let [text] = texts else {
+                return Err("is there twice");
+            };
+            // OA31-064 and OA31-067 reserve %7C for the delimiter. After
+            // decoding once, %257C is still the three literal characters %7C.
+            for item in text.split('|') {
+                values.push(read(item)?);
+            }
+        } else {
+            for text in texts {
+                values.push(read(text)?);
+            }
         }
         match &*values {
             [] if self.required => Err("is missing"),
