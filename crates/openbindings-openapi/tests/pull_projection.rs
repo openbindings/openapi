@@ -2516,6 +2516,114 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
     }
 }
 
+/// The held operation determines the effect of a proposed edit to a named schema.
+/// Check membership before reading a single label. In particular a second use
+/// can supply a genuine witness even when the first one reverses inclusion.
+async fn named_predicate_change(
+    upper_zero: bool,
+    positive_use: bool,
+    replace_type: bool,
+    double: bool,
+) {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let alias = json!({"$ref":"#/components/schemas/Alias"});
+        let mut predicate = if upper_zero {
+            json!({"type":"array","contains":alias,"minContains":0,"maxContains":0})
+        } else {
+            json!({"type":"object","not":alias})
+        };
+        if double {
+            predicate = json!({"type":"object","not":predicate});
+        }
+        let post = |name: &str, schema: Value| {
+            json!({
+                "post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok"}}}
+            })
+        };
+        let mut api = json!({"openapi":version,"info":{"title":"Predicates","version":"1"},
+        "servers":[{"url":"https://example.test"}],
+        "paths":{"/inspect":post("inspect",json!({"$ref":"#/components/schemas/Outer"}))},
+        "components":{"schemas":{
+            "Outer":{"type":"object","properties":{"record":predicate},"required":["record"]},
+            "Alias":{"$ref":"#/components/schemas/A"},
+            "A":{"type":"object","properties":{"id":{"type":"integer"}}}
+        }}});
+        if positive_use {
+            api["paths"]["/use"] = post("consume", json!({"$ref":"#/components/schemas/A"}));
+        }
+        let held = adopted(kind, &api.to_string()).await;
+        api["components"]["schemas"]["A"]["required"] = json!(["id"]);
+        if replace_type {
+            api["components"]["schemas"]["A"]["properties"]["id"]["type"] = json!("string");
+        }
+        let fresh = adopted(kind, &api.to_string()).await;
+        let accepts = |doc: &ConformantDocument, x: Value| {
+            let record = if upper_zero { json!([x]) } else { x };
+            satisfies(
+                doc,
+                "inspect",
+                false,
+                &json!({"payload":{"record":record}}).to_string(),
+            )
+        };
+        for (sample, before, after) in [
+            (json!({}), double, !double),
+            (json!({"id":1}), double, double != replace_type),
+            (json!({"id":"x"}), !double, double == replace_type),
+        ] {
+            assert_eq!(accepts(&held, sample.clone()), before, "{version} held");
+            assert_eq!(accepts(&fresh, sample), after, "{version} fresh");
+        }
+        if positive_use {
+            assert!(satisfies(&held, "consume", false, r#"{"payload":{}}"#));
+            assert!(!satisfies(&fresh, "consume", false, r#"{"payload":{}}"#));
+        }
+        let (result, prospective) = report(described(&held, &api)).await;
+        assert_eq!(accepts(&prospective.document, json!({})), double);
+        assert_eq!(entry(&result, "inspect.api")["status"], "current");
+        let row = entry(&result, "A");
+        assert_eq!(row["status"], "stale", "{version} {row}");
+        assert_eq!(row["proposal"]["schema"]["required"], json!(["id"]));
+        let expected = if positive_use || replace_type || double {
+            "breaking"
+        } else {
+            "dangerous"
+        };
+        assert_eq!(row["change"], expected, "{version} {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_required_member_only_under_negation_widens_input() {
+    named_predicate_change(false, false, false, false).await;
+}
+
+#[tokio::test]
+async fn a_required_member_only_under_zero_matches_widens_input() {
+    named_predicate_change(true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn another_positive_use_keeps_a_breaking_named_proposal() {
+    for zero in [false, true] {
+        named_predicate_change(zero, true, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_changed_property_type_can_still_break_negated_input() {
+    for zero in [false, true] {
+        named_predicate_change(zero, false, true, false).await;
+    }
+}
+
+#[tokio::test]
+async fn nested_negations_keep_a_breaking_named_proposal() {
+    named_predicate_change(false, false, false, true).await;
+}
+
 #[tokio::test]
 async fn stale_schemas_use_the_compatibility_direction_of_each_slot() {
     let object = json!({"type":"object","additionalProperties":false,

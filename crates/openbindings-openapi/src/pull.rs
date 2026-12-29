@@ -830,6 +830,19 @@ fn plain_properties(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {
     }
 }
 
+/// On a reference-free object, adding just a required list can only narrow
+/// the matching set. Other edits can change membership in both directions.
+fn only_adds_required(held: JsonRef<'_>, proposal: JsonRef<'_>) -> bool {
+    let (Some(a), Some(b)) = (plain_properties(held), plain_properties(proposal)) else {
+        return false;
+    };
+    held.get("required").is_none()
+        && proposal.get("required").is_some()
+        && held.get("additionalProperties").map(JsonRef::text)
+            == proposal.get("additionalProperties").map(JsonRef::text)
+        && a.to_owned().semantic_eq(&b.to_owned()) == Some(true)
+}
+
 fn different_properties(a: Option<JsonRef<'_>>, b: Option<JsonRef<'_>>) -> bool {
     let (Some(a), Some(b)) = (a.and_then(plain_properties), b.and_then(plain_properties)) else {
         return false;
@@ -4213,6 +4226,7 @@ impl<'a> Pull<'a> {
             projections().flat_map(|p| p.output_refs.iter().cloned()),
             &self.relocated,
         );
+        let mut reversed = None;
         let mut listed = BTreeSet::new();
         let mut schemas = Vec::new();
         while let Some((from, to)) = work.pop() {
@@ -4282,6 +4296,22 @@ impl<'a> Pull<'a> {
                             let omits = output && omits;
                             change =
                                 change.max(self.schema_change(output, &held, &offered, omits)?);
+                        }
+                    }
+                    if change == Change::Breaking
+                        && matches!(
+                            self.prepared.kind,
+                            crate::Kind::OpenApi31 | crate::Kind::OpenApi32
+                        )
+                        && inputs.contains(&from)
+                        && !outputs.contains(&from)
+                        && only_adds_required(old_schema.json().view(), schema.view())
+                    {
+                        if reversed.is_none() {
+                            reversed = Some(self.reversed_input_leaves()?);
+                        }
+                        if reversed.as_ref().is_some_and(|names| names.contains(&at)) {
+                            change = Change::Dangerous;
                         }
                     }
                     let message = schema_differences(

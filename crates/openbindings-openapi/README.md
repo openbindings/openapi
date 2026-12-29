@@ -3064,7 +3064,13 @@ A proposal never carries the operation's `description`, the binding's
 under a key a report entry relies on is listed too. A `stale` named schema includes the
 proposed schema and the JSON Pointers that differ. A named schema uses the directions of
 the projected slots that reach it, including through another named schema. An incompatible
-verdict in either applicable direction is `breaking`. Identity comparisons follow the
+verdict in either applicable direction is `breaking` when it establishes a risk to a caller.
+For example, in 3.1 and 3.2, adding only a required list to a plain named object can
+make its only consuming input wider. If the object is used only under `not` or a
+zero-match constraint (`minContains: 0` and `maxContains: 0`), fewer matching
+objects can admit more inputs. Pull reports this case as `dangerous` when it can
+establish that reversal through the input properties and references. A second use
+that really restricts input keeps the proposal `breaking`. Identity comparisons follow the
 comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
