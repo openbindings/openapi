@@ -1196,16 +1196,20 @@ impl<'a> Projector<'a> {
         (self.resource(handle), handle.authored().location().pointer)
     }
 
-    /// Whether a property's schema carries this side's flag, itself or through the
-    /// references it starts with.
-    fn flagged(&mut self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
-        // A property may itself introduce a dialect. Do not interpret a
-        // familiar spelling from a schema whose keywords we cannot read.
-        if value.get("$schema").is_some()
+    /// A nested resource can use a different vocabulary from its parent.
+    /// Check the resource before assigning meaning to any of its keywords.
+    fn unreadable_dialect(&self, value: &Value, resource: usize) -> bool {
+        !self.kind.draft4_subset()
+            && value.get("$schema").is_some()
             && self
                 .handle_at(resource, value)
                 .is_none_or(|h| !h.keywords_supported())
-        {
+    }
+
+    /// Whether a property's schema carries this side's flag, itself or through the
+    /// references it starts with.
+    fn flagged(&mut self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
+        if self.unreadable_dialect(value, resource) {
             return Ok(false);
         }
         let (mut value, mut resource) = (value.clone(), resource);
@@ -1315,7 +1319,10 @@ impl<'a> Projector<'a> {
         found: &mut Vec<(Identity, SchemaHandle)>,
         depth: usize,
     ) -> Result<(), Error> {
-        if value.kind() != ValueKind::Object || depth > self.limits.depth {
+        if value.kind() != ValueKind::Object
+            || depth > self.limits.depth
+            || self.unreadable_dialect(value, resource)
+        {
             return Ok(());
         }
         check(self.control)?;
@@ -1589,7 +1596,7 @@ impl<'a> Projector<'a> {
         write_reference: bool,
     ) -> Result<J, Error> {
         check(self.control)?;
-        if depth > self.limits.depth {
+        if depth > self.limits.depth || self.unreadable_dialect(value, resource) {
             emit.skip(&value.get("$schema").unwrap_or_else(|| value.clone()));
             return Ok(J::any());
         }
@@ -1965,7 +1972,7 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let (resource, _, _, reach) = at;
-            if value.kind() != ValueKind::Object {
+            if value.kind() != ValueKind::Object || self.unreadable_dialect(&value, resource) {
                 spread.push(at);
                 continue;
             }
