@@ -296,6 +296,25 @@ impl WholeQuery {
         matches!(self.shape(name, parts), Some(QueryShape::Sequence))
     }
 
+    /// A speculative check across different logins. Only a known uncoded
+    /// string proves this key would need a multipart boundary (OA32-026).
+    /// A limit on reading an optional field cannot rule out the login.
+    pub fn excludes_multipart_key(
+        &self,
+        name: &str,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut QueryRead<'_>,
+    ) -> Result<bool, Stop> {
+        if part_choice(parts, name).is_some_and(|choice| choice.nested())
+            || !matches!(self.shape(name, parts), Some(QueryShape::Multipart))
+        {
+            return Ok(false);
+        }
+        let coded = reading.coded(self, &[Step::Member(name.to_owned())]);
+        reading.active()?;
+        Ok(matches!(coded, Ok(false)))
+    }
+
     /// A key supplies one string, never an array item. A declared
     /// contentEncoding lets that string stand for the encoded content.
     pub fn missing_shape(

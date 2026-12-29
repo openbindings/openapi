@@ -2322,6 +2322,125 @@ fn query_alternatives(mut security: Value, reverse: bool) -> Value {
     api
 }
 
+fn distinct_multipart_keys(reverse: bool) -> (Value, Value) {
+    let mut api = query_alternatives(json!([{"A":[]},{"C":[]}]), reverse);
+    api["components"]["schemas"]["Filter"]["properties"]["other"] = json!({"type":"string"});
+    api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["encoding"] = json!({
+        "from":{"contentType":"application/octet-stream, multipart/form-data"},
+        "other":{"contentType":"application/octet-stream, multipart/mixed"}
+    });
+    let data = json!({"method":"get","path":"/sales","querystringPartMedia":{
+        "from":"multipart/form-data","other":"multipart/mixed"
+    }});
+    (api, data)
+}
+
+/// OA31-057, OA32-026. Each answer would need a boundary in a URL field,
+/// even though the two logins would put it in different fields.
+#[tokio::test]
+async fn different_multipart_fields_can_rule_out_every_login() {
+    use openbindings_openapi::Preflight;
+    for reverse in [false, true] {
+        let (api, mut data) = distinct_multipart_keys(reverse);
+        let source = sdk::source_data(&api, None);
+        for fixed in [false, true] {
+            let input = if fixed {
+                data["input"] = json!({"querystring":{"filter":{"const":{}}}});
+                "{}"
+            } else {
+                r#"{"querystring":{"filter":{}}}"#
+            };
+            let req = sdk::request(KIND_32, &source, &data, None);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let pre = sdk::checked_preflight(&provider, &req).unwrap();
+            match &pre {
+                Preflight::Refused(r) if fixed => {
+                    assert_eq!(r.class(), Some(RefusalClass::Excluded));
+                    assert_eq!(r.remedy().target(), "OA32-026");
+                }
+                Preflight::Challenge(_) if !fixed => {}
+                _ => panic!("fixed={fixed}, got {pre:?}"),
+            }
+            assert!(seen.borrow().is_empty());
+            let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+            assert!(seen.borrow().is_empty());
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let r = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(r.code(), "body-unsendable");
+            assert_eq!(r.class(), Some(RefusalClass::Excluded));
+            assert_eq!(r.remedy().kind(), "ruledLimit");
+            assert_eq!(r.remedy().target(), "OA32-026");
+        }
+    }
+}
+
+/// An omitted form, a different media choice or an uncertain coding
+/// leaves the choice of login to the caller (OA31-085, OA31-100).
+#[tokio::test]
+async fn a_possible_query_key_keeps_the_challenge_open() {
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let chosen = json!({"security":["C"],"credentials":{"https://example.test":{"C":"YWI="}}});
+    for reverse in [false, true] {
+        for case in ["omitted", "octets", "coded", "limited", "both-on-A"] {
+            let (mut api, mut data) = distinct_multipart_keys(reverse);
+            let schema = &mut api["components"]["schemas"]["Filter"];
+            let mut options = openbindings_openapi::Options::default();
+            match case {
+                "octets" => {
+                    data["querystringPartMedia"]["other"] = json!("application/octet-stream")
+                }
+                "coded" => schema["properties"]["other"]["contentEncoding"] = json!("base64"),
+                "limited" => {
+                    schema["patternProperties"] =
+                        json!({"^f(r?){50}$":{"contentEncoding":"base64"}});
+                    options.limits.schema_fact_work = 1024;
+                }
+                "both-on-A" => {
+                    // Two impossible fields on one login cannot rule out two logins.
+                    api["components"]["securitySchemes"]["B"]["name"] = json!("other");
+                    api["components"]["securitySchemes"]["C"] =
+                        json!({"type":"apiKey","in":"header","name":"X-Alt"});
+                    api["security"][usize::from(reverse)] = json!({"A":[],"B":[]});
+                }
+                _ => {}
+            }
+            let input = if case == "omitted" { "{}" } else { empty };
+            let source = sdk::source_data(&api, None);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::new(options)
+                .unwrap()
+                .with_transport(wire::host(seen.clone()));
+            let req = sdk::request(KIND_32, &source, &data, None);
+            let (result, _) = sdk::diagnosed(&provider, req, &[input]).await;
+            assert!(seen.borrow().is_empty());
+            let choices = sdk::alternatives(&sdk::challenge(&result.unwrap_err()));
+            assert!(choices.iter().any(|a| sdk::credentials(a) == ["C"]));
+            if case == "limited" {
+                // The same read is compulsory after an explicit choice.
+                let elect = json!({"security":["A"]});
+                let req = sdk::request(KIND_32, &source, &data, Some(&elect));
+                let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                assert!(seen.borrow().is_empty());
+                let why = why.unwrap();
+                assert_eq!(sdk::openapi(&why).limit(), Some("limits.schema_fact_work"));
+            }
+            if matches!(case, "omitted" | "octets") {
+                let req = sdk::request(KIND_32, &source, &data, Some(&chosen));
+                let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+                assert!(result.is_ok() && why.is_none(), "{case}: {why:?}");
+                let calls = seen.borrow();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].method, "GET");
+                assert_eq!(calls[0].target, "https://example.test/sales?other=YWI%3D");
+                assert!(calls[0].body.is_none());
+            }
+        }
+    }
+}
+
 /// Count alternatives that need the field, not names in an alias group (OA31-057, OA31-098).
 #[tokio::test]
 async fn a_query_key_that_cannot_supply_a_sequence_is_not_requested() {

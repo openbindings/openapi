@@ -789,8 +789,8 @@ impl<'a> Native<'a> {
         Ok(())
     }
 
-    /// Before asking for context, check a missing field only when every
-    /// answer would still need to supply it as text (OA31-057, OA32-014).
+    /// Before asking for context, refuse only if every answer would still
+    /// need a field the key cannot supply (OA31-057, OA32-014).
     /// Do not elect an alternative or remove any choices here.
     pub(crate) fn check_nested_query_key(
         &self,
@@ -814,9 +814,7 @@ impl<'a> Native<'a> {
             return Ok(());
         }
         let [index] = choices else {
-            // Count alternatives, not aliases. Index each scheme once, then
-            // visit the requirements in each distinct set once. An anonymous
-            // alternative or one needing another field can defeat the proof.
+            // Record each alternative once per field, even with aliases.
             let mut names = BTreeMap::new();
             for ((location, name), schemes) in &profile.shared_keys {
                 reading.active()?;
@@ -832,31 +830,59 @@ impl<'a> Native<'a> {
             if names.is_empty() {
                 return Ok(());
             }
-            let mut counts = BTreeMap::new();
+            let mut required_by = BTreeMap::<_, Vec<_>>::new();
+            let mut all_known = true;
             for &i in choices {
                 reading.active()?;
                 let alternative = &profile.security[i];
                 if alternative.defective || alternative.schemes.is_empty() {
                     return Ok(());
                 }
+                all_known &= !alternative.unavailable;
                 for (key, family) in &alternative.schemes {
                     reading.active()?;
                     if matches!(family, crate::security::Family::Key("query"))
                         && let Some(&name) = names.get(key)
                     {
-                        let (last, count) = counts.entry(name).or_insert((None, 0usize));
-                        if *last != Some(i) {
-                            *last = Some(i);
-                            *count += 1;
+                        let indices = required_by.entry(name).or_default();
+                        if indices.last() != Some(&i) {
+                            indices.push(i);
                         }
                     }
                 }
             }
-            for (name, (_, count)) in counts {
+            // Keep the specific refusal for a compulsory field, including
+            // any limit on reading its schema, before considering others.
+            for (name, indices) in &required_by {
                 reading.active()?;
-                if count == choices.len() {
+                if indices.len() == choices.len() {
                     Self::check_key_value(form, name, None, parts, reading)?;
                 }
+            }
+            if !all_known {
+                return Ok(());
+            }
+            // Different fields can each require a multipart boundary.
+            // One such field rules out exactly the logins requiring it.
+            let mut blocked = BTreeSet::new();
+            for (name, indices) in required_by {
+                reading.active()?;
+                if indices.len() != choices.len()
+                    && form.excludes_multipart_key(name, parts, reading)?
+                {
+                    for i in indices {
+                        reading.active()?;
+                        blocked.insert(i);
+                    }
+                }
+            }
+            if blocked.len() == choices.len() {
+                return Err(crate::stop::classified(
+                    "body-unsendable",
+                    "Every security alternative needs a multipart field in the whole query. A URL-encoded field cannot declare a multipart boundary (OA32-030).".into(),
+                    RefusalClass::Excluded,
+                    Remedy::ruled_limit("OA32-026"),
+                ));
             }
             return Ok(());
         };
