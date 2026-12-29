@@ -2978,7 +2978,7 @@ fn profile(
         // No alternative is usable at this destination, including when all need a
         // certificate this host lacks (OA31-100, Q121 and Q176). A `type` this implementation
         // does not know, or an object it did not read, is its own limit.
-        let (said, pointer) = unusable_security(&d, &security);
+        let (said, remedy) = unusable_security(&d, &security);
         let unknown = security.iter().any(|(alternative, defects)| {
             !alternative.defective
                 && defects
@@ -2991,8 +2991,7 @@ fn profile(
             } else {
                 crate::RefusalClass::Unusable
             }),
-            remedy: (code != "security-unimplemented")
-                .then(|| Box::new(Remedy::description(pointer))),
+            remedy: (code != "security-unimplemented").then(|| Box::new(remedy)),
             ..ProfileFailure::with(code, said)
         }
         .into());
@@ -3228,6 +3227,8 @@ pub(crate) enum Defect {
     Unread(String, String),
     /// An API key whose name is not a token.
     KeyName(String),
+    /// A query name need not be an HTTP token in OpenAPI. OA31-098 requires one.
+    QueryKeyName(String),
     /// A header API key with a name that is not a token: the scheme and its name.
     KeyHeaderName(String, String),
     /// A header API key at a field an API key cannot use: the scheme and the field.
@@ -3346,6 +3347,10 @@ impl Defect {
             ),
             Self::Unread(scheme, _) => message!(
                 "the security scheme {:?} is a reference to an object that this implementation did not read as a security scheme",
+                display_uri(scheme)
+            ),
+            Self::QueryKeyName(scheme) => message!(
+                "the query API key {:?} declares a parameter name outside the HTTP token syntax required by OpenBindings rule OA31-098",
                 display_uri(scheme)
             ),
             Self::KeyName(scheme) => {
@@ -3715,10 +3720,10 @@ fn alternatives(
                     defects.push(Defect::QueryOccupied(r.name.clone(), name.into()));
                 }
                 if !token(name) {
-                    defects.push(if location == "header" {
-                        Defect::KeyHeaderName(r.name.clone(), name.to_owned())
-                    } else {
-                        Defect::KeyName(r.name.clone())
+                    defects.push(match location {
+                        "header" => Defect::KeyHeaderName(r.name.clone(), name.to_owned()),
+                        "query" => Defect::QueryKeyName(r.name.clone()),
+                        _ => Defect::KeyName(r.name.clone()),
                     });
                 } else if location == "header" && (unsendable_header(name) || owned_header(name)) {
                     defects.push(Defect::KeyHeader(r.name.clone(), name.to_owned()));
@@ -3844,11 +3849,20 @@ fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<
 
 /// What a report says of a target no security alternative of which can be used: each
 /// distinct alternative by its scheme names, and what makes it unusable, with the
-/// declaration to repair.
+/// declaration to repair or the rule that applies to all of them.
 fn unusable_security(
     d: &dynamic_openapi_client::inspect::NegotiationDescription,
     security: &[(crate::security::Alternative, Vec<Defect>)],
-) -> (Message, String) {
+) -> (Message, Remedy) {
+    // OA31-098 rules out a query key whose name is outside token syntax
+    // or whose field a literal pair occupies without supplying a parameter.
+    // Each alternative must meet one of those limits to give that remedy
+    // for the whole call. Preserve the specific reason for each alternative.
+    let limited = security.iter().all(|(_, defects)| {
+        defects
+            .iter()
+            .any(|defect| matches!(defect, Defect::QueryKeyName(_) | Defect::QueryOccupied(..)))
+    });
     let mut seen = BTreeSet::new();
     let mut said = Vec::new();
     let mut pointer = undefined_scheme_pointer(d).or_else(|| {
@@ -3888,17 +3902,21 @@ fn unusable_security(
                     Defect::Malformed(Malformed { pointer, .. })
                     | Defect::UnknownType(_, pointer)
                     | Defect::Unread(_, pointer) => return Some(pointer.clone()),
-                    Defect::Undefined(_)
+                    Defect::QueryKeyName(_)
+                    | Defect::Undefined(_)
                     | Defect::Unavailable(_)
                     | Defect::Shared(_, _)
                     | Defect::QueryOccupied(_, _) => {
                         return None;
                     }
                 };
-                Some(format!(
-                    "/components/securitySchemes/{}",
-                    crate::request::pointer_token(scheme)
-                ))
+                // Follow the actual scheme declaration, including a Swagger
+                // securityDefinitions entry and a requirement inherited from the root.
+                declared_alternative
+                    .requirements
+                    .iter()
+                    .find(|r| r.name == *scheme)
+                    .map(|r| r.declaration.authored.location().pointer)
             });
         }
         let names = (alternative.schemes.keys())
@@ -3915,7 +3933,13 @@ fn unusable_security(
             "No security alternative can be used: {}.",
             Message::join(said, "; ")
         ),
-        pointer.unwrap_or_else(|| "/components/securitySchemes".into()),
+        if limited {
+            Remedy::ruled_limit("OA31-098").stated()
+        } else {
+            Remedy::description(
+                pointer.unwrap_or_else(|| d.security[0].authored.location().pointer),
+            )
+        },
     )
 }
 

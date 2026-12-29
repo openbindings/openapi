@@ -1102,3 +1102,241 @@ async fn an_existing_binding_with_an_undefined_login_type_names_the_descriptions
         "{report}"
     );
 }
+
+#[tokio::test]
+async fn the_kind_limits_query_key_names_even_when_the_service_declares_them_correctly() {
+    for (kind, version) in KINDS {
+        let scheme = json!({"type": "apiKey", "in": "query", "name": "access[key]"});
+        let key = place(version, "Restricted");
+        let other = place(version, "Other");
+        for inherited in [false, true] {
+            for scope in [
+                "only",
+                "both",
+                "either",
+                "other fault",
+                "header",
+                "blocked header",
+                "missing",
+            ] {
+                let mut doc = description(version, "Restricted", &scheme);
+                let mut security = json!([{"Restricted": []}]);
+                let mut target = "OA31-098".to_owned();
+                let mut remedy = "ruledLimit";
+                match scope {
+                    "both" => security = json!([{"Restricted": [],"Key": []}]),
+                    "either" => {
+                        security = json!([{"Restricted": []}, {"Key": []}]);
+                        *doc.pointer_mut(&place(version, "Key")).unwrap() = scheme.clone();
+                    }
+                    "other fault" => {
+                        security = json!([{"Restricted": []}, {"Other": []}]);
+                        let schemes = if version == "2.0" {
+                            &mut doc["securityDefinitions"]
+                        } else {
+                            &mut doc["components"]["securitySchemes"]
+                        };
+                        schemes["Other"] = json!({"type": "apiKey", "in": "query"});
+                        target.clone_from(&other);
+                        remedy = "description";
+                    }
+                    "blocked header" => {
+                        *doc.pointer_mut(&key).unwrap() =
+                            json!({"type":"apiKey","in":"header","name":"Host"});
+                        target.clone_from(&key);
+                        remedy = "description";
+                    }
+                    "header" => {
+                        doc.pointer_mut(&key).unwrap()["in"] = json!("header");
+                        target = format!("{key}/name");
+                        remedy = "description";
+                    }
+                    "missing" => {
+                        doc.pointer_mut(&key)
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("name");
+                        target.clone_from(&key);
+                        remedy = "description";
+                    }
+                    _ => {}
+                }
+                let operation = &mut doc["paths"]["/alone"]["get"];
+                if inherited {
+                    operation.as_object_mut().unwrap().remove("security");
+                    doc["security"] = security;
+                } else {
+                    operation["security"] = security;
+                }
+                if remedy == "description" {
+                    assert!(doc.pointer(&target).is_some(), "{target}");
+                }
+                let src = source(kind, &doc, None);
+                let seen = Seen::default();
+                let provider = OpenApi::default().with_transport(host(seen.clone()));
+                let binding = json!({"path": "/alone", "method": "get"});
+                let held = json!({"credentials": {ORIGIN: {"Restricted": "fixture-restricted"}}});
+                let case = format!("{version} {scope} inherited={inherited}");
+                for context in [None, Some(&held)] {
+                    let request = || sdk::request(kind, &src.data, &binding, context);
+                    let Preflight::Refused(early) =
+                        sdk::checked_preflight(&provider, &request()).unwrap()
+                    else {
+                        panic!("{case}");
+                    };
+                    assert_eq!(early.code(), "security-alternative-unusable", "{case}");
+                    assert_eq!(early.remedy().kind(), remedy, "{case}");
+                    assert_eq!(early.remedy().target(), target, "{case}");
+                    let (result, why) = sdk::diagnosed(&provider, request(), &["{}"]).await;
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                    assert!(seen.borrow().is_empty(), "{case}");
+                    let why = why.unwrap();
+                    let refusal = sdk::openapi(&why).refusal().unwrap();
+                    assert_eq!(refusal.code(), "security-alternative-unusable", "{case}");
+                    assert_eq!(refusal.class(), Some(RefusalClass::Unusable), "{case}");
+                    assert_eq!(refusal.remedy().kind(), remedy, "{case}");
+                    assert_eq!(refusal.remedy().target(), target, "{case}");
+                    if remedy == "ruledLimit" {
+                        for message in [early.to_string(), refusal.to_string()] {
+                            assert!(message.contains("parameter name outside the HTTP token syntax required by OpenBindings rule OA31-098"), "{case}: {message}");
+                            assert!(!message.contains("requires a token"), "{case}: {message}");
+                        }
+                    }
+                    assert!(
+                        !refusal.to_string().contains("fixture-restricted"),
+                        "{case}"
+                    );
+                }
+                let pull = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+                let report = sdk::result_json(&pull);
+                let lost = report["report"]["omitted"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["details"]["target"] == "/paths/~1alone/get")
+                    .unwrap();
+                assert_eq!(lost["status"], "excluded", "{case}");
+                assert_eq!(lost["rule"], "OA31-098", "{case}");
+                assert_eq!(
+                    lost["details"]["remedy"],
+                    json!({"kind":remedy,"target":target}),
+                    "{case}"
+                );
+                let said = lost["message"].as_str().unwrap();
+                assert_eq!(
+                    said.contains("Correct the description"),
+                    remedy == "description",
+                    "{case}: {said}"
+                );
+                if remedy == "ruledLimit" {
+                    assert!(
+                        said.contains("OA31-098")
+                            && said.contains("query")
+                            && said.contains("parameter name outside the HTTP token syntax"),
+                        "{case}: {said}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A literal query pair cannot silently supply an API key. It can supply
+/// a declared parameter, which in turn supplies the same key (OA31-091).
+#[tokio::test]
+async fn a_fixed_query_and_a_limited_name_identify_the_same_rule_in_either_order() {
+    for (kind, version) in KINDS {
+        for scope in [
+            "alone",
+            "either",
+            "reversed",
+            "malformed",
+            "malformed first",
+            "covered",
+        ] {
+            let path = "/artifact?slot=fixed";
+            let first = json!({"type":"apiKey","in":"query","name":"access[key]"});
+            let mut doc = description(version, "Bracket", &first);
+            let malformed = scope.starts_with("malformed");
+            let key = place(version, "Key");
+            let location = if malformed { "path" } else { "query" };
+            *doc.pointer_mut(&key).unwrap() = json!({"type":"apiKey","in":location,"name":"slot"});
+            let alternatives = match scope {
+                "alone" => json!([{"Key":[]}]),
+                "reversed" | "malformed first" => json!([{"Key":[]},{"Bracket":[]}]),
+                _ => json!([{"Bracket":[]},{"Key":[]}]),
+            };
+            doc["security"] = alternatives;
+            doc["paths"] = json!({(path):{"get":{"operationId":"artifact","responses":{"204":{"description":"ok"}}}}});
+            if scope == "covered" {
+                let mut param = json!({"in":"query","name":"slot","required":true});
+                if version == "2.0" {
+                    param["type"] = json!("string");
+                } else {
+                    param["schema"] = json!({"type":"string"});
+                }
+                doc["paths"][path]["parameters"] = json!([param]);
+            }
+            let src = source(kind, &doc, None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let context = json!({"security":["Key"],"credentials":{ORIGIN:{"Key":"other-value","Bracket":"do-not-send"}}});
+            let case = format!("{version} {scope}");
+            if scope == "covered" {
+                call(&provider, &src, path, "get", &["{}"], Some(&context))
+                    .await
+                    .unwrap();
+                let seen = seen.borrow();
+                assert_eq!(seen.len(), 1, "{case}");
+                assert_eq!(seen[0].target, format!("{ORIGIN}{path}"), "{case}");
+                continue;
+            }
+            let (remedy, target) = if malformed {
+                ("description", key.as_str())
+            } else {
+                ("ruledLimit", "OA31-098")
+            };
+            let binding = json!({"path":path,"method":"get"});
+            for held in [None, Some(&context)] {
+                let request = || sdk::request(kind, &src.data, &binding, held);
+                let Preflight::Refused(early) =
+                    sdk::checked_preflight(&provider, &request()).unwrap()
+                else {
+                    panic!("{case}")
+                };
+                let (result, why) = sdk::diagnosed(&provider, request(), &["{}"]).await;
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                assert!(seen.borrow().is_empty(), "{case}");
+                let why = why.unwrap();
+                let late = sdk::openapi(&why).refusal().unwrap();
+                for refusal in [&early, late] {
+                    assert_eq!(refusal.code(), "security-alternative-unusable", "{case}");
+                    assert_eq!(refusal.remedy().kind(), remedy, "{case}");
+                    assert_eq!(refusal.remedy().target(), target, "{case}");
+                    let said = refusal.to_string();
+                    assert!(
+                        !said.contains("do-not-send") && !said.contains("other-value"),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        said.contains("HTTP token syntax"),
+                        scope != "alone",
+                        "{case}: {said}"
+                    );
+                    assert_eq!(said.contains("Paths key"), !malformed, "{case}: {said}");
+                }
+            }
+            let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            let report = sdk::result_json(&result);
+            let omitted = report["report"]["omitted"].as_array().unwrap();
+            assert_eq!(omitted.len(), 1, "{case}: {report}");
+            assert_eq!(omitted[0]["status"], "excluded", "{case}");
+            assert_eq!(
+                omitted[0]["details"]["remedy"],
+                json!({"kind":remedy,"target":target}),
+                "{case}"
+            );
+        }
+    }
+}
