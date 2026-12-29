@@ -2702,9 +2702,14 @@ names a scheme the kinds exclude (OA31-093), offered because a base URL of the c
 (`server.baseUrl`) reaches it, which a call without one refuses rather than asks for.
 
 A disclosure says what pull did or what a caller should know. It carries `details.remedy`
-only where an action makes a declared part work: a declaration to correct, or binding
-data or context to supply. A parameter or optional body left out by a kind rule, such as
-`Content-Length` (OA31-104), carries none, and one whose declaration is malformed does.
+for a declaration to correct, binding data or context to supply, or the text format check
+below. A parameter or optional body left out by a kind rule, such as `Content-Length`
+(OA31-104), carries none, and one whose declaration is malformed does.
+
+When the message asks you to check a text parameter's format, the `description` target
+identifies the schema to compare with the service's actual format. Change that declaration
+only if it misstates the format. The kind can write strings, numbers and booleans as text
+parameter content (OA31-063).
 
 When a success response declares `Set-Cookie`, `response-headers-not-projected` explains
 that the cookie never reaches the operation's output (OA31-123) and says whether the

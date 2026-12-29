@@ -3221,6 +3221,139 @@ async fn exact_and_range_success_media_take_precedence_over_default_in_both_kind
 }
 
 #[tokio::test]
+async fn text_content_loss_explains_the_representation_without_presuming_a_source_error() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for (schema, input) in [
+            (json!({"type":"object"}), r#"{"p":{}}"#),
+            (
+                json!({"type":"array","items":{"type":"string"}}),
+                r#"{"p":[]}"#,
+            ),
+        ] {
+            let api = json!({"openapi":version,"info":{"title":"View","version":"1"},
+              "servers":[{"url":"https://view.example.test"}],
+              "paths":{"/read":{"parameters":[{"in":"query","name":"p","required":true,
+                "content":{"text/plain":{"schema":schema}}}],
+                "get":{"operationId":"view","responses":{"204":{"description":"empty"}}}}}});
+            let result = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let [loss] = offer.loss_entries("view") else {
+                panic!("one loss expected")
+            };
+            let pointer = "/paths/~1read/parameters/0/content/text~1plain/schema";
+            assert_eq!(
+                loss["reasonCode"],
+                "openbindings.openapi.schema-not-projected"
+            );
+            assert_eq!(
+                loss["details"],
+                json!({"remedy":{"kind":"description","target":pointer}})
+            );
+            let message = loss["message"].as_str().unwrap();
+            assert!(message.contains(pointer));
+            assert!(message.contains("excludes strings"));
+            assert!(
+                message.contains("Text parameters carry strings, numbers or booleans (OA31-063).")
+            );
+            assert!(message.ends_with("Check the service's text format. Revise the schema only if it misstates that format."));
+            assert!(!message.contains("Correct the description"));
+            assert_eq!(
+                offer.operation("view")["input"]["properties"]["p"],
+                json!({})
+            );
+            let seen = Seen::default();
+            let provider =
+                OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+            let request = BindingRequest::new(result.document, "view.api");
+            let (out, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            assert_eq!(out.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            assert_eq!(
+                sdk::openapi(&why).refusal().unwrap().code(),
+                "parameter-value-unsendable"
+            );
+            assert!(seen.borrow().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_text_declaration_to_check_survives_a_shortened_pull_report() {
+    let parameters: Vec<_> = (0..12).map(|i| {
+        let name = format!("p{i:02}");
+        if matches!(i, 2 | 10 | 11) {
+            json!({"name":name,"in":"query","content":{"text/plain":{"schema":{"type":"object"}}}})
+        } else {
+            json!({"name":name,"in":"query","schema":{"type":"string"}})
+        }
+    }).collect();
+    let api = json!({"openapi":"3.1.2","info":{"title":"View","version":"1"},
+        "servers":[{"url":"https://view.example.test"}],
+        "paths":{"/view":{"get":{"operationId":"view","parameters":parameters,
+        "responses":{"204":{"description":"empty"}}}}}});
+    let offer = Offer::new(&pulled(KIND_31, &api.to_string()).await);
+    let [loss] = offer.loss_entries("view") else {
+        panic!("one text loss expected")
+    };
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.schema-not-projected"
+    );
+    let target = "/paths/~1view/get/parameters/2/content/text~1plain/schema";
+    assert_eq!(
+        loss["details"],
+        json!({"remedy":{"kind":"description","target":target}})
+    );
+    let text = loss["message"].as_str().unwrap();
+    assert_eq!(text.matches(target).count(), 1);
+    assert_eq!(text.matches("/parameters/10/").count(), 1);
+    assert!(!text.contains("/parameters/11/"));
+    assert_eq!(text.matches("There is one more.").count(), 1);
+    assert_eq!(text.matches("Check the service's text format.").count(), 1);
+    assert!(!text.contains("Correct the description"));
+}
+
+#[tokio::test]
+async fn inherited_text_target_remains_visible_beside_two_local_parameters() {
+    let parameter = |name: &str| {
+        json!({
+            "name":name,"in":"query","content":{"text/plain":{"schema":{"type":"object"}}}
+        })
+    };
+    let api = json!({"openapi":"3.1.2","info":{"title":"Read","version":"1"},
+        "servers":[{"url":"https://view.example.test"}],
+        "paths":{"/read":{"parameters":[parameter("p")],
+            "get":{"operationId":"read","parameters":[parameter("q"),parameter("r")],
+                "responses":{"204":{"description":"empty"}}}}}});
+    let offer = Offer::new(&pulled(KIND_31, &api.to_string()).await);
+    assert_eq!(
+        offer.operation("read")["input"]["properties"],
+        json!({"p":{},"q":{},"r":{}})
+    );
+    let [loss] = offer.loss_entries("read") else {
+        panic!("one text loss expected")
+    };
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.schema-not-projected"
+    );
+    let p = "/paths/~1read/parameters/0/content/text~1plain/schema";
+    let q = "/paths/~1read/get/parameters/0/content/text~1plain/schema";
+    let r = "/paths/~1read/get/parameters/1/content/text~1plain/schema";
+    assert_eq!(
+        loss["details"],
+        json!({"remedy":{"kind":"description","target":p}})
+    );
+    let text = loss["message"].as_str().unwrap();
+    assert_eq!(text.matches(p).count(), 1);
+    assert_eq!(text.matches(q).count(), 1);
+    assert!(!text.contains(r));
+    assert_eq!(text.matches("There is one more.").count(), 1);
+    assert_eq!(text.matches("Check the service's text format.").count(), 1);
+    assert!(!text.contains("Correct the description"));
+}
+
+#[tokio::test]
 async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
     let default = json!({"description":"other","content":{"application/json":{
         "schema":{"$ref":"#/components/schemas/Error"}
@@ -8788,4 +8921,128 @@ async fn embedded_resources_keep_their_own_dialect_during_projection() {
         }
         assert!(!offer.losses("opaque").is_empty());
     }
+}
+
+fn text_search(version: &str, location: &str, schema: Value, required: bool) -> Value {
+    json!({
+        "openapi":version,"info":{"title":"Numbers","version":"1"},
+        "servers":[{"url":"https://numbers.example.test"}],
+        "paths":{"/find":{"get":{"operationId":"find","parameters":[{
+            "in":location,"name":"q","required":required,
+            "content":{"text/plain":{"schema":schema}}
+        }],"responses":{"204":{"description":"empty"}}}}}
+    })
+}
+
+#[tokio::test]
+async fn a_text_query_keeps_the_operations_numeric_and_boolean_choices() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let number = json!({"type":"number"});
+        let integer = json!({"type":"integer"});
+        let boolean = json!({"type":"boolean"});
+        let choice = json!({"oneOf":[integer,boolean]});
+        for (schema, value, outside) in [
+            (json!({"type":"integer","enum":[7]}), "7", "8"),
+            (json!({"allOf":[number,integer]}), "7", "2.5"),
+            (json!({"allOf":[integer,number]}), "7", "2.5"),
+            (json!({"type":"number","enum":[2.5]}), "2.5", "7"),
+            (boolean, "false", "0"),
+            (choice.clone(), "true", "2.5"),
+            (choice, "7", "2.5"),
+        ] {
+            let api = text_search(version, "query", schema.clone(), true);
+            let result = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let member = &offer.operation("find")["input"]["properties"]["q"];
+            assert_eq!(member, &schema, "{version} text query {value}");
+            assert!(offer.losses("find").is_empty());
+            assert_eq!(offer.data("find")["input"], json!({"query":{"q":"q"}}));
+            let doc = &result.document;
+            let input = format!(r#"{{"q":{value}}}"#);
+            let wrong = format!(r#"{{"q":{outside}}}"#);
+            assert!(satisfies(doc, "find", false, &input));
+            assert!(!satisfies(doc, "find", false, &wrong));
+            assert!(!satisfies(doc, "find", false, "{}"));
+            let (wire, _) = run(doc, "find", &input, None, reply(204, None, "")).await;
+            let target = format!("https://numbers.example.test/find?q={value}");
+            assert_eq!(wire.target, target);
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_still_refuses_containers_and_keeps_mixed_choices() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let object = json!({"type":"object"});
+        let array = json!({"type":"array","items":{"type":"string"}});
+        for (schema, input, scalar) in [
+            (object.clone(), r#"{"q":{}}"#, false),
+            (array.clone(), r#"{"q":[]}"#, false),
+            (json!({"oneOf":[array,object]}), r#"{"q":[]}"#, false),
+            (
+                json!({"oneOf":[object,{"type":"boolean"}]}),
+                r#"{"q":{}}"#,
+                true,
+            ),
+        ] {
+            let api = text_search(version, "query", schema.clone(), false);
+            let result = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let member = &offer.operation("find")["input"]["properties"]["q"];
+            if scalar {
+                assert_eq!(member, &schema, "{version} mixed text query");
+                assert!(offer.losses("find").is_empty());
+                assert!(satisfies(&result.document, "find", false, "{}"));
+                let given = r#"{"q":false}"#;
+                let doc = &result.document;
+                let (wire, _) = run(doc, "find", given, None, reply(204, None, "")).await;
+                assert_eq!(wire.target, "https://numbers.example.test/find?q=false");
+            } else {
+                assert_eq!(member, &json!({}));
+                let expected = "openbindings.openapi.schema-not-projected";
+                assert_eq!(offer.losses("find"), [expected]);
+            }
+            let seen = Seen::default();
+            let provider =
+                OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+            let request = BindingRequest::new(result.document, "find.api");
+            let (out, why) = sdk::diagnosed(&provider, request, &[input]).await;
+            assert_eq!(out.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let reason = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(reason.code(), "parameter-value-unsendable");
+            assert!(seen.borrow().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn whole_query_text_and_swagger_inline_types_keep_their_own_shapes() {
+    use openbindings_openapi::KIND_20;
+    let fixed = json!({"type":"boolean","const":true});
+    let api = text_search("3.2.1", "querystring", fixed.clone(), true);
+    let result = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&result);
+    let member = &offer.operation("find")["input"]["properties"]["q"];
+    assert_eq!(member, &fixed, "whole text query");
+    assert!(offer.losses("find").is_empty());
+    let doc = &result.document;
+    assert!(!satisfies(doc, "find", false, r#"{"q":false}"#));
+    let input = r#"{"q":true}"#;
+    let (wire, _) = run(doc, "find", input, None, reply(204, None, "")).await;
+    assert_eq!(wire.target, "https://numbers.example.test/find?true");
+
+    let legacy = json!({
+        "swagger":"2.0","info":{"title":"Numbers","version":"1"},
+        "host":"numbers.example.test","schemes":["https"],
+        "paths":{"/find":{"get":{"operationId":"find","parameters":[{
+            "in":"query","name":"q","required":true,"type":"integer","enum":[7,8]
+        }],"responses":{"204":{"description":"empty"}}}}}
+    });
+    let doc = adopted(KIND_20, &legacy.to_string()).await;
+    assert!(!satisfies(&doc, "find", false, r#"{"q":9}"#));
+    let input = r#"{"q":7}"#;
+    assert!(satisfies(&doc, "find", false, input));
+    let (wire, _) = run(&doc, "find", input, None, reply(204, None, "")).await;
+    assert_eq!(wire.target, "https://numbers.example.test/find?q=7");
 }

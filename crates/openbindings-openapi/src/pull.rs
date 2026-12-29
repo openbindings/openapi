@@ -6182,6 +6182,129 @@ mod tests {
     }
 
     #[test]
+    fn text_parameter_advice_keeps_other_declarations_and_resources_first() {
+        use crate::needs::Needs;
+        use serde_json_compat::{Value, json};
+        let row = |needs: &Needs| {
+            let notice = schema_loss_notice("reasonCode", needs);
+            serde_json_compat::from_str::<Value>(&J::from(notice).text()).unwrap()
+        };
+        let mut text = Needs::default();
+        text.text_parameter("/parameter");
+        text.text_parameter("/second");
+        let only = row(&text);
+        assert_eq!(
+            only["details"],
+            json!({"remedy":{"kind":"description","target":"/parameter"}})
+        );
+        let shown = only["message"].as_str().unwrap();
+        assert_eq!(shown.matches("Check the service's text format.").count(), 1);
+        assert!(shown.contains("/parameter") && shown.contains("/second"));
+        assert!(!shown.contains("Correct the description"));
+        for first in [false, true] {
+            let combine = |other: Needs| {
+                let mut all = Needs::default();
+                let pair = if first {
+                    [&text, &other]
+                } else {
+                    [&other, &text]
+                };
+                for part in pair {
+                    all.extend(part);
+                }
+                row(&all)
+            };
+            let mut bad = Needs::default();
+            bad.unread("/broken");
+            let notice = combine(bad.clone());
+            assert_eq!(
+                notice["details"],
+                json!({"remedy":{"kind":"description","target":"/broken"}})
+            );
+            let shown = notice["message"].as_str().unwrap();
+            assert!(shown.ends_with(r#"Correct the description at "/broken"."#));
+            assert!(!shown.contains("Check the service's text format."));
+            let mut omitted = Needs::default();
+            omitted.omitted("/not-projected");
+            assert_eq!(
+                combine(omitted)["details"],
+                json!({"declaration":"/not-projected"})
+            );
+            let uri = "https://schema.example.test/x.json";
+            bad.resources.insert(uri.to_owned());
+            let notice = combine(bad);
+            assert_eq!(
+                notice["reasonCode"],
+                "openbindings.openapi.referenced-resource-missing"
+            );
+            assert_eq!(
+                notice["details"],
+                json!({"inventory":{"requiredResources":[uri]},"remedy":{"kind":"resource","target":uri}})
+            );
+            assert!(
+                notice["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Supply the resource at https://schema.example.test/x.json.")
+            );
+        }
+    }
+
+    #[test]
+    fn shortened_text_advice_shows_the_selected_declaration_once_and_masks_it() {
+        use crate::needs::Needs;
+        use serde_json_compat::{Value, json};
+        for (raw, visible) in [
+            ("/paths/~1view/get", "/paths/~1view/get"),
+            (
+                "/components/https:~1~1user:private@example.test~1ref?key=hidden",
+                "/components/https:~1~1example.test~1ref?key=<masked>",
+            ),
+        ] {
+            for (order, shown) in [
+                ([2, 10, 11], [2, 10]),
+                ([10, 2, 11], [10, 11]),
+                ([11, 2, 10], [10, 11]),
+            ] {
+                let pointer = |base: &str, i: usize| {
+                    format!("{base}/parameters/{i}/content/text~1plain/schema")
+                };
+                let mut all = Needs::default();
+                for i in order {
+                    let mut part = Needs::default();
+                    part.text_parameter(&pointer(raw, i));
+                    all.extend(&part);
+                    all.extend(&part);
+                }
+                let target = pointer(visible, order[0]);
+                let entry = schema_loss_notice("reasonCode", &all);
+                let notice: Value = serde_json_compat::from_str(&J::from(entry).text()).unwrap();
+                assert_eq!(
+                    notice["details"],
+                    json!({"remedy":{"kind":"description","target":target}})
+                );
+                let message = notice["message"].as_str().unwrap();
+                assert_eq!(message.matches(target.as_str()).count(), 1);
+                let found: Vec<_> = message.match_indices(visible).map(|(pos, _)| pos).collect();
+                assert_eq!(found.len(), 2);
+                for (i, pos) in shown.into_iter().zip(found) {
+                    assert!(message[pos..].starts_with(&pointer(visible, i)));
+                }
+                assert_eq!(message.matches("There is one more.").count(), 1);
+                assert_eq!(
+                    message.matches("Check the service's text format.").count(),
+                    1
+                );
+                assert!(!message.contains("Correct the description"));
+                let rendered = notice.to_string();
+                for secret in ["user:", "private", "hidden"] {
+                    assert!(!rendered.contains(secret));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rename_comparisons_stop_at_one_total() {
         let control = CancellationToken::new();
         let left = AtomicUsize::new(100);

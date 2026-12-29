@@ -63,6 +63,8 @@ enum Values {
     Boolean,
     Number,
     Integer,
+    /// A number under text parameter content, including an integer (OA31-063).
+    TextNumber,
     String,
     Array,
     Object,
@@ -78,7 +80,7 @@ impl Values {
         match self {
             Self::Null | Self::OctetNull => ("null", ValueKind::Null),
             Self::Boolean => ("boolean", ValueKind::Boolean),
-            Self::Number => ("number", ValueKind::Number),
+            Self::Number | Self::TextNumber => ("number", ValueKind::Number),
             Self::Integer => ("integer", ValueKind::Number),
             Self::String => ("string", ValueKind::String),
             Self::Array | Self::OctetNullItem => ("array", ValueKind::Array),
@@ -86,6 +88,9 @@ impl Values {
         }
     }
 }
+/// A text parameter can carry 7 even when one conjunct requires a number and
+/// another requires an integer. Test those overlapping types together.
+const TEXT_PARAMETER: [Values; 3] = [Values::String, Values::Boolean, Values::TextNumber];
 /// The values a style can write as one text.
 const SCALARS: [Values; 4] = [
     Values::String,
@@ -3380,6 +3385,10 @@ impl<'a> Projector<'a> {
         *work -= 1;
         let reference = schema.get("$ref").is_some();
         let (name, kind) = values.typed();
+        let admits = |ty: &Value| {
+            ty.as_str() == Some(name)
+                || (values == Values::TextNumber && ty.as_str() == Some("integer"))
+        };
         let matches = |v: &Value| {
             v.kind() == kind
                 && (values != Values::EmptyObject || v.members().is_some_and(|m| m.len() == 0))
@@ -3391,10 +3400,10 @@ impl<'a> Projector<'a> {
                     !(self.kind.draft4_subset()
                         && name == "null"
                         && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
-                        && ty.as_str() != Some(name)
+                        && !admits(&ty)
                         && !ty
                             .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+                            .is_some_and(|mut names| names.any(|n| admits(&n)))
                 })
                 || values == Values::EmptyObject
                     && (schema
@@ -3840,7 +3849,7 @@ impl<'a> Projector<'a> {
                                     if matches!(
                                         content.representation,
                                         analysis::Representation::Text { .. }
-                                    ) && self.excludes(&schema, Values::String)?
+                                    ) && self.excludes_all(&schema, &TEXT_PARAMETER)?
                                     {
                                         own.unread = true;
                                         own.needs.text_parameter(&schema.location().pointer);
