@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- Use the SDK at `8ae66caf` in the adapter, examples and Worker harness. An invocation now
+  reports that input is closed before any output committed after it. The size of a preflight
+  error or challenge is limited like that of a call, by `max_error_bytes`. A value sent after
+  input is closed is refused as closed whatever its size. The adapter's requests and results
+  are unchanged.
+
 - In `openbindings-openapi-exposure`, `Exposures::describe` now generates OpenAPI 3.2
   with the 3.2 source kind. Use `describe_for(&address, Edition::V31)` to keep the
   previous OpenAPI 3.1 output. The 3.2 description can include an `itemSchema` for
