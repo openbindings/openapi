@@ -436,6 +436,46 @@ pub(crate) fn query_part_media_required(name: &str) -> (Message, crate::Remedy) 
     )
 }
 
+/// The client reported a missing choice on an elected key. Its writer
+/// builds this field after the binding's choices have been checked, without
+/// passing the member's choice to the new field.
+pub(crate) fn query_key_media_required(name: &str, parts: Option<JsonRef<'_>>) -> Stop {
+    let Some(selected) = part_choice(parts, name).and_then(|choice| choice.media()) else {
+        let (message, remedy) = query_part_media_required(name);
+        return crate::stop::classified(
+            "body-unsendable",
+            message.fixed(" This client cannot apply that choice when an API key supplies the member of this form."),
+            RefusalClass::CannotBeSent,
+            remedy,
+        );
+    };
+    // OA31-073 and OA31-074 admit a string as JSON or UTF-8 text. A
+    // sequence, a nested form or a modeled linkset has different rules.
+    // The writer stopped before checking the actual value against them.
+    let admits_string = Media::parse(&selected).is_some_and(|media| {
+        !media.defective()
+            && !media.sequential()
+            && media.kind() != "multipart"
+            && !media.is("application", "linkset")
+            && matches!(media.row(), media::Row::Text | media::Row::Json)
+            && media.parameter("charset").is_none_or(|s| s == "utf-8")
+    });
+    let remedy = crate::Remedy::implementation("whole-query field encoding");
+    crate::stop::classified(
+        "body-unsendable",
+        message!(
+            "This client cannot encode the whole-query member {:?} using the binding's media choice when an API key supplies its value in this form.",
+            name
+        ),
+        admits_string.then_some(RefusalClass::NotSupported),
+        if admits_string {
+            remedy
+        } else {
+            remedy.stated()
+        },
+    )
+}
+
 /// How a member's value becomes octets in the media branch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {

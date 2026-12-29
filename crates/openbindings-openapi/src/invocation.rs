@@ -3483,6 +3483,20 @@ fn unpreparable(
     profile: &analysis::Profile,
 ) -> Stop {
     use crate::diagnostics::{DiagnosticContext, DiagnosticReason};
+    // The client can ask for a media choice on a field it constructed
+    // from a credential, even when the binding already made the choice.
+    if profile.kind == Kind::OpenApi32
+        && diagnostic.query_form_credential() == Some(true)
+        && diagnostic.code() == crate::diagnostics::Code::AmbiguousSelection
+        && let Some(DiagnosticReason::Form(
+            dynamic_openapi_client::form::FormReason::PartMediaRequired,
+        )) = diagnostic.reason()
+        && let Some(DiagnosticContext::FormField {
+            name, item: None, ..
+        }) = diagnostic.context()
+    {
+        return crate::form::query_key_media_required(name, data.query_part_media);
+    }
     // StructuredMultipart also covers nested forms and coded parts. It only
     // identifies this exclusion with the declaration and the supplied field.
     if profile.kind == Kind::OpenApi32
