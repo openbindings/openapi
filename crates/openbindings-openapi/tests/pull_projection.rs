@@ -8078,3 +8078,74 @@ async fn a_directional_property_is_the_same_after_a_long_chain_of_references() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[tokio::test]
+async fn aliases_do_not_turn_a_fixed_query_value_into_a_caller_choice() {
+    let mut problems = Vec::new();
+    for (kind, edition) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut paths = serde_json_compat::Map::new();
+        let mut components = serde_json_compat::Map::new();
+        let mut cases = Vec::new();
+        for (label, mut choice, required, fixed) in [
+            (
+                "fixed",
+                json!({"type":"string","enum":["blue"]}),
+                true,
+                true,
+            ),
+            (
+                "optional",
+                json!({"type":"string","enum":["blue"]}),
+                false,
+                false,
+            ),
+            (
+                "variable",
+                json!({"type":"string","enum":["blue","gold"]}),
+                true,
+                false,
+            ),
+        ] {
+            for depth in 0..=40 {
+                if matches!(depth, 0 | 1 | 31 | 32 | 33 | 40) {
+                    let name = format!("{label}{depth}");
+                    paths.insert(format!("/{name}"),json!({"get":{"operationId":name,
+                        "parameters":[{"in":"query","name":"mode","required":required,"schema":choice}],
+                        "responses":{"200":{"description":"ok"}}}}));
+                    cases.push((name, fixed));
+                }
+                let key = format!("{label}Alias{depth}");
+                components.insert(key.clone(), choice);
+                choice = json!({"$ref":format!("#/components/schemas/{key}")});
+            }
+        }
+        let description = json!({"openapi":edition,"info":{"title":"Modes","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"schemas":components}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&description, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for (name, fixed) in cases {
+            let slot = &offer.data(&name)["input"]["query"]["mode"];
+            let caller = offer.operation(&name)["input"]["properties"]
+                .get("mode")
+                .is_some();
+            let reported = offer
+                .losses(&name)
+                .iter()
+                .any(|s| s.ends_with("parameter-bound-as-constant"));
+            if (slot == &json!({"const":"blue"})) != fixed || caller == fixed || reported != fixed {
+                problems.push(format!(
+                    "{edition} {name} {slot} caller={caller} reported={reported}"
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
