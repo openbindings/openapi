@@ -249,25 +249,65 @@ fn string(text: &str, out: &mut String) {
 pub(crate) enum Side {
     Request,
     Response,
+    RequestPredicate,
+    ResponsePredicate,
+    RequestGuard,
+    ResponseGuard,
 }
 impl Side {
+    /// Forgetting a property's type can make a second alternative match,
+    /// invert a negation, or change which conditional arm applies. Keep its
+    /// constraint in predicates, including references reached from them.
+    fn predicate(self) -> Self {
+        match self {
+            Self::Request | Self::RequestPredicate => Self::RequestPredicate,
+            Self::Response | Self::ResponsePredicate => Self::ResponsePredicate,
+            Self::RequestGuard | Self::ResponseGuard => self,
+        }
+    }
+    /// Only guard a declaration that the ordinary side would have omitted.
+    /// Its constraints affect matches. Its samples must not be introduced by
+    /// checking the match, even through a reference or a nested schema.
+    fn guarded_field(self, kind: Kind) -> Option<Self> {
+        match self {
+            Self::RequestPredicate if kind.draft4_subset() => Some(Self::RequestGuard),
+            Self::ResponsePredicate => Some(Self::ResponseGuard),
+            _ => None,
+        }
+    }
+    fn guards_samples(self) -> bool {
+        matches!(self, Self::RequestGuard | Self::ResponseGuard)
+    }
     /// The property flag that changes a schema on this side.
     fn flag(self) -> &'static str {
         match self {
-            Self::Request => "readOnly",
-            Self::Response => "writeOnly",
+            Self::Request | Self::RequestPredicate | Self::RequestGuard => "readOnly",
+            Self::Response | Self::ResponsePredicate | Self::ResponseGuard => "writeOnly",
         }
     }
     fn keeps_flagged(self, kind: Kind) -> bool {
-        self == Self::Request && !kind.draft4_subset()
+        self.guards_samples()
+            || matches!(self, Self::RequestPredicate | Self::ResponsePredicate)
+            || (self == Self::Request && !kind.draft4_subset())
     }
     fn index(self) -> usize {
-        self as usize
+        // The ordinary side already accounts for every potentially
+        // affected location, including properties of referenced schemas.
+        match self {
+            Self::Request | Self::RequestPredicate => 0,
+            Self::Response | Self::ResponsePredicate => 1,
+            Self::RequestGuard => 2,
+            Self::ResponseGuard => 3,
+        }
     }
     fn suffix(self) -> &'static str {
         match self {
             Self::Request => "-Input",
             Self::Response => "-Output",
+            Self::RequestPredicate => "-InputCheck",
+            Self::ResponsePredicate => "-OutputCheck",
+            Self::RequestGuard => "-InputGuard",
+            Self::ResponseGuard => "-OutputGuard",
         }
     }
 }
@@ -313,7 +353,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "The success response is a string, or its media can be read in more than one way, so the output stays open."
+            "The response is read as a string or its media allows several interpretations. The output can omit constraints if a schema is declared."
         }
         SEQUENCE_LOSS => {
             "Each output value is one record of the sequential success response, so the output leaves out what the response schema says of the whole sequence."
@@ -665,8 +705,8 @@ type ReachNode = (usize, usize, usize, Reach);
 
 /// What a pull needs to know about one relocated schema before writing it.
 struct Facts {
-    /// Whether a property or its requirement changes locally on each side.
-    changes: [bool; 2],
+    /// Directional changes and, separately, changes under a guarded property.
+    changes: [bool; 4],
     /// The schemas its references reach.
     edges: Vec<Identity>,
 }
@@ -825,8 +865,10 @@ pub(crate) struct Projector<'a> {
     facts: BTreeMap<Identity, Facts>,
     /// Whether a schema is written wider than its source, along either kind of edge.
     losses: BTreeMap<ReachNode, bool>,
+    /// Directional annotations reachable along a property's chain of references.
+    flags: BTreeMap<(usize, usize, usize, &'static str), bool>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
-    differs: [BTreeMap<Identity, bool>; 2],
+    differs: [BTreeMap<Identity, bool>; 4],
     /// Keys claimed and not yet written, with what they relocate.
     pending: Vec<(String, Identity, Side)>,
     pub relocated: BTreeMap<String, Relocated>,
@@ -873,6 +915,7 @@ impl<'a> Projector<'a> {
             variants: BTreeMap::new(),
             facts: BTreeMap::new(),
             losses: BTreeMap::new(),
+            flags: BTreeMap::new(),
             differs: Default::default(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
@@ -931,10 +974,16 @@ impl<'a> Projector<'a> {
                 .rsplit_once('_')
                 .filter(|(_, n)| n.parse::<usize>().is_ok_and(|n| n >= 2))
                 .map_or(name, |(base, _)| base);
-            let Some((base, side)) = [Side::Request, Side::Response]
-                .into_iter()
-                .find_map(|s| candidate.strip_suffix(s.suffix()).map(|base| (base, s)))
-            else {
+            let Some((base, side)) = [
+                Side::Request,
+                Side::Response,
+                Side::RequestPredicate,
+                Side::ResponsePredicate,
+                Side::RequestGuard,
+                Side::ResponseGuard,
+            ]
+            .into_iter()
+            .find_map(|s| candidate.strip_suffix(s.suffix()).map(|base| (base, s))) else {
                 continue;
             };
             let Some((identity, None)) = self.names.get(base).cloned() else {
@@ -1147,33 +1196,63 @@ impl<'a> Projector<'a> {
         (self.resource(handle), handle.authored().location().pointer)
     }
 
+    /// A nested resource can use a different vocabulary from its parent.
+    /// Check the resource before assigning meaning to any of its keywords.
+    fn unreadable_dialect(&self, value: &Value, resource: usize) -> bool {
+        !self.kind.draft4_subset()
+            && value.get("$schema").is_some()
+            && self
+                .handle_at(resource, value)
+                .is_none_or(|h| !h.keywords_supported())
+    }
+
     /// Whether a property's schema carries this side's flag, itself or through the
     /// references it starts with.
-    fn flagged(&self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
+    fn flagged(&mut self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
+        if self.unreadable_dialect(value, resource) {
+            return Ok(false);
+        }
         let (mut value, mut resource) = (value.clone(), resource);
-        for _ in 0..32 {
+        let mut path = BTreeSet::new();
+        let flagged = loop {
+            check(self.control)?;
             let reference = value.get("$ref").is_some();
             let siblings_count = !(self.kind.draft4_subset() && reference);
             if siblings_count && value.get(side.flag()).and_then(|v| v.as_bool()) == Some(true) {
-                return Ok(true);
+                break true;
             }
             if !reference {
-                return Ok(false);
+                break false;
             }
+            // Follow the same authored reference on each visit. Once a position
+            // recurs without a flag the remaining cycle cannot supply one.
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            let position = (resource, value.source_context().id, offset, side.flag());
+            if let Some(result) = self.flags.get(&position) {
+                break *result;
+            }
+            if !path.insert(position) {
+                break false;
+            }
+            self.charge(1)?;
             let Some(handle) = self.handle_at(resource, &value) else {
-                return Ok(false);
+                break false;
             };
             let Some(target) = self.target(&handle)? else {
-                return Ok(false);
+                break false;
             };
+            if !target.keywords_supported() {
+                break false;
+            }
             resource = self.resource(&target);
             value = target.authored();
-        }
-        Ok(false)
+        };
+        self.flags.extend(path.into_iter().map(|at| (at, flagged)));
+        Ok(flagged)
     }
     /// Flagged properties whose declaration or requirement changes on this side.
     fn changed_properties(
-        &self,
+        &mut self,
         value: &Value,
         resource: usize,
         side: Side,
@@ -1183,7 +1262,9 @@ impl<'a> Projector<'a> {
             return Ok(changed);
         }
         // A 3.1 request changes only required readOnly properties.
-        let required = side.keeps_flagged(self.kind).then(|| {
+        let only_required =
+            side.keeps_flagged(self.kind) && side.guarded_field(self.kind).is_none();
+        let required = only_required.then(|| {
             value
                 .get("required")
                 .iter()
@@ -1214,7 +1295,7 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let mut facts = Facts {
-                changes: [false; 2],
+                changes: [false; 4],
                 edges: Vec::new(),
             };
             let mut found = Vec::new();
@@ -1231,14 +1312,17 @@ impl<'a> Projector<'a> {
     }
     /// Collect one schema's own facts, not crossing references.
     fn walk(
-        &self,
+        &mut self,
         value: &Value,
         resource: usize,
         facts: &mut Facts,
         found: &mut Vec<(Identity, SchemaHandle)>,
         depth: usize,
     ) -> Result<(), Error> {
-        if value.kind() != ValueKind::Object || depth > self.limits.depth {
+        if value.kind() != ValueKind::Object
+            || depth > self.limits.depth
+            || self.unreadable_dialect(value, resource)
+        {
             return Ok(());
         }
         check(self.control)?;
@@ -1256,6 +1340,13 @@ impl<'a> Projector<'a> {
             facts.changes[side.index()] |=
                 !self.changed_properties(value, resource, side)?.is_empty();
         }
+        let samples = ["default", "examples", "example"]
+            .into_iter()
+            .any(|name| value.get(name).is_some());
+        let guard_request = samples || facts.changes[Side::Request.index()];
+        let guard_response = samples || facts.changes[Side::Response.index()];
+        facts.changes[Side::RequestGuard.index()] |= guard_request;
+        facts.changes[Side::ResponseGuard.index()] |= guard_response;
         for (_, sub) in self.subschemas(value) {
             self.walk(&sub, resource, facts, found, depth + 1)?;
         }
@@ -1505,7 +1596,7 @@ impl<'a> Projector<'a> {
         write_reference: bool,
     ) -> Result<J, Error> {
         check(self.control)?;
-        if depth > self.limits.depth {
+        if depth > self.limits.depth || self.unreadable_dialect(value, resource) {
             emit.skip(&value.get("$schema").unwrap_or_else(|| value.clone()));
             return Ok(J::any());
         }
@@ -1579,6 +1670,9 @@ impl<'a> Projector<'a> {
                 continue;
             }
             if thirty && !OAS30.contains(&name) && !name.starts_with("x-") {
+                continue;
+            }
+            if side.guards_samples() && matches!(name, "default" | "example" | "examples") {
                 continue;
             }
             if self.malformed(name, &member) {
@@ -1674,7 +1768,15 @@ impl<'a> Projector<'a> {
                 },
                 "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
-                    let mut written = self.emit(&member, resource, side, emit, depth + 1, true)?;
+                    let nested = if matches!(name, "not" | "if")
+                        || (name == "contains" && value.get("maxContains").is_some())
+                    {
+                        side.predicate()
+                    } else {
+                        side
+                    };
+                    let mut written =
+                        self.emit(&member, resource, nested, emit, depth + 1, true)?;
                     if annotations_lost
                         && matches!(name, "unevaluatedProperties" | "unevaluatedItems")
                     {
@@ -1718,14 +1820,16 @@ impl<'a> Projector<'a> {
                 _ if SCHEMA_MAPS.contains(&name) => {
                     let mut written = Vec::new();
                     for (property, sub) in member.members().into_iter().flatten() {
-                        if name == "properties"
-                            && !side.keeps_flagged(self.kind)
-                            && removed.contains(property)
-                        {
-                            continue;
-                        }
+                        let nested = if name == "properties" && removed.contains(property) {
+                            if !side.keeps_flagged(self.kind) {
+                                continue;
+                            }
+                            side.guarded_field(self.kind).unwrap_or(side)
+                        } else {
+                            side
+                        };
                         self.charge(property.len())?;
-                        let sub = self.emit(&sub, resource, side, emit, depth + 1, true)?;
+                        let sub = self.emit(&sub, resource, nested, emit, depth + 1, true)?;
                         written.push((property.to_owned(), sub));
                     }
                     members.push((name.into(), J::Obj(written)));
@@ -1737,7 +1841,12 @@ impl<'a> Projector<'a> {
                         if name == "oneOf" && !self.loss(&item, resource, Reach::Assertions)? {
                             known.push(written.len());
                         }
-                        written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
+                        let nested = if name == "oneOf" {
+                            side.predicate()
+                        } else {
+                            side
+                        };
+                        written.push(self.emit(&item, resource, nested, emit, depth + 1, true)?);
                     }
                     if name == "oneOf" && written.len() > 1 && known.len() != written.len() {
                         // Widening a branch can make a second branch match. Keep the
@@ -1863,7 +1972,7 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let (resource, _, _, reach) = at;
-            if value.kind() != ValueKind::Object {
+            if value.kind() != ValueKind::Object || self.unreadable_dialect(&value, resource) {
                 spread.push(at);
                 continue;
             }
@@ -1925,26 +2034,68 @@ impl<'a> Projector<'a> {
         Ok(loss)
     }
 
-    /// Whether a schema's `required` names this member, through the references it starts with.
+    /// Follow an initial reference chain within the projection budget. A repeated
+    /// position cannot add information. Callers decide how to report an unresolved
+    /// reference for the question they are asking.
+    fn next_alias(
+        &mut self,
+        handle: &SchemaHandle,
+        seen: &mut BTreeSet<(usize, usize, usize)>,
+    ) -> Result<Option<SchemaHandle>, Error> {
+        let value = handle.authored();
+        let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+        if !seen.insert((self.resource(handle), value.source_context().id, offset)) {
+            return Ok(None);
+        }
+        self.charge(1)?;
+        self.target(handle)
+    }
+
+    /// Look for an unconditional `required` at the same instance. A conjunct
+    /// applies to this object too. A property, alternative or conditional
+    /// branch does not by itself prove the member is needed.
     fn requires_member(&mut self, schema: &Value, name: &str) -> Result<bool, Error> {
-        let Some(mut handle) = self.handle(schema) else {
+        let Some(root) = self.handle(schema) else {
             return Ok(false);
         };
-        for _ in 0..32 {
+        let mut todo = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(handle) = todo.pop() {
+            check(self.control)?;
+            if !handle.keywords_supported() {
+                continue;
+            }
             let value = handle.authored();
-            if crate::form::requires_member(Some(&value), name) {
-                return Ok(true);
+            let resource = self.resource(&handle);
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            if !seen.insert((resource, value.source_context().id, offset)) {
+                continue;
             }
-            if value.get("$ref").is_none() {
-                break;
+            let reference = value.get("$ref").is_some();
+            if !(reference && self.kind.draft4_subset()) {
+                if crate::form::requires_member(Some(&value), name) {
+                    return Ok(true);
+                }
+                if let Some(all) = value.get("allOf") {
+                    for part in all.elements().into_iter().flatten() {
+                        check(self.control)?;
+                        self.charge(1)?;
+                        if let Some(child) = self.handle_at(resource, &part) {
+                            todo.push(child);
+                        }
+                    }
+                }
             }
-            match self.target(&handle)? {
-                Some(target) => handle = target,
-                None => break,
+            if reference {
+                self.charge(1)?;
+                if let Some(target) = self.target(&handle)? {
+                    todo.push(target);
+                }
             }
         }
         Ok(false)
     }
+
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
@@ -1958,7 +2109,9 @@ impl<'a> Projector<'a> {
         let Some(mut handle) = self.handle(&description.value) else {
             return Ok(None);
         };
-        for _ in 0..32 {
+        let mut seen = BTreeSet::new();
+        loop {
+            check(self.control)?;
             // A schema of a dialect this implementation does not read is written as `{}`,
             // and its keywords are not read for a constant either.
             if !handle.keywords_supported() {
@@ -1986,12 +2139,11 @@ impl<'a> Projector<'a> {
             if !reference {
                 return Ok(None);
             }
-            match self.target(&handle)? {
+            match self.next_alias(&handle, &mut seen)? {
                 Some(target) => handle = target,
                 None => return Ok(None),
             }
         }
-        Ok(None)
     }
     /// What a call says when it refuses the constant `value` for the parameter `name` in
     /// `location`, checked as a call checks a member map's constants: `None` when a call
@@ -3008,11 +3160,13 @@ impl<'a> Projector<'a> {
     /// references it starts with, no keyword but `type` naming `string` alone and
     /// annotations. A schema of a dialect this implementation does not read says more, as
     /// far as it can tell.
-    fn non_string_constraint(&self, value: &Value) -> Result<Option<Value>, Error> {
+    fn non_string_constraint(&mut self, value: &Value) -> Result<Option<Value>, Error> {
         let Some(mut handle) = self.handle(value) else {
             return Ok((value.as_bool() != Some(true)).then(|| value.clone()));
         };
-        for _ in 0..32 {
+        let mut seen = BTreeSet::new();
+        loop {
+            check(self.control)?;
             if !handle.keywords_supported() {
                 return Ok(Some(handle.authored()));
             }
@@ -3039,12 +3193,11 @@ impl<'a> Projector<'a> {
             if !reference {
                 return Ok(None);
             }
-            match self.target(&handle)? {
+            match self.next_alias(&handle, &mut seen)? {
                 Some(target) => handle = target,
                 None => return Ok(value.get("$ref")),
             }
         }
-        Ok(Some(handle.authored()))
     }
 
     /// Narrow a styled value where only some of its members can be sent.
@@ -5193,6 +5346,63 @@ mod tests {
             Projector::new(&prepared, &never, &cancellation, CHAIN, &Default::default());
         let err = short.loss(&first, 0, Reach::Assertions).unwrap_err();
         assert_eq!(err.code(), "pull-result-limit");
+    }
+
+    #[test]
+    fn annotation_walk_charges_once_per_alias_and_direction_and_terminates_on_cycles() {
+        const N: usize = 128;
+        let mut schemas = serde_json_compat::Map::new();
+        for index in 0..N {
+            schemas.insert(
+                format!("S{index}"),
+                json!({"$ref":format!("#/components/schemas/S{}",index+1)}),
+            );
+        }
+        schemas.insert(format!("S{N}"), json!({"type":"integer","readOnly":true}));
+        schemas.insert("A".into(), json!({"$ref":"#/components/schemas/B"}));
+        schemas.insert(
+            "B".into(),
+            json!({"$ref":"#/components/schemas/A","writeOnly":true}),
+        );
+        let prepared = prepared(&posting(json!({"type":"object"}), schemas));
+        let root = prepared.document.entry_resource().root();
+        let schemas = root.get("components").unwrap().get("schemas").unwrap();
+        let first = schemas.get("S0").unwrap();
+        let cycle = schemas.get("A").unwrap();
+        let cancellation = Cancellation::default();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut short =
+            Projector::new(&prepared, &never, &cancellation, N - 1, &Default::default());
+        let err = short.flagged(&first, 0, Side::Request).unwrap_err();
+        assert_eq!(err.code(), "pull-result-limit");
+        assert!(short.flags.is_empty());
+        let mut full = Projector::new(
+            &prepared,
+            &never,
+            &cancellation,
+            2 * N + 3,
+            &Default::default(),
+        );
+        for index in 0..N {
+            let alias = schemas.get(&format!("S{index}")).unwrap();
+            assert!(full.flagged(&alias, 0, Side::Request).unwrap());
+            assert!(!full.flagged(&alias, 0, Side::Response).unwrap());
+        }
+        assert_eq!(full.budget, 3);
+        assert!(!full.flagged(&cycle, 0, Side::Request).unwrap());
+        assert!(full.flagged(&cycle, 0, Side::Response).unwrap());
+        assert_eq!(full.budget, 0);
+        // The same annotations apply to the different written views.
+        for (request, response) in [
+            (Side::RequestPredicate, Side::ResponsePredicate),
+            (Side::RequestGuard, Side::ResponseGuard),
+        ] {
+            assert!(full.flagged(&first, 0, request).unwrap());
+            assert!(!full.flagged(&first, 0, response).unwrap());
+            assert!(!full.flagged(&cycle, 0, request).unwrap());
+            assert!(full.flagged(&cycle, 0, response).unwrap());
+        }
+        assert_eq!(full.budget, 0);
     }
 
     #[test]

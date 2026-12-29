@@ -2627,11 +2627,22 @@ its pointer, `_2` and so on resolving a clash. The entry document's components c
 names first: each name already in the key grammar is its own key, then the others, made to
 fit, claim theirs in the order of their pointers, so neither depends on document order.
 Other schemas claim theirs as projection reaches them, which follows document order.
-Under 3.1, request schemas keep `readOnly` properties with their annotation and remove
-their names from `required`. Under 3.0, request schemas omit those properties. Response
-schemas omit `writeOnly` properties and their requirements under both kinds. A schema
-that changes on either side, directly or through a reference, gets a `<key>-Input` or
-`<key>-Output` copy. Other references share the original key. No `$id`, `$anchor`,
+For ordinary properties, request schemas under 3.1 and 3.2 keep `readOnly` properties
+with their annotation and remove their names from `required`. Under 3.0, request schemas
+omit those properties. Response schemas omit `writeOnly` properties and their requirements.
+A schema that changes directly or through a reference can get a `<key>-Input` or
+`<key>-Output` copy.
+
+A property constraint can decide which branch matches under `oneOf`, `not`, `if` or
+`contains` with `maxContains`. Removing the constraint there could exclude a valid
+instance. Pull keeps the constraints needed to test the match and suppresses samples
+and defaults from properties it would otherwise omit. References in these checks
+can use separate copies with suffixes such as `-InputCheck` and `-OutputGuard`.
+When a nested resource declares a schema dialect pull cannot interpret, pull reports
+the loss and leaves its contents unconstrained. The enclosing schema can still
+require the property.
+
+No `$id`, `$anchor`,
 `$dynamicAnchor`, `$schema`, `$defs` or network reference is ever written, and OpenAPI's
 `discriminator`, whose mapping holds OpenAPI references, is left out. Pull writes a Schema Object's `example` in the 2020-12 `examples` array.
 If the array already exists, pull appends the sample only when it is new.
@@ -2655,8 +2666,8 @@ the kinds read the request by each value's own JSON type and a response by its m
 
 Other disclosures, each once per addition unless it says otherwise: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
-when a success response declares a schema for content that reaches the caller as a string,
-or under a media range;
+when a string output cannot carry the full success schema (a plain string alone needs no
+warning), or when a media range leaves the output open;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for each
 parameter left out because its value could not be sent, naming it, with `details` holding
 its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose

@@ -8015,3 +8015,676 @@ async fn openapi_patch_under_a_sole_malformed_key_needs_media_only_for_a_body() 
         }
     }
 }
+
+#[tokio::test]
+async fn a_directional_property_is_the_same_after_a_long_chain_of_references() {
+    let mut failures = Vec::new();
+    for (kind, edition) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut components = serde_json_compat::Map::new();
+        let mut paths = serde_json_compat::Map::new();
+        let mut cases = Vec::new();
+        for (label, terminal) in [
+            ("read", json!({"type":"integer","readOnly":true})),
+            ("write", json!({"type":"integer","writeOnly":true})),
+            ("ordinary", json!({"type":"integer"})),
+        ] {
+            let mut property = terminal;
+            for depth in 0..=40 {
+                let name = format!("{label}{depth}");
+                if matches!(depth, 0 | 1 | 31 | 32 | 33 | 40) {
+                    let schema = json!({"type":"object","properties":{"id":property,"text":{"type":"string"}},"required":["id","text"]});
+                    paths.insert(format!("/{name}"), json!({"post":{"operationId":name,
+                        "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+                    cases.push((name, label));
+                }
+                let key = format!("{label}At{depth}");
+                components.insert(key.clone(), property);
+                property = json!({"$ref":format!("#/components/schemas/{key}")});
+            }
+        }
+        let source = json!({"openapi":edition,"info":{"title":"Chain","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"schemas":components}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for (name, label) in cases {
+            let op = offer.operation(&name);
+            for (side, schema, optional) in [
+                (
+                    "input",
+                    &op["input"]["properties"]["payload"],
+                    label == "read",
+                ),
+                ("output", &op["output"], label == "write"),
+            ] {
+                let expected = if optional {
+                    json!(["text"])
+                } else {
+                    json!(["id", "text"])
+                };
+                if schema["required"] != expected {
+                    failures.push(format!("{edition} {name} {side} {}", schema["required"]));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn aliases_do_not_turn_a_fixed_query_value_into_a_caller_choice() {
+    let mut problems = Vec::new();
+    for (kind, edition) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut paths = serde_json_compat::Map::new();
+        let mut components = serde_json_compat::Map::new();
+        let mut cases = Vec::new();
+        for (label, mut choice, required, fixed) in [
+            (
+                "fixed",
+                json!({"type":"string","enum":["blue"]}),
+                true,
+                true,
+            ),
+            (
+                "optional",
+                json!({"type":"string","enum":["blue"]}),
+                false,
+                false,
+            ),
+            (
+                "variable",
+                json!({"type":"string","enum":["blue","gold"]}),
+                true,
+                false,
+            ),
+        ] {
+            for depth in 0..=40 {
+                if matches!(depth, 0 | 1 | 31 | 32 | 33 | 40) {
+                    let name = format!("{label}{depth}");
+                    paths.insert(format!("/{name}"),json!({"get":{"operationId":name,
+                        "parameters":[{"in":"query","name":"mode","required":required,"schema":choice}],
+                        "responses":{"200":{"description":"ok"}}}}));
+                    cases.push((name, fixed));
+                }
+                let key = format!("{label}Alias{depth}");
+                components.insert(key.clone(), choice);
+                choice = json!({"$ref":format!("#/components/schemas/{key}")});
+            }
+        }
+        let description = json!({"openapi":edition,"info":{"title":"Modes","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"schemas":components}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&description, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for (name, fixed) in cases {
+            let slot = &offer.data(&name)["input"]["query"]["mode"];
+            let caller = offer.operation(&name)["input"]["properties"]
+                .get("mode")
+                .is_some();
+            let reported = offer
+                .losses(&name)
+                .iter()
+                .any(|s| s.ends_with("parameter-bound-as-constant"));
+            if (slot == &json!({"const":"blue"})) != fixed || caller == fixed || reported != fixed {
+                problems.push(format!(
+                    "{edition} {name} {slot} caller={caller} reported={reported}"
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn with_aliases(mut schema: Value, depth: usize) -> (Value, Value) {
+    let mut aliases = json!({});
+    for index in 0..depth {
+        let name = format!("Item{index}");
+        aliases[&name] = schema;
+        schema = json!({"$ref":format!("#/components/schemas/{name}")});
+    }
+    (schema, aliases)
+}
+
+#[tokio::test]
+async fn references_preserve_required_whole_query_media_choices() {
+    let mut failures = Vec::new();
+    for depth in [0, 1, 31, 32, 33, 40] {
+        for (required, member, media) in [
+            (true, true, "text/*"),
+            (false, true, "text/*"),
+            (true, false, "text/*"),
+            (true, true, "text/plain"),
+        ] {
+            let mut terminal = json!({"type":"object","properties":{"area":{"type":"string"}}});
+            if member {
+                terminal["required"] = json!(["area"]);
+            }
+            let (schema, aliases) = with_aliases(terminal, depth);
+            let api = json!({"openapi":"3.2.1","info":{"title":"Lookup","version":"1"},
+                "servers":[{"url":"https://example.test"}],"components":{"schemas":aliases},
+                "paths":{"/work":{"get":{"operationId":"work","parameters":[{
+                    "in":"querystring","name":"filter","required":required,
+                    "content":{"application/x-www-form-urlencoded":{"encoding":{"area":{"contentType":media}},"schema":schema}}
+                }],"responses":{"204":{"description":"done"}}}}}});
+            let result = sdk::result_json(
+                &sdk::pulled(&OpenApi::default(), KIND_32, &sdk::source_data(&api, None)).await,
+            );
+            let offered = result["additions"]["bindings"]["work.api"].is_object();
+            let needs_choice = media == "text/*";
+            if offered == (required && member && needs_choice)
+                || result["report"]
+                    .to_string()
+                    .contains("/querystringPartMedia/area")
+                    != needs_choice
+            {
+                failures.push(format!("{depth} {required} {member} {media} {result}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn describe_only_actual_text_constraints_through_references() {
+    let mut failures = Vec::new();
+    for depth in [0, 1, 31, 32, 33, 40] {
+        for restricted in [false, true] {
+            let mut terminal = json!({"type":"string"});
+            if restricted {
+                terminal["minLength"] = json!(1);
+            }
+            let (schema, aliases) = with_aliases(terminal, depth);
+            let content = json!({"text/plain":{"schema":schema}});
+            let api = json!({"openapi":"3.0.4","info":{"title":"Text","version":"1"},
+                "servers":[{"url":"https://example.test"}],"components":{"schemas":aliases},
+                "paths":{"/work":{"post":{"operationId":"work","requestBody":{"required":true,"content":content},
+                "responses":{"200":{"description":"done","content":content}}}}}});
+            let result = sdk::result_json(
+                &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&api, None)).await,
+            );
+            let losses = result["report"]["added"][0]["lossy"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let operation = &result["additions"]["operations"]["work"];
+            let pointer = if depth == 0 {
+                "/paths/~1work/post/requestBody/content/text~1plain/schema/minLength"
+            } else {
+                "/components/schemas/Item0/minLength"
+            };
+            if operation["input"]["properties"]["payload"]["type"] != "string"
+                || operation["output"]["type"] != "string"
+                || losses.len() != if restricted { 2 } else { 0 }
+                || restricted
+                    && (!losses.iter().any(|e| {
+                        e["details"]["declaration"] == pointer
+                            && e["reasonCode"] == "openbindings.openapi.schema-not-projected"
+                    }) || !losses.iter().any(|e| {
+                        e["reasonCode"] == "openbindings.openapi.response-schema-not-projected"
+                    }))
+            {
+                failures.push(format!("{depth} {restricted} {result}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn an_unrecognized_dialect_does_not_supply_directional_annotations() {
+    let mut failures = Vec::new();
+    for (kind, edition) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut components = serde_json_compat::Map::new();
+        let mut paths = serde_json_compat::Map::new();
+        let mut cases = Vec::new();
+        for (label, terminal) in [
+            (
+                "opaqueRead",
+                json!({"$schema":"https://example.test/unrecognized","readOnly":true}),
+            ),
+            (
+                "opaqueWrite",
+                json!({"$schema":"https://example.test/unrecognized","writeOnly":true}),
+            ),
+            (
+                "read",
+                json!({"$schema":"https://example.test/unrecognized","writeOnly":true}),
+            ),
+            (
+                "write",
+                json!({"$schema":"https://example.test/unrecognized","readOnly":true}),
+            ),
+        ] {
+            let mut property = terminal;
+            for depth in 0..=40 {
+                let name = format!("{label}{depth}");
+                if matches!(depth, 1 | 32 | 40) {
+                    // The referring schema still has its own, understood dialect.
+                    let mut property = property.clone();
+                    match label {
+                        "read" => property["readOnly"] = json!(true),
+                        "write" => property["writeOnly"] = json!(true),
+                        _ => {}
+                    }
+                    let schema = json!({"type":"object","properties":{"id":property,"text":{"type":"string"}},"required":["id","text"]});
+                    paths.insert(format!("/{name}"), json!({"post":{"operationId":name,
+                        "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+                    cases.push((name, label));
+                }
+                let key = format!("{label}At{depth}");
+                components.insert(key.clone(), property);
+                property = json!({"$ref":format!("#/components/schemas/{key}")});
+            }
+        }
+        let source = json!({"openapi":edition,"info":{"title":"Chain","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"schemas":components}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for (name, label) in cases {
+            let op = offer.operation(&name);
+            for (side, schema, optional) in [
+                (
+                    "input",
+                    &op["input"]["properties"]["payload"],
+                    label == "read",
+                ),
+                ("output", &op["output"], label == "write"),
+            ] {
+                let expected = if optional {
+                    json!(["text"])
+                } else {
+                    json!(["id", "text"])
+                };
+                if schema["required"] != expected {
+                    failures.push(format!("{edition} {name} {side} {}", schema["required"]));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn whole_query_media_choice_follows_requirements_at_the_same_instance() {
+    let member = json!({"required":["area"]});
+    let alias = json!({"$ref":"#/components/schemas/Mandatory"});
+    for (rule, unavoidable) in [
+        (json!({"allOf":[member]}), true),
+        (json!({"allOf":[{},member]}), true),
+        (json!({"allOf":[{"allOf":[member]}]}), true),
+        (json!({"allOf":[alias]}), true),
+        (json!({"allOf":[alias,alias]}), true),
+        (json!({"allOf":[{"anyOf":[{},member]}]}), false),
+        (json!({"allOf":[{"properties":{"other":member}}]}), false),
+        (json!({"allOf":[true,{}]}), false),
+    ] {
+        for (required, media) in [(true, "text/*"), (false, "text/*"), (true, "text/plain")] {
+            let mut schema = rule.clone();
+            schema["type"] = json!("object");
+            schema["properties"] = json!({"area":{"type":"string"}});
+            let api = json!({"openapi":"3.2.1","info":{"title":"Area","version":"1"},
+                "servers":[{"url":"https://example.test"}],"components":{"schemas":{"Mandatory":member}},
+                "paths":{"/work":{"get":{"operationId":"work","parameters":[{
+                    "in":"querystring","name":"filter","required":required,
+                    "content":{"application/x-www-form-urlencoded":{"encoding":{"area":{"contentType":media}},"schema":schema}}
+                }],"responses":{"204":{"description":"done"}}}}}});
+            let result = sdk::result_json(
+                &sdk::pulled(&OpenApi::default(), KIND_32, &sdk::source_data(&api, None)).await,
+            );
+            let offered = result["additions"]["bindings"]["work.api"].is_object();
+            assert_eq!(
+                offered,
+                !(unavoidable && required && media == "text/*"),
+                "{rule} {result}"
+            );
+            assert_eq!(
+                result["report"]
+                    .to_string()
+                    .contains("/querystringPartMedia/area"),
+                media == "text/*",
+                "{rule} {result}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_without_a_schema_does_not_report_an_omitted_schema_as_fact() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Range","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":{"/work":{"get":{"operationId":"work",
+        "responses":{"200":{"description":"done","content":{"*/*":{}}}}}}}});
+    let result = sdk::result_json(
+        &sdk::pulled(&OpenApi::default(), KIND_31, &sdk::source_data(&api, None)).await,
+    );
+    let loss = result["report"]["added"][0]["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["reasonCode"] == "openbindings.openapi.response-schema-not-projected")
+        .unwrap();
+    let message = loss["message"].as_str().unwrap();
+    assert!(
+        message.contains("media") && message.contains("if a schema"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn directional_properties_do_not_make_distinct_alternatives_overlap() {
+    let mut losses = Vec::new();
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for flag in ["readOnly", "writeOnly"] {
+            let mut property = json!({"type":"integer"});
+            property[flag] = json!(true);
+            let left = json!({"type":"object","properties":{"id":property}});
+            let right =
+                json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+            let mut paths = serde_json_compat::Map::new();
+            for (name, schema) in [
+                ("choice", json!({"type":"object","oneOf":[left,right]})),
+                (
+                    "byReference",
+                    json!({"type":"object","oneOf":[{"$ref":"#/components/schemas/Left"},right]}),
+                ),
+                ("negated", json!({"type":"object","not":left})),
+            ] {
+                paths.insert(format!("/{name}"),json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+            }
+            let description = json!({"openapi":version,"info":{"title":"Choice","version":"1"},
+                "servers":[{"url":"https://example.test"}],"paths":paths,
+                "components":{"schemas":{"Left":left}}});
+            let offer = sdk::pull_new(
+                &OpenApi::default(),
+                kind,
+                &sdk::source_data(&description, Some("https://example.test/openapi.json")),
+            )
+            .await
+            .ok()
+            .unwrap();
+            for output in [false, true] {
+                for name in ["choice", "byReference", "negated"] {
+                    for (value, expected) in [
+                        (json!({"id":"blue"}), true),
+                        (json!({"id":false}), name == "negated"),
+                        (json!({}), name != "negated"),
+                    ] {
+                        let instance = if output {
+                            value
+                        } else {
+                            json!({"payload":value})
+                        };
+                        if satisfies(&offer.document, name, output, &instance.to_string())
+                            != expected
+                        {
+                            losses.push(format!("{version} {flag} {name} output={output} {instance} expected {expected}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(losses.is_empty(), "{}", losses.join("\n"));
+}
+
+fn follow_schema<'a>(offer: &'a Offer, mut schema: &'a Value) -> &'a Value {
+    for _ in 0..8 {
+        let Some(reference) = schema.get("$ref").and_then(Value::as_str) else {
+            return schema;
+        };
+        schema = offer.schema(reference.strip_prefix("#/schemas/").unwrap());
+    }
+    panic!("unexpected cyclic fixture");
+}
+
+#[tokio::test]
+async fn directional_predicates_keep_assertions_without_promoting_samples() {
+    let mut issues = Vec::new();
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for flag in ["readOnly", "writeOnly"] {
+            let mut id = json!({"type":"integer","minimum":1,"example":72,"default":71});
+            id[flag] = json!(true);
+            if kind != KIND_30 {
+                id["examples"] = json!([73]);
+            }
+            let a = json!({"type":"object","required":["id","text"],"additionalProperties":false,
+                "properties":{"id":{"$ref":"#/components/schemas/Alias"},
+                "text":{"type":"string","example":"ordinary","default":"normal"}}});
+            let mut direct = a.clone();
+            direct["properties"]["id"] = id.clone();
+            let mut b = json!({"type":"object","required":["id","text"],"additionalProperties":false,
+                "properties":{"id":{"type":"string"},"text":{"type":"string"}}});
+            let mut paths = serde_json_compat::Map::new();
+            let left = json!({"$ref":"#/components/schemas/Left"});
+            let mut bag = json!({"type":"object","required":["default"],"additionalProperties":false,
+                "properties":{"default":{"$ref":"#/components/schemas/Number"}}});
+            bag[flag] = json!(true);
+            let mut nested = a.clone();
+            nested["properties"]["id"] = bag;
+            let mut schemas = vec![
+                ("ordinary", left.clone()),
+                ("choice", json!({"type":"object","oneOf":[left,b]})),
+                ("direct", json!({"type":"object","oneOf":[direct,b]})),
+                ("negated", json!({"type":"object","not":left})),
+                ("nested", json!({"type":"object","not":nested})),
+            ];
+            b["properties"]["id"] = json!({"type":"integer"});
+            schemas.push(("overlap", json!({"type":"object","oneOf":[left,b]})));
+            for (name, schema) in schemas {
+                paths.insert(format!("/{name}"),json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+            }
+            let source = json!({"openapi":version,"info":{"title":"Checks","version":"1"},
+                "servers":[{"url":"https://example.test"}],"paths":paths,
+                "components":{"schemas":{"Left":a,"Id":id,"Alias":{"$ref":"#/components/schemas/Id"},
+                "Left-InputCheck":{"type":"boolean"},"Left-OutputCheck":{"type":"boolean"},
+                "Id-InputGuard":{"type":"boolean"},"Id-OutputGuard":{"type":"boolean"},
+                "Number":{"type":"integer","enum":[71,72],"default":71,"example":72}}}});
+            let result = sdk::pull_new(
+                &OpenApi::default(),
+                kind,
+                &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+            )
+            .await
+            .ok()
+            .unwrap();
+            let offer = Offer::new(&result);
+            for output in [false, true] {
+                let relaxed = output == (flag == "writeOnly");
+                let hidden = relaxed && (output || kind == KIND_30);
+                let root = |name| {
+                    let op = offer.operation(name);
+                    if output {
+                        &op["output"]
+                    } else {
+                        &op["input"]["properties"]["payload"]
+                    }
+                };
+                let ordinary = follow_schema(&offer, root("ordinary"));
+                assert_eq!(ordinary["properties"].get("id").is_none(), hidden);
+                for name in ["choice", "direct", "negated", "overlap", "nested"] {
+                    let branch = if matches!(name, "negated" | "nested") {
+                        &root(name)["not"]
+                    } else {
+                        &root(name)["oneOf"][0]
+                    };
+                    let a = follow_schema(&offer, branch);
+                    let fields = &a["properties"];
+                    let field = follow_schema(&offer, &fields["id"]);
+                    let number = if name == "nested" {
+                        follow_schema(&offer, &field["properties"]["default"])
+                    } else {
+                        field
+                    };
+                    let case = format!("{version} {flag} {name} output={output}");
+                    if field[flag] != true
+                        || number["type"] != "integer"
+                        || number.get("default").is_some() == hidden
+                        || number.get("examples").is_some() == hidden
+                        || fields["text"]["default"] != "normal"
+                        || fields["text"]["examples"] != json!(["ordinary"])
+                    {
+                        issues.push(format!("{case} hidden={hidden} {field} {number}"));
+                    }
+                    let mut check = |value: Value, expected| {
+                        let instance = if output {
+                            value
+                        } else {
+                            json!({"payload":value})
+                        };
+                        if satisfies(&result.document, name, output, &instance.to_string())
+                            != expected
+                        {
+                            issues.push(format!("{case} {instance} expected={expected}"));
+                        }
+                    };
+                    if name == "nested" {
+                        check(json!({"text":"x","id":{"default":71}}), false);
+                        check(json!({"text":"x","id":{"default":70}}), true);
+                        check(json!({"text":"x","id":{}}), true);
+                    } else {
+                        let negated = name == "negated";
+                        check(json!({"text":"x"}), relaxed != negated);
+                        check(json!({"id":1,"text":"x"}), !negated && name != "overlap");
+                        check(json!({"id":0,"text":"x"}), negated || name == "overlap");
+                        check(json!({"id":"blue","text":"x"}), name != "overlap");
+                        check(json!({"id":false,"text":"x"}), negated);
+                        check(json!({"id":1,"text":"x","extra":0}), negated);
+                        check(json!({"id":1}), negated);
+                    }
+                }
+            }
+            for _ in 0..2 {
+                let (report, pulled) = report(result.document.clone()).await;
+                assert!(
+                    pulled.complete() && report["additions"].as_object().unwrap().is_empty(),
+                    "{report}"
+                );
+                assert!(
+                    report["report"]["existing"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|entry| entry["status"] == "current"),
+                    "{report}"
+                );
+            }
+        }
+    }
+    assert!(issues.is_empty(), "{}", issues.join("\n"));
+}
+
+#[tokio::test]
+async fn a_reference_sibling_only_controls_the_dialects_that_read_it() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let field = json!({"$ref":"#/components/schemas/Leaf","writeOnly":true,"minimum":2,"example":8,"default":9});
+        let branch = json!({"type":"object","required":["id"],"properties":{"id":field},"additionalProperties":false});
+        let schema = json!({"type":"object","not":branch});
+        let source = json!({"openapi":version,"info":{"title":"Siblings","version":"1"},
+            "servers":[{"url":"https://example.test"}],
+            "paths":{"/test":{"get":{"operationId":"sibling",
+            "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}},
+            "components":{"schemas":{"Leaf":{"type":"integer","example":3,"default":4}}}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        let field = &offer.operation("sibling")["output"]["not"]["properties"]["id"];
+        let leaf = follow_schema(&offer, field);
+        assert_eq!(leaf["type"], "integer");
+        assert!(field.get("examples").is_none() && field.get("default").is_none());
+        assert_eq!(leaf.get("default").is_some(), kind == KIND_30);
+        assert_eq!(leaf.get("examples").is_some(), kind == KIND_30);
+        for (value, want) in [
+            ("{}", kind == KIND_30),
+            (r#"{"id":1}"#, kind != KIND_30),
+            (r#"{"id":2}"#, false),
+            (r#"{"id":false}"#, true),
+        ] {
+            assert_eq!(
+                satisfies(&result.document, "sibling", true, value),
+                want,
+                "{kind} {value}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn embedded_resources_keep_their_own_dialect_during_projection() {
+    for (kind, edition) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut paths = serde_json_compat::Map::new();
+        for (name, dialect) in [
+            ("opaque", "https://example.test/unrecognized"),
+            ("known", "https://json-schema.org/draft/2020-12/schema"),
+        ] {
+            let schema = |side: &str| {
+                json!({
+                    "type":"object","required":["id"],"properties":{"id":{
+                        "$id":format!("https://example.test/{name}/{side}"),
+                        "$schema":dialect,"type":"integer","default":72
+                    }}
+                })
+            };
+            paths.insert(format!("/{name}"), json!({"post":{"operationId":name,
+                "requestBody":{"required":true,"content":{"application/json":{"schema":schema("input")}}},
+                "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema("output")}}}}}}));
+        }
+        let source = json!({"openapi":edition,"info":{"title":"Dialects","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for name in ["known", "opaque"] {
+            let op = offer.operation(name);
+            for schema in [&op["input"]["properties"]["payload"], &op["output"]] {
+                assert_eq!(schema["required"], json!(["id"]), "{edition} {name}");
+                let id = &schema["properties"]["id"];
+                if name == "known" {
+                    assert_eq!(id["type"], "integer");
+                    assert_eq!(id["default"], 72);
+                } else {
+                    assert_eq!(id, &json!({}), "{edition} {schema}");
+                }
+            }
+        }
+        assert!(!offer.losses("opaque").is_empty());
+    }
+}
