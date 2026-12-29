@@ -4019,6 +4019,11 @@ impl<'a> Projector<'a> {
                 .flat_map(|h| h.members().into_iter().flatten())
             {
                 check(self.control)?;
+                // The OpenAPI 3.x Response Object ignores this declaration. The
+                // response view still exposes a Content-Type field received on the wire.
+                if self.kind != Kind::Swagger20 && name.eq_ignore_ascii_case("Content-Type") {
+                    continue;
+                }
                 if name.eq_ignore_ascii_case("Set-Cookie") {
                     set_cookie = true;
                     continue;

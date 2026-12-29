@@ -1994,6 +1994,107 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
 }
 
 #[tokio::test]
+async fn response_content_type_declarations_do_not_create_a_missing_header_notice() {
+    let required = json!({"schema":{"type":"string"},"required":true});
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut paths = serde_json_compat::Map::new();
+        for (op, headers) in [
+            ("plain", json!({})),
+            ("media", json!({"Content-Type":required})),
+            (
+                "alias",
+                json!({"CoNtEnT-TyPe":{"$ref":"#/components/headers/Field"}}),
+            ),
+            (
+                "optional",
+                json!({"content-type":{"schema":{"type":"string"}}}),
+            ),
+            ("etag", json!({"ETag":required})),
+            ("similar", json!({"X-Content-Type":required})),
+            ("both", json!({"Content-Type":required,"ETag":required})),
+            ("cookie", json!({"Set-Cookie":required})),
+            (
+                "mixed",
+                json!({"Content-Type":required,"Set-Cookie":required}),
+            ),
+        ] {
+            paths.insert(format!("/{op}"),json!({"get":{"operationId":op,"responses":{"200":{"description":"OK","headers":headers}}}}));
+        }
+        let api = json!({"openapi":version,"info":{"title":"Metadata","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"headers":{"Field":required}}});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        let loss = "openbindings.openapi.response-headers-not-projected";
+        assert_eq!(offer.losses("etag"), [loss]);
+        assert_eq!(
+            offer.loss_entries("etag")[0]["details"]["remedy"]["target"],
+            "/output/header"
+        );
+        assert_eq!(offer.loss_entries("both"), offer.loss_entries("etag"));
+        assert_eq!(offer.loss_entries("similar"), offer.loss_entries("etag"));
+        assert_eq!(offer.losses("cookie"), [loss]);
+        assert!(offer.loss_entries("cookie")[0]["details"]["remedy"].is_null());
+        assert_eq!(offer.loss_entries("mixed"), offer.loss_entries("cookie"));
+        for op in ["plain", "media", "alias", "optional"] {
+            assert!(offer.loss_entries(op).is_empty(), "{version} {op}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mapped_content_type_uses_the_actual_response_without_a_presence_guarantee() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let document = |name: &str, output: Value| {
+            let declared = if name == "Content-Type" {
+                "cOntEnT-tYpe"
+            } else {
+                name
+            };
+            let api = json!({
+                "openapi":version,"info":{"title":"Metadata","version":"1"},
+                "servers":[{"url":"https://example.test"}],
+                "components":{"headers":{"Field":{"schema":{"type":"string"},"required":true}}},
+                "paths":{"/read":{"get":{"operationId":"read","responses":{"200":{
+                    "description":"OK","headers":{(declared):{"$ref":"#/components/headers/Field"}}
+                }}}}}
+            });
+            sdk::conformant(&json!({
+                "openbindings":"0.2.0",
+                "operations":{"read":{"input":{"type":"object","properties":{},"additionalProperties":false},"output":output}},
+                "sources":{"api":{"kind":kind,"data":{"document":api.to_string()}}},
+                "bindings":{"read.api":{"operation":"read","source":"api","data":{
+                    "path":"/read","method":"get","input":{},"output":{"header":{(name):"field"}}
+                }}}
+            }).to_string())
+        };
+        let optional = json!({"type":"object","properties":{"field":{"type":"string"}},"additionalProperties":false});
+        let mut required = optional.clone();
+        required["required"] = json!(["field"]);
+        let mapped = document("Content-Type", optional.clone());
+        for (media, expected) in [
+            (None, json!({})),
+            (Some("text/plain"), json!({"field":"text/plain"})),
+        ] {
+            let (wire, values) = run(&mapped, "read", "{}", None, reply(200, media, "")).await;
+            assert_eq!(wire.target, "https://example.test/read");
+            assert_eq!(values.len(), 1);
+            assert_eq!(parse(&values[0]), expected);
+        }
+        let (result, _) = report(document("X-Note", required.clone())).await;
+        assert_eq!(entry(&result, "read.api")["status"], "current");
+        let (result, _) = report(document("X-Note", optional.clone())).await;
+        assert_eq!(entry(&result, "read.api")["proposal"]["output"], required);
+        let (result, _) = report(mapped).await;
+        assert_eq!(entry(&result, "read.api")["status"], "current");
+        let (result, _) = report(document("Content-Type", required)).await;
+        let held = entry(&result, "read.api");
+        assert_eq!(held["status"], "stale");
+        assert_eq!(held["change"], "breaking");
+        assert_eq!(held["proposal"]["output"], optional);
+    }
+}
+
+#[tokio::test]
 async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     let mut api = json!({
         "openapi": "3.1.2",
