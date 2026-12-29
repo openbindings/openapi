@@ -2030,7 +2030,7 @@ context challenge appear in its schema.
 | `bindingData` | JSON Pointer relative to the affected binding's `data` value. Prefix it with the pointer to that binding's `data` to locate it in the OBI document. |
 | `obiDocument` | JSON Pointer relative to the OBI document, for example a held operation, schema, or binding key. |
 | `input` | JSON Pointer relative to the call's input value. A slot filled by a member map points into the input that the caller supplies. |
-| `context` | JSON Pointer relative to the context object for this invocation. Check `Remedy::target_was_shortened()` before using it. When true, a credential was protected and the pointer identifies only a containing object. Do not replace that object to repair a member. Otherwise the context pointer is exact. A scheme's name in it can be a URI with userinfo (OA32-022), so do not show it; the message has a form to show. |
+| `context` | JSON Pointer relative to the context object for this invocation. Check `Remedy::target_was_shortened()` before using it. When true, masking shortened the pointer to a containing value. Do not replace that value to repair a member. Otherwise the context pointer is exact. A scheme's name in it can be a URI with userinfo (OA32-022), so do not show it; the message has a form to show. |
 | `resource` | Resource URI or authored reference when a retrieval base is missing. |
 | `ruledLimit` | Rule identifier for a limit fixed by the kind. The diagnostic names what the limit stops. |
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |

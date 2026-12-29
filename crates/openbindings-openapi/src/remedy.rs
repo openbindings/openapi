@@ -114,8 +114,8 @@ impl Remedy {
         }
     }
 
-    /// Whether protecting a credential shortened the target to an
-    /// ancestor. A shortened pointer locates a containing object only.
+    /// Whether masking a sensitive value shortened the target to an
+    /// ancestor. A shortened pointer locates a containing value only.
     /// Do not replace the value at that pointer to repair a member.
     /// Display-only URI redaction does not change a context pointer.
     pub fn target_was_shortened(&self) -> bool {
