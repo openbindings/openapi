@@ -1975,7 +1975,9 @@ impl<'a> Projector<'a> {
         let Some(mut handle) = self.handle(&description.value) else {
             return Ok(None);
         };
-        for _ in 0..32 {
+        let mut seen = BTreeSet::new();
+        loop {
+            check(self.control)?;
             // A schema of a dialect this implementation does not read is written as `{}`,
             // and its keywords are not read for a constant either.
             if !handle.keywords_supported() {
@@ -2003,12 +2005,18 @@ impl<'a> Projector<'a> {
             if !reference {
                 return Ok(None);
             }
+            // A repeated schema cannot introduce a value we did not
+            // already inspect. A long acyclic chain can.
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            if !seen.insert((self.resource(&handle), value.source_context().id, offset)) {
+                return Ok(None);
+            }
+            self.charge(1)?;
             match self.target(&handle)? {
                 Some(target) => handle = target,
                 None => return Ok(None),
             }
         }
-        Ok(None)
     }
     /// What a call says when it refuses the constant `value` for the parameter `name` in
     /// `location`, checked as a call checks a member map's constants: `None` when a call
