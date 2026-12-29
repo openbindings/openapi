@@ -1759,11 +1759,357 @@ async fn check_multipart_key(
             let r = sdk::openapi(&why).refusal().unwrap();
             assert_eq!(r.code(), "body-unsendable");
             assert_eq!((r.remedy().kind(), r.remedy().target()), (kind, target));
+            if kind == "implementation" && media.is_none() {
+                assert_eq!(r.class(), Some(RefusalClass::NotSupported));
+                assert!(r.message().unwrap().contains("need not choose"));
+                assert!(!r.message().unwrap().contains("without an explicit choice"));
+            }
             if target == "OA32-026" {
                 assert_eq!(r.class(), Some(RefusalClass::Excluded));
             }
             assert!(!r.message().unwrap().contains("YWI="));
         }
+    }
+}
+
+/// A query credential fills the same named member (OA32-014, OA31-098).
+/// When a writer cannot use its chosen type, choosing it again cannot help.
+#[tokio::test]
+async fn an_elected_query_key_does_not_need_the_same_media_choice_again() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let direct = r#"{"querystring":{"filter":{"from":"a +"}}}"#;
+    for other in ["application/json", "multipart/form-data", "multipart/mixed"] {
+        for types in [
+            format!("text/plain, {other}"),
+            format!("{other}, text/plain"),
+        ] {
+            let api = multipart_key(&types);
+            let source = sdk::source_data(&api, None);
+            for (media, encoded) in [("text/plain", "a+%2B"), ("application/json", "%22a+%2B%22")] {
+                if media != "text/plain" && media != other {
+                    continue;
+                }
+                let data =
+                    json!({"method":"get","path":"/sales","querystringPartMedia":{"from":media}});
+                let req = sdk::request(KIND_32, &source, &data, Some(&context));
+                let seen = wire::Seen::default();
+                let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+                let (result, why) = sdk::diagnosed(&provider, req, &[empty]).await;
+                assert!(seen.borrow().is_empty(), "{types} {media}");
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                let why = why.unwrap();
+                let r = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(r.code(), "body-unsendable");
+                assert_eq!(r.class(), Some(RefusalClass::NotSupported), "{r}");
+                assert_eq!(r.remedy().kind(), "implementation");
+                assert_eq!(r.remedy().target(), "whole-query field encoding");
+                let message = r.message().unwrap();
+                assert!(message.contains("from") && message.contains("API key"));
+                assert!(!message.contains("YWI="));
+                assert!(!message.contains("querystringPartMedia must"));
+
+                let target = format!("https://example.test/sales?from={encoded}");
+                check_multipart_key(&api, Some(media), direct, &context, Ok(&target)).await;
+                check_multipart_key(
+                    &api,
+                    Some(media),
+                    "{}",
+                    &context,
+                    Ok("https://example.test/sales?from=YWI%3D"),
+                )
+                .await;
+            }
+            check_multipart_key(
+                &api,
+                None,
+                empty,
+                &context,
+                Err(("bindingData", "/querystringPartMedia/from")),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn equivalent_query_writers_do_not_require_a_binding_repair() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let direct = r#"{"querystring":{"filter":{"from":"Y2Q="}}}"#;
+    let limit = Err(("implementation", "whole-query field encoding"));
+    for other in ["text/json", "text/plain", "image/png"] {
+        for types in [
+            format!("application/json, {other}"),
+            format!("{other}, application/json"),
+        ] {
+            let mut api = multipart_key(&types);
+            if other != "text/json" {
+                let missing = Err(("bindingData", "/querystringPartMedia/from"));
+                check_multipart_key(&api, None, direct, &context, missing).await;
+                api["components"]["schemas"]["Filter"]["properties"]["from"]["contentEncoding"] =
+                    json!("base64");
+                check_multipart_key(
+                    &api,
+                    None,
+                    empty,
+                    &context,
+                    Ok("https://example.test/sales?from=YWI%3D"),
+                )
+                .await;
+            } else {
+                check_multipart_key(&api, None, empty, &context, limit).await;
+            }
+            check_multipart_key(&api, None, direct, &context, limit).await;
+        }
+    }
+}
+
+/// A JSON and a form writer agree on the coded scalar alone. A field
+/// admitting objects in an array cannot assume the scalar's encoding.
+#[tokio::test]
+async fn an_encoded_key_does_not_settle_nested_object_items() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    for pair in [
+        format!("{FORM}, application/json"),
+        format!("application/json, {FORM}"),
+        format!("application/json, {FORM}, application/problem+json"),
+        "application/json, application/json-seq".to_owned(),
+        "application/jsonl, application/json-seq".to_owned(),
+    ] {
+        let mut api = multipart_key(&pair);
+        api["components"]["schemas"]["Filter"]["properties"]["from"] = json!({"type":["string","array"],"contentEncoding":"base64","items":{"type":"object","properties":{"a":{"type":"string"}}}});
+        if pair.contains("json-seq") {
+            api["components"]["schemas"]["Filter"]["properties"]["from"]["items"] =
+                json!({"type":"array","items":{"type":"string"}});
+        }
+        let source = sdk::source_data(&api, None);
+        let data = json!({"method":"get","path":"/sales"});
+        let req = sdk::request(KIND_32, &source, &data, Some(&context));
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let (result, why) = sdk::diagnosed(&provider, req, &[empty]).await;
+        assert!(seen.borrow().is_empty());
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        let r = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(r.remedy().kind(), "implementation");
+        assert!(r.class().is_none());
+        assert!(!r.message().unwrap().contains("YWI="));
+        assert!(!r.message().unwrap().contains("need not choose"));
+    }
+}
+
+/// OA32-041. The value is an array of sequence items. An unsupported
+/// writer cannot be repaired by changing a valid input.
+#[tokio::test]
+async fn unsupported_sequence_writing_is_not_an_input_error() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let mut api = multipart_key("application/jsonl, application/json-seq");
+    api["components"]["schemas"]["Filter"]["properties"]["from"] = json!({"type":["string","array"],"contentEncoding":"base64","items":{"type":"array","items":{"type":"string"}}});
+    for selected in ["application/jsonl", "application/json-seq"] {
+        check_multipart_key(
+            &api,
+            Some(selected),
+            r#"{"querystring":{"filter":{"from":[["x"]]}}}"#,
+            &context,
+            Err(("implementation", "a sequence of items in a named field")),
+        )
+        .await;
+    }
+}
+
+/// OA31-078. An encoded scalar does not resolve a media range.
+#[tokio::test]
+async fn a_coded_scalar_does_not_choose_a_concrete_sequence_from_a_range() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    for types in [
+        "application/*, application/jsonl",
+        "application/jsonl, application/*",
+    ] {
+        let mut api = multipart_key(types);
+        api["components"]["schemas"]["Filter"]["properties"]["from"]["contentEncoding"] =
+            json!("base64");
+        for input in [
+            r#"{"querystring":{"filter":{"from":"YWI="}}}"#,
+            r#"{"querystring":{"filter":{}}}"#,
+        ] {
+            check_multipart_key(
+                &api,
+                None,
+                input,
+                &context,
+                Err(("bindingData", "/querystringPartMedia/from")),
+            )
+            .await;
+        }
+    }
+}
+
+/// A key is a string, but the binding must cover every admitted value
+/// under OA31-078. The two alternatives disagree on uncoded items.
+#[tokio::test]
+async fn a_query_key_does_not_decide_the_encoding_of_array_items() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let direct = r#"{"querystring":{"filter":{"from":"YWI="}}}"#;
+    let array = r#"{"querystring":{"filter":{"from":["YWI="]}}}"#;
+    let missing = Err(("bindingData", "/querystringPartMedia/from"));
+    let limit = Err(("implementation", "whole-query field encoding"));
+    for types in [
+        "application/json, text/plain",
+        "text/plain, application/json",
+    ] {
+        let mut api = multipart_key(types);
+        api["components"]["schemas"]["Filter"]["properties"]["from"] =
+            json!({"type":["string","array"],"contentEncoding":"base64","items":{"type":"string"}});
+        for input in [empty, direct, array] {
+            check_multipart_key(&api, None, input, &context, missing).await;
+        }
+        let witness = r#"{"querystring":{"filter":{"from":["x"]}}}"#;
+        check_multipart_key(
+            &api,
+            Some("text/plain"),
+            witness,
+            &context,
+            Ok("https://example.test/sales?from=x"),
+        )
+        .await;
+        check_multipart_key(
+            &api,
+            Some("application/json"),
+            witness,
+            &context,
+            Ok("https://example.test/sales?from=%22x%22"),
+        )
+        .await;
+        api["components"]["schemas"]["Filter"]["properties"]["from"]["items"]["contentEncoding"] =
+            json!("base64");
+        check_multipart_key(
+            &api,
+            None,
+            empty,
+            &context,
+            Ok("https://example.test/sales?from=YWI%3D"),
+        )
+        .await;
+        for input in [direct, array] {
+            check_multipart_key(&api, None, input, &context, limit).await;
+        }
+    }
+}
+
+/// The elected key supplies a string. A client that loses the selection
+/// cannot require it again, even when the type has parameters or a suffix.
+#[tokio::test]
+async fn a_query_key_writer_can_lose_a_choice_before_checking_its_value() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    for (types, media, direct) in [
+        (
+            "text/plain, application/problem+json",
+            "application/problem+json",
+            Some("%22a+%2B%22"),
+        ),
+        (
+            "text/plain; charset=utf-8, application/json",
+            "text/plain; charset=utf-8",
+            Some("a+%2B"),
+        ),
+        ("text/*", "text/csv", Some("a+%2B")),
+        // The diagnostic says nothing about whether the key is canonical Base64.
+        (
+            "text/plain, application/octet-stream",
+            "application/octet-stream",
+            None,
+        ),
+    ] {
+        let api = multipart_key(types);
+        let source = sdk::source_data(&api, None);
+        let data = json!({"method":"get","path":"/sales","querystringPartMedia":{"from":media}});
+        let req = sdk::request(KIND_32, &source, &data, Some(&context));
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let (result, why) =
+            sdk::diagnosed(&provider, req, &[r#"{"querystring":{"filter":{}}}"#]).await;
+        assert!(seen.borrow().is_empty(), "{types} {media}");
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        let r = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(r.code(), "body-unsendable");
+        assert_eq!(r.remedy().kind(), "implementation");
+        assert_eq!(r.remedy().target(), "whole-query field encoding");
+        let message = r.message().unwrap();
+        assert!(message.contains("from") && message.contains("API key"));
+        assert!(!message.contains("YWI="));
+        assert!(!message.contains("querystringPartMedia must"));
+        if let Some(encoded) = direct {
+            assert_eq!(r.class(), Some(RefusalClass::NotSupported), "{r}");
+            let target = format!("https://example.test/sales?from={encoded}");
+            check_multipart_key(
+                &api,
+                Some(media),
+                r#"{"querystring":{"filter":{"from":"a +"}}}"#,
+                &context,
+                Ok(&target),
+            )
+            .await;
+        } else {
+            assert_eq!(r.class(), None, "{r}");
+            assert!(!message.contains("Use an implementation"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_elected_query_keys_choice_must_match_its_own_field() {
+    let context =
+        json!({"security":["sample"],"credentials":{"https://example.test":{"sample":"YWI="}}});
+    let mut api = multipart_key("text/plain, application/json");
+    api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["encoding"]["near"] =
+        json!({"contentType":"text/plain, application/json"});
+    let source = sdk::source_data(&api, None);
+    for (parts, class, code) in [
+        (
+            json!({"near":"application/json"}),
+            RefusalClass::CannotBeSent,
+            "body-unsendable",
+        ),
+        (
+            json!({"from":"image/png"}),
+            RefusalClass::Unusable,
+            "part-media-unmatched",
+        ),
+    ] {
+        let data = json!({"method":"get","path":"/sales","querystringPartMedia":parts});
+        let req = sdk::request(KIND_32, &source, &data, Some(&context));
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let (result, why) =
+            sdk::diagnosed(&provider, req, &[r#"{"querystring":{"filter":{}}}"#]).await;
+        assert!(seen.borrow().is_empty());
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        let r = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(r.code(), code);
+        assert_eq!(r.class(), Some(class), "{r}");
+        assert_eq!(r.remedy().kind(), "bindingData");
+        assert_eq!(r.remedy().target(), "/querystringPartMedia/from");
+        assert_eq!(
+            r.message()
+                .unwrap()
+                .contains("This client cannot apply that choice"),
+            code == "body-unsendable",
+            "{r}"
+        );
+        assert!(!r.message().unwrap().contains("YWI="));
     }
 }
 
@@ -2152,6 +2498,189 @@ fn query_alternatives(mut security: Value, reverse: bool) -> Value {
     }
     api["security"] = security;
     api
+}
+
+fn distinct_multipart_keys(reverse: bool) -> (Value, Value) {
+    let mut api = query_alternatives(json!([{"A":[]},{"C":[]}]), reverse);
+    api["components"]["schemas"]["Filter"]["properties"]["other"] = json!({"type":"string"});
+    api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["encoding"] = json!({
+        "from":{"contentType":"application/octet-stream, multipart/form-data"},
+        "other":{"contentType":"application/octet-stream, multipart/mixed"}
+    });
+    let data = json!({"method":"get","path":"/sales","querystringPartMedia":{
+        "from":"multipart/form-data","other":"multipart/mixed"
+    }});
+    (api, data)
+}
+
+/// OA31-057. Each alternative requires a different omitted member.
+#[tokio::test]
+async fn missing_query_choices_can_rule_out_every_login() {
+    use openbindings_openapi::Preflight;
+    for reverse in [false, true] {
+        for other in [
+            "multipart/mixed",
+            "application/*",
+            "application/json, text/plain",
+            "text/plain",
+        ] {
+            let (mut api, _) = distinct_multipart_keys(reverse);
+            api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["encoding"] = json!({
+                "from":{"contentType":"application/*"}, "other":{"contentType":other}
+            });
+            let source = sdk::source_data(&api, None);
+            let data = json!({"method":"get","path":"/sales","input":{"querystring":{"filter":{"const":{}}}}});
+            let req = sdk::request(KIND_32, &source, &data, None);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let pre = sdk::checked_preflight(&provider, &req).unwrap();
+            match &pre {
+                Preflight::Refused(r) if other != "text/plain" => {
+                    assert_eq!(r.class(), Some(RefusalClass::CannotBeSent));
+                    assert_eq!(r.remedy().kind(), "bindingData");
+                    assert_eq!(r.remedy().target(), "/querystringPartMedia/from");
+                }
+                Preflight::Challenge(_) if other == "text/plain" => {}
+                _ => panic!("other={other}, got {pre:?}"),
+            }
+            assert!(seen.borrow().is_empty());
+        }
+    }
+}
+
+/// The first missing choice belongs to an alternative that cannot
+/// supply its other field. Only the second alternative can be repaired.
+#[tokio::test]
+async fn a_query_choice_on_an_excluded_alternative_is_not_a_repair() {
+    use openbindings_openapi::Preflight;
+    for reverse in [false, true] {
+        let mut api = query_alternatives(json!([{"A":[],"Z":[]},{"C":[]}]), reverse);
+        api["components"]["securitySchemes"]["Z"] =
+            json!({"type":"apiKey","in":"query","name":"z"});
+        for name in ["other", "z"] {
+            api["components"]["schemas"]["Filter"]["properties"][name] = json!({"type":"string"});
+        }
+        api["paths"]["/sales"]["get"]["parameters"][0]["content"][FORM]["encoding"] = json!({
+            "from":{"contentType":"application/*"}, "other":{"contentType":"application/*"}, "z":{"contentType":"multipart/mixed"}
+        });
+        let source = sdk::source_data(&api, None);
+        let data =
+            json!({"method":"get","path":"/sales","input":{"querystring":{"filter":{"const":{}}}}});
+        let req = sdk::request(KIND_32, &source, &data, None);
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let Preflight::Refused(r) = sdk::checked_preflight(&provider, &req).unwrap() else {
+            panic!("expected a refusal before challenge");
+        };
+        assert_eq!(r.remedy().target(), "/querystringPartMedia/other");
+        assert!(seen.borrow().is_empty());
+    }
+}
+
+/// OA31-057, OA32-026. Each answer would need a boundary in a URL field,
+/// even though the two logins would put it in different fields.
+#[tokio::test]
+async fn different_multipart_fields_can_rule_out_every_login() {
+    use openbindings_openapi::Preflight;
+    for reverse in [false, true] {
+        let (api, mut data) = distinct_multipart_keys(reverse);
+        let source = sdk::source_data(&api, None);
+        for fixed in [false, true] {
+            let input = if fixed {
+                data["input"] = json!({"querystring":{"filter":{"const":{}}}});
+                "{}"
+            } else {
+                r#"{"querystring":{"filter":{}}}"#
+            };
+            let req = sdk::request(KIND_32, &source, &data, None);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let pre = sdk::checked_preflight(&provider, &req).unwrap();
+            match &pre {
+                Preflight::Refused(r) if fixed => {
+                    assert_eq!(r.class(), Some(RefusalClass::Excluded));
+                    assert_eq!(r.remedy().target(), "OA32-026");
+                }
+                Preflight::Challenge(_) if !fixed => {}
+                _ => panic!("fixed={fixed}, got {pre:?}"),
+            }
+            assert!(seen.borrow().is_empty());
+            let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+            assert!(seen.borrow().is_empty());
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let r = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(r.code(), "body-unsendable");
+            assert_eq!(r.class(), Some(RefusalClass::Excluded));
+            assert_eq!(r.remedy().kind(), "ruledLimit");
+            assert_eq!(r.remedy().target(), "OA32-026");
+        }
+    }
+}
+
+/// An omitted form, a different media choice or an uncertain coding
+/// leaves the choice of login to the caller (OA31-085, OA31-100).
+#[tokio::test]
+async fn a_possible_query_key_keeps_the_challenge_open() {
+    let empty = r#"{"querystring":{"filter":{}}}"#;
+    let chosen = json!({"security":["C"],"credentials":{"https://example.test":{"C":"YWI="}}});
+    for reverse in [false, true] {
+        for case in ["omitted", "octets", "coded", "limited", "both-on-A"] {
+            let (mut api, mut data) = distinct_multipart_keys(reverse);
+            let schema = &mut api["components"]["schemas"]["Filter"];
+            let mut options = openbindings_openapi::Options::default();
+            match case {
+                "octets" => {
+                    data["querystringPartMedia"]["other"] = json!("application/octet-stream")
+                }
+                "coded" => schema["properties"]["other"]["contentEncoding"] = json!("base64"),
+                "limited" => {
+                    schema["patternProperties"] =
+                        json!({"^f(r?){50}$":{"contentEncoding":"base64"}});
+                    options.limits.schema_fact_work = 1024;
+                }
+                "both-on-A" => {
+                    // Two impossible fields on one login cannot rule out two logins.
+                    api["components"]["securitySchemes"]["B"]["name"] = json!("other");
+                    api["components"]["securitySchemes"]["C"] =
+                        json!({"type":"apiKey","in":"header","name":"X-Alt"});
+                    api["security"][usize::from(reverse)] = json!({"A":[],"B":[]});
+                }
+                _ => {}
+            }
+            let input = if case == "omitted" { "{}" } else { empty };
+            let source = sdk::source_data(&api, None);
+            let seen = wire::Seen::default();
+            let provider = OpenApi::new(options)
+                .unwrap()
+                .with_transport(wire::host(seen.clone()));
+            let req = sdk::request(KIND_32, &source, &data, None);
+            let (result, _) = sdk::diagnosed(&provider, req, &[input]).await;
+            assert!(seen.borrow().is_empty());
+            let choices = sdk::alternatives(&sdk::challenge(&result.unwrap_err()));
+            assert!(choices.iter().any(|a| sdk::credentials(a) == ["C"]));
+            if case == "limited" {
+                // The same read is compulsory after an explicit choice.
+                let elect = json!({"security":["A"]});
+                let req = sdk::request(KIND_32, &source, &data, Some(&elect));
+                let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                assert!(seen.borrow().is_empty());
+                let why = why.unwrap();
+                assert_eq!(sdk::openapi(&why).limit(), Some("limits.schema_fact_work"));
+            }
+            if matches!(case, "omitted" | "octets") {
+                let req = sdk::request(KIND_32, &source, &data, Some(&chosen));
+                let (result, why) = sdk::diagnosed(&provider, req, &[input]).await;
+                assert!(result.is_ok() && why.is_none(), "{case}: {why:?}");
+                let calls = seen.borrow();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].method, "GET");
+                assert_eq!(calls[0].target, "https://example.test/sales?other=YWI%3D");
+                assert!(calls[0].body.is_none());
+            }
+        }
+    }
 }
 
 /// Count alternatives that need the field, not names in an alias group (OA31-057, OA31-098).

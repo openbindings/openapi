@@ -160,7 +160,10 @@
 - Show no userinfo of a URI that names a security scheme, which an OpenAPI 3.2 requirement can do
   (OA32-022): not in a refusal, a title of a challenge, a pointer or a pull's report. The query's
   values are masked, as in a reference. The names a challenge asks for stay exact, and so does the
-  target of a `context` remedy, which says where the credential goes.
+  target of a `context` remedy when only its display changes. If a target itself would reveal a
+  protected value, such as a credential or a name from an input expression, the adapter shortens
+  it. Check `Remedy::target_was_shortened()` before using a pointer to edit context. A shortened
+  pointer identifies only a containing value.
 
 - Say that a Path Item reference by a URI two documents claim "names two documents (OA32-010)" also
   in a call, as a pull does. The call said that no Path Item was supplied.
