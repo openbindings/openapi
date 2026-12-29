@@ -524,10 +524,11 @@ impl WholeQuery {
                         let (_, remedy) = query_part_media_required(&name);
                         Some(ValueProblem::from("its media alternatives do not agree on the required shape (OA31-078)").with_remedy(remedy))
                     }
-                    QueryShape::Sequence if kind == JsonKind::Array => Some(ValueProblem {
-                        class: Some(RefusalClass::NotSupported),
-                        ..ValueProblem::from("this client cannot send a sequence in a named whole-query field (OA32-041)").with_remedy(crate::Remedy::implementation("a sequence of items in a named field"))
-                    }),
+                    QueryShape::Sequence if kind == JsonKind::Array => Some(
+                        sequence_field(true).with_remedy(
+                            crate::Remedy::implementation("a sequence of items in a named field").stated()
+                        )
+                    ),
                     QueryShape::Sequence => Some(sequence_field(false)),
                     QueryShape::NestedForm if kind == JsonKind::String => Some(FORM_STRING.into()),
                     QueryShape::NestedForm | QueryShape::Multipart => None,
