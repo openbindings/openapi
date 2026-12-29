@@ -694,3 +694,61 @@ async fn an_excluded_body_charset_cannot_be_repaired_by_changing_the_text() {
         assert_eq!(wires[0].body.as_deref(), Some("abc"), "{version}");
     }
 }
+
+/// Even a dynamic reference with a static target currently stops the form
+/// reader before it examines any supplied member. No value repairs that.
+#[tokio::test]
+async fn an_unsupported_form_schema_is_not_an_input_error() {
+    const FORM: &str = "multipart/form-data";
+    const INPUT: &str = r#"{"body":{"code":"hello"}}"#;
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let form = |reference: &str, mapped| {
+            let mut api = description(version, "post", &[FORM], true, Ask::Nothing);
+            api["components"]["schemas"] = json!({"Code":{"type":"string"}});
+            api["paths"]["/items"]["post"]["requestBody"]["content"][FORM] = json!({
+                "schema":{"type":"object","required":["code"],
+                    "properties":{"code":{reference:"#/components/schemas/Code"}}}
+            });
+            bind(kind, api, "post", mapped, None)
+        };
+        let direct = form("$dynamicRef", false);
+        let mapped = form("$dynamicRef", true);
+        let mut literal = form("$dynamicRef", false);
+        literal.binding["input"] = json!({"body":{"const":{"code":"hello"}}});
+        for (target, input) in [
+            (&direct, INPUT),
+            (&mapped, r#"{"payload":{"code":"abcd"}}"#),
+            (&literal, "{}"),
+        ] {
+            let why = refused(version, target.request(None), Some(input)).await;
+            assert_eq!(why.0, UNSENDABLE, "{version}");
+            assert_eq!(why.1, Some(RefusalClass::NotSupported), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("implementation", "the declared form schema"),
+                "{version}"
+            );
+            let message = why.4.unwrap();
+            assert!(
+                message.contains("Use an implementation that supports the declared form schema.")
+            );
+            assert!(!message.contains("Correct the invocation input"));
+            assert!(!message.contains("Correct binding data"));
+        }
+
+        let ordinary = form("$ref", false);
+        let wires = sent(version, ordinary.request(None), INPUT).await;
+        assert_eq!(wires.len(), 1, "{version}");
+        let body = wires[0].body.as_deref().unwrap();
+        assert!(body.contains("name=\"code\""));
+        assert!(body.contains("Content-Type: text/plain\r\n\r\nhello\r\n"));
+        let why = refused(version, ordinary.request(None), Some(r#"{"body":42}"#)).await;
+        assert_eq!((why.2.as_str(), why.3.as_str()), ("input", "/body"));
+
+        let mut optional = form("$dynamicRef", false);
+        optional.api["paths"]["/items"]["post"]["requestBody"]["required"] = json!(false);
+        let wires = sent(version, optional.request(None), "{}").await;
+        assert_eq!(wires.len(), 1, "{version}");
+        assert_eq!(wires[0].body, None, "{version}");
+    }
+}
