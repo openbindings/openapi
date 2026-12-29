@@ -2263,14 +2263,23 @@ the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disa
 that alternative. When every alternative names an excluded scheme, pull reports
 `excluded` under OA31-098 and OA31-132 (`openbindings.openapi.security-scheme-excluded`).
 At invocation, `security-scheme-excluded` has class `unusable` because the operation
-has no usable security alternative (OA31-100, Q176). A
-defect a kind rule names disables only its alternative: two credentials at one name of a
-location (header names compared ignoring case), an API key whose name is not a token, a
-header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), a scheme
-that is malformed (OA31-023), or a credential sharing a declared parameter's name. An operation whose every alternative
-has such a defect is not offered: OA31-098 leaves it out, so a pull reports it `excluded`
-under `OA31-098` (`openbindings.openapi.security-alternative-unusable`), its message naming each
-alternative by its schemes, in document order, with the scheme, header or field at fault.
+has no usable security alternative (OA31-100, Q176).
+
+A malformed scheme (OA31-023) disables only the alternatives that need it.
+OA31-098 also rules out an alternative when different credential forms compete
+for one field, an API key name falls outside HTTP token syntax, or an API key
+uses a [header the kinds reserve](#fields-the-kinds-set). Header names compare
+without regard to ASCII case. A literal query pair in the Paths key can supply
+a declared query parameter of the same decoded name and thereby its API key
+(OA31-091). Without that parameter, the pair blocks an alternative that needs
+the key.
+
+When these defects or limits rule out every alternative, pull reports the
+operation as `excluded` under OA31-098
+(`openbindings.openapi.security-alternative-unusable`). The message names
+the alternatives in document order and explains what stops each one. If
+each alternative needs a query key blocked by the name or literal pair rule,
+the remedy identifies OA31-098 as a `ruledLimit`.
 Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
 supported operation; a pull reports no runtime prerequisites, which the call's
