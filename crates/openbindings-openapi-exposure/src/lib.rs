@@ -18,7 +18,12 @@ mod decode;
 mod describe;
 mod existing;
 mod exposed;
+// Read by their tests alone until a place can ask for a form.
+#[cfg_attr(not(test), expect(dead_code))]
+mod form;
 mod logins;
+#[cfg_attr(not(test), expect(dead_code))]
+mod multipart;
 mod parameters;
 mod place;
 mod representation;

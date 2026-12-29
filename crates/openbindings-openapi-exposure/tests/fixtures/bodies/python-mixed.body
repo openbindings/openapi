@@ -1,0 +1,13 @@
+--=_python ' boundary?
+Content-Type: application/json
+
+{"title":"Ä"}
+--=_python ' boundary?
+Content-Type: text/html
+Content-Location: /page.html
+
+<p>
+--=_python ' boundary?
+
+plain
+--=_python ' boundary?--

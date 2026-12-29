@@ -1,0 +1,6 @@
+--=_python ' boundary?
+Content-Disposition: form-data; name="file"; filename*=utf-8''na%C3%AFve.txt
+Content-Type: text/plain
+
+x
+--=_python ' boundary?--

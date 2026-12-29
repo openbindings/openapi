@@ -1,0 +1,25 @@
+Not a part.
+--=_python ' boundary?
+Content-Disposition: form-data; name="note"
+
+one
+two
+
+--=_python ' boundary?
+Content-Disposition: form-data; name="empty"
+
+
+--=_python ' boundary?
+Content-Disposition: form-data; name="meta"
+Content-Type: application/json
+
+{"n": 1.50}
+--=_python ' boundary?
+Content-Disposition: form-data; name="file"; filename="a b;c.txt"
+Content-Type: text/plain
+
+--=_python
+-- not it
+
+--=_python ' boundary?--
+Nor is this.
