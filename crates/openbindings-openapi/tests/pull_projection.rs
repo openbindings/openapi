@@ -8015,3 +8015,66 @@ async fn openapi_patch_under_a_sole_malformed_key_needs_media_only_for_a_body() 
         }
     }
 }
+
+#[tokio::test]
+async fn a_directional_property_is_the_same_after_a_long_chain_of_references() {
+    let mut failures = Vec::new();
+    for (kind, edition) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut components = serde_json_compat::Map::new();
+        let mut paths = serde_json_compat::Map::new();
+        let mut cases = Vec::new();
+        for (label, terminal) in [
+            ("read", json!({"type":"integer","readOnly":true})),
+            ("write", json!({"type":"integer","writeOnly":true})),
+            ("ordinary", json!({"type":"integer"})),
+        ] {
+            let mut property = terminal;
+            for depth in 0..=40 {
+                let name = format!("{label}{depth}");
+                if matches!(depth, 0 | 1 | 31 | 32 | 33 | 40) {
+                    let schema = json!({"type":"object","properties":{"id":property,"text":{"type":"string"}},"required":["id","text"]});
+                    paths.insert(format!("/{name}"), json!({"post":{"operationId":name,
+                        "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+                    cases.push((name, label));
+                }
+                let key = format!("{label}At{depth}");
+                components.insert(key.clone(), property);
+                property = json!({"$ref":format!("#/components/schemas/{key}")});
+            }
+        }
+        let source = json!({"openapi":edition,"info":{"title":"Chain","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"schemas":components}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for (name, label) in cases {
+            let op = offer.operation(&name);
+            for (side, schema, optional) in [
+                (
+                    "input",
+                    &op["input"]["properties"]["payload"],
+                    label == "read",
+                ),
+                ("output", &op["output"], label == "write"),
+            ] {
+                let expected = if optional {
+                    json!(["text"])
+                } else {
+                    json!(["id", "text"])
+                };
+                if schema["required"] != expected {
+                    failures.push(format!("{edition} {name} {side} {}", schema["required"]));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
