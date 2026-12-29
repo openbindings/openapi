@@ -436,6 +436,71 @@ fn only_an_effective_api_key_in_the_same_field_conflicts() {
     }
 }
 
+fn cookie_key(version: &str, kind: &str, location: &str, required: bool) -> Value {
+    let mut raw = keyed(version, kind, location, required);
+    let api = &mut raw["sources"]["wire"]["data"]["document"];
+    api["paths"]["/a"]["parameters"][0]["name"] = "Cookie".into();
+    api["components"]["securitySchemes"]["login"] =
+        json!({"type":"apiKey","in":"cookie","name":"session"});
+    api["security"] = json!([{}, {"login":[]}]);
+    let name = if location == "header" {
+        "cOOkie"
+    } else {
+        "Cookie"
+    };
+    raw["bindings"]["selected"]["data"]["input"] = json!({(location):{(name):"id"}});
+    raw
+}
+
+#[test]
+fn a_cookie_api_key_contributes_to_the_mapped_header_regardless_of_its_name() {
+    for (version, kind) in EDITIONS {
+        for required in [false, true] {
+            let raw = cookie_key(version, kind, "header", required);
+            let document = read(&raw);
+            let errors = Mounts::new(&document, ["selected"])
+                .err()
+                .expect("a cookie pair can come from the elected alternative");
+            assert!(
+                errors.iter().any(|e| e.operation.as_deref() == Some("read")
+                    && e.message.contains("cookie API key")
+                    && e.message.contains("Cookie header")),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cookie_api_key_does_not_reserve_an_unrelated_field_or_an_overridden_header() {
+    for (version, kind) in EDITIONS {
+        let query = cookie_key(version, kind, "query", true);
+        let mut disabled = cookie_key(version, kind, "header", true);
+        disabled["sources"]["wire"]["data"]["document"]["paths"]["/a"]["get"]["security"] =
+            json!([]);
+        let mut unrelated = cookie_key(version, kind, "header", true);
+        let api = &mut unrelated["sources"]["wire"]["data"]["document"];
+        api["components"]["securitySchemes"]["other"] =
+            json!({"type":"apiKey","in":"query","name":"Cookie"});
+        api["paths"]["/a"]["get"]["security"] = json!([{"other":[]}]);
+        for (raw, request) in [
+            (query, Request::get("/a?Cookie=theme%3Dblue")),
+            (disabled, Request::get("/a").header("Cookie", "theme=blue")),
+            (unrelated, Request::get("/a").header("Cookie", "theme=blue")),
+        ] {
+            let document = read(&raw);
+            let mounts = Mounts::new(&document, ["selected"]).unwrap();
+            let target = mounts.find(&Method::GET, "/a").unwrap();
+            let (parts, ()) = request.body(()).unwrap().into_parts();
+            let id = target
+                .decode(&parts, "/a", b"", JsonLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(id.text(), r#"{"id":"theme=blue"}"#);
+        }
+    }
+}
+
 #[test]
 fn a_local_api_key_uri_in_32_can_supply_an_effective_parameter() {
     let mut raw = keyed("3.2.1", KIND_32, "query", true);

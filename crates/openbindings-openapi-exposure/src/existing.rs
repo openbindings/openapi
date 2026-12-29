@@ -613,6 +613,13 @@ fn distinguish_keys(api: &Value, op: &Value, slots: &Parameters) -> Check<()> {
             }
             let at = scheme["in"].as_str().ok_or("missing API key location")?;
             let name = scheme["name"].as_str().ok_or("missing API key name")?;
+            // OA31-072 joins cookie pairs to the same field, after any
+            // value supplied by the header parameter itself.
+            if at == "cookie" && mapped.contains(&identity("header", "Cookie")) {
+                return Err(
+                    "a cookie API key can add a pair to the mapped Cookie header, so the original input is ambiguous",
+                );
+            }
             if mapped.contains(&identity(at, name)) {
                 return Err(
                     "an API key can also supply a mapped parameter, so the original input is ambiguous",
