@@ -8392,3 +8392,251 @@ async fn a_wildcard_without_a_schema_does_not_report_an_omitted_schema_as_fact()
         "{message}"
     );
 }
+
+#[tokio::test]
+async fn directional_properties_do_not_make_distinct_alternatives_overlap() {
+    let mut losses = Vec::new();
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for flag in ["readOnly", "writeOnly"] {
+            let mut property = json!({"type":"integer"});
+            property[flag] = json!(true);
+            let left = json!({"type":"object","properties":{"id":property}});
+            let right =
+                json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+            let mut paths = serde_json_compat::Map::new();
+            for (name, schema) in [
+                ("choice", json!({"type":"object","oneOf":[left,right]})),
+                (
+                    "byReference",
+                    json!({"type":"object","oneOf":[{"$ref":"#/components/schemas/Left"},right]}),
+                ),
+                ("negated", json!({"type":"object","not":left})),
+            ] {
+                paths.insert(format!("/{name}"),json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+            }
+            let description = json!({"openapi":version,"info":{"title":"Choice","version":"1"},
+                "servers":[{"url":"https://example.test"}],"paths":paths,
+                "components":{"schemas":{"Left":left}}});
+            let offer = sdk::pull_new(
+                &OpenApi::default(),
+                kind,
+                &sdk::source_data(&description, Some("https://example.test/openapi.json")),
+            )
+            .await
+            .ok()
+            .unwrap();
+            for output in [false, true] {
+                for name in ["choice", "byReference", "negated"] {
+                    for (value, expected) in [
+                        (json!({"id":"blue"}), true),
+                        (json!({"id":false}), name == "negated"),
+                        (json!({}), name != "negated"),
+                    ] {
+                        let instance = if output {
+                            value
+                        } else {
+                            json!({"payload":value})
+                        };
+                        if satisfies(&offer.document, name, output, &instance.to_string())
+                            != expected
+                        {
+                            losses.push(format!("{version} {flag} {name} output={output} {instance} expected {expected}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(losses.is_empty(), "{}", losses.join("\n"));
+}
+
+fn follow_schema<'a>(offer: &'a Offer, mut schema: &'a Value) -> &'a Value {
+    for _ in 0..8 {
+        let Some(reference) = schema.get("$ref").and_then(Value::as_str) else {
+            return schema;
+        };
+        schema = offer.schema(reference.strip_prefix("#/schemas/").unwrap());
+    }
+    panic!("unexpected cyclic fixture");
+}
+
+#[tokio::test]
+async fn directional_predicates_keep_assertions_without_promoting_samples() {
+    let mut issues = Vec::new();
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        for flag in ["readOnly", "writeOnly"] {
+            let mut id = json!({"type":"integer","minimum":1,"example":72,"default":71});
+            id[flag] = json!(true);
+            if kind != KIND_30 {
+                id["examples"] = json!([73]);
+            }
+            let a = json!({"type":"object","required":["id","text"],"additionalProperties":false,
+                "properties":{"id":{"$ref":"#/components/schemas/Alias"},
+                "text":{"type":"string","example":"ordinary","default":"normal"}}});
+            let mut direct = a.clone();
+            direct["properties"]["id"] = id.clone();
+            let mut b = json!({"type":"object","required":["id","text"],"additionalProperties":false,
+                "properties":{"id":{"type":"string"},"text":{"type":"string"}}});
+            let mut paths = serde_json_compat::Map::new();
+            let left = json!({"$ref":"#/components/schemas/Left"});
+            let mut bag = json!({"type":"object","required":["default"],"additionalProperties":false,
+                "properties":{"default":{"$ref":"#/components/schemas/Number"}}});
+            bag[flag] = json!(true);
+            let mut nested = a.clone();
+            nested["properties"]["id"] = bag;
+            let mut schemas = vec![
+                ("ordinary", left.clone()),
+                ("choice", json!({"type":"object","oneOf":[left,b]})),
+                ("direct", json!({"type":"object","oneOf":[direct,b]})),
+                ("negated", json!({"type":"object","not":left})),
+                ("nested", json!({"type":"object","not":nested})),
+            ];
+            b["properties"]["id"] = json!({"type":"integer"});
+            schemas.push(("overlap", json!({"type":"object","oneOf":[left,b]})));
+            for (name, schema) in schemas {
+                paths.insert(format!("/{name}"),json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+            }
+            let source = json!({"openapi":version,"info":{"title":"Checks","version":"1"},
+                "servers":[{"url":"https://example.test"}],"paths":paths,
+                "components":{"schemas":{"Left":a,"Id":id,"Alias":{"$ref":"#/components/schemas/Id"},
+                "Left-InputCheck":{"type":"boolean"},"Left-OutputCheck":{"type":"boolean"},
+                "Id-InputGuard":{"type":"boolean"},"Id-OutputGuard":{"type":"boolean"},
+                "Number":{"type":"integer","enum":[71,72],"default":71,"example":72}}}});
+            let result = sdk::pull_new(
+                &OpenApi::default(),
+                kind,
+                &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+            )
+            .await
+            .ok()
+            .unwrap();
+            let offer = Offer::new(&result);
+            for output in [false, true] {
+                let relaxed = output == (flag == "writeOnly");
+                let hidden = relaxed && (output || kind == KIND_30);
+                let root = |name| {
+                    let op = offer.operation(name);
+                    if output {
+                        &op["output"]
+                    } else {
+                        &op["input"]["properties"]["payload"]
+                    }
+                };
+                let ordinary = follow_schema(&offer, root("ordinary"));
+                assert_eq!(ordinary["properties"].get("id").is_none(), hidden);
+                for name in ["choice", "direct", "negated", "overlap", "nested"] {
+                    let branch = if matches!(name, "negated" | "nested") {
+                        &root(name)["not"]
+                    } else {
+                        &root(name)["oneOf"][0]
+                    };
+                    let a = follow_schema(&offer, branch);
+                    let fields = &a["properties"];
+                    let field = follow_schema(&offer, &fields["id"]);
+                    let number = if name == "nested" {
+                        follow_schema(&offer, &field["properties"]["default"])
+                    } else {
+                        field
+                    };
+                    let case = format!("{version} {flag} {name} output={output}");
+                    if field[flag] != true
+                        || number["type"] != "integer"
+                        || number.get("default").is_some() == hidden
+                        || number.get("examples").is_some() == hidden
+                        || fields["text"]["default"] != "normal"
+                        || fields["text"]["examples"] != json!(["ordinary"])
+                    {
+                        issues.push(format!("{case} hidden={hidden} {field} {number}"));
+                    }
+                    let mut check = |value: Value, expected| {
+                        let instance = if output {
+                            value
+                        } else {
+                            json!({"payload":value})
+                        };
+                        if satisfies(&result.document, name, output, &instance.to_string())
+                            != expected
+                        {
+                            issues.push(format!("{case} {instance} expected={expected}"));
+                        }
+                    };
+                    if name == "nested" {
+                        check(json!({"text":"x","id":{"default":71}}), false);
+                        check(json!({"text":"x","id":{"default":70}}), true);
+                        check(json!({"text":"x","id":{}}), true);
+                    } else {
+                        let negated = name == "negated";
+                        check(json!({"text":"x"}), relaxed != negated);
+                        check(json!({"id":1,"text":"x"}), !negated && name != "overlap");
+                        check(json!({"id":0,"text":"x"}), negated || name == "overlap");
+                        check(json!({"id":"blue","text":"x"}), name != "overlap");
+                        check(json!({"id":false,"text":"x"}), negated);
+                        check(json!({"id":1,"text":"x","extra":0}), negated);
+                        check(json!({"id":1}), negated);
+                    }
+                }
+            }
+            for _ in 0..2 {
+                let (report, pulled) = report(result.document.clone()).await;
+                assert!(
+                    pulled.complete() && report["additions"].as_object().unwrap().is_empty(),
+                    "{report}"
+                );
+                assert!(
+                    report["report"]["existing"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|entry| entry["status"] == "current"),
+                    "{report}"
+                );
+            }
+        }
+    }
+    assert!(issues.is_empty(), "{}", issues.join("\n"));
+}
+
+#[tokio::test]
+async fn a_reference_sibling_only_controls_the_dialects_that_read_it() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let field = json!({"$ref":"#/components/schemas/Leaf","writeOnly":true,"minimum":2,"example":8,"default":9});
+        let branch = json!({"type":"object","required":["id"],"properties":{"id":field},"additionalProperties":false});
+        let schema = json!({"type":"object","not":branch});
+        let source = json!({"openapi":version,"info":{"title":"Siblings","version":"1"},
+            "servers":[{"url":"https://example.test"}],
+            "paths":{"/test":{"get":{"operationId":"sibling",
+            "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}},
+            "components":{"schemas":{"Leaf":{"type":"integer","example":3,"default":4}}}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        let field = &offer.operation("sibling")["output"]["not"]["properties"]["id"];
+        let leaf = follow_schema(&offer, field);
+        assert_eq!(leaf["type"], "integer");
+        assert!(field.get("examples").is_none() && field.get("default").is_none());
+        assert_eq!(leaf.get("default").is_some(), kind == KIND_30);
+        assert_eq!(leaf.get("examples").is_some(), kind == KIND_30);
+        for (value, want) in [
+            ("{}", kind == KIND_30),
+            (r#"{"id":1}"#, kind != KIND_30),
+            (r#"{"id":2}"#, false),
+            (r#"{"id":false}"#, true),
+        ] {
+            assert_eq!(
+                satisfies(&result.document, "sibling", true, value),
+                want,
+                "{kind} {value}"
+            );
+        }
+    }
+}
