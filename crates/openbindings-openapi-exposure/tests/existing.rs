@@ -334,6 +334,119 @@ fn an_unrelated_source_cannot_remove_a_valid_route_by_reserving_a_path_elsewhere
     }
 }
 
+fn keyed(version: &str, kind: &str, location: &str, required: bool) -> Value {
+    let mut raw = query(version, kind, "/a", "X-ID");
+    let api = &mut raw["sources"]["wire"]["data"]["document"];
+    let parameter = &mut api["paths"]["/a"]["parameters"][0];
+    parameter["in"] = location.into();
+    parameter["required"] = required.into();
+    let name = if location == "header" { "x-id" } else { "X-ID" };
+    let field = if location == "header" { "X-Id" } else { name };
+    api["components"]["securitySchemes"] = json!({
+        "login":{"type":"apiKey","in":location,"name":field},
+        "other":{"type":"apiKey","in":location,"name":"other"}
+    });
+    api["security"] = json!([{"login":[]}]);
+    raw["bindings"]["selected"]["data"]["input"] = json!({(location):{(name):"id"}});
+    if !required {
+        raw["operations"]["read"]["input"]
+            .as_object_mut()
+            .unwrap()
+            .remove("required");
+    }
+    raw
+}
+
+fn ambiguous_key(raw: &Value) {
+    let document = read(raw);
+    let errors = Mounts::new(&document, ["selected"])
+        .err()
+        .expect("an API key can supply this parameter");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.operation.as_deref() == Some("read")
+                && error.message.contains("API key can also supply")),
+        "{errors:?}"
+    );
+}
+
+fn ordinary_id(raw: &Value, location: &str) {
+    let document = read(raw);
+    let mounts = Mounts::new(&document, ["selected"]).unwrap();
+    let target = mounts.find(&Method::GET, "/a").unwrap();
+    let request = if location == "header" {
+        Request::get("/a").header("X-Id", "A7")
+    } else {
+        Request::get("/a?X-ID=A7")
+    };
+    let (parts, ()) = request.body(()).unwrap().into_parts();
+    let id = target
+        .decode(&parts, "/a", b"", JsonLimits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(id.text(), r#"{"id":"A7"}"#);
+}
+
+#[test]
+fn an_effective_api_key_makes_the_original_input_ambiguous() {
+    for (version, kind) in EDITIONS {
+        for location in ["query", "header"] {
+            for required in [false, true] {
+                let mut raw = keyed(version, kind, location, required);
+                ambiguous_key(&raw);
+                let api = &mut raw["sources"]["wire"]["data"]["document"];
+                api["security"] = json!([]);
+                api["components"]["securitySchemes"]["alias"] =
+                    json!({"$ref":"#/components/securitySchemes/login"});
+                api["paths"]["/a"]["get"]["security"] = json!([{},{"alias":[],"other":[]}]);
+                ambiguous_key(&raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_effective_api_key_in_the_same_field_conflicts() {
+    for (version, kind) in EDITIONS {
+        for location in ["query", "header"] {
+            for replacement in [json!([]), json!([{}]), json!([{"other":[]}])] {
+                let mut raw = keyed(version, kind, location, true);
+                raw["sources"]["wire"]["data"]["document"]["paths"]["/a"]["get"]["security"] =
+                    replacement;
+                ordinary_id(&raw, location);
+            }
+            let mut raw = keyed(version, kind, location, true);
+            let api = &mut raw["sources"]["wire"]["data"]["document"];
+            api["components"]["securitySchemes"]["login"] = json!({"type":"http","scheme":"basic"});
+            ordinary_id(&raw, location);
+            for other in ["query", "header", "cookie"] {
+                if other != location {
+                    let mut raw = keyed(version, kind, location, true);
+                    let api = &mut raw["sources"]["wire"]["data"]["document"];
+                    api["components"]["securitySchemes"]["login"]["in"] = other.into();
+                    ordinary_id(&raw, location);
+                }
+            }
+        }
+        let mut raw = keyed(version, kind, "query", true);
+        let api = &mut raw["sources"]["wire"]["data"]["document"];
+        api["components"]["securitySchemes"]["login"]["name"] = "x-id".into();
+        ordinary_id(&raw, "query");
+    }
+}
+
+#[test]
+fn a_local_api_key_uri_in_32_can_supply_an_effective_parameter() {
+    let mut raw = keyed("3.2.1", KIND_32, "query", true);
+    raw["sources"]["wire"]["data"]["document"]["security"] =
+        json!([{"#/components/securitySchemes/login":[]}]);
+    ambiguous_key(&raw);
+    raw["sources"]["wire"]["data"]["document"]["security"] =
+        json!([{"#/components/securitySchemes/other":[]}]);
+    ordinary_id(&raw, "query");
+}
+
 #[test]
 fn a_header_override_ignores_ascii_case_but_a_query_name_keeps_it() {
     for (version, kind) in EDITIONS {
@@ -537,6 +650,55 @@ fn the_server_path_of_an_unmounted_operation_can_put_it_inside_the_template() {
                         assert!(found.is_none(), "{version} {path} may be the recent orders");
                     } else {
                         assert_eq!(found.unwrap().binding(), "byId");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_lists_inherit_the_mount_prefix_on_either_side() {
+    for (version, kind) in EDITIONS {
+        for selected in [false, true] {
+            for root in [false, true] {
+                for prefix in ["orders", "reports"] {
+                    let mut raw = orders(version, kind);
+                    let api = &mut raw["sources"]["wire"]["data"]["document"];
+                    let base = json!([{"url":"https://shop.example/shop"}]);
+                    let other = json!([{"url":format!("https://shop.example/shop/{prefix}")}]);
+                    let (here, there) = if selected {
+                        ("/orders/{id}", "/recent")
+                    } else {
+                        ("/recent", "/orders/{id}")
+                    };
+                    let (inherited, direct) = if selected {
+                        (base, other)
+                    } else {
+                        (other, base)
+                    };
+                    api["paths"]["/recent"] = json!({"get":recent()});
+                    api["paths"][there]["get"]["servers"] = direct;
+                    if root {
+                        api["servers"] = inherited;
+                        api["paths"][here]["servers"] = json!([]);
+                    } else {
+                        api["paths"][here]["servers"] = inherited;
+                    }
+                    api["paths"][here]["get"]["servers"] = json!([]);
+                    let doc = read(&raw);
+                    let routes = Mounts::new(&doc, ["byId"]);
+                    if prefix == "orders" {
+                        // Both routes can own /shop/orders/recent.
+                        assert!(
+                            routes.is_err(),
+                            "{version} selected={selected}, root={root}"
+                        );
+                    } else {
+                        let mounted = routes.unwrap();
+                        for path in ["/orders/recent", "/orders/7"] {
+                            assert_eq!(mounted.find(&Method::GET, path).unwrap().binding(), "byId");
+                        }
                     }
                 }
             }

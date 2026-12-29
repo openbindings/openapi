@@ -285,9 +285,13 @@ fn wire_path(key: &str) -> &str {
     key
 }
 fn servers<'a>(api: &'a Value, item: &'a Value, method: &str) -> Option<&'a Value> {
-    item.get(method)
-        .and_then(|op| op.get("servers"))
-        .or_else(|| item.get("servers"))
+    // OA31-087. Empty operation and path lists inherit. Only the root
+    // defaults to /, and a malformed list still needs to be rejected.
+    [item.get(method), Some(item)]
+        .into_iter()
+        .flatten()
+        .filter_map(|scope| scope.get("servers"))
+        .find(|list| !list.as_array().is_some_and(Vec::is_empty))
         .or_else(|| api.get("servers"))
 }
 fn check_prefixes(a: Option<&Value>, one: &str, b: Option<&Value>, other: &str) -> Check<()> {
@@ -557,6 +561,68 @@ struct Parameter {
     required: bool,
     pipe_delimited: bool,
 }
+fn identity(location: &str, name: &str) -> (String, String) {
+    let key = if location == "header" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    };
+    (location.to_owned(), key)
+}
+
+// A sender can omit even a required parameter and let an elected API key
+// supply it. The request no longer distinguishes the two original inputs.
+fn distinguish_keys(api: &Value, op: &Value, slots: &Parameters) -> Check<()> {
+    let Some(security) = op.get("security").or_else(|| api.get("security")) else {
+        return Ok(());
+    };
+    let mapped: BTreeSet<_> = slots
+        .0
+        .keys()
+        .filter(|(at, _)| matches!(at.as_str(), "query" | "header"))
+        .map(|(at, name)| identity(at, name))
+        .collect();
+    if mapped.is_empty() {
+        return Ok(());
+    }
+    let schemes = &api["components"]["securitySchemes"];
+    let uri_keys = api["openapi"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("3.2."));
+    for alternative in security.as_array().ok_or("invalid security requirements")? {
+        let required = alternative
+            .as_object()
+            .ok_or("invalid security requirement")?;
+        // A 3.1 alternative with an unknown scheme cannot be elected.
+        if !uri_keys && required.keys().any(|key| schemes.get(key).is_none()) {
+            continue;
+        }
+        for key in required.keys() {
+            let raw = if let Some(scheme) = schemes.get(key) {
+                scheme
+            } else {
+                let pointer = key
+                    .strip_prefix('#')
+                    .and_then(decoded)
+                    .ok_or("resolve the external security scheme before mounting this route")?;
+                api.pointer(&pointer).ok_or("unresolved security scheme")?
+            };
+            let scheme = resolved(api, raw)?;
+            if scheme["type"] != "apiKey" {
+                continue;
+            }
+            let at = scheme["in"].as_str().ok_or("missing API key location")?;
+            let name = scheme["name"].as_str().ok_or("missing API key name")?;
+            if mapped.contains(&identity(at, name)) {
+                return Err(
+                    "an API key can also supply a mapped parameter, so the original input is ambiguous",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parameters(
     api: &Value,
     item: &Value,
@@ -564,14 +630,6 @@ fn parameters(
     mapping: &Value,
     place: &mut Place,
 ) -> Check<Parameters> {
-    let identity = |location: &str, name: &str| {
-        let key = if location == "header" {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_owned()
-        };
-        (location.to_owned(), key)
-    };
     let mut effective = BTreeMap::new();
     for scope in [item, op] {
         let Some(params) = scope.get("parameters") else {
@@ -671,6 +729,7 @@ fn parameters(
     {
         return Err("the path has unmapped fields");
     }
+    distinguish_keys(api, op, &slots)?;
     Ok(slots)
 }
 impl Parameters {
