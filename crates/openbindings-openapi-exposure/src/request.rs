@@ -1,10 +1,11 @@
 //! What a request at an address means, and how the host's result is written.
 use crate::{
-    Exposed,
+    Exposed, Representation,
     exposed::{Slot, refusals},
     place::{Body, Stream},
     text::{decoded, object},
 };
+use dynamic_openapi_client::inspect::MediaType;
 use http::{HeaderValue, Response, StatusCode, header, request::Parts};
 use openbindings::{JsonLimits, JsonValue};
 use std::fmt;
@@ -16,7 +17,7 @@ pub enum At {
     Path,
     /// The query.
     Query,
-    /// A header field other than the body's media type.
+    /// A header field other than the body's media type. A 415 here rejects Content-Encoding.
     Header,
     /// The body's media type.
     Media,
@@ -135,7 +136,23 @@ impl Exposed {
                     .map(|value| (slot.member.clone(), value)),
             );
         }
-        if body.is_empty() {
+        // This decoder receives the representation as sent and implements
+        // no content codings. Never reinterpret coded bytes as plain JSON
+        // or treat a truncated coded value as an absent optional input.
+        if request.headers.contains_key(header::CONTENT_ENCODING) {
+            let message = "this route does not accept Content-Encoding";
+            if self.body == Body::Nothing {
+                return Err(Refused::new(At::Body, message));
+            }
+            return Err(Refused {
+                at: At::Header,
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                message: message.into(),
+            });
+        }
+        let representation = self.place.request;
+        let unmarked = !request.headers.contains_key(header::CONTENT_TYPE);
+        if body.is_empty() && (representation == Representation::Json || unmarked) {
             if self.body_required {
                 return Err(Refused::new(At::Body, "the body is missing"));
             }
@@ -145,17 +162,17 @@ impl Exposed {
         if self.body == Body::Nothing {
             return Err(Refused::new(At::Body, "this address takes no body"));
         }
-        let media = request
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|it| it.to_str().ok())
-            .unwrap_or_default();
-        if !is_json(media) {
-            return Err(Refused::new(At::Media, "the body is not marked as JSON"));
+        if !marked_as(request, representation) {
+            return Err(Refused::new(
+                At::Media,
+                format!(
+                    "the body needs one Content-Type field with {}",
+                    representation.media()
+                ),
+            ));
         }
         let no = |why: &str| Refused::new(At::Body, why);
-        let body = JsonValue::parse_with_limits(body, limits)
-            .map_err(|why| no(&format!("the body cannot be read: {why}")))?;
+        let body = representation.read(body, limits).map_err(|why| no(&why))?;
         if body.has_duplicate_names() {
             return Err(no("a member of the body is there twice"));
         }
@@ -233,14 +250,17 @@ impl Slot {
     }
 }
 
-fn is_json(media: &str) -> bool {
-    let media = media
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    media == "application/json" || (media.starts_with("application/") && media.ends_with("+json"))
+// Another type using JSON syntax (for example, a merge patch) is not a match.
+fn marked_as(request: &Parts, representation: Representation) -> bool {
+    let mut fields = request.headers.get_all(header::CONTENT_TYPE).iter();
+    let (Some(field), None) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    field
+        .to_str()
+        .ok()
+        .and_then(|text| MediaType::parse(text.trim_matches([' ', '\t'])))
+        .is_some_and(|media| representation.accepts(&media))
 }
 
 fn response(status: u16, media: &str, body: Vec<u8>) -> Result<Response<Vec<u8>>, Undeclared> {
@@ -263,8 +283,8 @@ impl Exposed {
             Some(_) if self.void => no("its description says that it never gives a value"),
             Some(value) => response(
                 self.place.success,
-                "application/json",
-                value.bytes().into_owned(),
+                self.place.response.media(),
+                self.place.response.write(value)?,
             ),
             None => {
                 let mut empty = Response::new(vec![]);
@@ -342,12 +362,20 @@ impl Exposed {
     /// The answer to a request that [`Self::decode`] refused: the reason as plain text. A
     /// host that words it otherwise says so with [`crate::Place::fails`].
     pub fn refuse(&self, why: &Refused) -> Response<Vec<u8>> {
-        response(
+        let mut answer = response(
             why.status.as_u16(),
             REASON,
             why.message.clone().into_bytes(),
         )
-        .expect("a media type")
+        .expect("a media type");
+        // RFC 9110 §12.5.3 reserves this hint on 415 for coding refusals.
+        if why.status == StatusCode::UNSUPPORTED_MEDIA_TYPE && why.at == At::Header {
+            answer.headers_mut().insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
+        answer
     }
 }
 pub(crate) const REASON: &str = "text/plain; charset=utf-8";

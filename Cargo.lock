@@ -1201,6 +1201,8 @@ dependencies = [
 name = "openbindings-openapi-exposure"
 version = "0.2.0-alpha.1"
 dependencies = [
+ "base64",
+ "dynamic-openapi-client",
  "http",
  "openbindings",
  "openbindings-invocation",

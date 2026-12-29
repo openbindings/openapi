@@ -1,0 +1,649 @@
+//! Start with an independently authored OBI. No generated description or manual places.
+use http::{Method, Request, StatusCode, header};
+use openbindings::{ConformantDocument, Document, JsonLimits, JsonValue};
+use openbindings_openapi::{KIND_31, KIND_32};
+use openbindings_openapi_exposure::Mounts;
+use serde_json::{Value, json};
+
+const EDITIONS: [(&str, &str); 2] = [("3.1.2", KIND_31), ("3.2.1", KIND_32)];
+
+fn read(raw: &Value) -> ConformantDocument {
+    let checked = Document::parse(raw.to_string())
+        .unwrap()
+        .validate()
+        .unwrap();
+    checked
+        .conformant()
+        .unwrap_or_else(|| panic!("{:?}", checked.report().findings))
+}
+
+fn query(version: &str, kind: &str, path: &str, name: &str) -> Value {
+    let spec = json!({"openapi": version, "info": {"title":"Read", "version":"1"},
+        "paths": {(path): {
+            "parameters": [{"in":"query", "name":name, "required":true, "schema":{"type":"string"}}],
+            "get": {"responses": {
+                "200":{"description":"Found","content":{"application/json":{}}},
+                "204":{"description":"None"}
+            }}
+        }}
+    });
+    json!({"openbindings":"0.2.0",
+        "operations":{"read":{"input":{"type":"object","properties":{"id":{"type":"string"}},
+            "required":["id"], "additionalProperties":false}}},
+        "sources":{"wire":{"kind":kind,"data":{"document":spec}}},
+        "bindings":{"selected":{"operation":"read","source":"wire","data":{
+            "path":path,"method":"get","input":{"query":{(name):"id"}}
+        }}}
+    })
+}
+
+#[test]
+fn only_the_selected_route_and_its_effective_parameters_apply() {
+    for (version, kind) in EDITIONS {
+        for (path, name, other, stale) in
+            [("/a", "tag", "/b", "label"), ("/b", "label", "/a", "tag")]
+        {
+            let mut raw = query(version, kind, path, name);
+            if path == "/b" {
+                let route = &mut raw["sources"]["wire"]["data"]["document"]["paths"][path];
+                // An operation replaces the inherited declaration by name and location.
+                route["get"]["parameters"] = route["parameters"].clone();
+                route["parameters"][0]["schema"] = json!({"type":"integer"});
+                route["parameters"][0]["required"] = false.into();
+            }
+            let doc = read(&raw);
+            let before = doc.value().text().into_owned();
+            let mounts = Mounts::new(&doc, ["selected"]).unwrap();
+            assert!(mounts.find(&Method::GET, other).is_none());
+            assert!(mounts.find(&Method::POST, path).is_none());
+            let target = mounts.find(&Method::GET, path).unwrap();
+            assert_eq!(target.operation(), "read");
+            assert_eq!(target.binding(), "selected");
+            let decode = |uri: String| {
+                let (parts, ()) = Request::get(uri).body(()).unwrap().into_parts();
+                target.decode(&parts, path, b"", JsonLimits::default())
+            };
+            let value = decode(format!("{path}?{name}=A%2BB")).unwrap().unwrap();
+            assert_eq!(value.text(), r#"{"id":"A+B"}"#);
+            assert!(decode(format!("{path}?{stale}=A%2BB")).is_err());
+            assert!(decode(path.into()).is_err());
+            assert_eq!(doc.value().text(), before);
+        }
+    }
+}
+
+#[test]
+fn path_field_repeated_query_body_and_both_successes_come_from_the_source() {
+    for (version, kind) in EDITIONS {
+        let spec = json!({"openapi":version, "info":{"title":"Orders","version":"1"},
+            "servers":[{"url":"https://shop.example/shop"}],
+            "paths":{"/orders/{order-id}":{"post":{
+                "parameters":[
+                    {"name":"order-id","in":"path","required":true,"schema":{"type":"string"}},
+                    {"name":"tag","in":"query","schema":{"type":"array","items":{"type":"string"}}}
+                ],
+                "requestBody":{"content":{"application/json":{}}},
+                "responses":{"201":{"description":"Saved","content":{"application/json":{}}},
+                    "202":{"description":"Accepted"},"4XX":{"description":"Refused"}}
+            }}}
+        });
+        let input = json!({"type":"object","required":["id"],"additionalProperties":false,
+            "properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"minItems":1},"note":{}}});
+        let doc = read(&json!({"openbindings":"0.2.0",
+            "operations":{"change":{"input":input}},
+            "sources":{"api":{"kind":kind,"data":{"document":spec}}},
+            "bindings":{"selected":{"operation":"change","source":"api","data":{
+                "path":"/orders/{order-id}","method":"post",
+                "input":{"path":{"order-id":"id"},"query":{"tag":"tags"},"body":"note"}
+            }}}
+        }));
+        let mounts = Mounts::new(&doc, ["selected"]).unwrap();
+        let path = "/orders/7";
+        let target = mounts.find(&Method::POST, path).unwrap();
+        assert_eq!(target.operation(), "change");
+        let (parts, ()) = Request::post("/shop/orders/7?tag=a&tag=b")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let value = target
+            .decode(&parts, path, b"[null]", JsonLimits::default())
+            .unwrap()
+            .unwrap();
+        let actual: Value = serde_json::from_str(&value.text()).unwrap();
+        assert_eq!(actual, json!({"id":"7","note":[null],"tags":["a","b"]}));
+        let response = target
+            .answer(Some(&JsonValue::parse("[1]").unwrap()))
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.body().as_slice(), b"[1]");
+        let empty = target.answer(None).unwrap();
+        assert_eq!(empty.status(), StatusCode::ACCEPTED);
+        assert!(empty.body().is_empty());
+    }
+}
+
+#[test]
+fn a_binding_key_alone_cannot_choose_between_two_targets_or_invert_a_loss() {
+    for (version, kind) in EDITIONS {
+        let mut raw = query(version, kind, "/a", "tag");
+        raw["operations"]["other"] = raw["operations"]["read"].clone();
+        raw["bindings"]["second"] = raw["bindings"]["selected"].clone();
+        raw["bindings"]["second"]["operation"] = "other".into();
+        let doc = read(&raw);
+        assert!(Mounts::new(&doc, ["missing"]).is_err());
+        for (key, operation) in [("selected", "read"), ("second", "other")] {
+            let mounts = Mounts::new(&doc, [key]).unwrap();
+            assert_eq!(
+                mounts.find(&Method::GET, "/a").unwrap().operation(),
+                operation
+            );
+        }
+        assert!(Mounts::new(&doc, ["selected", "second"]).is_err());
+        assert!(Mounts::new(&doc, ["second", "selected"]).is_err());
+
+        let mut wrong = query(version, kind, "/a", "tag");
+        wrong["bindings"]["selected"]["data"]["input"] = json!({"query":{"label":"id"}});
+        assert!(Mounts::new(&read(&wrong), ["selected"]).is_err());
+        // Different IDs give the same request. There is no inverse.
+        wrong["bindings"]["selected"]["data"]["input"] = r#"{"query":{"tag":"fixed"}}"#.into();
+        assert!(Mounts::new(&read(&wrong), ["selected"]).is_err());
+    }
+}
+
+#[test]
+fn no_synthetic_success_when_the_description_omits_one() {
+    for (version, kind) in EDITIONS {
+        for missing in ["200", "204"] {
+            let mut raw = query(version, kind, "/a", "tag");
+            let route = &mut raw["sources"]["wire"]["data"]["document"]["paths"]["/a"]["get"];
+            route["responses"]
+                .as_object_mut()
+                .unwrap()
+                .remove(missing)
+                .unwrap();
+            let doc = read(&raw);
+            // Decline the mapping or refuse the undeclared answer.
+            match Mounts::new(&doc, ["selected"]) {
+                Err(why) => assert!(!why.is_empty()),
+                Ok(mounts) => {
+                    let target = mounts.find(&Method::GET, "/a").unwrap();
+                    let value = JsonValue::parse("null").unwrap();
+                    assert!(target.answer((missing == "200").then_some(&value)).is_err());
+                }
+            }
+        }
+    }
+}
+
+fn orders(version: &str, kind: &str) -> Value {
+    let spec = json!({"openapi":version,"info":{"title":"Orders","version":"1"},
+        "paths":{"/orders/{id}":{"get":{
+            "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+            "responses":{"200":{"description":"Order","content":{"application/json":{}}},"204":{"description":"None"}}
+        }}}
+    });
+    json!({"openbindings":"0.2.0",
+        "operations":{"order":{"input":{"type":"object","properties":{"id":{"type":"string"}},
+            "required":["id"],"additionalProperties":false}}},
+        "sources":{"wire":{"kind":kind,"data":{"document":spec}}},
+        "bindings":{"byId":{"operation":"order","source":"wire","data":{
+            "path":"/orders/{id}","method":"get","input":{"path":{"id":"id"}}
+        }}}
+    })
+}
+
+fn recent() -> Value {
+    json!({"responses":{"200":{"description":"Recent orders","content":{"application/json":{}}},
+        "204":{"description":"None"}}})
+}
+
+#[test]
+fn a_concrete_path_cannot_fall_through_to_a_selected_template() {
+    for (version, kind) in EDITIONS {
+        for method in ["get", "post"] {
+            let mut raw = orders(version, kind);
+            raw["sources"]["wire"]["data"]["document"]["paths"]["/orders/recent"] =
+                json!({(method): recent()});
+            // The public description still owns this path, even without a binding for it.
+            let doc = read(&raw);
+            let mounts = Mounts::new(&doc, ["byId"]).unwrap();
+            assert!(mounts.find(&Method::GET, "/orders/recent").is_none());
+            assert!(mounts.find(&Method::GET, "/orders/%72ecent").is_none());
+            assert_eq!(
+                mounts.find(&Method::GET, "/orders/7").unwrap().binding(),
+                "byId"
+            );
+        }
+    }
+}
+
+#[test]
+fn callers_of_a_separate_source_cannot_know_of_a_new_concrete_path() {
+    for (version, kind) in EDITIONS {
+        let mut raw = orders(version, kind);
+        let second = json!({"openapi":version,"info":{"title":"Recent","version":"1"},
+            "paths":{"/orders/recent":{"get":recent()}}});
+        raw["sources"]["separate"] = json!({"kind":kind,"data":{"document":second}});
+        raw["operations"]["recent"] = json!({"input":false});
+        raw["bindings"]["latest"] = json!({"operation":"recent","source":"separate",
+            "data":{"path":"/orders/recent","method":"get","input":{}}});
+        let doc = read(&raw);
+        for key in ["byId", "latest"] {
+            let mounts = Mounts::new(&doc, [key]).unwrap();
+            let selected = mounts.find(&Method::GET, "/orders/recent").unwrap();
+            assert_eq!(selected.binding(), key);
+        }
+        assert!(Mounts::new(&doc, ["byId", "latest"]).is_err());
+        assert!(Mounts::new(&doc, ["latest", "byId"]).is_err());
+    }
+}
+
+#[test]
+fn decode_keeps_the_matched_method_and_exact_path_below_the_mount() {
+    for (version, kind) in EDITIONS {
+        let doc = read(&orders(version, kind));
+        let mounts = Mounts::new(&doc, ["byId"]).unwrap();
+        let selected = mounts.find(&Method::GET, "/orders/7").unwrap();
+        // This host passes the original URI and its unmodified path below /shop.
+        let decode = |method: Method, uri: &str, path: &str| {
+            let (parts, ()) = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(())
+                .unwrap()
+                .into_parts();
+            selected.decode(&parts, path, b"", JsonLimits::default())
+        };
+        let actual = decode(Method::GET, "/shop/orders/7", "/orders/7")
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.text(), r#"{"id":"7"}"#);
+        assert!(decode(Method::POST, "/shop/orders/7", "/orders/7").is_err());
+        assert!(decode(Method::GET, "/shop/orders/7", "/orders/8").is_err());
+        assert!(decode(Method::GET, "/shop/orders/8", "/orders/7").is_err());
+        assert!(decode(Method::GET, "/shop/orders/8", "/orders/8").is_err());
+    }
+}
+
+#[test]
+fn a_public_sibling_template_can_still_make_a_selected_operation_ambiguous() {
+    for (version, kind) in EDITIONS {
+        for method in ["get", "post"] {
+            let mut raw = orders(version, kind);
+            raw["sources"]["wire"]["data"]["document"]["paths"]["/{account}/events"] = json!({"parameters":[{"name":"account","in":"path","required":true,"schema":{"type":"string"}}],
+                    (method):recent()});
+            let doc = read(&raw);
+            let mounts = match Mounts::new(&doc, ["byId"]) {
+                Err(why) if method == "get" => {
+                    // Declining the set before advertising also avoids misdelivery.
+                    assert!(!why.is_empty());
+                    continue;
+                }
+                other => other.unwrap(),
+            };
+            assert_eq!(
+                mounts.find(&Method::GET, "/orders/7").unwrap().binding(),
+                "byId"
+            );
+            assert!(mounts.find(&Method::POST, "/orders/events").is_none());
+            for path in ["/orders/events", "/orders/%65vents"] {
+                let matched = mounts.find(&Method::GET, path);
+                if method == "get" {
+                    assert!(matched.is_none());
+                } else {
+                    assert_eq!(matched.unwrap().binding(), "byId");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrelated_source_cannot_remove_a_valid_route_by_reserving_a_path_elsewhere() {
+    for (version, kind) in EDITIONS {
+        let mut raw = orders(version, kind);
+        let second = json!({"openapi":version,"info":{"title":"Status","version":"1"},
+        "paths":{
+            "/status":{"get":recent()},
+            "/orders/recent":{"servers":[{"url":"https://elsewhere.example"}],"post":recent()}
+        }});
+        raw["sources"]["second"] = json!({"kind":kind,"data":{"document":second}});
+        raw["operations"]["status"] = json!({"input":false});
+        raw["bindings"]["health"] = json!({"operation":"status","source":"second",
+            "data":{"path":"/status","method":"get","input":{}}});
+        let doc = read(&raw);
+        for keys in [["byId", "health"], ["health", "byId"]] {
+            let mounts = Mounts::new(&doc, keys).unwrap();
+            assert_eq!(
+                mounts.find(&Method::GET, "/status").unwrap().binding(),
+                "health"
+            );
+            let path = "/orders/recent";
+            assert!(mounts.find(&Method::POST, path).is_none());
+            let selected = mounts.find(&Method::GET, path).unwrap();
+            assert_eq!(selected.binding(), "byId");
+            let (parts, ()) = Request::get(path).body(()).unwrap().into_parts();
+            let value = selected
+                .decode(&parts, path, b"", JsonLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.text(), r#"{"id":"recent"}"#);
+        }
+    }
+}
+
+#[test]
+fn a_header_override_ignores_ascii_case_but_a_query_name_keeps_it() {
+    for (version, kind) in EDITIONS {
+        let mut raw = query(version, kind, "/a", "X-ID");
+        let route = &mut raw["sources"]["wire"]["data"]["document"]["paths"]["/a"];
+        route["parameters"] = json!([{"name":"X-ID","in":"header","schema":{"type":"integer"}}]);
+        route["get"]["parameters"] =
+            json!([{"name":"x-id","in":"header","required":true,"schema":{"type":"string"}}]);
+        raw["bindings"]["selected"]["data"]["input"] = json!({"header":{"x-id":"id"}});
+        let doc = read(&raw);
+        let mounts = Mounts::new(&doc, ["selected"]).unwrap();
+        let target = mounts.find(&Method::GET, "/a").unwrap();
+        let (parts, ()) = Request::get("/a")
+            .header("X-Id", "A7")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let value = target
+            .decode(&parts, "/a", b"", JsonLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.text(), r#"{"id":"A7"}"#);
+        let (missing, ()) = Request::get("/a").body(()).unwrap().into_parts();
+        assert!(
+            target
+                .decode(&missing, "/a", b"", JsonLimits::default())
+                .is_err()
+        );
+
+        let route = &mut raw["sources"]["wire"]["data"]["document"]["paths"]["/a"];
+        route["get"]["parameters"][0]["name"] = "X-ID".into();
+        let duplicate =
+            json!({"name":"x-id","in":"header","required":true,"schema":{"type":"string"}});
+        route["get"]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(Mounts::new(&read(&raw), ["selected"]).is_err());
+
+        let mut raw = query(version, kind, "/a", "X-ID");
+        raw["bindings"]["selected"]["data"]["input"] = json!({"query":{"x-id":"id"}});
+        assert!(Mounts::new(&read(&raw), ["selected"]).is_err());
+    }
+}
+
+// Selecting /status brings a second public description to this mount.
+// Omitting one of its GET bindings does not disambiguate the caller's request.
+#[test]
+fn a_get_from_another_mounted_source_must_not_become_an_order_id() {
+    for (version, kind) in EDITIONS {
+        for explicit in [true, false] {
+            for (path, item, conflict, escaped) in [
+                (
+                    "/orders/recent",
+                    json!({"get":recent()}),
+                    "/orders/recent",
+                    "/orders/%72ecent",
+                ),
+                (
+                    "/{account}/events",
+                    json!({"parameters":[{"name":"account","in":"path","required":true,
+                        "schema":{"type":"string"}}], "get":recent()}),
+                    "/orders/events",
+                    "/orders/%65vents",
+                ),
+            ] {
+                let mut raw = orders(version, kind);
+                let mut second = json!({"openapi":version,"info":{"title":"Status","version":"1"},
+                    "paths":{"/status":{"get":recent()}, (path):item}});
+                if explicit {
+                    let servers = json!([{"url":"https://public.example/shop"}]);
+                    raw["sources"]["wire"]["data"]["document"]["servers"] = servers.clone();
+                    second["servers"] = servers;
+                }
+                raw["sources"]["second"] = json!({"kind":kind,"data":{"document":second}});
+                raw["operations"]["status"] = json!({"input":false});
+                raw["bindings"]["health"] = json!({"operation":"status","source":"second",
+                    "data":{"path":"/status","method":"get","input":{}}});
+                let doc = read(&raw);
+                for keys in [["byId", "health"], ["health", "byId"]] {
+                    let mounts = match Mounts::new(&doc, keys) {
+                        Err(why) => {
+                            assert!(!why.is_empty());
+                            continue;
+                        }
+                        Ok(mounts) => mounts,
+                    };
+                    for target in [conflict, escaped] {
+                        assert!(
+                            mounts.find(&Method::GET, target).is_none(),
+                            "{version} {keys:?} {path}: GET {target} could reach byId"
+                        );
+                    }
+                    assert_eq!(
+                        mounts.find(&Method::GET, "/status").unwrap().binding(),
+                        "health"
+                    );
+                    assert_eq!(
+                        mounts.find(&Method::GET, "/orders/7").unwrap().binding(),
+                        "byId"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unmounted_partial_template_must_be_provably_disjoint() {
+    for (version, kind) in EDITIONS {
+        for (template, disjoint) in [
+            ("/reports/{name}.json", true),
+            ("/orders/{name}.json", false),
+            ("/%6Frders/{name}.json", false),
+        ] {
+            let mut raw = orders(version, kind);
+            raw["sources"]["wire"]["data"]["document"]["paths"][template] = json!({
+                "parameters":[{"name":"name","in":"path","required":true,"schema":{"type":"string"}}],
+                "get":recent()});
+            let doc = read(&raw);
+            let result = Mounts::new(&doc, ["byId"]);
+            if disjoint {
+                assert!(
+                    result
+                        .unwrap()
+                        .find(&Method::GET, "/orders/j.json")
+                        .is_some()
+                );
+            } else if let Ok(mounts) = result {
+                assert!(mounts.find(&Method::GET, "/orders/j.json").is_none());
+            }
+        }
+    }
+}
+
+/// OAS 3.2 §4.8.2 permits a slash inside a parameter name. When a/b is j,
+/// the path has the same number of segments as /orders/{id}.
+#[test]
+fn a_slash_inside_a_template_name_does_not_make_a_route_disjoint() {
+    for (prefix, method, disjoint) in [
+        ("reports", "get", true),
+        ("orders", "post", true),
+        ("orders", "get", false),
+        ("%6Frders", "get", false),
+    ] {
+        let mut raw = orders("3.2.1", KIND_32);
+        let template = format!("/{prefix}/{{a/b}}.json");
+        raw["sources"]["wire"]["data"]["document"]["paths"][&template] = json!({
+            "parameters":[{"name":"a/b","in":"path","required":true,"schema":{"type":"string"}}],
+            (method):recent()});
+        let doc = read(&raw);
+        let mounts = Mounts::new(&doc, ["byId"]);
+        let path = "/orders/j.json";
+        if disjoint {
+            let mounts = mounts.unwrap();
+            let found = mounts.find(&Method::GET, path).unwrap();
+            assert_eq!(found.binding(), "byId");
+            let parts = Request::get(path).body(()).unwrap().into_parts().0;
+            let input = found
+                .decode(&parts, path, b"", JsonLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(input.text(), r#"{"id":"j.json"}"#);
+        } else if let Ok(mounts) = mounts {
+            assert!(
+                mounts.find(&Method::GET, path).is_none(),
+                "the unmounted {method} {template} can also name {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_server_path_of_an_unmounted_operation_can_put_it_inside_the_template() {
+    for (version, kind) in EDITIONS {
+        for on_operation in [false, true] {
+            for prefix in ["orders", "reports"] {
+                let mut raw = orders(version, kind);
+                let api = &mut raw["sources"]["wire"]["data"]["document"];
+                api["servers"] = json!([{"url":"https://shop.example/shop"}]);
+                let sibling = &mut api["paths"]["/recent"];
+                *sibling = json!({"get":recent()});
+                let scope = if on_operation {
+                    &mut sibling["get"]
+                } else {
+                    sibling
+                };
+                scope["servers"] = json!([{"url":format!("https://shop.example/shop/{prefix}")}]);
+                let doc = read(&raw);
+                let routes = match Mounts::new(&doc, ["byId"]) {
+                    Err(why) if prefix == "orders" => {
+                        assert!(!why.is_empty());
+                        continue;
+                    }
+                    result => result.unwrap(),
+                };
+                for id in ["7", "recent", "%72ecent"] {
+                    let path = format!("/orders/{id}");
+                    let found = routes.find(&Method::GET, &path);
+                    if prefix == "orders" && id != "7" {
+                        assert!(found.is_none(), "{version} {path} may be the recent orders");
+                    } else {
+                        assert_eq!(found.unwrap().binding(), "byId");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn remounting_one_address_keeps_the_exclusion_that_only_applies_there() {
+    use openbindings_openapi_exposure::{Address, Edition, Exposures, Found, Place};
+
+    let doc = read(&orders("3.2.1", KIND_32));
+    let get = Place::at("GET", "/orders/{id}").except("id", &["recent"]);
+    let post = Place::usual("order");
+    let original = Exposures::new(&doc, [("order", post), ("order", get)], &[]).unwrap();
+    let address = Address {
+        server: "https://shop.example/shop".into(),
+        ..Address::default()
+    };
+    for edition in [Edition::V31, Edition::V32] {
+        let public = original.describe_for(&address, edition).unwrap();
+        // POST still permits this id. An operation schema check cannot guard GET.
+        let operation = public.document.operation("order").unwrap();
+        assert!(!operation.input().unwrap().json().text().contains("not"));
+        let routes = Mounts::new(&public.document, ["order.http-2"]).unwrap();
+        for path in ["/orders/recent", "/orders/%72ecent"] {
+            assert!(matches!(original.find(&Method::GET, path), Found::Nothing));
+            assert!(routes.find(&Method::GET, path).is_none(), "{path}");
+        }
+        let path = "/orders/7";
+        let target = routes.find(&Method::GET, path).unwrap();
+        let parts = Request::get("/shop/orders/7")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let input = target
+            .decode(&parts, path, b"", JsonLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.text(), r#"{"id":"7"}"#);
+    }
+}
+
+#[test]
+fn a_fragment_is_not_part_of_the_path_on_the_wire() {
+    for (version, kind) in EDITIONS {
+        for (key, wire, free) in [
+            (
+                "/orders/recent#legacy",
+                "/orders/recent",
+                "/orders/recent%23legacy",
+            ),
+            (
+                "/orders/recent%23legacy",
+                "/orders/recent%23legacy",
+                "/orders/recent",
+            ),
+            ("/orders/recent?view=all", "/orders/recent", "/orders/later"),
+        ] {
+            let mut raw = orders(version, kind);
+            raw["sources"]["wire"]["data"]["document"]["paths"][key] = json!({"get":recent()});
+            let doc = read(&raw);
+            let routes = Mounts::new(&doc, ["byId"]).unwrap();
+            assert!(routes.find(&Method::GET, wire).is_none(), "{version} {key}");
+            assert!(routes.find(&Method::GET, free).is_some(), "{version} {key}");
+        }
+    }
+}
+
+#[test]
+fn inheriting_the_same_servers_does_not_prove_the_same_prefix_was_chosen() {
+    for (version, kind) in EDITIONS {
+        for (second, conflict) in [
+            ("https://shop.example/shop/orders", true),
+            ("https://shop.example/shop/reports", false),
+            ("https://other.example/shop", false),
+        ] {
+            for reversed in [false, true] {
+                let mut raw = orders(version, kind);
+                let api = &mut raw["sources"]["wire"]["data"]["document"];
+                let mut urls = ["https://shop.example/shop", second];
+                if reversed {
+                    urls.reverse();
+                }
+                api["servers"] = json!(urls.map(|url| json!({"url":url})));
+                api["paths"]["/recent"] = json!({"get":recent()});
+                // Both operations inherit the list. A caller choosing /shop/orders
+                // for /recent reaches the host serving /orders/{id} under /shop.
+                let doc = read(&raw);
+                let routes = match Mounts::new(&doc, ["byId"]) {
+                    Err(why) if conflict => {
+                        assert!(!why.is_empty());
+                        continue;
+                    }
+                    result => result.unwrap(),
+                };
+                for id in ["7", "recent", "%72ecent"] {
+                    let path = format!("/orders/{id}");
+                    let found = routes.find(&Method::GET, &path);
+                    if conflict && id != "7" {
+                        assert!(found.is_none(), "{version} {urls:?} {path}");
+                    } else {
+                        assert_eq!(found.unwrap().binding(), "byId");
+                    }
+                }
+            }
+        }
+    }
+}

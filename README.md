@@ -84,8 +84,9 @@ native or Worker host binds a transport, enforces destinations, records evidence
 answers a challenge, with an example of each host.
 
 The optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
-crate goes the other way: it describes operations at a host's own HTTP addresses with OpenAPI
-3.1, and reads the requests for them. The adapter does not depend on it.
+crate describes operations at a host's own HTTP addresses and reads requests for them.
+It generates OpenAPI 3.2 by default. Use `describe_for(&address, Edition::V31)` to
+generate OpenAPI 3.1. The adapter does not depend on it.
 
 The Swagger 2.0 preview, `local.openapi-2.0.r3` (`KIND_20`), is a partial implementation
 beside the unchanged 3.x kinds. It reads documents carrying the original `swagger` marker

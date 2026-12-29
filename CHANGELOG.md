@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- In `openbindings-openapi-exposure`, `Exposures::describe` now generates OpenAPI 3.2
+  with the 3.2 source kind. Use `describe_for(&address, Edition::V31)` to keep the
+  previous OpenAPI 3.1 output. The 3.2 description can include an `itemSchema` for
+  each JSON Lines record or server-sent event. Only the 3.1 binding needs
+  `responseRecords` for those responses.
+
 - In a supplied OpenAPI 3.2 URL query form, check nested URL form and
   sequence fields against the chosen or declared media type. A common
   text writer alone cannot establish that all alternatives accept a

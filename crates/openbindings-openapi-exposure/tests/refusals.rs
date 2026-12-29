@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use support::*;
 
 const PART: &str = "(a limit of this package, not of OpenAPI)";
-const OPENAPI: &str = "(a limit of OpenAPI 3.1)";
-const KIND: &str = "(a limit of the OpenAPI 3.1 kind)";
+const OPENAPI: &str = "(a limit of OpenAPI)";
+const KIND: &str = "(a limit of the OpenAPI kind)";
 const MAPPING: &str = "(to be settled in the mapping)";
 
 /// An operation `one` with this input, at a place.
@@ -444,7 +444,13 @@ fn an_address_that_would_leak_or_mislead_is_refused() {
         vec![("getOrder", Place::at("GET", "/x").header("Key", "id"))],
     )
     .unwrap();
-    let with = |at: Address| reasons(all.describe(&at));
+    let with = |at: Address| {
+        use openbindings_openapi_exposure::Edition;
+        let message = reasons(all.describe_for(&at, Edition::V31));
+        assert_eq!(reasons(all.describe_for(&at, Edition::V32)), message);
+        assert_eq!(reasons(all.describe(&at)), message);
+        message
+    };
     for server in [
         "/shop",
         "",

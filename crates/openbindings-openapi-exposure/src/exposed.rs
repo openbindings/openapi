@@ -1,6 +1,6 @@
 //! Places checked against the operations of a document.
 use crate::{
-    Limit, Loss, Place, Target, Unfit,
+    Limit, Loss, Place, Representation, Target, Unfit,
     place::Body,
     request::At,
     shape::{Member, Shape},
@@ -32,8 +32,10 @@ pub struct Exposed {
     pub(crate) place: Place,
     pub(crate) slots: Vec<Slot>,
     pub(crate) body: Body,
-    /// The JSON body holds a member that the input must have.
+    /// At least one member must arrive in the body.
     pub(crate) body_required: bool,
+    /// Minimum size of a split body even if every parameter is supplied.
+    pub(crate) body_minimum: Option<u64>,
     /// A request that says nothing is `{}`, and not a call without input.
     pub(crate) nothing_is_empty: bool,
     /// Where the input's own schema stands, once references are followed.
@@ -383,7 +385,12 @@ impl Check<'_> {
             self.no(Limit::Package, format!("{}: {why}", place.path));
             vec![]
         }) {
-            self.slot(&shape, &mut slots, At::Path, field, field);
+            let member = place
+                .path_members
+                .iter()
+                .find(|(wire, _)| wire == field)
+                .map_or(field, |(_, member)| member.as_str());
+            self.slot(&shape, &mut slots, At::Path, field, member);
         }
         for (name, member) in &place.query {
             self.slot(&shape, &mut slots, At::Query, name, member);
@@ -406,6 +413,32 @@ impl Check<'_> {
         }
         let body = self.body(&place, &method, &shape, &mut slots);
         self.statuses(&place, body != Body::Nothing);
+        if place.request != Representation::Json || place.response != Representation::Json {
+            let op = document
+                .value()
+                .get("operations")
+                .and_then(|ops| ops.get(self.key))
+                .expect("checked");
+            if place.request != Representation::Json && (body != Body::Whole || !slots.is_empty()) {
+                self.no(
+                    Limit::Package,
+                    "text and binary need the whole input as the body",
+                );
+            }
+            if place.response != Representation::Json
+                && (place.stream.is_some() || !place.outcomes.is_empty())
+            {
+                self.no(
+                    Limit::Package,
+                    "text and binary answers need a single success without mapped failure values",
+                );
+            }
+            for (name, representation) in [("input", place.request), ("output", place.response)] {
+                if let Err(why) = representation.check(op.get(name)) {
+                    self.no(Limit::Package, format!("{name}: {why}"));
+                }
+            }
+        }
         // Then a request that says nothing stands for two calls.
         let open = !shape.none && shape.required.is_empty() && shape.hidden.is_none();
         let nothing_is_empty = open && !matches!(body, Body::Rest | Body::Whole);
@@ -422,15 +455,33 @@ impl Check<'_> {
             );
         }
         let placed = |name: &String| slots.iter().any(|slot| slot.member == *name);
+        // Each slot accounts for at most one distinct property. An optional
+        // slot can still supply one, so subtract it too. With no required
+        // members a call without input must remain possible.
+        let body_minimum = if body == Body::Rest && !slots.is_empty() {
+            shape
+                .stands_at
+                .as_deref()
+                .and_then(|at| document.value().at(at))
+                .and_then(|input| input.get("minProperties")?.as_number()?.to_u64())
+                .map(|minimum| minimum.saturating_sub(slots.len() as u64))
+        } else {
+            None
+        };
         let body_required = match &body {
             Body::Member(member) => shape.required.contains(member),
-            Body::Rest => shape.object && !shape.required.iter().all(placed),
+            Body::Rest => {
+                shape.object
+                    && (!shape.required.iter().all(placed)
+                        || (!shape.required.is_empty() && body_minimum.is_some_and(|n| n > 0)))
+            }
             _ => false,
         };
         Some(Exposed {
             key: self.key.to_owned(),
             binding: format!("{}.http", self.key),
             body_required,
+            body_minimum,
             method,
             slots,
             body,
@@ -648,7 +699,11 @@ pub(crate) fn refusals(has_body: bool, excepts: bool) -> impl Iterator<Item = (u
             true,
         ),
         (404, "Nothing stands at this address", excepts),
-        (415, "The body is not marked as JSON", has_body),
+        (
+            415,
+            "The body has an unsupported media type or content coding",
+            has_body,
+        ),
     ];
     all.into_iter()
         .filter(|(_, _, can)| *can)

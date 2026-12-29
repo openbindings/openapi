@@ -279,21 +279,24 @@ async fn several_values_arrive_one_by_one_and_a_cut_is_a_failure() {
         Place::at("GET", "/watch/{id}").events(),
     ] {
         let all = set(&document, vec![("watchOrder", place)]).unwrap();
-        let described = all.describe(&address()).unwrap();
-        for whole in [true, false] {
-            let host = Host::new(&all, Gives::Many(values.clone(), whole));
-            let seen = call(&host, &described, "watchOrder", Some(r#"{"id":"7"}"#)).await;
-            assert_eq!(seen.values, wanted);
-            assert_eq!(seen.error.is_none(), whole, "{seen:?}");
-        }
-        let host = Host::new(&all, Gives::Many(vec![], true));
-        assert_eq!(
-            call(&host, &described, "watchOrder", Some(r#"{"id":"7"}"#)).await,
-            Seen {
-                values: vec![],
-                error: None
+        use openbindings_openapi_exposure::Edition;
+        for edition in [Edition::V31, Edition::V32] {
+            let described = all.describe_for(&address(), edition).unwrap();
+            for whole in [true, false] {
+                let host = Host::new(&all, Gives::Many(values.clone(), whole));
+                let seen = call(&host, &described, "watchOrder", Some(r#"{"id":"7"}"#)).await;
+                assert_eq!(seen.values, wanted);
+                assert_eq!(seen.error.is_none(), whole, "{seen:?}");
             }
-        );
+            let host = Host::new(&all, Gives::Many(vec![], true));
+            assert_eq!(
+                call(&host, &described, "watchOrder", Some(r#"{"id":"7"}"#)).await,
+                Seen {
+                    values: vec![],
+                    error: None
+                }
+            );
+        }
     }
 }
 
@@ -400,7 +403,9 @@ async fn no_part_of_a_schema_is_left_out_silently() {
         ("watch", Place::at("GET", "/watch").events()),
     ];
     let all = set(&document, places).unwrap();
-    let described = all.describe(&address()).unwrap();
+    let described = all
+        .describe_for(&address(), openbindings_openapi_exposure::Edition::V31)
+        .unwrap();
     let paths = &described.openapi["paths"];
     let body = |of: &Value| of["requestBody"]["content"]["application/json"]["schema"].clone();
     let id = json!({"$ref": "#/components/schemas/Id"});
@@ -414,11 +419,12 @@ async fn no_part_of_a_schema_is_left_out_silently() {
     let note = json!({"note": text});
     assert_eq!(
         body(&paths["/rest/{id}"]["post"]),
-        json!({"type": "object", "properties": note, "additionalProperties": false, "propertyNames": {"maxLength": 9}})
+        json!({"type": "object", "properties": note, "additionalProperties": false, "propertyNames": {"maxLength": 9}, "minProperties": 1})
     );
+    assert_eq!(paths["/rest/{id}"]["post"]["requestBody"]["required"], true);
     assert_eq!(
         body(&paths["/patterns/{id}"]["post"]),
-        json!({"type": "object", "properties": note})
+        json!({"type": "object", "properties": {"note": text, "id": false}})
     );
     let named = |start: &str, words: &[&str]| {
         let mut notes = described
@@ -433,7 +439,13 @@ async fn no_part_of_a_schema_is_left_out_silently() {
         );
     };
     named("far: b", &["https://schemas.example/b"]);
-    named("rest: ", &["title", "minProperties", "oneOf"]);
+    named("rest: ", &["title", "oneOf"]);
+    assert!(
+        !described
+            .notes
+            .iter()
+            .any(|note| note.contains("minProperties"))
+    );
     named("patterns: ", &["patternProperties", "additionalProperties"]);
     named("query: ", &["maxProperties"]);
     named("watch: ", &["each value"]);
