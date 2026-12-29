@@ -822,3 +822,55 @@ async fn a_charset_repair_respects_the_effective_content_type() {
         assert_eq!(wires[0].header("content-type"), Some(media));
     }
 }
+
+/// The body produces the actual Content-Type. A header pattern constrains
+/// that spelling, even when the parameter is optional and omitted.
+#[tokio::test]
+async fn a_generated_content_type_must_respect_its_pattern() {
+    const UTF: &str = "text/plain; charset=utf-8";
+    const ASCII: &str = r#"{"body":"abc"}"#;
+    const OTHER: &str = r#"{"body":"résumé"}"#;
+    const RESTRICT: &str = "^(text/plain; charset=iso-8859-1|application/json)$";
+    let target = |key, pattern: &str, ask| {
+        let mut api = description("2.0", "post", &[key], true, ask);
+        let parameters = &mut api["paths"]["/items"]["post"]["parameters"];
+        parameters[0]["schema"] = json!({"type":"string"});
+        parameters.as_array_mut().unwrap().push(json!({
+            "name":"Content-Type","in":"header","type":"string","pattern":pattern
+        }));
+        bind(KIND_20, api, "post", false, None)
+    };
+    for (key, pattern, input) in [
+        (UTF, RESTRICT, ASCII),
+        (UTF, "^TEXT", ASCII),
+        ("text/plain", "^text/plain$", OTHER),
+    ] {
+        let t = target(key, pattern, Ask::Nothing);
+        let why = refused(pattern, t.request(None), Some(input)).await;
+        assert_eq!(why.0, UNSENDABLE);
+        assert_eq!(why.1, Some(RefusalClass::CannotBeSent));
+        assert!(why.3.ends_with("/pattern"));
+    }
+    let blocked = target(UTF, RESTRICT, Ask::Credential);
+    let why = refused("pre-context", blocked.request(None), Some(ASCII)).await;
+    assert_eq!(why.0, UNSENDABLE);
+    assert_eq!(blocked.checked(None), Flight::Refused(why.clone()));
+    assert_eq!(
+        blocked.prepared(&CancellationToken::new()),
+        Flight::Refused(why)
+    );
+    let unsupported = target(UTF, "(?=text)", Ask::Nothing);
+    let why = refused("unimplemented", unsupported.request(None), Some(ASCII)).await;
+    assert_eq!(why.1, Some(RefusalClass::NotSupported));
+    for (key, pattern, input, actual) in [
+        ("application/json", RESTRICT, ASCII, "application/json"),
+        (UTF, "plain", ASCII, UTF),
+        ("text/plain", "^text/plain$", ASCII, "text/plain"),
+        ("text/plain", "charset=utf-8$", OTHER, UTF),
+    ] {
+        let t = target(key, pattern, Ask::Nothing);
+        let wires = sent(pattern, t.request(None), input).await;
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].header("content-type"), Some(actual));
+    }
+}
