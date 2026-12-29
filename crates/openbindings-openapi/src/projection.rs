@@ -1942,26 +1942,49 @@ impl<'a> Projector<'a> {
         Ok(loss)
     }
 
+    /// Follow an initial reference chain within the projection budget. A repeated
+    /// position cannot add information. Callers decide how to report an unresolved
+    /// reference for the question they are asking.
+    fn next_alias(
+        &mut self,
+        handle: &SchemaHandle,
+        seen: &mut BTreeSet<(usize, usize, usize)>,
+    ) -> Result<Option<SchemaHandle>, Error> {
+        let value = handle.authored();
+        let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+        if !seen.insert((self.resource(handle), value.source_context().id, offset)) {
+            return Ok(None);
+        }
+        self.charge(1)?;
+        self.target(handle)
+    }
+
     /// Whether a schema's `required` names this member, through the references it starts with.
     fn requires_member(&mut self, schema: &Value, name: &str) -> Result<bool, Error> {
         let Some(mut handle) = self.handle(schema) else {
             return Ok(false);
         };
-        for _ in 0..32 {
+        let mut seen = BTreeSet::new();
+        while handle.keywords_supported() {
+            check(self.control)?;
             let value = handle.authored();
-            if crate::form::requires_member(Some(&value), name) {
+            let reference = value.get("$ref").is_some();
+            if !(reference && self.kind.draft4_subset())
+                && crate::form::requires_member(Some(&value), name)
+            {
                 return Ok(true);
             }
-            if value.get("$ref").is_none() {
+            if !reference {
                 break;
             }
-            match self.target(&handle)? {
-                Some(target) => handle = target,
-                None => break,
-            }
+            let Some(target) = self.next_alias(&handle, &mut seen)? else {
+                break;
+            };
+            handle = target;
         }
         Ok(false)
     }
+
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
@@ -2005,14 +2028,7 @@ impl<'a> Projector<'a> {
             if !reference {
                 return Ok(None);
             }
-            // A repeated schema cannot introduce a value we did not
-            // already inspect. A long acyclic chain can.
-            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
-            if !seen.insert((self.resource(&handle), value.source_context().id, offset)) {
-                return Ok(None);
-            }
-            self.charge(1)?;
-            match self.target(&handle)? {
+            match self.next_alias(&handle, &mut seen)? {
                 Some(target) => handle = target,
                 None => return Ok(None),
             }
@@ -3033,11 +3049,13 @@ impl<'a> Projector<'a> {
     /// references it starts with, no keyword but `type` naming `string` alone and
     /// annotations. A schema of a dialect this implementation does not read says more, as
     /// far as it can tell.
-    fn non_string_constraint(&self, value: &Value) -> Result<Option<Value>, Error> {
+    fn non_string_constraint(&mut self, value: &Value) -> Result<Option<Value>, Error> {
         let Some(mut handle) = self.handle(value) else {
             return Ok((value.as_bool() != Some(true)).then(|| value.clone()));
         };
-        for _ in 0..32 {
+        let mut seen = BTreeSet::new();
+        loop {
+            check(self.control)?;
             if !handle.keywords_supported() {
                 return Ok(Some(handle.authored()));
             }
@@ -3064,12 +3082,11 @@ impl<'a> Projector<'a> {
             if !reference {
                 return Ok(None);
             }
-            match self.target(&handle)? {
+            match self.next_alias(&handle, &mut seen)? {
                 Some(target) => handle = target,
                 None => return Ok(value.get("$ref")),
             }
         }
-        Ok(Some(handle.authored()))
     }
 
     /// Narrow a styled value where only some of its members can be sent.
