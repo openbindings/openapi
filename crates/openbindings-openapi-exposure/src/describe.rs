@@ -1,7 +1,7 @@
 //! What a caller is told: the operations at their addresses, as an OBI whose source is an
 //! OpenAPI document.
 use crate::{
-    Exposed, Exposures, Limit, Unfit,
+    Exposed, Exposures, Limit, Representation, Unfit,
     exposed::{Slot, refusals},
     place::{Body, Stream},
     request::{At, REASON},
@@ -12,7 +12,7 @@ use crate::{
 use http::StatusCode;
 use openbindings::{ConformantDocument, Document, JsonRef};
 use openbindings_invocation::CancellationToken;
-use openbindings_openapi::{DirectLoopback, KIND_31, OpenApi, Options, Preflight};
+use openbindings_openapi::{DirectLoopback, KIND_31, KIND_32, OpenApi, Options, Preflight};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -28,11 +28,21 @@ pub struct Address {
     pub own_reading: bool,
 }
 
+/// Which OpenAPI edition to write for a new public description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Edition {
+    /// OpenAPI 3.1. Per-record schemas stay in the OBI.
+    V31,
+    /// OpenAPI 3.2. Each record or event can have an `itemSchema`.
+    V32,
+}
+
 /// An OBI for callers, and the OpenAPI document inside it.
 #[derive(Clone, Debug)]
 pub struct Described {
     /// The operations with these addresses only, and no other source or binding. The kind of
-    /// its source is [`openbindings_openapi::KIND_31`].
+    /// its source is [`openbindings_openapi::KIND_32`] or [`openbindings_openapi::KIND_31`].
     pub document: ConformantDocument,
     /// The document of its one source.
     pub openapi: Value,
@@ -55,10 +65,15 @@ const TOLD: [&str; 7] = [
 ];
 
 impl Exposures {
-    /// Generation: an OBI with these operations only. Sources, bindings, dependencies,
-    /// extensions and unused schemas of the document stay behind. The kind's own reader
-    /// has read the result before it is returned.
+    /// Generate a new OpenAPI 3.2 description. Use [`Self::describe_for`] to choose the edition.
     pub fn describe(&self, at: &Address) -> Result<Described, Vec<Unfit>> {
+        self.describe_for(at, Edition::V32)
+    }
+
+    /// Generate a new description in the requested edition and an OBI with these operations only.
+    /// Sources, bindings, dependencies, extensions and unused schemas of the supplier stay behind.
+    /// The requested kind's own reader has read the result before it is returned.
+    pub fn describe_for(&self, at: &Address, edition: Edition) -> Result<Described, Vec<Unfit>> {
         let one = |why: Unfit| vec![why];
         at.check(&self.all).map_err(one)?;
         let package = |why: String| one(Unfit::all(Limit::Package, why));
@@ -70,6 +85,7 @@ impl Exposures {
             document: &self.document,
             schemas,
             moved,
+            edition,
             at,
             notes: self.notes().to_vec(),
             components: BTreeSet::new(),
@@ -86,7 +102,8 @@ impl Exposures {
                     one.key, one.method, one.path()
                 ));
             }
-            let mut binding = json!({"operation": one.key, "source": SOURCE, "data": one.data()});
+            let mut binding =
+                json!({"operation": one.key, "source": SOURCE, "data": one.data(edition)});
             // The author's order: the first address, then the next.
             let same = self.all.iter().filter(|other| other.key == one.key);
             let place = same.clone().position(|other| other.binding == one.binding);
@@ -97,7 +114,11 @@ impl Exposures {
         }
         let openapi = writer.openapi(paths).map_err(one)?;
         let mut parts = writer.parts(&self.all).map_err(one)?;
-        let sources = json!({SOURCE: {"kind": KIND_31, "data": {"document": openapi}}});
+        let kind = match edition {
+            Edition::V31 => KIND_31,
+            Edition::V32 => KIND_32,
+        };
+        let sources = json!({SOURCE: {"kind": kind, "data": {"document": openapi}}});
         parts.push(("sources".into(), sources.to_string()));
         parts.push(("bindings".into(), bindings.to_string()));
         let made = openbindings::validate_document(object(&parts))
@@ -185,7 +206,7 @@ impl Address {
 
 /// The input object, member by member, as the kind's binding data states it.
 impl Exposed {
-    fn data(&self) -> Value {
+    fn data(&self, edition: Edition) -> Value {
         let mut data = json!({"path": self.path(), "method": self.method.as_str().to_lowercase()});
         let mut map = json!({});
         for Slot {
@@ -201,9 +222,17 @@ impl Exposed {
             Body::Nothing => {}
         }
         data["input"] = map;
+        if self.place.request != Representation::Json {
+            data["media"] = self.place.request.media().into();
+        }
+        if self.place.response != Representation::Json {
+            data["responseMedia"] = self.place.response.media().into();
+        }
         if let Some(stream) = self.place.stream {
             data["responseMedia"] = stream.media().into();
-            data["responseRecords"] = true.into();
+            if edition == Edition::V31 {
+                data["responseRecords"] = true.into();
+            }
             if stream == Stream::Events {
                 data["output"] = "$json(data)".into(); // The value that each event has as text.
             }
@@ -220,6 +249,7 @@ struct Writer<'a> {
     schemas: Schemas,
     /// The document with its references as they read inside an OpenAPI document.
     moved: Document,
+    edition: Edition,
     at: &'a Address,
     notes: Vec<String>,
     components: BTreeSet<String>,
@@ -269,7 +299,13 @@ impl Writer<'_> {
         let Some(input) = input else { return };
         // Without its patterns, `additionalProperties` would mean other members.
         let patterns = one.body == Body::Rest && input.get("patternProperties").is_some();
+        // With every slot required, the remaining minimum in the body
+        // accounts for the full constraint. Optional slots can vary it.
+        let minimum = one.body_minimum.is_some() && one.slots.iter().all(|slot| slot.required);
         let left = keywords(input).filter(|name| {
+            if minimum && name == "minProperties" {
+                return false;
+            }
             !REPEATED.contains(&&**name) || (patterns && name == "additionalProperties")
         });
         let left: Vec<_> = left.collect();
@@ -324,7 +360,10 @@ impl Writer<'_> {
         if one.body == Body::Nothing {
             return described;
         }
-        described["requestBody"] = json!({"required": one.body_required, "content": {"application/json": content(schema)}});
+        described["requestBody"] = json!({"required": one.body_required, "content": representation(one.place.request, schema)});
+        if one.place.request == Representation::Text {
+            described["requestBody"]["description"] = "Send the string as UTF-8. Do not add a signature and preserve every leading U+FEFF in the value.".into();
+        }
         described
     }
 
@@ -339,6 +378,9 @@ impl Writer<'_> {
             .into_iter()
             .flatten();
         let mut rest = json!({"type": "object"});
+        if let Some(minimum) = one.body_minimum.filter(|n| *n > 0) {
+            rest["minProperties"] = minimum.into();
+        }
         for name in names
             .filter_map(|member| Some(member.name.as_str()?.into_owned()))
             .filter(|name| !placed(name))
@@ -352,6 +394,13 @@ impl Writer<'_> {
             let what = format!("{}: the input's {name}", one.key);
             if let Some(copy) = self.schema(&format!("{at}/{name}"), &what) {
                 rest[name] = copy;
+            }
+        }
+        // Even an omitted parameter reserves its member. A closed body
+        // already excludes it by leaving it out of properties.
+        if rest["additionalProperties"] != false {
+            for slot in &one.slots {
+                rest["properties"][&slot.member] = false.into();
             }
         }
         let required = input
@@ -376,7 +425,7 @@ impl Writer<'_> {
             &format!("/operations/{}/output", token(&one.key)),
             &format!("{}: the output", one.key),
         );
-        if one.several() && output.is_some() {
+        if self.edition == Edition::V31 && one.several() && output.is_some() {
             // OpenAPI 3.1 has no word for the schema of one of them.
             self.notes.push(format!(
                 "{}: what each value is stands in the OBI and not in the OpenAPI document",
@@ -386,7 +435,14 @@ impl Writer<'_> {
         if !self.at.own_reading {
             for (status, text) in refusals(one.body != Body::Nothing, !one.place.except.is_empty())
             {
-                all[status.to_string()] = json!({"description": text, "content": {(REASON): {"schema": {"type": "string"}}}});
+                let mut refusal = json!({"description": text, "content": {(REASON): {"schema": {"type": "string"}}}});
+                if status == 415 {
+                    refusal["headers"]["Accept-Encoding"] = json!({
+                        "description": "Only for a content coding refusal. Send the uncoded body without Content-Encoding.",
+                        "schema": {"type": "string", "enum": ["identity"]}
+                    });
+                }
+                all[status.to_string()] = refusal;
             }
         }
         for (key, response) in &place.fails {
@@ -403,10 +459,19 @@ impl Writer<'_> {
         }
         all[place.success.to_string()] = match place.stream {
             Some(stream) => {
-                json!({"description": "Each value of the operation as it comes. An answer that is cut off is a failure", "content": {(stream.media()): {}}})
+                let content = match self.edition {
+                    Edition::V31 => json!({}),
+                    Edition::V32 => stream_content(stream, output),
+                };
+                json!({"description": "Each value of the operation as it comes. An answer that is cut off is a failure", "content": {(stream.media()): content}})
             }
             None => {
-                json!({"description": "The operation's value", "content": {"application/json": content(output)}})
+                let description = if place.response == Representation::Text {
+                    "The operation's value. From the response bytes, remove exactly one leading UTF-8 signature if present. Keep every subsequent U+FEFF."
+                } else {
+                    "The operation's value"
+                };
+                json!({"description": description, "content": representation(place.response, output)})
             }
         };
         all
@@ -419,7 +484,11 @@ impl Writer<'_> {
                 .get(name)
                 .and_then(|it| Some(it.as_str()?.into_owned()))
         };
-        let mut openapi = json!({"openapi": "3.1.1", "paths": paths, "servers": [{"url": self.at.server}], "info": {
+        let version = match self.edition {
+            Edition::V31 => "3.1.1",
+            Edition::V32 => "3.2.1",
+        };
+        let mut openapi = json!({"openapi": version, "paths": paths, "servers": [{"url": self.at.server}], "info": {
             "title": text("name").unwrap_or("Operations".into()), "version": text("version").unwrap_or("0".into())}});
         if let Some(text) = text("description") {
             openapi["info"]["description"] = text.into();
@@ -520,6 +589,33 @@ impl Writer<'_> {
         }
         Ok(parts)
     }
+}
+
+/// OpenAPI 3.2 §4.14.3.1 describes a record separately from the whole stream.
+/// For events (§4.14.4), `$json(data)` recovers the operation's value from a string.
+fn stream_content(stream: Stream, output: Option<Value>) -> Value {
+    match stream {
+        Stream::Lines => output.map_or(json!({}), |item| json!({"itemSchema": item})),
+        Stream::Events => {
+            let mut data = json!({"type": "string", "contentMediaType": "application/json"});
+            if let Some(schema) = output {
+                data["contentSchema"] = schema;
+            }
+            json!({"itemSchema": {
+                "type": "object", "required": ["data"], "properties": {"data": data}
+            }})
+        }
+    }
+}
+
+fn representation(kind: Representation, schema: Option<Value>) -> Value {
+    // Raw HTTP octets have no JSON string schema. The OBI retains the Base64 schema.
+    let body = if kind == Representation::Binary {
+        json!({})
+    } else {
+        content(schema)
+    };
+    json!({(kind.media()): body})
 }
 
 fn content(schema: Option<Value>) -> Value {

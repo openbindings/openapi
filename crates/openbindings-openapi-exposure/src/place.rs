@@ -1,5 +1,5 @@
 //! What an author states about one address. Nothing is read from an operation's name.
-use crate::{Loss, text::segment};
+use crate::{Loss, Representation, text::segment};
 use serde_json::Value;
 
 /// Several values, one after the other, in one answer.
@@ -32,11 +32,14 @@ pub(crate) enum Body {
 pub struct Place {
     pub(crate) method: String,
     pub(crate) path: String,
+    pub(crate) path_members: Vec<(String, String)>,
     pub(crate) query: Vec<(String, String)>,
     pub(crate) header: Vec<(String, String)>,
     /// None for the rule of [`Place::at`].
     pub(crate) body: Option<Body>,
     pub(crate) except: Vec<(String, Vec<String>)>,
+    pub(crate) request: Representation,
+    pub(crate) response: Representation,
     pub(crate) stream: Option<Stream>,
     pub(crate) success: u16,
     pub(crate) empty: u16,
@@ -61,10 +64,13 @@ impl Place {
         Self {
             method: method.to_owned(),
             path: path.to_owned(),
+            path_members: vec![],
             query: vec![],
             header: vec![],
             body: None,
             except: vec![],
+            request: Representation::Json,
+            response: Representation::Json,
             stream: None,
             success: 200,
             empty: 204,
@@ -87,6 +93,16 @@ impl Place {
     /// One member is the whole JSON body.
     pub fn body(mut self, member: &str) -> Self {
         self.body = Some(Body::Member(member.to_owned()));
+        self
+    }
+    /// Choose the request media for an entire input value. JSON unless specified.
+    pub fn request_as(mut self, representation: Representation) -> Self {
+        self.request = representation;
+        self
+    }
+    /// Choose the media for one successful output value. JSON unless specified.
+    pub fn respond_as(mut self, representation: Representation) -> Self {
+        self.response = representation;
         self
     }
     /// Texts that this member of the path never is here. The description says so, and a

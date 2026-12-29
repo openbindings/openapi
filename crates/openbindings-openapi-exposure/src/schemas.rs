@@ -3,8 +3,19 @@
 use openbindings::{
     ConformantDocument, Document, Edit, JsonValue, Reference, ReferenceReport, ReferenceResolution,
 };
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+// Leave pointer separators, escapes and common schema keywords readable.
+// In particular, a literal percent in a token must survive URI decoding.
+const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'/')
+    .remove(b'~')
+    .remove(b'$')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_');
 
 pub(crate) fn token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
@@ -124,6 +135,8 @@ impl Schemas {
             let Some(target) = target.strip_prefix("/schemas/") else {
                 continue;
             };
+            // The SDK has already resolved the URI to a JSON Pointer.
+            let target = utf8_percent_encode(target, FRAGMENT);
             let target = JsonValue::string(&format!("{home}{target}"));
             edits.push(Edit::set_at(
                 &**place,

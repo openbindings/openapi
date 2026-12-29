@@ -1,4 +1,4 @@
-//! One statement of where an operation stands in HTTP gives two things: the OpenAPI 3.1
+//! One statement of where an operation stands in HTTP gives two things: the OpenAPI 3.2 or 3.1
 //! description and binding that callers use, and the reading of their requests. Each works
 //! alone. The package README says which shapes there are, and what stays with the host.
 //!
@@ -8,17 +8,21 @@
 #![warn(missing_docs)]
 
 mod describe;
+mod existing;
 mod exposed;
 mod place;
+mod representation;
 mod request;
 mod schemas;
 mod shape;
 mod targets;
 mod text;
 
-pub use describe::{Address, Described};
+pub use describe::{Address, Described, Edition};
+pub use existing::{Mounted, Mounts};
 pub use exposed::{Exposed, Exposures, Found};
 pub use place::Place;
+pub use representation::Representation;
 pub use request::{At, Refused, Undeclared};
 pub use targets::{Reassigned, Target, clashes, reassigned};
 
@@ -39,9 +43,9 @@ pub enum Loss {
 /// Whose limit it is that something cannot be offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
-    /// OpenAPI 3.1 has no way to say it.
+    /// OpenAPI has no way to say it.
     OpenApi,
-    /// The OpenAPI 3.1 kind does not do it.
+    /// The OpenAPI kind does not do it.
     Kind,
     /// This package does not do it. Another host could.
     Package,
@@ -82,8 +86,8 @@ impl std::fmt::Display for Unfit {
             write!(f, "{operation}: ")?;
         }
         let limit = match self.limit {
-            Limit::OpenApi => "a limit of OpenAPI 3.1",
-            Limit::Kind => "a limit of the OpenAPI 3.1 kind",
+            Limit::OpenApi => "a limit of OpenAPI",
+            Limit::Kind => "a limit of the OpenAPI kind",
             Limit::Package => "a limit of this package, not of OpenAPI",
             Limit::Mapping => "to be settled in the mapping",
         };
