@@ -249,25 +249,65 @@ fn string(text: &str, out: &mut String) {
 pub(crate) enum Side {
     Request,
     Response,
+    RequestPredicate,
+    ResponsePredicate,
+    RequestGuard,
+    ResponseGuard,
 }
 impl Side {
+    /// Forgetting a property's type can make a second alternative match,
+    /// invert a negation, or change which conditional arm applies. Keep its
+    /// constraint in predicates, including references reached from them.
+    fn predicate(self) -> Self {
+        match self {
+            Self::Request | Self::RequestPredicate => Self::RequestPredicate,
+            Self::Response | Self::ResponsePredicate => Self::ResponsePredicate,
+            Self::RequestGuard | Self::ResponseGuard => self,
+        }
+    }
+    /// Only guard a declaration that the ordinary side would have omitted.
+    /// Its constraints affect matches. Its samples must not be introduced by
+    /// checking the match, even through a reference or a nested schema.
+    fn guarded_field(self, kind: Kind) -> Option<Self> {
+        match self {
+            Self::RequestPredicate if kind.draft4_subset() => Some(Self::RequestGuard),
+            Self::ResponsePredicate => Some(Self::ResponseGuard),
+            _ => None,
+        }
+    }
+    fn guards_samples(self) -> bool {
+        matches!(self, Self::RequestGuard | Self::ResponseGuard)
+    }
     /// The property flag that changes a schema on this side.
     fn flag(self) -> &'static str {
         match self {
-            Self::Request => "readOnly",
-            Self::Response => "writeOnly",
+            Self::Request | Self::RequestPredicate | Self::RequestGuard => "readOnly",
+            Self::Response | Self::ResponsePredicate | Self::ResponseGuard => "writeOnly",
         }
     }
     fn keeps_flagged(self, kind: Kind) -> bool {
-        self == Self::Request && !kind.draft4_subset()
+        self.guards_samples()
+            || matches!(self, Self::RequestPredicate | Self::ResponsePredicate)
+            || (self == Self::Request && !kind.draft4_subset())
     }
     fn index(self) -> usize {
-        self as usize
+        // The ordinary side already accounts for every potentially
+        // affected location, including properties of referenced schemas.
+        match self {
+            Self::Request | Self::RequestPredicate => 0,
+            Self::Response | Self::ResponsePredicate => 1,
+            Self::RequestGuard => 2,
+            Self::ResponseGuard => 3,
+        }
     }
     fn suffix(self) -> &'static str {
         match self {
             Self::Request => "-Input",
             Self::Response => "-Output",
+            Self::RequestPredicate => "-InputCheck",
+            Self::ResponsePredicate => "-OutputCheck",
+            Self::RequestGuard => "-InputGuard",
+            Self::ResponseGuard => "-OutputGuard",
         }
     }
 }
@@ -665,8 +705,8 @@ type ReachNode = (usize, usize, usize, Reach);
 
 /// What a pull needs to know about one relocated schema before writing it.
 struct Facts {
-    /// Whether a property or its requirement changes locally on each side.
-    changes: [bool; 2],
+    /// Directional changes and, separately, changes under a guarded property.
+    changes: [bool; 4],
     /// The schemas its references reach.
     edges: Vec<Identity>,
 }
@@ -828,7 +868,7 @@ pub(crate) struct Projector<'a> {
     /// Directional annotations reachable along a property's chain of references.
     flags: BTreeMap<(usize, usize, usize, Side), bool>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
-    differs: [BTreeMap<Identity, bool>; 2],
+    differs: [BTreeMap<Identity, bool>; 4],
     /// Keys claimed and not yet written, with what they relocate.
     pending: Vec<(String, Identity, Side)>,
     pub relocated: BTreeMap<String, Relocated>,
@@ -934,10 +974,16 @@ impl<'a> Projector<'a> {
                 .rsplit_once('_')
                 .filter(|(_, n)| n.parse::<usize>().is_ok_and(|n| n >= 2))
                 .map_or(name, |(base, _)| base);
-            let Some((base, side)) = [Side::Request, Side::Response]
-                .into_iter()
-                .find_map(|s| candidate.strip_suffix(s.suffix()).map(|base| (base, s)))
-            else {
+            let Some((base, side)) = [
+                Side::Request,
+                Side::Response,
+                Side::RequestPredicate,
+                Side::ResponsePredicate,
+                Side::RequestGuard,
+                Side::ResponseGuard,
+            ]
+            .into_iter()
+            .find_map(|s| candidate.strip_suffix(s.suffix()).map(|base| (base, s))) else {
                 continue;
             };
             let Some((identity, None)) = self.names.get(base).cloned() else {
@@ -1212,7 +1258,9 @@ impl<'a> Projector<'a> {
             return Ok(changed);
         }
         // A 3.1 request changes only required readOnly properties.
-        let required = side.keeps_flagged(self.kind).then(|| {
+        let only_required =
+            side.keeps_flagged(self.kind) && side.guarded_field(self.kind).is_none();
+        let required = only_required.then(|| {
             value
                 .get("required")
                 .iter()
@@ -1243,7 +1291,7 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let mut facts = Facts {
-                changes: [false; 2],
+                changes: [false; 4],
                 edges: Vec::new(),
             };
             let mut found = Vec::new();
@@ -1285,6 +1333,13 @@ impl<'a> Projector<'a> {
             facts.changes[side.index()] |=
                 !self.changed_properties(value, resource, side)?.is_empty();
         }
+        let samples = ["default", "examples", "example"]
+            .into_iter()
+            .any(|name| value.get(name).is_some());
+        let guard_request = samples || facts.changes[Side::Request.index()];
+        let guard_response = samples || facts.changes[Side::Response.index()];
+        facts.changes[Side::RequestGuard.index()] |= guard_request;
+        facts.changes[Side::ResponseGuard.index()] |= guard_response;
         for (_, sub) in self.subschemas(value) {
             self.walk(&sub, resource, facts, found, depth + 1)?;
         }
@@ -1610,6 +1665,9 @@ impl<'a> Projector<'a> {
             if thirty && !OAS30.contains(&name) && !name.starts_with("x-") {
                 continue;
             }
+            if side.guards_samples() && matches!(name, "default" | "example" | "examples") {
+                continue;
+            }
             if self.malformed(name, &member) {
                 if ANNOTATIONS.contains(&name) {
                     emit.omit(&member);
@@ -1703,7 +1761,15 @@ impl<'a> Projector<'a> {
                 },
                 "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
-                    let mut written = self.emit(&member, resource, side, emit, depth + 1, true)?;
+                    let nested = if matches!(name, "not" | "if")
+                        || (name == "contains" && value.get("maxContains").is_some())
+                    {
+                        side.predicate()
+                    } else {
+                        side
+                    };
+                    let mut written =
+                        self.emit(&member, resource, nested, emit, depth + 1, true)?;
                     if annotations_lost
                         && matches!(name, "unevaluatedProperties" | "unevaluatedItems")
                     {
@@ -1747,14 +1813,16 @@ impl<'a> Projector<'a> {
                 _ if SCHEMA_MAPS.contains(&name) => {
                     let mut written = Vec::new();
                     for (property, sub) in member.members().into_iter().flatten() {
-                        if name == "properties"
-                            && !side.keeps_flagged(self.kind)
-                            && removed.contains(property)
-                        {
-                            continue;
-                        }
+                        let nested = if name == "properties" && removed.contains(property) {
+                            if !side.keeps_flagged(self.kind) {
+                                continue;
+                            }
+                            side.guarded_field(self.kind).unwrap_or(side)
+                        } else {
+                            side
+                        };
                         self.charge(property.len())?;
-                        let sub = self.emit(&sub, resource, side, emit, depth + 1, true)?;
+                        let sub = self.emit(&sub, resource, nested, emit, depth + 1, true)?;
                         written.push((property.to_owned(), sub));
                     }
                     members.push((name.into(), J::Obj(written)));
@@ -1766,7 +1834,12 @@ impl<'a> Projector<'a> {
                         if name == "oneOf" && !self.loss(&item, resource, Reach::Assertions)? {
                             known.push(written.len());
                         }
-                        written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
+                        let nested = if name == "oneOf" {
+                            side.predicate()
+                        } else {
+                            side
+                        };
+                        written.push(self.emit(&item, resource, nested, emit, depth + 1, true)?);
                     }
                     if name == "oneOf" && written.len() > 1 && known.len() != written.len() {
                         // Widening a branch can make a second branch match. Keep the
@@ -5311,6 +5384,17 @@ mod tests {
         assert_eq!(full.budget, 3);
         assert!(!full.flagged(&cycle, 0, Side::Request).unwrap());
         assert!(full.flagged(&cycle, 0, Side::Response).unwrap());
+        assert_eq!(full.budget, 0);
+        // The same annotations apply to the different written views.
+        for (request, response) in [
+            (Side::RequestPredicate, Side::ResponsePredicate),
+            (Side::RequestGuard, Side::ResponseGuard),
+        ] {
+            assert!(full.flagged(&first, 0, request).unwrap());
+            assert!(!full.flagged(&first, 0, response).unwrap());
+            assert!(!full.flagged(&cycle, 0, request).unwrap());
+            assert!(full.flagged(&cycle, 0, response).unwrap());
+        }
         assert_eq!(full.budget, 0);
     }
 
