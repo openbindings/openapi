@@ -1960,7 +1960,10 @@ impl FormProblem {
     pub(crate) fn unread_schema(class: Option<RefusalClass>) -> Self {
         Self {
             class,
-            limit: None,
+            // This reader rejects the entire form before inspecting its members.
+            // Attribute a known support gap without guessing an unknown cause.
+            limit: (class == Some(RefusalClass::NotSupported))
+                .then_some(FormLimit::Writer("the declared form schema")),
             message: "its Media Type schema is one this implementation does not read",
         }
     }

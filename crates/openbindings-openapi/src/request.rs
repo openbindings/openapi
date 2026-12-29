@@ -328,6 +328,8 @@ pub(crate) struct GivenBody<'n> {
     pub at: Option<&'n str>,
     pub names: FileNames,
     pub headers: PartHeaders<'n>,
+    /// A Swagger header parameter that a change of media alone would leave in place.
+    pub content_type: Option<JsonRef<'n>>,
 }
 
 /// The headers a request gives unnamed parts (OA32-043).
@@ -613,6 +615,7 @@ impl<'a> Native<'a> {
         let at = self.body_at.as_deref();
         let headers = self.part_headers();
         Ok(Some(GivenBody {
+            content_type: self.header(FIELD),
             body,
             at,
             names,

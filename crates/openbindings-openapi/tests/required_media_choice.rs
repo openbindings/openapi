@@ -602,3 +602,363 @@ async fn a_cancelled_preflight_keeps_its_answer() {
         }
     }
 }
+
+/// A required body cannot be omitted to get around a charset exclusion. An
+/// author may still have a declared alternative that takes the same text.
+#[tokio::test]
+async fn an_excluded_body_charset_cannot_be_repaired_by_changing_the_text() {
+    const ISO: &str = "text/plain; charset=iso-8859-1";
+    const UTF: &str = "text/plain; charset=utf-8";
+    const ASCII: &str = "text/plain; charset=us-ascii";
+    for (kind, version) in EDITIONS {
+        let body = |keys: &[&str], mapped, media| {
+            let api = description(version, "post", keys, true, Ask::Nothing);
+            bind(kind, api, "post", mapped, media)
+        };
+        let fixed = body(&[ISO], false, None);
+        let mapped = body(&[ISO], true, None);
+        let mut literal = body(&[ISO], false, None);
+        literal.binding["input"] = json!({"body":{"const":"abc"}});
+        let different = body(
+            &[ISO, "text/plain; version=3; charset=utf-8"],
+            false,
+            Some(ISO),
+        );
+        for (target, input) in [
+            (&fixed, r#"{"body":"abc"}"#),
+            (&fixed, r#"{"body":""}"#),
+            (&fixed, r#"{"body":"résumé"}"#),
+            (&mapped, r#"{"payload":"abc"}"#),
+            (&literal, "{}"),
+            (&different, r#"{"body":"abc"}"#),
+        ] {
+            let why = refused(version, target.request(None), Some(input)).await;
+            assert_eq!(why.0, UNSENDABLE, "{version}");
+            assert_eq!(why.1, Some(RefusalClass::Excluded), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("ruledLimit", "OA31-074"),
+                "{version}"
+            );
+        }
+        for keys in [&[ISO, UTF][..], &["text/*"][..]] {
+            let input = r#"{"body":"abc"}"#;
+            let choice = body(keys, false, Some(ISO));
+            let why = refused(version, choice.request(None), Some(input)).await;
+            assert_eq!(why.0, UNSENDABLE, "{version}");
+            assert_eq!(why.1, Some(RefusalClass::Excluded), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("bindingData", "/media"),
+                "{version}"
+            );
+            assert!(why.4.unwrap().contains(UTF), "{version}");
+            let alternate = body(keys, false, Some(UTF));
+            let wires = sent(version, alternate.request(None), input).await;
+            assert_eq!(wires.len(), 1, "{version}");
+            assert_eq!(wires[0].header("content-type"), Some(UTF), "{version}");
+            assert_eq!(wires[0].body.as_deref(), Some("abc"), "{version}");
+        }
+        if kind != KIND_20 {
+            let mut changed = body(&[ISO, UTF], false, Some(ISO));
+            let content = &mut changed.api["paths"]["/items"]["post"]["requestBody"]["content"];
+            content[ISO]["schema"] = json!({"type":"string"});
+            content[UTF]["schema"] = json!({"type":"string","pattern":"^z"});
+            let why = refused(version, changed.request(None), Some(r#"{"body":"abc"}"#)).await;
+            assert_eq!(why.1, Some(RefusalClass::Excluded), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("ruledLimit", "OA31-074"),
+                "{version}"
+            );
+            assert!(!why.4.unwrap().contains("to select UTF-8"), "{version}");
+            let content = &mut changed.api["paths"]["/items"]["post"]["requestBody"]["content"];
+            content[UTF]["schema"] = json!({"type":"string"});
+            let why = refused(version, changed.request(None), Some(r#"{"body":"abc"}"#)).await;
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("bindingData", "/media"),
+                "{version}"
+            );
+        }
+        let ascii = body(&[ASCII], false, None);
+        let why = refused(version, ascii.request(None), Some(r#"{"body":"résumé"}"#)).await;
+        assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{version}");
+        assert_eq!(
+            (why.2.as_str(), why.3.as_str()),
+            ("input", "/body"),
+            "{version}"
+        );
+        let wires = sent(version, ascii.request(None), r#"{"body":"abc"}"#).await;
+        assert_eq!(wires.len(), 1, "{version}");
+        assert_eq!(wires[0].body.as_deref(), Some("abc"), "{version}");
+    }
+}
+
+/// Even a dynamic reference with a static target currently stops the form
+/// reader before it examines any supplied member. No value repairs that.
+#[tokio::test]
+async fn an_unsupported_form_schema_is_not_an_input_error() {
+    const FORM: &str = "multipart/form-data";
+    const INPUT: &str = r#"{"body":{"code":"hello"}}"#;
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let form = |reference: &str, mapped| {
+            let mut api = description(version, "post", &[FORM], true, Ask::Nothing);
+            api["components"]["schemas"] = json!({"Code":{"type":"string"}});
+            api["paths"]["/items"]["post"]["requestBody"]["content"][FORM] = json!({
+                "schema":{"type":"object","required":["code"],
+                    "properties":{"code":{reference:"#/components/schemas/Code"}}}
+            });
+            bind(kind, api, "post", mapped, None)
+        };
+        let direct = form("$dynamicRef", false);
+        let mapped = form("$dynamicRef", true);
+        let mut literal = form("$dynamicRef", false);
+        literal.binding["input"] = json!({"body":{"const":{"code":"hello"}}});
+        for (target, input) in [
+            (&direct, INPUT),
+            (&mapped, r#"{"payload":{"code":"abcd"}}"#),
+            (&literal, "{}"),
+        ] {
+            let why = refused(version, target.request(None), Some(input)).await;
+            assert_eq!(why.0, UNSENDABLE, "{version}");
+            assert_eq!(why.1, Some(RefusalClass::NotSupported), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("implementation", "the declared form schema"),
+                "{version}"
+            );
+            let message = why.4.unwrap();
+            assert!(
+                message.contains("Use an implementation that supports the declared form schema.")
+            );
+            assert!(!message.contains("Correct the invocation input"));
+            assert!(!message.contains("Correct binding data"));
+        }
+
+        let ordinary = form("$ref", false);
+        let wires = sent(version, ordinary.request(None), INPUT).await;
+        assert_eq!(wires.len(), 1, "{version}");
+        let body = wires[0].body.as_deref().unwrap();
+        assert!(body.contains("name=\"code\""));
+        assert!(body.contains("Content-Type: text/plain\r\n\r\nhello\r\n"));
+        let why = refused(version, ordinary.request(None), Some(r#"{"body":42}"#)).await;
+        assert_eq!((why.2.as_str(), why.3.as_str()), ("input", "/body"));
+
+        let mut optional = form("$dynamicRef", false);
+        optional.api["paths"]["/items"]["post"]["requestBody"]["required"] = json!(false);
+        let wires = sent(version, optional.request(None), "{}").await;
+        assert_eq!(wires.len(), 1, "{version}");
+        assert_eq!(wires[0].body, None, "{version}");
+    }
+}
+
+/// A Swagger Content-Type parameter can rule out an otherwise selectable text key.
+/// Follow the suggestion when it is usable and count the actual request.
+#[tokio::test]
+async fn a_charset_repair_respects_the_effective_content_type() {
+    const ISO: &str = "text/plain; charset=iso-8859-1";
+    const UTF: &str = "text/plain; charset=utf-8";
+    const JSON: &str = "application/json";
+    const BODY: &str = r#"{"body":"abc"}"#;
+    let target = |media, header: Value| {
+        let mut api = description("2.0", "post", &[ISO, UTF, JSON], true, Ask::Nothing);
+        let parameters = &mut api["paths"]["/items"]["post"]["parameters"];
+        parameters[0]["schema"] = json!({"type":"string"});
+        parameters.as_array_mut().unwrap().push(header);
+        bind(KIND_20, api, "post", false, Some(media))
+    };
+    let restricted =
+        json!({"name":"Content-Type","in":"header","type":"string","enum":[ISO, JSON]});
+    let open = json!({"name":"content-TYPE","in":"header","type":"string","enum":[ISO, UTF]});
+    let input = json!({"body":"abc","header":{"content-TYPE":ISO}}).to_string();
+    for (header, constant, value) in [
+        (restricted.clone(), false, BODY),
+        (open.clone(), false, input.as_str()),
+        (open.clone(), true, "{}"),
+    ] {
+        let request = |media| {
+            let mut choice = target(media, header.clone());
+            if constant {
+                choice.binding["input"] =
+                    json!({"body":{"const":"abc"},"header":{"content-TYPE":{"const":ISO}}});
+            }
+            choice.request(None)
+        };
+        let why = refused("blocked", request(ISO), Some(value)).await;
+        assert_eq!(why.0, UNSENDABLE);
+        assert_eq!(why.1, Some(RefusalClass::Excluded));
+        assert_eq!((why.2.as_str(), why.3.as_str()), ("ruledLimit", "OA31-074"));
+        assert!(!why.4.unwrap().contains("to select UTF-8"));
+        refused("header conflict", request(UTF), Some(value)).await;
+    }
+    // The writer does not decide these constraints. It cannot assert that
+    // changing only the media respects them, even for a permissive pattern.
+    for constraint in [
+        json!({"pattern":"^application/json$"}),
+        json!({"pattern":".*"}),
+        json!({"format":"date"}),
+    ] {
+        let mut header = open.clone();
+        header
+            .as_object_mut()
+            .unwrap()
+            .extend(constraint.as_object().unwrap().clone());
+        let why = refused("unproven", target(ISO, header).request(None), Some(BODY)).await;
+        assert_eq!((why.2.as_str(), why.3.as_str()), ("ruledLimit", "OA31-074"));
+        assert!(!why.4.unwrap().contains("to select UTF-8"));
+    }
+    let why = refused(
+        "usable",
+        target(ISO, open.clone()).request(None),
+        Some(BODY),
+    )
+    .await;
+    assert_eq!((why.2.as_str(), why.3.as_str()), ("bindingData", "/media"));
+    assert!(why.4.unwrap().contains(UTF));
+    for (media, header) in [(UTF, open), (JSON, restricted)] {
+        let wires = sent("allowed", target(media, header).request(None), BODY).await;
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].header("content-type"), Some(media));
+    }
+}
+
+/// The body produces the actual Content-Type. A header pattern constrains
+/// that spelling, even when the parameter is optional and omitted.
+#[tokio::test]
+async fn a_generated_content_type_must_respect_its_pattern() {
+    const UTF: &str = "text/plain; charset=utf-8";
+    const ASCII: &str = r#"{"body":"abc"}"#;
+    const OTHER: &str = r#"{"body":"résumé"}"#;
+    const RESTRICT: &str = "^(text/plain; charset=iso-8859-1|application/json)$";
+    let target = |key, pattern: &str, ask| {
+        let mut api = description("2.0", "post", &[key], true, ask);
+        let parameters = &mut api["paths"]["/items"]["post"]["parameters"];
+        parameters[0]["schema"] = json!({"type":"string"});
+        parameters.as_array_mut().unwrap().push(json!({
+            "name":"Content-Type","in":"header","type":"string","pattern":pattern
+        }));
+        bind(KIND_20, api, "post", false, None)
+    };
+    for (key, pattern, input) in [
+        (UTF, RESTRICT, ASCII),
+        (UTF, "^TEXT", ASCII),
+        ("text/plain", "^text/plain$", OTHER),
+    ] {
+        let t = target(key, pattern, Ask::Nothing);
+        let why = refused(pattern, t.request(None), Some(input)).await;
+        assert_eq!(why.0, UNSENDABLE);
+        assert_eq!(why.1, Some(RefusalClass::CannotBeSent));
+        let note = why.4.as_deref().expect("pattern conflict message");
+        assert!(note.contains("For this body and media choice"));
+        for misleading in [
+            "Change either",
+            "cannot both",
+            "Correct the description",
+            "Leave the body out",
+        ] {
+            assert!(!note.contains(misleading), "{note}");
+        }
+        assert!(why.3.ends_with("/pattern"));
+    }
+    let blocked = target(UTF, RESTRICT, Ask::Credential);
+    let why = refused("pre-context", blocked.request(None), Some(ASCII)).await;
+    assert_eq!(why.0, UNSENDABLE);
+    assert_eq!(blocked.checked(None), Flight::Refused(why.clone()));
+    assert_eq!(
+        blocked.prepared(&CancellationToken::new()),
+        Flight::Refused(why)
+    );
+    let unsupported = target(UTF, "(?=text)", Ask::Nothing);
+    let why = refused("unimplemented", unsupported.request(None), Some(ASCII)).await;
+    assert_eq!(why.1, Some(RefusalClass::NotSupported));
+    for (key, pattern, input, actual) in [
+        ("application/json", RESTRICT, ASCII, "application/json"),
+        (UTF, "plain", ASCII, UTF),
+        ("text/plain", "^text/plain$", ASCII, "text/plain"),
+        ("text/plain", "charset=utf-8$", OTHER, UTF),
+    ] {
+        let t = target(key, pattern, Ask::Nothing);
+        let wires = sent(pattern, t.request(None), input).await;
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].header("content-type"), Some(actual));
+    }
+}
+
+/// A missing API key cannot change a multipart boundary or make an
+/// unsupported pattern evaluable. The probe must never contact the host.
+#[tokio::test]
+async fn a_generated_multipart_field_is_checked_before_a_credential_challenge() {
+    const INPUT: &str = r#"{"formData":{"note":"abc"}}"#;
+    let target = |pattern: &str| {
+        let mut api = description(
+            "2.0",
+            "post",
+            &["multipart/form-data"],
+            true,
+            Ask::Credential,
+        );
+        api["paths"]["/items"]["post"]["parameters"] = json!([
+            {"name":"note","in":"formData","required":true,"type":"string"},
+            {"name":"Content-Type","in":"header","type":"string","pattern":pattern}
+        ]);
+        bind(KIND_20, api, "post", false, None)
+    };
+    let context = answer(Ask::Credential).unwrap();
+    for (pattern, class) in [
+        ("[x]", RefusalClass::NotSupported),
+        ("^multipart/form-data$", RefusalClass::CannotBeSent),
+    ] {
+        let t = target(pattern);
+        let why = refused(pattern, t.request(None), Some(INPUT)).await;
+        assert_eq!(why.0, UNSENDABLE);
+        assert_eq!(why.1, Some(class));
+        assert_eq!(
+            refused(pattern, t.request(Some(&context)), Some(INPUT)).await,
+            why
+        );
+    }
+    let t = target("^multipart/form-data; boundary=.+$");
+    assert_eq!(t.checked(None), Flight::Challenge);
+    let requests = sent("matching", t.request(Some(&context)), INPUT).await;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .header("content-type")
+            .unwrap()
+            .starts_with("multipart/form-data; boundary=")
+    );
+}
+
+/// The input can affect the charset, but it cannot make an unavailable
+/// pattern implementation available. Optional bodies can still be omitted.
+#[tokio::test]
+async fn a_required_text_body_with_an_unsupported_header_pattern_never_needs_a_key() {
+    let target = |required, pattern: &str| {
+        let mut api = description("2.0", "post", &["text/plain"], required, Ask::Credential);
+        api["paths"]["/items"]["post"]["parameters"] = json!([
+            {"name":"value","in":"body","required":required,"schema":{"type":"string"}},
+            {"name":"Content-Type","in":"header","type":"string","pattern":pattern}
+        ]);
+        bind(KIND_20, api, "post", false, None)
+    };
+    let required = target(true, "^[t]ext/");
+    let why = refused("ascii", required.request(None), Some(r#"{"body":"abc"}"#)).await;
+    assert_eq!(why.0, UNSENDABLE);
+    assert_eq!(why.1, Some(RefusalClass::NotSupported));
+    let labelled = refused("utf8", required.request(None), Some(r#"{"body":"été"}"#)).await;
+    assert_eq!(labelled, why);
+    let expected = Flight::Refused(why);
+    assert_eq!(required.checked(None), expected);
+    assert_eq!(required.checked(answer(Ask::Credential).as_ref()), expected);
+    assert_eq!(required.prepared(&CancellationToken::new()), expected);
+    assert_eq!(
+        required.portable(None, CancellationToken::new()).await,
+        Flight::Ended(REFUSED.into())
+    );
+    assert_eq!(target(false, "^[t]ext/").checked(None), Flight::Challenge);
+    assert_eq!(
+        target(true, "^text/plain$").checked(None),
+        Flight::Challenge
+    );
+}

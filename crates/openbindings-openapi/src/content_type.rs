@@ -3,14 +3,12 @@
 //! required one included, and must respect its applicable constraints. A value given for the
 //! parameter must name the generated type, and never chooses one. Without a body the value is
 //! an ordinary header's. So nothing here selects, rewrites or labels a media type: a generated
-//! field the declaration provably rules out refuses the request before any transport, and what
-//! this implementation cannot decide refuses nothing.
+//! field that violates a declaration refuses the request before transport.
 //!
-//! The keywords decided are `type`, `enum`, `maxLength` and `minLength`, each in one bounded
-//! pass over the declaration. `default` constrains nothing. `pattern` and `format` are not
-//! evaluated: no bounded ECMA-262 matcher is at hand, and a format proves nothing of a media
-//! type. A malformed keyword decides nothing, and the string keywords decide nothing under a
-//! declared `type` other than `string`.
+//! The structural checks decide type, enum and lengths. A string pattern
+//! applies to the actual field, including any added charset or boundary.
+//! A pattern outside the bounded matcher is an implementation limitation.
+//! A default constrains nothing and format does not select a media type.
 use crate::{
     Message, Remedy,
     media::{Media, Row},
@@ -93,7 +91,74 @@ fn names(given: openbindings::JsonRef<'_>, sent: &str) -> bool {
     given.as_str().is_some_and(|given| same(&given, sent))
 }
 
+/// Only use syntax with the same meaning in ECMA-262 and the Rust matcher.
+/// The field is a single ASCII line. No flags, assertions other than ^ and $,
+/// character sets, counted repeats, backreferences, or engine-specific escapes.
+/// Bound compilation and matching separately. None never authorizes sending.
+fn compile_pattern(pattern: &str) -> Option<regex::Regex> {
+    if pattern.len() > 512 || !pattern.is_ascii() {
+        return None;
+    }
+    let mut rest = pattern.as_bytes().iter().copied().peekable();
+    while let Some(byte) = rest.next() {
+        match byte {
+            b'\\' => {
+                if !br"^$\.*+?()[]{}|/".contains(&rest.next()?) {
+                    return None;
+                }
+            }
+            b'[' | b']' | b'{' | b'}' => return None,
+            b'(' if rest.peek() == Some(&b'?') => return None,
+            _ => {}
+        }
+    }
+    if !jsonschema_regex::is_valid_ecma_regex(pattern) {
+        return None;
+    }
+    regex::RegexBuilder::new(pattern)
+        .nest_limit(64)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .ok()
+}
+
+fn matches_field(expression: &regex::Regex, field: &str) -> Option<bool> {
+    if field.len() > 16384 || !field.is_ascii() || field.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(expression.is_match(field))
+}
+
+fn unsupported_pattern() -> Stop {
+    classified(
+        "body-unsendable",
+        Message::from(
+            "This implementation cannot check the Swagger Content-Type parameter's pattern against the generated field. The request was not sent.",
+        ),
+        crate::RefusalClass::NotSupported,
+        Remedy::implementation("Swagger Content-Type pattern"),
+    )
+}
+
 impl Declared {
+    /// A suggested change of media must be consistent with the header left
+    /// in place. An unevaluated constraint cannot establish that it is.
+    /// This is only advice. It does not change the checks used for dispatch.
+    pub(crate) fn permits_text_advice(
+        &self,
+        given: Option<openbindings::JsonRef<'_>>,
+        media: &str,
+    ) -> bool {
+        let d = &self.declaration;
+        d.get("type")
+            .is_some_and(|ty| ty.as_str() == Some("string"))
+            && d.get("pattern").is_none()
+            && d.get("format").is_none()
+            && given.is_none_or(|value| names(value, media))
+            && self.judge(Generated::Exact(media)).is_none()
+    }
+
     pub(crate) fn read(
         name: &str,
         declaration: Value,
@@ -184,6 +249,44 @@ impl Declared {
         None
     }
 
+    // Whether this implementation can evaluate the declaration does not
+    // depend on the eventual charset, multipart boundary or credentials.
+    fn pattern(&self) -> Result<Option<regex::Regex>, Stop> {
+        let d = &self.declaration;
+        let Some(pattern) = d.get("pattern") else {
+            return Ok(None);
+        };
+        if !d
+            .get("type")
+            .is_some_and(|ty| ty.as_str() == Some("string"))
+        {
+            return Err(unsupported_pattern());
+        }
+        pattern
+            .as_str()
+            .and_then(compile_pattern)
+            .map(Some)
+            .ok_or_else(unsupported_pattern)
+    }
+
+    fn check_field(&self, generated: Generated<'_>) -> Result<Option<Conflict>, Stop> {
+        if let Some(conflict) = self.judge(generated) {
+            return Ok(Some(conflict));
+        }
+        let Some(pattern) = self.pattern()? else {
+            return Ok(None);
+        };
+        let Generated::Exact(field) = generated else {
+            return Ok(None);
+        };
+        let d = &self.declaration;
+        let matched = matches_field(&pattern, field).ok_or_else(unsupported_pattern)?;
+        Ok((!matched).then(|| Conflict {
+            pointer: format!("{}/pattern", d.location().pointer),
+            said: Message::from("requires a pattern that the generated field does not match"),
+        }))
+    }
+
     /// What a refusal or a pull note says of `conflict` with `generated`: the field, the
     /// declarations that give it, and the parameter's keyword. `media` is the binding's;
     /// `keys` the declared request media types.
@@ -209,6 +312,15 @@ impl Declared {
             ),
             (None, None) => message!("which the request media {} give", keys),
         };
+        if conflict.pointer.ends_with("/pattern") {
+            return message!(
+                "For this body and media choice, the generated Content-Type {:?}, {}, does not match the pattern for header parameter {:?} at {:?}. Check the field that the selected media and body produce against this constraint (OA20-031).",
+                generated.shown(),
+                source,
+                &self.name,
+                &conflict.pointer
+            );
+        }
         message!(
             "The request body would be sent with the Content-Type {:?}, {}, but the header parameter {:?} at {:?} {}, so the two declarations cannot both be respected. The parameter chooses no format, and no other type is sent.",
             generated.shown(),
@@ -244,6 +356,14 @@ impl Declared {
         body_required: bool,
     ) -> Stop {
         let mut message = self.explain(conflict, generated, media, keys);
+        if conflict.pointer.ends_with("/pattern") {
+            return classified(
+                "body-unsendable",
+                message,
+                crate::RefusalClass::CannotBeSent,
+                Remedy::description(conflict.pointer.clone()).stated(),
+            );
+        }
         message.push(&Message::from(if body_required {
             " Change either declaration."
         } else {
@@ -267,9 +387,15 @@ impl Declared {
         keys: Message,
     ) -> Option<(String, Remedy)> {
         let generated = foreseeable(sent)?;
-        let conflict = self.judge(generated)?;
+        let conflict = self.check_field(generated).ok()??;
         let message = self.explain(&conflict, generated, media, keys);
         let message = message.fixed(" A call that sends a body through this binding refuses.");
+        if conflict.pointer.ends_with("/pattern") {
+            return Some((
+                message.into(),
+                Remedy::description(conflict.pointer).stated(),
+            ));
+        }
         Some((message.into(), Remedy::description(conflict.pointer)))
     }
 }
@@ -306,11 +432,11 @@ pub(crate) fn before_context(
     {
         return Err(declared.other(sent, native.parameter_remedy("header", Some(FIELD))));
     }
-    if let Some(conflict) = declared.judge(generated) {
+    if let Some(conflict) = declared.check_field(generated)? {
         let keys = profile.body.as_ref().map(|b| b.keys()).unwrap_or_default();
         return Err(declared.refusal(&conflict, generated, media, keys, profile.body_required));
     }
-    Ok(matches!(generated, Generated::Framed(_)))
+    Ok(matches!(generated, Generated::Framed(_)) || declared.declaration.get("pattern").is_some())
 }
 
 /// Judge the exact field a client-framed body carries in `prepared`, which is not yet sent.
@@ -327,8 +453,11 @@ pub(crate) fn after_framing(
         .iter()
         .find(|h| h.name().eq_ignore_ascii_case("content-type"))
         .and_then(|h| std::str::from_utf8(h.value()).ok());
+    if field.is_none() && declared.declaration.get("pattern").is_some() {
+        return Err(unsupported_pattern());
+    }
     if let Some(value) = field
-        && let Some(conflict) = declared.judge(Generated::Exact(value))
+        && let Some(conflict) = declared.check_field(Generated::Exact(value))?
     {
         let keys = profile.body.as_ref().map(|b| b.keys()).unwrap_or_default();
         return Err(declared.refusal(
@@ -380,8 +509,13 @@ pub(crate) fn foreseen(
         let at = format!("/input/header/{}", crate::request::pointer_token(&name));
         return Some(declared.other(sent, Remedy::binding_data(at)));
     }
-    let generated = foreseeable(sent)?;
-    let conflict = declared.judge(generated)?;
+    let Some(generated) = foreseeable(sent) else {
+        return declared.pattern().err();
+    };
+    let conflict = match declared.check_field(generated) {
+        Ok(value) => value?,
+        Err(stop) => return Some(stop),
+    };
     let required = profile.body_required;
     Some(declared.refusal(&conflict, generated, media, body.keys(), required))
 }
@@ -391,6 +525,48 @@ mod tests {
     use super::*;
     use crate::{Kind, analysis};
     use openbindings::JsonValue;
+
+    #[test]
+    fn string_patterns_use_the_actual_header_value() {
+        fn text_pattern(pattern: &str, field: &str) -> Option<bool> {
+            matches_field(&compile_pattern(pattern)?, field)
+        }
+        let text = "text/plain; charset=utf-8";
+        for (pattern, expected) in [
+            ("plain", Some(true)),
+            ("^plain", Some(false)),
+            ("^text/plain$", Some(false)),
+            ("^TEXT", Some(false)),
+            ("^text/plain; charset=utf-8$", Some(true)),
+            (r"^text\/plain", Some(true)),
+            (r"\Atext", None),
+            (r"(?i)^text", None),
+            ("(?=text)", None),
+            ("[tx]", None),
+            (r"^(text|application)/.*$", Some(true)),
+        ] {
+            assert_eq!(text_pattern(pattern, text), expected, "{pattern}");
+        }
+        assert_eq!(
+            text_pattern(r"problem\+json$", "application/problem+json"),
+            Some(true)
+        );
+        assert_eq!(text_pattern(".", &"a".repeat(16385)), None);
+        assert_eq!(text_pattern(&".".repeat(513), text), None);
+        let multipart = declared(r#"{"type":"string","pattern":"; boundary=abc$"}"#);
+        assert!(matches!(
+            multipart.check_field(Generated::Framed("multipart/form-data")),
+            Ok(None)
+        ));
+        assert!(matches!(
+            multipart.check_field(Generated::Exact("multipart/form-data; boundary=abc")),
+            Ok(None)
+        ));
+        assert!(matches!(
+            multipart.check_field(Generated::Exact("multipart/form-data; boundary=xyz")),
+            Ok(Some(_))
+        ));
+    }
 
     fn declared(parameter: &str) -> Declared {
         let value = Value::parse(parameter, dynamic_openapi_client::Limits::default()).unwrap();

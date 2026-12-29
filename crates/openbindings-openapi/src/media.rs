@@ -1749,12 +1749,43 @@ impl RequestMedia {
         if self.keys[index].media.parameter("charset").is_some() {
             return None;
         }
-        let parameters = sent.parameters().filter(|(name, _)| *name != "charset");
-        let selector = sent
-            .with_parameters(parameters.chain([("charset", "utf-8")]))?
-            .to_string();
+        let selector = sent.with_utf8()?;
         self.elect_key(Some(&selector))
             .filter(|(_, key)| *key == index)?;
+        Some(selector)
+    }
+    /// Changing only the excluded charset may select a separate declared key.
+    /// Do not infer permission from a malformed declaration or a tied match.
+    pub fn utf8_alternative(&self, sent: &Media) -> Option<String> {
+        if self.sole_malformed {
+            return None;
+        }
+        let selector = sent.with_utf8()?;
+        let (index, row) = self.selection(Some(&selector))?;
+        if row != Row::Text || self.keys[index].excluded.is_some() {
+            return None;
+        }
+        let original = self.applicable(sent).ok()??;
+        // Swagger keys share the body's schema. Across 3.x keys require
+        // the same schema and itemSchema. A form-capable range can have a
+        // resolved wire schema instead of the author's declaration.
+        if original != index && !self.swagger {
+            let comparable = |at: usize| {
+                let form = self.form(at);
+                (!form_read(&self.keys[at].media)
+                    && form.unreadable.is_none()
+                    && form.schema_issue.is_none())
+                .then_some(form.schema)
+            };
+            if !same_schema(comparable(original)?, comparable(index)?)
+                || !same_schema(
+                    self.keys[original].item_schema.as_ref(),
+                    self.keys[index].item_schema.as_ref(),
+                )
+            {
+                return None;
+            }
+        }
         Some(selector)
     }
     /// Whether the binding sends the representation pull projected under the same key.
@@ -2128,6 +2159,14 @@ impl Media {
 
     fn excluded_multipart(&self) -> bool {
         self.kind() == "multipart" && !matches!(self.subtype(), "form-data" | "*")
+    }
+
+    fn with_utf8(&self) -> Option<String> {
+        let parameters = self.parameters().filter(|(name, _)| *name != "charset");
+        Some(
+            self.with_parameters(parameters.chain([("charset", "utf-8")]))?
+                .to_string(),
+        )
     }
 
     /// Whether this is text, by the content table's row, in a charset other than UTF-8 or

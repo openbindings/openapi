@@ -2968,6 +2968,7 @@ fn content<'p>(
     invocation: Option<&BindingRequest>,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
     let request::GivenBody {
+        content_type,
         body,
         at,
         names,
@@ -3080,16 +3081,39 @@ fn content<'p>(
     let sequence =
         profile.kind == Kind::OpenApi32 && crate::sequence::Framing::of(&parsed).is_some();
     let unadvised = body.view().native_octets().is_some() || sequence;
+    let header_allows = |media: &str| {
+        profile
+            .content_type
+            .as_ref()
+            .is_none_or(|header| header.permits_text_advice(*content_type, media))
+    };
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
         let mut message = unsendable_message(sent, at, &why);
-        if !unadvised
+        // No change to a string can satisfy a charset OA31-074 excludes.
+        // Keep an earlier size or shape refusal and 3.2 framing separate.
+        if !sequence
+            && why.reason.class == Some(crate::RefusalClass::Excluded)
+            && parsed.charset_unsendable()
+        {
+            remedy = Remedy::ruled_limit("OA31-074").stated();
+            if let Some(media) = declared.utf8_alternative(&parsed)
+                && header_allows(&media)
+            {
+                remedy = Remedy::binding_data("/media").stated();
+                message.push(&message!(
+                    " The declaration permits {:?}. Set the binding's media to that type to select UTF-8.",
+                    media
+                ));
+            }
+        } else if !unadvised
             && body
                 .view()
                 .as_str()
                 .is_some_and(|text| !text.is_ascii() && text.len() <= limits.body_bytes)
             && !crate::content::unlabelled_utf8(&parsed)
             && let Some(media) = declared.utf8_text(data.media.as_deref(), &parsed)
+            && header_allows(&media)
         {
             remedy = Remedy::binding_data("/media").stated();
             message.push(&message!(
@@ -4267,6 +4291,7 @@ mod tests {
                     &request::GivenBody {
                         body: &body,
                         at: Some("/payload"),
+                        content_type: None,
                         names: Default::default(),
                         headers: Default::default(),
                     },
@@ -4372,6 +4397,7 @@ mod tests {
                 &request::GivenBody {
                     body: &request::Body::Value(value.view()),
                     at: Some("/data"),
+                    content_type: None,
                     names: Default::default(),
                     headers: Default::default(),
                 },
