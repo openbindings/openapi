@@ -2886,3 +2886,132 @@ async fn changing_the_query_key_can_only_repair_the_octet_field() {
         }
     }
 }
+
+/// A caller can supply exactly the required text and still need the binding author's help.
+/// The place of the refused value and the choices open to the caller are separate facts.
+#[tokio::test]
+async fn a_whole_query_refusal_leaves_the_authors_encoding_choice_visible() {
+    let plain = OpenApi::default();
+    let mut reasons = Vec::new();
+    for (schema, input, expected) in [
+        (json!({"type":"string", "const":"a b"}), "a b", "a%20b"),
+        (json!({"type":"string", "enum":["a#b"]}), "a#b", "a%23b"),
+        (json!({"type":"string", "const":"a%"}), "a%", "a%25"),
+    ] {
+        let mut api = whole("text/plain");
+        let p = &mut api["paths"]["/items"]["get"]["parameters"][0];
+        p["required"] = json!(true);
+        p["content"]["text/plain"]["schema"] = schema;
+        let source = sdk::source_data(&api, None);
+        let run = sdk::pull_new(&plain, KIND_32, &source).await.ok().unwrap();
+        let held: Value = serde_json_compat::from_str(&run.text()).unwrap();
+        let binding = &held["bindings"]["items.api"]["data"];
+        let given = json!({"q": input});
+        let query = format!("https://example.test/items?{expected}");
+        assert_eq!(
+            whole_call(KIND_32, &api, binding, &given).await,
+            Ok(query.clone())
+        );
+        let mut encoded = binding.clone();
+        encoded["querystringEncoded"] = json!(true);
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let request = sdk::request(KIND_32, &source, &encoded, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &[&given.to_string()]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        assert!(seen.borrow().is_empty());
+        let why = why.unwrap();
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(refusal.class(), Some(RefusalClass::CannotBeSent));
+        assert_eq!(refusal.code(), "parameter-value-unsendable");
+        assert_eq!(refusal.remedy().kind(), "input");
+        assert_eq!(refusal.remedy().target(), "/q");
+        reasons.push(refusal.to_string());
+
+        // A different source permitting encoded text still has a working choice.
+        let mut allowed = api.clone();
+        allowed["paths"]["/items"]["get"]["parameters"][0]["content"]["text/plain"]["schema"] =
+            json!({"type":"string"});
+        assert_eq!(
+            whole_call(KIND_32, &allowed, &encoded, &json!({"q":expected})).await,
+            Ok(query)
+        );
+    }
+    for reason in reasons {
+        assert!(reason.contains("querystringEncoded"), "{reason}");
+        // Experimental recovery condition only. Do not advise violating the input schema.
+        assert!(
+            reason.contains("operation")
+                && reason.contains("binding")
+                && !reason.ends_with(r#"Correct the invocation input at "/q"."#),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_encoded_query_keeps_the_refused_values_origin() {
+    // Original message byte lengths without the input pointer.
+    encoded_origin("private text", 239).await;
+    encoded_origin("private%", 232).await;
+}
+
+async fn encoded_origin(invalid: &str, ceiling: usize) {
+    const ENCODED_QUERY_EXPLANATION: &str =
+        "the binding's querystringEncoded says that it is already encoded";
+    let api = whole("text/plain");
+    let source = sdk::source_data(&api, None);
+    let native = json!({"querystring":{"q":invalid}});
+    let mapped = json!({"querystring":{"q":"a/b~c"}});
+    let member = json!({"a/b~c":invalid});
+    let constant = json!({"querystring":{"q":{"const":invalid}}});
+    let expression = json!("{'querystring': {'q': word}}");
+    for (map, given, kind, pointer) in [
+        (None, native, "input", "/querystring/q"),
+        (Some(mapped), member, "input", "/a~1b~0c"),
+        (
+            Some(constant),
+            json!({}),
+            "bindingData",
+            "/input/querystring/q/const",
+        ),
+        (
+            Some(expression),
+            json!({"word":invalid}),
+            "bindingData",
+            "/input",
+        ),
+    ] {
+        let mut data = json!({"path":"/items","method":"get","querystringEncoded":true});
+        if let Some(map) = map {
+            data["input"] = map;
+        }
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let request = sdk::request(KIND_32, &source, &data, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &[&given.to_string()]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        assert!(seen.borrow().is_empty());
+        let why = why.unwrap();
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(refusal.code(), "parameter-value-unsendable");
+        assert_eq!(refusal.class(), Some(RefusalClass::CannotBeSent));
+        assert_eq!(refusal.remedy().kind(), kind);
+        assert_eq!(refusal.remedy().target(), pointer);
+        let message = refusal.message().unwrap();
+        assert!(message.contains(ENCODED_QUERY_EXPLANATION), "{message}");
+        assert!(!message.contains(invalid), "{message}");
+        assert!(message.contains(pointer), "{message}");
+        if kind == "input" {
+            assert!(message.len() <= ceiling + pointer.len(), "{message}");
+            assert!(message.contains("review the binding"), "{message}");
+        } else {
+            assert!(!message.contains("review the binding"), "{message}");
+            if pointer == "/input" {
+                assert!(message.contains("Correct the expression"), "{message}");
+            } else {
+                assert!(message.contains("Correct binding data"), "{message}");
+            }
+        }
+    }
+}

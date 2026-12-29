@@ -1670,6 +1670,10 @@ for its octets. Some formats do their own percent-encoding, and a description do
 which. A binding with `"querystringEncoded": true` sends the content as it is, with an
 apostrophe as `%27`: `a%5B0%5D=b&c=d` gives `?a%5B0%5D=b&c=d`. Content with a space, a `#` or
 an incomplete percent escape is refused with class `cannotBeSent` (OA32-014).
+The input pointer identifies the value the adapter could not send. If the operation
+requires that exact text, ask the binding author to check whether the format already
+encodes the query. Changing `a b` to `a%20b` in the input would violate a schema
+that requires `a b`. With ordinary encoding the adapter sends that space as `%20` itself.
 
 For a `querystring` form, `querystringPartMedia` selects a member's type. A range or
 a list of types that write different representations requires a choice (OA32-014,
@@ -2493,9 +2497,12 @@ A path `id` stays `id` and a
 query `id` becomes `query_id` (then `query_id_2` should that be taken too); a parameter is
 never renamed because of another's qualified name. A declared request body is the member
 `payload`, required when the Request Body Object is, and a parameter named `payload` is
-qualified beside it. A required parameter whose schema admits exactly one value, a
-`const` (3.1) or an `enum` of one item, is no member: its slot is that constant, as an
-`api-version` usually is, when a call would send it: one a call would refuse, such as
+qualified beside it. A whole query declared with `content` remains a caller input
+even when its text schema permits only one string. For a required parameter that
+takes its value from the caller and declares its schema at the parameter level,
+pull can fill the slot with a constant. A `const` (3.1 or 3.2) or a single-item
+`enum` supplies the constant if a call could send that value.
+An example is a fixed `api-version`. A value a call would refuse, such as
 `null` for a required parameter or an empty string for a path parameter, stays a member,
 and so does every constant of a schema in a dialect this implementation does not read.
 The `parameter-bound-as-constant` disclosure names each required parameter the binding
@@ -2679,9 +2686,10 @@ when a string output cannot carry the full success schema (a plain string alone 
 warning), or when a media range leaves the output open;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for each
 parameter left out because its value could not be sent, naming it, with `details` holding
-its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose
-one admitted value a call would refuse, such as `null` or an empty path segment, kept as a
-member rather than a constant; `parameter-range-reading` for each parameter whose content
+its `in`, `name` and rule. For a required parameter whose parameter-level schema allows
+only a value a call would refuse, such as `null` or an empty path segment,
+`parameter-constant-unsendable` explains why the value stays a member.
+Other disclosures include `parameter-range-reading` for each parameter whose content
 range is read as `text/plain`; `cookie-header-placement` for a header parameter named
 `Cookie`, whose value goes first in the field; `content-coding-values` for a
 `Content-Encoding` parameter, which must be `gzip` or `identity` with text, JSON or form
