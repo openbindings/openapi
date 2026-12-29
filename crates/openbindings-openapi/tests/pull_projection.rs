@@ -8149,3 +8149,98 @@ async fn aliases_do_not_turn_a_fixed_query_value_into_a_caller_choice() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+fn with_aliases(mut schema: Value, depth: usize) -> (Value, Value) {
+    let mut aliases = json!({});
+    for index in 0..depth {
+        let name = format!("Item{index}");
+        aliases[&name] = schema;
+        schema = json!({"$ref":format!("#/components/schemas/{name}")});
+    }
+    (schema, aliases)
+}
+
+#[tokio::test]
+async fn references_preserve_required_whole_query_media_choices() {
+    let mut failures = Vec::new();
+    for depth in [0, 1, 31, 32, 33, 40] {
+        for (required, member, media) in [
+            (true, true, "text/*"),
+            (false, true, "text/*"),
+            (true, false, "text/*"),
+            (true, true, "text/plain"),
+        ] {
+            let mut terminal = json!({"type":"object","properties":{"area":{"type":"string"}}});
+            if member {
+                terminal["required"] = json!(["area"]);
+            }
+            let (schema, aliases) = with_aliases(terminal, depth);
+            let api = json!({"openapi":"3.2.1","info":{"title":"Lookup","version":"1"},
+                "servers":[{"url":"https://example.test"}],"components":{"schemas":aliases},
+                "paths":{"/work":{"get":{"operationId":"work","parameters":[{
+                    "in":"querystring","name":"filter","required":required,
+                    "content":{"application/x-www-form-urlencoded":{"encoding":{"area":{"contentType":media}},"schema":schema}}
+                }],"responses":{"204":{"description":"done"}}}}}});
+            let result = sdk::result_json(
+                &sdk::pulled(&OpenApi::default(), KIND_32, &sdk::source_data(&api, None)).await,
+            );
+            let offered = result["additions"]["bindings"]["work.api"].is_object();
+            let needs_choice = media == "text/*";
+            if offered == (required && member && needs_choice)
+                || result["report"]
+                    .to_string()
+                    .contains("/querystringPartMedia/area")
+                    != needs_choice
+            {
+                failures.push(format!("{depth} {required} {member} {media} {result}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn describe_only_actual_text_constraints_through_references() {
+    let mut failures = Vec::new();
+    for depth in [0, 1, 31, 32, 33, 40] {
+        for restricted in [false, true] {
+            let mut terminal = json!({"type":"string"});
+            if restricted {
+                terminal["minLength"] = json!(1);
+            }
+            let (schema, aliases) = with_aliases(terminal, depth);
+            let content = json!({"text/plain":{"schema":schema}});
+            let api = json!({"openapi":"3.0.4","info":{"title":"Text","version":"1"},
+                "servers":[{"url":"https://example.test"}],"components":{"schemas":aliases},
+                "paths":{"/work":{"post":{"operationId":"work","requestBody":{"required":true,"content":content},
+                "responses":{"200":{"description":"done","content":content}}}}}});
+            let result = sdk::result_json(
+                &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&api, None)).await,
+            );
+            let losses = result["report"]["added"][0]["lossy"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let operation = &result["additions"]["operations"]["work"];
+            let pointer = if depth == 0 {
+                "/paths/~1work/post/requestBody/content/text~1plain/schema/minLength"
+            } else {
+                "/components/schemas/Item0/minLength"
+            };
+            if operation["input"]["properties"]["payload"]["type"] != "string"
+                || operation["output"]["type"] != "string"
+                || losses.len() != if restricted { 2 } else { 0 }
+                || restricted
+                    && (!losses.iter().any(|e| {
+                        e["details"]["declaration"] == pointer
+                            && e["reasonCode"] == "openbindings.openapi.schema-not-projected"
+                    }) || !losses.iter().any(|e| {
+                        e["reasonCode"] == "openbindings.openapi.response-schema-not-projected"
+                    }))
+            {
+                failures.push(format!("{depth} {restricted} {result}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
