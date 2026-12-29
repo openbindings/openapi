@@ -313,7 +313,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "The output does not carry the full success schema because the response is read as a string or its media allows several interpretations."
+            "The response is read as a string or its media allows several interpretations. The output can omit constraints if a schema is declared."
         }
         SEQUENCE_LOSS => {
             "Each output value is one record of the sequential success response, so the output leaves out what the response schema says of the whole sequence."
@@ -1971,28 +1971,47 @@ impl<'a> Projector<'a> {
         self.target(handle)
     }
 
-    /// Whether a schema's `required` names this member, through the references it starts with.
+    /// Look for an unconditional `required` at the same instance. A conjunct
+    /// applies to this object too. A property, alternative or conditional
+    /// branch does not by itself prove the member is needed.
     fn requires_member(&mut self, schema: &Value, name: &str) -> Result<bool, Error> {
-        let Some(mut handle) = self.handle(schema) else {
+        let Some(root) = self.handle(schema) else {
             return Ok(false);
         };
+        let mut todo = vec![root];
         let mut seen = BTreeSet::new();
-        while handle.keywords_supported() {
+        while let Some(handle) = todo.pop() {
             check(self.control)?;
+            if !handle.keywords_supported() {
+                continue;
+            }
             let value = handle.authored();
+            let resource = self.resource(&handle);
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            if !seen.insert((resource, value.source_context().id, offset)) {
+                continue;
+            }
             let reference = value.get("$ref").is_some();
-            if !(reference && self.kind.draft4_subset())
-                && crate::form::requires_member(Some(&value), name)
-            {
-                return Ok(true);
+            if !(reference && self.kind.draft4_subset()) {
+                if crate::form::requires_member(Some(&value), name) {
+                    return Ok(true);
+                }
+                if let Some(all) = value.get("allOf") {
+                    for part in all.elements().into_iter().flatten() {
+                        check(self.control)?;
+                        self.charge(1)?;
+                        if let Some(child) = self.handle_at(resource, &part) {
+                            todo.push(child);
+                        }
+                    }
+                }
             }
-            if !reference {
-                break;
+            if reference {
+                self.charge(1)?;
+                if let Some(target) = self.target(&handle)? {
+                    todo.push(target);
+                }
             }
-            let Some(target) = self.next_alias(&handle, &mut seen)? else {
-                break;
-            };
-            handle = target;
         }
         Ok(false)
     }
