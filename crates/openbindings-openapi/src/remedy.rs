@@ -9,6 +9,7 @@ pub struct Remedy {
     kind: Kind,
     target: Cow<'static, str>,
     stated: bool,
+    shortened: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,7 +33,7 @@ enum Kind {
 macro_rules! remedies {
     ($($name:ident: $kind:ident),+ $(,)?) => {
         $(pub(crate) fn $name(target: impl Into<Cow<'static, str>>) -> Self {
-            Self { kind: Kind::$kind, target: target.into(), stated: false }
+            Self { kind: Kind::$kind, target: target.into(), stated: false, shortened: false }
         })+
     };
 }
@@ -61,6 +62,7 @@ impl Remedy {
             kind: Kind::Description,
             target,
             stated: false,
+            shortened: false,
         }
     }
 
@@ -69,6 +71,7 @@ impl Remedy {
             kind: Kind::Resource,
             target: Cow::Owned(crate::needs::without_userinfo(uri.as_ref())),
             stated: false,
+            shortened: false,
         }
     }
 
@@ -100,7 +103,8 @@ impl Remedy {
     }
 
     pub(crate) fn mask_target(&mut self, sensitive: impl Fn(&str) -> bool) {
-        while sensitive(&self.target) {
+        while !self.target.is_empty() && sensitive(&self.target) {
+            self.shortened = true;
             // Keep the closest addressable ancestor that does not identify the credential.
             let Some((parent, _)) = self.target.rsplit_once('/') else {
                 self.target = Cow::Borrowed("");
@@ -110,9 +114,18 @@ impl Remedy {
         }
     }
 
-    /// The member, resource, setting, or feature to act on. A pointer into the context is exact, so
-    /// that the host can set the value there. A scheme's name in it can then be a URI with userinfo
-    /// (OA32-022), which no message shows.
+    /// Whether protecting a credential shortened the target to an
+    /// ancestor. A shortened pointer locates a containing object only.
+    /// Do not replace the value at that pointer to repair a member.
+    /// Display-only URI redaction does not change a context pointer.
+    pub fn target_was_shortened(&self) -> bool {
+        self.shortened
+    }
+
+    /// The member, resource, setting, or feature to act on. A context
+    /// pointer is exact unless [Self::target_was_shortened] is true.
+    /// Its scheme name can be a URI with userinfo (OA32-022), so show
+    /// the message to a person instead of displaying the raw pointer.
     pub fn target(&self) -> &str {
         &self.target
     }

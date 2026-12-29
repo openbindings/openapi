@@ -228,6 +228,28 @@ mod tests {
     }
 
     #[test]
+    fn a_protected_member_and_its_group_can_have_the_same_visible_pointer() {
+        for group in ["/credentials/origin", "/credentials", ""] {
+            let exact = Remedy::context(group);
+            let mut protected = Refusal::new(
+                "credential-unsendable",
+                "Cannot send.".into(),
+                Remedy::context(format!("{group}/private")),
+            );
+            protected.mask_values(|text| text.contains("private"));
+            let mut copied = protected.clone();
+            copied.mask_values(|_| false);
+            assert_eq!(copied.remedy().target(), exact.target());
+            assert!(!exact.target_was_shortened());
+            assert!(copied.remedy().target_was_shortened());
+            assert!(!format!("{copied:?}").contains("private"));
+        }
+        let mut root = Remedy::context("");
+        root.mask_target(|_| true);
+        assert!(!root.target_was_shortened());
+    }
+
+    #[test]
     fn a_denied_source_refuses_only_a_live_call() {
         use crate::diagnostics::Code;
         // A budget error of the kind `bound()` passes on, and the error `ReadOnly::target`
