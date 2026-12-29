@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Use the SDK at `1db9df70` in the adapter, examples and Worker harness. When a caller has to
+  choose among bindings, the SDK's own operation invoker lists every candidate, however many
+  there are. A call or preflight whose error is longer than `max_error_bytes` still ends with
+  `ERR_EXECUTION_FAILED`. `Invocation::with_selected_binding` ignores an empty string.
+
 - Use the SDK at `8ae66caf` in the adapter, examples and Worker harness. An invocation now
   reports that input is closed before any output committed after it. The adapter lets that
   report go out before the first record of a response, so it still reads no record ahead of
