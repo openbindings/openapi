@@ -94,6 +94,17 @@ fn names(given: openbindings::JsonRef<'_>, sent: &str) -> bool {
 }
 
 impl Declared {
+    /// Would a media-only repair for text contradict this parameter or the
+    /// value the request already gives it? Use the same checks as before_context.
+    pub(crate) fn conflicts_with_text(
+        &self,
+        given: Option<openbindings::JsonRef<'_>>,
+        media: &str,
+    ) -> bool {
+        given.is_some_and(|value| !names(value, media))
+            || self.judge(Generated::Exact(media)).is_some()
+    }
+
     pub(crate) fn read(
         name: &str,
         declaration: Value,

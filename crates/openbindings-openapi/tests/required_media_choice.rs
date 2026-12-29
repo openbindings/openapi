@@ -752,3 +752,57 @@ async fn an_unsupported_form_schema_is_not_an_input_error() {
         assert_eq!(wires[0].body, None, "{version}");
     }
 }
+
+/// A Swagger Content-Type parameter can rule out an otherwise selectable text key.
+/// Follow the suggestion when it is usable and count the actual request.
+#[tokio::test]
+async fn a_charset_repair_respects_the_effective_content_type() {
+    const ISO: &str = "text/plain; charset=iso-8859-1";
+    const UTF: &str = "text/plain; charset=utf-8";
+    const JSON: &str = "application/json";
+    const BODY: &str = r#"{"body":"abc"}"#;
+    let target = |media, header: Value| {
+        let mut api = description("2.0", "post", &[ISO, UTF, JSON], true, Ask::Nothing);
+        let parameters = &mut api["paths"]["/items"]["post"]["parameters"];
+        parameters[0]["schema"] = json!({"type":"string"});
+        parameters.as_array_mut().unwrap().push(header);
+        bind(KIND_20, api, "post", false, Some(media))
+    };
+    let restricted =
+        json!({"name":"Content-Type","in":"header","type":"string","enum":[ISO, JSON]});
+    let open = json!({"name":"content-TYPE","in":"header","type":"string","enum":[ISO, UTF]});
+    let input = json!({"body":"abc","header":{"content-TYPE":ISO}}).to_string();
+    for (header, constant, value) in [
+        (restricted.clone(), false, BODY),
+        (open.clone(), false, input.as_str()),
+        (open.clone(), true, "{}"),
+    ] {
+        let request = |media| {
+            let mut choice = target(media, header.clone());
+            if constant {
+                choice.binding["input"] =
+                    json!({"body":{"const":"abc"},"header":{"content-TYPE":{"const":ISO}}});
+            }
+            choice.request(None)
+        };
+        let why = refused("blocked", request(ISO), Some(value)).await;
+        assert_eq!(why.0, UNSENDABLE);
+        assert_eq!(why.1, Some(RefusalClass::Excluded));
+        assert_eq!((why.2.as_str(), why.3.as_str()), ("ruledLimit", "OA31-074"));
+        assert!(!why.4.unwrap().contains("to select UTF-8"));
+        refused("header conflict", request(UTF), Some(value)).await;
+    }
+    let why = refused(
+        "usable",
+        target(ISO, open.clone()).request(None),
+        Some(BODY),
+    )
+    .await;
+    assert_eq!((why.2.as_str(), why.3.as_str()), ("bindingData", "/media"));
+    assert!(why.4.unwrap().contains(UTF));
+    for (media, header) in [(UTF, open), (JSON, restricted)] {
+        let wires = sent("allowed", target(media, header).request(None), BODY).await;
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].header("content-type"), Some(media));
+    }
+}
