@@ -2655,8 +2655,8 @@ the kinds read the request by each value's own JSON type and a response by its m
 
 Other disclosures, each once per addition unless it says otherwise: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
-when a success response declares a schema for content that reaches the caller as a string,
-or under a media range;
+when a string output cannot carry the full success schema (a plain string alone needs no
+warning), or when a media range leaves the output open;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for each
 parameter left out because its value could not be sent, naming it, with `details` holding
 its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose

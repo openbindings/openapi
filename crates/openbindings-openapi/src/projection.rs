@@ -313,7 +313,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "The success response is a string, or its media can be read in more than one way, so the output stays open."
+            "The output does not carry the full success schema because the response is read as a string or its media allows several interpretations."
         }
         SEQUENCE_LOSS => {
             "Each output value is one record of the sequential success response, so the output leaves out what the response schema says of the whole sequence."
