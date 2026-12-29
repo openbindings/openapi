@@ -555,6 +555,41 @@ async fn cancelled_after_the_first(host: &Host) -> (Vec<String>, Result<(), Stri
 }
 
 #[tokio::test]
+async fn the_closed_input_is_reported_before_the_first_event_and_no_event_is_read_ahead() {
+    // The host has both events ready at once, offered as they arrive or retained whole.
+    for observe in [true, false] {
+        let host = Host::new(200, &[b"data: a\n\n", b"data: b\n\n"], observe);
+        let provider = OpenApi::default().with_transport(host.clone());
+        let (mut input, mut output) = provider
+            .invoke(request(None), CancellationToken::new())
+            .unwrap()
+            .split();
+        input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+        input.close();
+        let first = output.next().await;
+        assert!(
+            matches!(first, Some(OutputEvent::InputClosed)),
+            "{observe}: {first:?}"
+        );
+        let mut values = vec![];
+        loop {
+            match output.next().await {
+                Some(OutputEvent::Output(value)) => {
+                    values.push(value.text().into_owned());
+                    if observe {
+                        // The host offers an event only once the caller asks for it.
+                        assert_eq!(host.offers.get(), values.len());
+                    }
+                }
+                Some(OutputEvent::Complete) => break,
+                other => panic!("{observe}: {other:?}"),
+            }
+        }
+        assert_eq!(values, texts(&[r#"{"data":"a"}"#, r#"{"data":"b"}"#]));
+    }
+}
+
+#[tokio::test]
 async fn cancelling_while_events_arrive_ends_the_call() {
     // The host holds its second chunk until a gate that never opens: only cancellation ends
     // the call, and the host's exchange is cancelled with it.

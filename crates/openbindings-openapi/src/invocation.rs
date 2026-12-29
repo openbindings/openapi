@@ -1169,6 +1169,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         assert!(!this.done, "polled completed adapter job");
+        let mut closed_input = false;
         let result = loop {
             if Pin::new(&mut this.control).poll(cx).is_ready() {
                 this.cancellation.cancel();
@@ -1218,6 +1219,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 }
                 this.plan = Some(plan);
                 this.send(prepared);
+                closed_input = true;
             }
             this.watch(cx);
             if let Some(forwarding) = &mut this.forwarding {
@@ -1237,6 +1239,13 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
+            }
+            // The SDK reports the closed input before a record committed in the same poll.
+            // The caller's next read would poll this call again with that record still
+            // queued, and keep it one record ahead of the caller. Let the report go first.
+            if closed_input && this.sequence.is_some() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
             // Once the host ended the exchange, no further record is read.
             if this.sequence.is_some() && this.ended.is_none() {
