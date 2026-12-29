@@ -3083,7 +3083,21 @@ fn content<'p>(
     let unsendable = |why: crate::content::Unsendable| {
         let mut remedy = body_remedy(at, &why);
         let mut message = unsendable_message(sent, at, &why);
-        if !unadvised
+        // No change to a string can satisfy a charset OA31-074 excludes.
+        // Keep an earlier size or shape refusal and 3.2 framing separate.
+        if !sequence
+            && why.reason.class == Some(crate::RefusalClass::Excluded)
+            && parsed.charset_unsendable()
+        {
+            remedy = Remedy::ruled_limit("OA31-074").stated();
+            if let Some(media) = declared.utf8_alternative(&parsed) {
+                remedy = Remedy::binding_data("/media").stated();
+                message.push(&message!(
+                    " The declaration permits {:?}. Set the binding's media to that type to select UTF-8.",
+                    media
+                ));
+            }
+        } else if !unadvised
             && body
                 .view()
                 .as_str()

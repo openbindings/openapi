@@ -602,3 +602,73 @@ async fn a_cancelled_preflight_keeps_its_answer() {
         }
     }
 }
+
+/// A required body cannot be omitted to get around a charset exclusion. An
+/// author may still have a declared alternative that takes the same text.
+#[tokio::test]
+async fn an_excluded_body_charset_cannot_be_repaired_by_changing_the_text() {
+    const ISO: &str = "text/plain; charset=iso-8859-1";
+    const UTF: &str = "text/plain; charset=utf-8";
+    const ASCII: &str = "text/plain; charset=us-ascii";
+    for (kind, version) in EDITIONS {
+        let body = |keys: &[&str], mapped, media| {
+            let api = description(version, "post", keys, true, Ask::Nothing);
+            bind(kind, api, "post", mapped, media)
+        };
+        let fixed = body(&[ISO], false, None);
+        let mapped = body(&[ISO], true, None);
+        let mut literal = body(&[ISO], false, None);
+        literal.binding["input"] = json!({"body":{"const":"abc"}});
+        let different = body(
+            &[ISO, "text/plain; version=3; charset=utf-8"],
+            false,
+            Some(ISO),
+        );
+        for (target, input) in [
+            (&fixed, r#"{"body":"abc"}"#),
+            (&fixed, r#"{"body":""}"#),
+            (&fixed, r#"{"body":"résumé"}"#),
+            (&mapped, r#"{"payload":"abc"}"#),
+            (&literal, "{}"),
+            (&different, r#"{"body":"abc"}"#),
+        ] {
+            let why = refused(version, target.request(None), Some(input)).await;
+            assert_eq!(why.0, UNSENDABLE, "{version}");
+            assert_eq!(why.1, Some(RefusalClass::Excluded), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("ruledLimit", "OA31-074"),
+                "{version}"
+            );
+        }
+        for keys in [&[ISO, UTF][..], &["text/*"][..]] {
+            let input = r#"{"body":"abc"}"#;
+            let choice = body(keys, false, Some(ISO));
+            let why = refused(version, choice.request(None), Some(input)).await;
+            assert_eq!(why.0, UNSENDABLE, "{version}");
+            assert_eq!(why.1, Some(RefusalClass::Excluded), "{version}");
+            assert_eq!(
+                (why.2.as_str(), why.3.as_str()),
+                ("bindingData", "/media"),
+                "{version}"
+            );
+            assert!(why.4.unwrap().contains(UTF), "{version}");
+            let alternate = body(keys, false, Some(UTF));
+            let wires = sent(version, alternate.request(None), input).await;
+            assert_eq!(wires.len(), 1, "{version}");
+            assert_eq!(wires[0].header("content-type"), Some(UTF), "{version}");
+            assert_eq!(wires[0].body.as_deref(), Some("abc"), "{version}");
+        }
+        let ascii = body(&[ASCII], false, None);
+        let why = refused(version, ascii.request(None), Some(r#"{"body":"résumé"}"#)).await;
+        assert_eq!(why.1, Some(RefusalClass::CannotBeSent), "{version}");
+        assert_eq!(
+            (why.2.as_str(), why.3.as_str()),
+            ("input", "/body"),
+            "{version}"
+        );
+        let wires = sent(version, ascii.request(None), r#"{"body":"abc"}"#).await;
+        assert_eq!(wires.len(), 1, "{version}");
+        assert_eq!(wires[0].body.as_deref(), Some("abc"), "{version}");
+    }
+}
