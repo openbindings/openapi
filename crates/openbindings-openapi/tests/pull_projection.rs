@@ -8640,3 +8640,51 @@ async fn a_reference_sibling_only_controls_the_dialects_that_read_it() {
         }
     }
 }
+
+#[tokio::test]
+async fn embedded_resources_keep_their_own_dialect_during_projection() {
+    for (kind, edition) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut paths = serde_json_compat::Map::new();
+        for (name, dialect) in [
+            ("opaque", "https://example.test/unrecognized"),
+            ("known", "https://json-schema.org/draft/2020-12/schema"),
+        ] {
+            let schema = |side: &str| {
+                json!({
+                    "type":"object","required":["id"],"properties":{"id":{
+                        "$id":format!("https://example.test/{name}/{side}"),
+                        "$schema":dialect,"type":"integer","default":72
+                    }}
+                })
+            };
+            paths.insert(format!("/{name}"), json!({"post":{"operationId":name,
+                "requestBody":{"required":true,"content":{"application/json":{"schema":schema("input")}}},
+                "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema("output")}}}}}}));
+        }
+        let source = json!({"openapi":edition,"info":{"title":"Dialects","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for name in ["known", "opaque"] {
+            let op = offer.operation(name);
+            for schema in [&op["input"]["properties"]["payload"], &op["output"]] {
+                assert_eq!(schema["required"], json!(["id"]), "{edition} {name}");
+                let id = &schema["properties"]["id"];
+                if name == "known" {
+                    assert_eq!(id["type"], "integer");
+                    assert_eq!(id["default"], 72);
+                } else {
+                    assert_eq!(id, &json!({}), "{edition} {schema}");
+                }
+            }
+        }
+        assert!(!offer.losses("opaque").is_empty());
+    }
+}
