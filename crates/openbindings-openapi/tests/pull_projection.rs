@@ -8244,3 +8244,86 @@ async fn describe_only_actual_text_constraints_through_references() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[tokio::test]
+async fn an_unrecognized_dialect_does_not_supply_directional_annotations() {
+    let mut failures = Vec::new();
+    for (kind, edition) in [(KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let mut components = serde_json_compat::Map::new();
+        let mut paths = serde_json_compat::Map::new();
+        let mut cases = Vec::new();
+        for (label, terminal) in [
+            (
+                "opaqueRead",
+                json!({"$schema":"https://example.test/unrecognized","readOnly":true}),
+            ),
+            (
+                "opaqueWrite",
+                json!({"$schema":"https://example.test/unrecognized","writeOnly":true}),
+            ),
+            (
+                "read",
+                json!({"$schema":"https://example.test/unrecognized","writeOnly":true}),
+            ),
+            (
+                "write",
+                json!({"$schema":"https://example.test/unrecognized","readOnly":true}),
+            ),
+        ] {
+            let mut property = terminal;
+            for depth in 0..=40 {
+                let name = format!("{label}{depth}");
+                if matches!(depth, 1 | 32 | 40) {
+                    // The referring schema still has its own, understood dialect.
+                    let mut property = property.clone();
+                    match label {
+                        "read" => property["readOnly"] = json!(true),
+                        "write" => property["writeOnly"] = json!(true),
+                        _ => {}
+                    }
+                    let schema = json!({"type":"object","properties":{"id":property,"text":{"type":"string"}},"required":["id","text"]});
+                    paths.insert(format!("/{name}"), json!({"post":{"operationId":name,
+                        "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}));
+                    cases.push((name, label));
+                }
+                let key = format!("{label}At{depth}");
+                components.insert(key.clone(), property);
+                property = json!({"$ref":format!("#/components/schemas/{key}")});
+            }
+        }
+        let source = json!({"openapi":edition,"info":{"title":"Chain","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":paths,
+            "components":{"schemas":components}});
+        let result = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&source, Some("https://example.test/openapi.json")),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let offer = Offer::new(&result);
+        for (name, label) in cases {
+            let op = offer.operation(&name);
+            for (side, schema, optional) in [
+                (
+                    "input",
+                    &op["input"]["properties"]["payload"],
+                    label == "read",
+                ),
+                ("output", &op["output"], label == "write"),
+            ] {
+                let expected = if optional {
+                    json!(["text"])
+                } else {
+                    json!(["id", "text"])
+                };
+                if schema["required"] != expected {
+                    failures.push(format!("{edition} {name} {side} {}", schema["required"]));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
