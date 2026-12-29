@@ -1556,7 +1556,7 @@ pub(crate) fn admit(
             crate::Remedy::source_data("/document"),
         ));
     };
-    // The kinds follow at most 20 redirects; a lower host setting still applies. Every
+    // This adapter follows at most 20 redirects. A lower host setting applies. Every
     // request prepared from this document, and every hop it leads to, keeps this limit.
     let mut limits = options.description_limits();
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
