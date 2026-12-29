@@ -862,24 +862,72 @@ impl<'a> Native<'a> {
             if !all_known {
                 return Ok(());
             }
-            // Different fields can each require a multipart boundary.
-            // One such field rules out exactly the logins requiring it.
-            let mut blocked = BTreeSet::new();
+            // No answer can supply an omitted binding choice or give a
+            // URL field a multipart boundary. Count only definite obstacles
+            // and only against the alternatives that need this field.
+            let mut excluded = BTreeSet::new();
+            let mut missing = BTreeMap::new();
             for (name, indices) in required_by {
                 reading.active()?;
-                if indices.len() != choices.len()
-                    && form.excludes_multipart_key(name, parts, reading)?
-                {
-                    for i in indices {
-                        reading.active()?;
-                        blocked.insert(i);
+                if indices.len() == choices.len() {
+                    continue;
+                }
+                if !form.excludes_multipart_key(name, parts, reading)? {
+                    if crate::binding::part_choice(parts, name).is_some() {
+                        continue;
+                    }
+                    let choice = form.check_open_choice(name, true, reading);
+                    reading.active()?;
+                    match choice {
+                        Err(Stop::Refused(reason))
+                            if reason.class() == Some(RefusalClass::CannotBeSent)
+                                && reason.remedy().kind() == "bindingData" =>
+                        {
+                            for i in indices {
+                                reading.active()?;
+                                missing.entry(i).or_insert(name);
+                            }
+                            continue;
+                        }
+                        Err(ended @ Stop::Ended(_)) => return Err(ended),
+                        _ => continue,
                     }
                 }
+                for i in indices {
+                    reading.active()?;
+                    excluded.insert(i);
+                }
             }
-            if blocked.len() == choices.len() {
+            // Report a field for an alternative that does not also need
+            // a boundary. A different alternative may need a different field.
+            let mut field = None;
+            for i in choices {
+                reading.active()?;
+                if !excluded.contains(i) {
+                    let Some(&name) = missing.get(i) else {
+                        return Ok(());
+                    };
+                    // A change in security declaration order does not
+                    // change the available repairs.
+                    field = Some(field.map_or(name, |other| std::cmp::min(name, other)));
+                }
+            }
+            if let Some(name) = field {
+                let (_, remedy) = crate::form::query_part_media_required(name);
                 return Err(crate::stop::classified(
                     "body-unsendable",
-                    "Every security alternative needs a multipart field in the whole query. A URL-encoded field cannot declare a multipart boundary (OA32-030).".into(),
+                    message!(
+                        "No security alternative can supply the whole query as declared. For an alternative using member {:?}, choose its media type in querystringPartMedia (OA32-014, OA31-078). This client may still be unable to apply the choice to an API key.",
+                        name
+                    ),
+                    RefusalClass::CannotBeSent,
+                    remedy,
+                ));
+            }
+            if excluded.len() == choices.len() {
+                return Err(crate::stop::classified(
+                    "body-unsendable",
+                    "With the declared or selected media types, every security alternative needs a multipart field in the whole query. A URL-encoded field cannot declare a multipart boundary (OA32-030).".into(),
                     RefusalClass::Excluded,
                     Remedy::ruled_limit("OA32-026"),
                 ));
@@ -927,6 +975,9 @@ impl<'a> Native<'a> {
         use crate::form::QueryShape;
         if crate::binding::part_choice(parts, name).is_some_and(|choice| choice.nested()) {
             return Err(crate::form::query_nested_form(name));
+        }
+        if crate::binding::part_choice(parts, name).is_none() {
+            form.check_open_choice(name, true, reading)?;
         }
         let Some(shape) = form.missing_shape(name, parts, reading)? else {
             return Ok(());
@@ -1749,18 +1800,7 @@ pub(crate) fn parameter_fields(
         if let Some(parts) = query_parts {
             crate::form::check_choices(query.view(), false, parts)?;
         }
-        if let Some((name, _)) = query.open_members(query_parts).find(|(name, _)| {
-            // A null is left out of a form, whatever its type (OA31-080).
-            value.get(name).is_some_and(|v| v.kind() != JsonKind::Null)
-        }) {
-            let (message, remedy) = crate::form::query_part_media_required(name);
-            return Err(crate::stop::classified(
-                "body-unsendable",
-                message,
-                crate::RefusalClass::CannotBeSent,
-                remedy,
-            ));
-        }
+        query.check_direct_choices(*value, query_parts, reading)?;
         let problem = query.misgiven(*value, query_parts, reading);
         reading.active()?;
         if let Some((member, why)) = problem {
@@ -1774,7 +1814,9 @@ pub(crate) fn parameter_fields(
                 ),
                 why.class,
                 match why.remedy {
-                    Some(choice) if choice.kind() == "bindingData" => *choice,
+                    Some(choice) if matches!(choice.kind(), "bindingData" | "implementation") => {
+                        *choice
+                    }
                     Some(stated) if stated.is_stated() => remedy.stated(),
                     _ => remedy,
                 },

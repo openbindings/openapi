@@ -296,6 +296,148 @@ impl WholeQuery {
         matches!(self.shape(name, parts), Some(QueryShape::Sequence))
     }
 
+    /// A concrete list of ordinary string writers. OA31-078 compares
+    /// representations. OA31-085 makes even a JSON field carry the
+    /// encoded text verbatim when its string has an applicable coding.
+    pub fn same_string_writer(&self, name: &str, coded: bool) -> bool {
+        let Some(entry) = self.encoding.as_ref().and_then(|e| e.get(name)) else {
+            return false;
+        };
+        if self.view().rules(false).styled(Some(&entry)) {
+            return false;
+        }
+        let Some(declared) = entry.get("contentType") else {
+            return false;
+        };
+        let Some(text) = declared.as_str() else {
+            return false;
+        };
+        let types = media::list(text);
+        types.len() > 1
+            && types.iter().all(|t| {
+                Media::parse(t).is_some_and(|m| {
+                    m.concrete()
+                        && !m.defective()
+                        && !m.sequential()
+                        && !m.is("application", "linkset")
+                        && m.kind() != "multipart"
+                        && (matches!(m.row(), media::Row::Text | media::Row::Json)
+                            || (coded && matches!(m.row(), media::Row::Other)))
+                        && (m.row() == media::Row::Json
+                            || m.parameter("charset").is_none_or(|s| s == "utf-8"))
+                })
+            })
+            && (coded || !choice_required(&types, false))
+    }
+
+    /// A pull may not have proposed a choice for types on the same
+    /// ordinary row. Check their framing here too, without inferring a
+    /// selection from the supplied member.
+    pub fn check_direct_choices(
+        &self,
+        value: JsonRef<'_>,
+        parts: Option<JsonRef<'_>>,
+        reading: &mut QueryRead<'_>,
+    ) -> Result<(), Stop> {
+        if let Some(entries) = self.encoding.as_ref().and_then(Value::members) {
+            for (name, _) in entries {
+                reading.active()?;
+                // A null is left out of a form (OA31-080).
+                if value.get(name).is_some_and(|v| v.kind() != JsonKind::Null)
+                    && part_choice(parts, name).is_none_or(|choice| choice.media().is_none())
+                {
+                    self.check_open_choice(name, false, reading)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A key may arrive after parameter preparation. Never infer a
+    /// selection from the key or from a sample value.
+    pub fn check_open_choice(
+        &self,
+        name: &str,
+        key: bool,
+        reading: &mut QueryRead<'_>,
+    ) -> Result<(), Stop> {
+        let Some(entry) = self.encoding.as_ref().and_then(|e| e.get(name)) else {
+            return Ok(());
+        };
+        if self.view().rules(false).styled(Some(&entry)) {
+            return Ok(());
+        }
+        let Some(declared) = entry.get("contentType") else {
+            return Ok(());
+        };
+        let Some(text) = declared.as_str() else {
+            return Ok(());
+        };
+        let types = media::list(text);
+        if key
+            && types
+                .iter()
+                .any(|t| Media::parse(t).is_some_and(|m| m.range()))
+        {
+            return Err(query_key_media_required(name, None));
+        }
+        let special = different_query_shapes(&types);
+        let distinct_rows = choice_required(&types, false);
+        if !special && !distinct_rows {
+            return Ok(());
+        }
+        let ordinary = self.same_string_writer(name, true);
+        // A scalar and each of the array items may have different
+        // annotations. Compare whole-query representations before the key
+        // can bypass the shape check on account of its own coding.
+        if ordinary || special {
+            use crate::form_schema::coding::QueryCoding;
+            let coded =
+                reading
+                    .reader
+                    .query_text_only(self.schema.as_ref(), name, &mut reading.work);
+            reading.active()?;
+            match coded {
+                Ok(Some(QueryCoding::Encoded)) if key || !distinct_rows => return Ok(()),
+                Ok(Some(QueryCoding::Encoded)) => return Err(unsupported_query_list(name, true)),
+                Ok(Some(
+                    QueryCoding::PlainString
+                    | QueryCoding::IncludesPlainValues { plain_scalar: true },
+                )) if key && ordinary && client_distinguishes_plain_key(&types) => {
+                    return Err(query_key_media_required(name, None));
+                }
+                Ok(Some(QueryCoding::PlainString | QueryCoding::IncludesPlainValues { .. })) => (),
+                Ok(None) => {
+                    return Err(crate::stop::classified(
+                        "body-unsendable",
+                        message!(
+                            "This client cannot encode the whole-query member {:?} because it cannot establish whether all admitted values have the same representation (OA31-078).",
+                            name
+                        ),
+                        None,
+                        crate::Remedy::implementation("whole-query field encoding").stated(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(match error.refusal() {
+                        Some(reason) => Stop::Refused(reason),
+                        None => openbindings_invocation::InvocationError::cancelled().into(),
+                    });
+                }
+            }
+        } else if key {
+            // Nested forms and sequence fields have their own shape checks.
+            return Ok(());
+        }
+        let (message, remedy) = query_part_media_required(name);
+        Err(crate::stop::classified(
+            "body-unsendable",
+            message,
+            RefusalClass::CannotBeSent,
+            remedy,
+        ))
+    }
+
     /// A speculative check across different logins. Only a known uncoded
     /// string proves this key would need a multipart boundary (OA32-026).
     /// A limit on reading an optional field cannot rule out the login.
@@ -372,7 +514,11 @@ impl WholeQuery {
                         let (_, remedy) = query_part_media_required(&name);
                         Some(ValueProblem::from("its media alternatives do not agree on the required shape (OA31-078)").with_remedy(remedy))
                     }
-                    QueryShape::Sequence => Some(sequence_field(kind == JsonKind::Array)),
+                    QueryShape::Sequence if kind == JsonKind::Array => Some(ValueProblem {
+                        class: Some(RefusalClass::NotSupported),
+                        ..ValueProblem::from("this client cannot send a sequence in a named whole-query field (OA32-041)").with_remedy(crate::Remedy::implementation("a sequence of items in a named field"))
+                    }),
+                    QueryShape::Sequence => Some(sequence_field(false)),
                     QueryShape::NestedForm if kind == JsonKind::String => Some(FORM_STRING.into()),
                     QueryShape::NestedForm | QueryShape::Multipart => None,
                 }
@@ -444,6 +590,38 @@ fn url_form(media: &Media) -> bool {
     media.is("application", "x-www-form-urlencoded")
 }
 
+/// Form fields can share the same ordinary row but have different
+/// framing. In particular, JSON Lines and a JSON text sequence differ.
+fn different_query_shapes(types: &[&str]) -> bool {
+    let mut shapes = types.iter().filter_map(|text| Media::parse(text)).map(|m| {
+        (
+            crate::sequence::Framing::of(&m),
+            url_form(&m),
+            m.kind() == "multipart",
+            m.is("application", "linkset"),
+        )
+    });
+    shapes
+        .next()
+        .is_some_and(|first| shapes.any(|next| next != first))
+}
+
+/// The client's late key writer compares these properties on an
+/// uncoded string. This affects the recovery warning only. OA31-078
+/// decides independently whether the binding needs to make a choice.
+fn client_distinguishes_plain_key(types: &[&str]) -> bool {
+    let mut writers = types.iter().filter_map(|text| Media::parse(text)).map(|m| {
+        (
+            m.parameter("charset").is_none_or(|s| s == "utf-8"),
+            m.json(),
+            m.kind() == "text",
+        )
+    });
+    writers
+        .next()
+        .is_some_and(|first| writers.any(|next| next != first))
+}
+
 /// What a whole-query member whose contentType names no one type needs.
 pub(crate) fn query_part_media_required(name: &str) -> (Message, crate::Remedy) {
     (
@@ -452,6 +630,19 @@ pub(crate) fn query_part_media_required(name: &str) -> (Message, crate::Remedy) 
             name
         ),
         part_media_remedy(QUERY_PART_MEDIA, name),
+    )
+}
+
+pub(crate) fn unsupported_query_list(name: &str, string: bool) -> Stop {
+    let remedy = crate::Remedy::implementation("whole-query field encoding");
+    crate::stop::classified(
+        "body-unsendable",
+        message!(
+            "This client cannot encode the whole-query member {:?} from this list of media types. The types write the same representation, so the binding need not choose one (OA31-078).",
+            name
+        ),
+        string.then_some(RefusalClass::NotSupported),
+        if string { remedy } else { remedy.stated() },
     )
 }
 

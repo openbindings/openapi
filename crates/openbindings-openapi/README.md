@@ -1671,9 +1671,12 @@ which. A binding with `"querystringEncoded": true` sends the content as it is, w
 apostrophe as `%27`: `a%5B0%5D=b&c=d` gives `?a%5B0%5D=b&c=d`. Content with a space, a `#` or
 an incomplete percent escape is refused with class `cannotBeSent` (OA32-014).
 
-A `querystring` form sends each member under its one declared or default type. A member whose
-`contentType` is a list or range takes the type the binding's `querystringPartMedia` names,
-as `partMedia` names a body's, and is refused with class `cannotBeSent` without one (OA32-014).
+For a `querystring` form, `querystringPartMedia` selects a member's type. A range or
+a list of types that write different representations requires a choice (OA32-014,
+OA31-078). A concrete list whose types write admitted values identically does not.
+For example, `application/json` and `text/json` both write JSON. This adapter can
+still refuse before sending if its writer cannot handle the list. It can also
+refuse when a query API key supplies a field whose media choice the writer cannot apply.
 The entries are checked when a call supplies the form. Pull chooses the first concrete type of
 a list. It withholds an operation that must send a member with only a range, and otherwise says
 that the member needs a choice.

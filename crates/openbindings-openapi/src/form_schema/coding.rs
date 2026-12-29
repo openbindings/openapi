@@ -10,6 +10,13 @@ use crate::{Error, analysis, form::indexed, projection::J};
 use dynamic_openapi_client::{Limits, exact::Value, graph::ReferenceKind};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What is known across the member, rather than just the supplied key.
+pub(crate) enum QueryCoding {
+    Encoded,
+    PlainString,
+    IncludesPlainValues { plain_scalar: bool },
+}
+
 /// One step from a value into it.
 #[derive(Clone)]
 pub(crate) enum Step {
@@ -158,6 +165,34 @@ impl Reader<'_> {
         self.schema_coded(whole, None, steps, shared, References::NestedQueryCoding)
     }
 
+    /// OA31-078 compares all admitted representations, including each
+    /// item of an array. An annotation on a scalar or a single prefix
+    /// item alone cannot establish that every occurrence is encoded text.
+    pub fn query_text_only(
+        &self,
+        whole: Option<&Value>,
+        name: &str,
+        shared: &mut SchemaWork,
+    ) -> Result<Option<QueryCoding>, Error> {
+        let mut search = Search {
+            reader: self,
+            references: References::NestedQueryCoding,
+            shared,
+            position: Position::Body,
+            reading: BTreeSet::new(),
+            depth: 0,
+            again: false,
+            closed: false,
+            unevaluated: false,
+            nonuniform: false,
+        };
+        match search.query_text_only(whole, name) {
+            Err(Issue::Stopped(error)) => Err(error),
+            Ok(known) if !search.unevaluated && !search.nonuniform && !search.again => Ok(known),
+            _ => Ok(None),
+        }
+    }
+
     fn schema_coded(
         &self,
         whole: Option<&Value>,
@@ -176,6 +211,7 @@ impl Reader<'_> {
             again: false,
             closed: false,
             unevaluated: false,
+            nonuniform: false,
         };
         let coded = search.coded(whole, each, steps);
         match coded {
@@ -206,6 +242,7 @@ impl Reader<'_> {
             again: false,
             closed: true,
             unevaluated: false,
+            nonuniform: false,
         }
         .reduced(&found, &roots[0], true);
         *work = shared.work;
@@ -331,8 +368,57 @@ struct Search<'a> {
     closed: bool,
     /// Whether a pattern was needed that cannot be evaluated here.
     unevaluated: bool,
+    /// A wildcard item read crossed a position-specific schema.
+    nonuniform: bool,
 }
 impl Search<'_> {
+    fn query_text_only(
+        &mut self,
+        whole: Option<&Value>,
+        name: &str,
+    ) -> Result<Option<QueryCoding>, Issue> {
+        let root = Found {
+            all: whole.cloned().into_iter().collect(),
+            any: Vec::new(),
+        };
+        let member = self.member(&root, name)?;
+        self.position = Position::Property;
+        let Some(says) = self.says(&member)? else {
+            return Ok(None);
+        };
+        let string = 1 << type_index("string").expect("a type name");
+        let array = 1 << type_index("array").expect("a type name");
+        let null = 1 << type_index("null").expect("a type name");
+        let types = says.types.unwrap_or(ALL) & !null;
+        let scalar = says.notes.coding()?.is_some();
+        if types == string {
+            return Ok(Some(if scalar {
+                QueryCoding::Encoded
+            } else {
+                QueryCoding::PlainString
+            }));
+        }
+        if !says.admits_array() || types & !(string | array) != 0 {
+            return Ok(None);
+        }
+        // A wildcard item read deliberately does not select prefixItems[0].
+        let items = self.item(&member, None)?;
+        let Some(item) = self.says(&items)? else {
+            return Ok(None);
+        };
+        if item.types.map(|k| k & !null) != Some(string) {
+            return Ok(None);
+        }
+        let coded = item.notes.coding()?.is_some();
+        Ok(Some(if coded && (types & string == 0 || scalar) {
+            QueryCoding::Encoded
+        } else {
+            QueryCoding::IncludesPlainValues {
+                plain_scalar: types & string != 0 && !scalar,
+            }
+        }))
+    }
+
     fn coded(
         &mut self,
         whole: Option<&Value>,
@@ -517,6 +603,16 @@ impl Search<'_> {
     /// The schemas of the item at `index`, or those that describe every item alike.
     fn item(&mut self, found: &Found, index: Option<usize>) -> Result<Found, Issue> {
         let read = self.read(found)?;
+        // Even when another allOf branch describes every item's type,
+        // an annotation at a specific position may affect its coding.
+        if index.is_none()
+            && read
+                .all
+                .iter()
+                .any(|list| list.get("prefixItems").is_some())
+        {
+            self.nonuniform = true;
+        }
         let own = |list: &Value| match (list.get("prefixItems"), index) {
             (Some(_), None) => None,
             (Some(first), Some(index)) => first.at(index).or_else(|| list.get("items")),

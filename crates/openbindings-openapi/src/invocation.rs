@@ -3486,7 +3486,7 @@ fn unpreparable(
     // The client can ask for a media choice on a field it constructed
     // from a credential, even when the binding already made the choice.
     if profile.kind == Kind::OpenApi32
-        && diagnostic.query_form_credential() == Some(true)
+        && let Some(credential) = diagnostic.query_form_credential()
         && diagnostic.code() == crate::diagnostics::Code::AmbiguousSelection
         && let Some(DiagnosticReason::Form(
             dynamic_openapi_client::form::FormReason::PartMediaRequired,
@@ -3495,7 +3495,52 @@ fn unpreparable(
             name, item: None, ..
         }) = diagnostic.context()
     {
-        return crate::form::query_key_media_required(name, data.query_part_media);
+        if data
+            .query_part_media
+            .and_then(|parts| parts.get(name))
+            .is_none()
+            && profile
+                .whole_query
+                .as_ref()
+                .is_some_and(|form| form.same_string_writer(name, false))
+        {
+            return crate::form::unsupported_query_list(
+                name,
+                credential
+                    || native
+                        .query_field(name)
+                        .is_some_and(|v| v.kind() == openbindings::JsonKind::String),
+            );
+        }
+        if credential {
+            return crate::form::query_key_media_required(name, data.query_part_media);
+        }
+    }
+    // The client rejects a non-UTF-8 charset before reaching the
+    // JSON writer. JSON is always UTF-8 under OA31-073, including text/json.
+    if profile.kind == Kind::OpenApi32
+        && diagnostic.query_form_credential() == Some(false)
+        && diagnostic.code() == crate::diagnostics::Code::UnsupportedMedia
+        && let Some(DiagnosticReason::Form(
+            dynamic_openapi_client::form::FormReason::UnsupportedCoding,
+        )) = diagnostic.reason()
+        && let Some(DiagnosticContext::FormField {
+            name, item: None, ..
+        }) = diagnostic.context()
+        && let Some(media) =
+            crate::binding::part_choice(data.query_part_media, name).and_then(|c| c.media())
+        && crate::media::Media::parse(&media)
+            .is_some_and(|m| m.json() && m.parameter("charset").is_some_and(|c| c != "utf-8"))
+    {
+        return crate::stop::classified(
+            "request-unbuildable",
+            message!(
+                "This client cannot encode whole-query member {:?} under the selected JSON media type with this charset parameter.",
+                name
+            ),
+            crate::RefusalClass::NotSupported,
+            crate::Remedy::implementation("whole-query field encoding"),
+        );
     }
     // StructuredMultipart also covers nested forms and coded parts. It only
     // identifies this exclusion with the declaration and the supplied field.
