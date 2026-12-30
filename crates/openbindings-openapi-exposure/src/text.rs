@@ -161,6 +161,13 @@ pub(crate) fn decoded(raw: &str) -> Option<String> {
     }
     percent_decode_str(raw).decode_utf8().ok().map(Into::into)
 }
+/// Why [`mixes_pipes`] refuses.
+pub(crate) const MIXED: &str = "has both a | and a %7C, and nothing says which of them is data";
+/// Whether a raw text in the style `pipeDelimited` has its delimiter in both ways. OpenAPI
+/// writes it as `%7C`, and many callers send a plain `|`. Each is read where it stands alone.
+pub(crate) fn mixes_pipes(raw: &str) -> bool {
+    raw.contains('|') && (raw.contains("%7C") || raw.contains("%7c"))
+}
 /// An object whose members keep the texts they have. Of a member that is there twice the last
 /// one counts.
 pub(crate) fn object(members: &[(String, String)]) -> String {

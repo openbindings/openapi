@@ -3,7 +3,7 @@
 use crate::{
     At, Edition, Refused,
     exposed::Slot,
-    text::{Keys, Scalar, Texts, decoded, uncounted},
+    text::{Keys, MIXED, Scalar, Texts, decoded, mixes_pipes, uncounted},
 };
 use dynamic_openapi_client::inspect::MediaType;
 use http::{header::COOKIE, request::Parts};
@@ -873,10 +873,13 @@ impl Slot {
             (Texts::One(_), _) => self.value.read([self.text(raw)]),
             (_, Written::SpaceDelimited | Written::PipeDelimited) => {
                 // OA31-064 and OA31-067 reserve %7C and %20 for the delimiter. After decoding
-                // once, %257C is still the three literal characters %7C. A raw | can only be the
-                // delimiter too, and a + is a space as everywhere in a query.
-                let text = self.text(raw)?;
+                // once, %257C is still the three literal characters %7C. A + is a space as
+                // everywhere in a query.
                 let space = written == Written::SpaceDelimited;
+                if !space && mixes_pipes(raw) {
+                    return Err(MIXED);
+                }
+                let text = self.text(raw)?;
                 let pieces = text.split(if space { ' ' } else { '|' });
                 self.joined(pieces.map(|it| Ok(Cow::Borrowed(it))))
             }

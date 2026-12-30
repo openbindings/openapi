@@ -4,12 +4,13 @@
 //! whole body is refused. Nothing is read from the content alone: `1` is a number only where
 //! the field holds a number.
 //!
-//! Pairs are split and decoded by the URL Standard's section 5.1, with one difference. The
+//! Pairs are split and decoded by the URL Standard's section 5.1, with two differences. The
 //! standard replaces octets that are no UTF-8 and keeps a percent sign without two digits.
-//! Both hide what was sent, so both are refused. That is also why `form_urlencoded`, which
-//! does as the standard says, is not used here. Nor does it give a value before its
-//! percent-encoding is undone, and only there does a `,` between items differ from one in
-//! an item.
+//! Both hide what was sent, so both are refused. And a field with `|` between its items is
+//! refused where one is plain and another is `%7C`, which the standard decodes to the same.
+//! That is also why `form_urlencoded`, which does as the standard says, is not used here.
+//! Nor does it give a value before its percent-encoding is undone, and only there does a `,`
+//! between items differ from one in an item.
 //!
 //! Some different values are written as the same octets. Then this gives the one that the
 //! octets spell, and the author has to accept the loss:
@@ -28,7 +29,7 @@
 use crate::{
     At, Refused,
     multipart::Parts,
-    text::{Scalar, decoded, object, uncounted},
+    text::{MIXED, Scalar, decoded, mixes_pipes, object, uncounted},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dynamic_openapi_client::inspect::MediaType;
@@ -224,10 +225,9 @@ impl Fields {
                 plain(name).ok_or_else(|| no(at, "has a name that is no percent-encoded UTF-8"))?;
             let (at, item) = found.field(&name)?;
             let bad = || no(&at, "is no percent-encoded UTF-8");
-            // The delimiter is `%7C` (OAS 3.1.2 section 4.8.12.6), so a plain `|` says neither
-            // that it is one nor that it is data. The query is read by the same rule.
-            if matches!(&item.content, Content::Joined('|', _)) && raw.contains('|') {
-                return Err(no(&at, "has a | that is not percent-encoded"));
+            // The query is read by the same rule.
+            if matches!(&item.content, Content::Joined('|', _)) && mixes_pipes(raw) {
+                return Err(no(&at, MIXED));
             }
             let value = if let Content::Joined(',', joined) = &item.content {
                 let pieces = raw

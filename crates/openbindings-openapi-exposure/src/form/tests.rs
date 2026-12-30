@@ -404,14 +404,13 @@ fn what_is_not_described_is_refused_without_repeating_it() {
             "p=secret,1",
             "/p in the body has a member that is not described",
         ),
-        // `%7C` stands between the items, so nobody can tell what a plain one is.
         (
             "bar=a|secret%7Cc",
-            "/bar in the body has a | that is not percent-encoded",
+            "/bar in the body has both a | and a %7C, and nothing says which of them is data",
         ),
         (
-            "bar=a|b",
-            "/bar in the body has a | that is not percent-encoded",
+            "bar=a%7csecret|c",
+            "/bar in the body has both a | and a %7C, and nothing says which of them is data",
         ),
     ] {
         assert_eq!(read(&form, body).unwrap_err(), message, "{body}");
@@ -443,6 +442,18 @@ fn styles_give_the_values_of_the_openapi_examples() {
         (list(text()), "color=blue&color=black&color=brown", array),
         (joined(' ', names()), "color=blue%20black%20brown", array),
         (joined('|', names()), "color=blue%7Cblack%7Cbrown", array),
+        (joined('|', names()), "color=blue|black|brown", array),
+        (
+            joined('|', names()),
+            "color=light+blue%7Cred",
+            r#"{"color":["light blue","red"]}"#,
+        ),
+        // The second item is the text %7C, and no delimiter.
+        (
+            joined('|', names()),
+            "color=light+blue|%257C",
+            r#"{"color":["light blue","%7C"]}"#,
+        ),
         (
             joined(',', Joined::Object(color())),
             "color=R,100,G,200,B,150",

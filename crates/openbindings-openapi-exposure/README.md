@@ -344,7 +344,8 @@ A request is read by the same rules whoever wrote it:
 - What is no percent-encoded UTF-8 gets 400, and so do a name that is there twice where one value
   belongs, a member that is there twice, and a member of `k,v,k` without its value. In the query `size=`
   and `size` are an empty text. In a cookie only `size=` is, and one without `=` is ignored.
-- A `|` that is not percent-encoded separates like `%7C` under `pipe_delimited`.
+- Under `pipe_delimited` the delimiter is `%7C` or a `|` that is not percent-encoded. A value with both
+  gets 400, since nothing says which of the two is data.
 - Several lines of a header field that holds a list or an object in the style `simple` are one, joined
   with commas (RFC 9110 section 5.3). JSON has to stand in one line. Spaces and tabs around a comma are
   left out in a list of numbers or booleans only. In a list of texts they belong to the item, as callers
@@ -545,7 +546,7 @@ A query array declared with `style: pipeDelimited` and omitted or false
 `explode` arrives in one pair. For example, `color=blue%7Cblack` supplies
 `["blue","black"]`. The reader decodes the query once, so `color=%257C`
 supplies `["%7C"]`. The separator cannot also stand for a pipe in an item. A `|`
-that is not percent-encoded separates too, and a `+` is a space.
+that is not percent-encoded separates too, but a value with both gets 400. A `+` is a space.
 Check the bytes your client sends. Swagger Client 3.38.0 can send
 `color=blue%7Cblack` for the single item `"blue|black"`. The receiver must
 read two items. For new addresses that need literal pipes, use repeated

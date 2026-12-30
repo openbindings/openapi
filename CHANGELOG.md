@@ -95,7 +95,8 @@
 
 - In the same crate, a list in one query pair is split before it is percent-decoded, so
   `a,b%2Cc` is `a` and `b,c`. A `pipeDelimited` list takes a `|` that is not percent-encoded as
-  its delimiter and a `+` as a space, where both were refused with 400. Several `Cookie` lines
+  its delimiter and a `+` as a space, where both were refused with 400. A value with both a `|`
+  and a `%7C` is still refused, since nothing says which of the two is data. Several `Cookie` lines
   are read as one, and so are several lines of a header field that holds a list or an object in
   the style `simple`.
 
