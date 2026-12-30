@@ -1208,6 +1208,7 @@ dependencies = [
  "openbindings-invocation",
  "openbindings-openapi",
  "openbindings-schema-comparison",
+ "openbindings-source-pull",
  "percent-encoding",
  "serde_json",
  "tokio",

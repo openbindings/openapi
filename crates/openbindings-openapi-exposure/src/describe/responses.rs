@@ -2,7 +2,7 @@
 use super::{Edition, Half, Writer, content, representation};
 use crate::{
     Exposed, Representation,
-    place::{Body, Form, Stream},
+    place::{Body, Carries, Form, Stream},
     schemas::token,
 };
 use serde_json::{Map, Value, json};
@@ -55,6 +55,7 @@ impl Writer<'_> {
             return all;
         }
         let holds = match one.parted {
+            Some(_) if place.carries == Carries::Nothing => None,
             Some(_) => Some(self.rest(one, Half::Output)),
             None => output,
         };
@@ -75,7 +76,11 @@ impl Writer<'_> {
                 }
             }
         }
-        let mut success = json!({"description": success(one), "content": contents});
+        let mut success = json!({"description": success(one)});
+        // Every member stands in the header then.
+        if place.carries != Carries::Nothing {
+            success["content"] = contents.into();
+        }
         for told in &one.told {
             let schema = self.member(one, Half::Output, &told.member);
             let mut header = content(schema);

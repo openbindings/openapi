@@ -102,6 +102,12 @@ impl Declared {
             far: response.get("$ref").is_some(),
         }
     }
+    /// The same for an answer to HEAD, which never has content, whatever is declared
+    /// (RFC 9110 §9.3.2, OA31-119).
+    pub fn bare(mut self) -> Self {
+        self.content = None;
+        self
+    }
     /// The names of the fields that every answer has, or that one can have.
     pub fn fields(&self, required: bool) -> Vec<&str> {
         let all = self.headers.iter().filter(|it| it.required == required);

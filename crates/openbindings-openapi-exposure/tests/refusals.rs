@@ -111,14 +111,14 @@ fn each_shape_is_refused_by_name() {
         PART,
     );
     says(
-        &refused(with(text()), get().body("a")),
-        "a body with GET",
-        OPENAPI,
+        &refused(with(text()), Place::at("TRACE", "/x").body("a")),
+        "a body cannot be sent: the kind sends none with TRACE",
+        KIND,
     );
     says(
-        &refused(with(text()), Place::at("TRACE", "/x")),
-        "TRACE asks about an address",
-        PART,
+        &refused(with(text()), Place::at("CONNECT", "/x")),
+        "CONNECT opens a tunnel",
+        KIND,
     );
     says(
         &refused(with(text()), Place::at("GET", "/x/{a}.<json>")),

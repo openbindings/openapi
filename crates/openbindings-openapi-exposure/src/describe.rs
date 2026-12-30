@@ -7,8 +7,8 @@ mod security;
 
 use crate::{
     At, Exposed, Exposures, Limit, Logins, Representation, Unfit,
-    exposed::Slot,
-    place::{Body, Form, Stream},
+    exposed::{QUERY, Slot, has_field},
+    place::{Body, Carries, Form, Stream},
     schemas::{Schemas, token, untoken},
     split::{Placed, Split},
     text::object,
@@ -53,6 +53,8 @@ pub struct Described {
 }
 
 const SOURCE: &str = "http";
+/// Where a Path Item of OpenAPI 3.2 has the methods without a field of their own.
+const ADDITIONAL: &str = "additionalOperations";
 /// What an operation says to its callers. Extensions may be the supplier's own.
 const TOLD: [&str; 7] = [
     "description",
@@ -78,6 +80,14 @@ impl Exposures {
         at.check().map_err(one)?;
         let mut wrong = self.logins.wrong(&self.all, edition);
         for one in &self.all {
+            let method = one.method.as_str();
+            if edition == Edition::V31 && (method == QUERY || !has_field(method)) {
+                let why = format!(
+                    "OpenAPI 3.1 has no place for the method {method}, and OpenAPI 3.2 has. Describe {} in that edition, or state another method",
+                    one.path()
+                );
+                wrong.push(Unfit::new(&one.key, Limit::OpenApi, why));
+            }
             wrong.extend(one.slots.iter().filter_map(|slot| {
                 let why = slot.codec.told(slot.at, edition)?;
                 let why = format!("{} cannot be described: {why}", slot.member);
@@ -108,8 +118,13 @@ impl Exposures {
 
         let (mut paths, mut bindings) = (json!({}), json!({}));
         for one in &self.all {
-            let method = one.method.as_str().to_lowercase();
-            paths[one.paths_key()][&method] = writer.operation(one);
+            let item = &mut paths[one.paths_key()];
+            let described = writer.operation(one);
+            let method = one.method.as_str();
+            match has_field(method) {
+                true => item[method.to_lowercase()] = described,
+                false => item[ADDITIONAL][method] = described,
+            }
             writer.unauthorized(one);
             let mut binding =
                 json!({"operation": one.key, "source": SOURCE, "data": one.data(edition)});
@@ -202,8 +217,12 @@ impl Address {
 /// The input object, member by member, as the kind's binding data states it.
 impl Exposed {
     fn data(&self, edition: Edition) -> Value {
-        let mut data =
-            json!({"path": self.paths_key(), "method": self.method.as_str().to_lowercase()});
+        let method = self.method.as_str();
+        let mut data = match has_field(method) {
+            true => json!({"path": self.paths_key(), "method": method.to_lowercase()}),
+            // Its key there, in the same letters (OA32-013).
+            false => json!({"path": self.paths_key(), "additionalMethod": method}),
+        };
         let mut map = json!({});
         for slot in &self.slots {
             map[slot.location()][&slot.wire] = slot.member.clone().into();
@@ -228,7 +247,10 @@ impl Exposed {
             let told: serde_json::Map<_, _> = told
                 .map(|it| (it.field.to_string(), it.member.clone().into()))
                 .collect();
-            data["output"] = json!({"body": "*", "header": told});
+            data["output"] = json!({"header": told});
+            if self.place.carries == Carries::Rest {
+                data["output"]["body"] = "*".into();
+            }
         }
         if let Some(stream) = self.place.stream {
             if edition == Edition::V31 {

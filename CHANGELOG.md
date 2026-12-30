@@ -9,6 +9,17 @@
   a member's name gets 400, as one with a member twice does. Before, the host got a text that it
   could not read, and an answer that held it failed.
 
+- In `openbindings-openapi-exposure`, `Place::at` takes every HTTP method but CONNECT. QUERY and
+  methods that OpenAPI has no field for, such as `COPY`, are described in OpenAPI 3.2, the latter under
+  `additionalOperations` in the same letters. `describe_for` names and refuses both for 3.1. HEAD is for
+  an operation without a value, or with every member of its output in a header field. QUERY always has a
+  body, and TRACE has a path and a query alone. `Place::whole_body` is new. With it or `Place::body` the
+  author states a body for GET, HEAD, DELETE or OPTIONS, which was refused as a limit of OpenAPI, though
+  OpenAPI allows it. The notes say that HTTP gives such a body no general meaning.
+  Existing bindings with these methods, with `additionalMethod` and with such a declared body are
+  mounted. A key under `additionalOperations` that OpenAPI does not allow there, such as `GET`, no longer
+  keeps requests from a path template. `Place::empty` can be 200 where the output is `false`.
+
 - In `openbindings-openapi-exposure`, an answer can have several representations.
   `Place::also_respond_as` states them, and `choose` finds the one for a request from its `Accept`
   before anything is called, or refuses with a described 406. It gives a `Reply`, which writes the

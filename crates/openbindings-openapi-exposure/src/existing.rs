@@ -9,7 +9,7 @@ mod unfilled;
 
 use crate::{
     At, Edition, Exposed, Exposures, Found, Limit, Loss, Refused, Reply, Undeclared, Unfit,
-    exposed::Slot,
+    exposed::{QUERY, Slot},
     logins,
     parameters::{self, Key},
     place::Body,
@@ -388,7 +388,9 @@ impl Mounts {
         let (mut errors, mut open) = (Vec::new(), BTreeSet::new());
         for (route, one) in routes.all.iter().zip(&selected) {
             // A single member of the body has its note from the plan.
-            if route.body == Body::Rest && route.body_required && !one.plan.body_required {
+            // One of QUERY is never left out, whatever the source says.
+            let open_body = route.body_required && !one.plan.body_required;
+            if route.body == Body::Rest && open_body && *route.method() != QUERY {
                 let shape = one.plan.place.shape.iter();
                 let names = shape.flat_map(|it| {
                     it.required.iter().filter(move |name| {

@@ -25,4 +25,5 @@ percent-encoding = "2.3.2"
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 
 [dev-dependencies]
+openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "1db9df70cda7241aa9b2d7f57900de526c876e17" }
 tokio = { version = "1.53.2", features = ["rt", "macros"] }

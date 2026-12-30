@@ -40,6 +40,8 @@ pub(super) struct Answers {
     values: Vec<String>,
     pub value: Option<u16>,
     pub empty: Option<u16>,
+    /// The method is HEAD, so no answer has content.
+    pub head: bool,
     /// What a 401 among `values` is.
     pub unauthorized: Unauthorized,
     /// The representations of a value, the preferred one first, each with its schema.
@@ -141,6 +143,13 @@ impl Reply {
             declared,
         }
     }
+    /// The same where the answer never has content.
+    pub fn bare(self) -> Self {
+        Self {
+            declared: self.declared.bare(),
+            written: vec![],
+        }
+    }
     /// The schema that is stated for JSON, where this answer can be written as such.
     fn json(&self) -> Option<Option<&Value>> {
         let mut all = self.written.iter().filter_map(|(_, it)| it.as_ref().ok());
@@ -166,6 +175,7 @@ impl Answers {
             values,
             value: None,
             empty: None,
+            head: false,
             unauthorized: Unauthorized::Either,
             forms: vec![],
             notes: vec![],
@@ -395,6 +405,8 @@ impl Answers {
                 it.declared.reason(status, holds)
             });
             let what = match &said {
+                None if self.head => "which the source does not declare. The caller does not receive the reason, as an answer to HEAD has no content".to_owned(),
+                Some(Ok(_)) if self.head => "and the caller does not receive the reason, as an answer to HEAD has no content".to_owned(),
                 None => "which the source does not declare. The caller receives the reason as plain text".to_owned(),
                 Some(Ok(Reason::Nothing)) => "and the caller does not receive the reason, as the source declares no content".to_owned(),
                 Some(Err(why)) => {

@@ -11,10 +11,14 @@ use crate::{
     targets::{Side, dispute},
     text::{Bit, Scalar, Texts, bits, decoded, fields, fits, fixed, one_path, query_text, says},
 };
+use dynamic_openapi_client::inspect;
 use http::{HeaderName, Method};
 use openbindings::{ConformantDocument, JsonRef};
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Slot {
@@ -92,7 +96,7 @@ pub enum Found<T> {
     One(T),
     /// The path is there for these methods only, each once. The host answers 405 with them in
     /// `Allow`. HEAD and OPTIONS are among them only if the set itself has them, so a host that
-    /// answers one of these adds it.
+    /// answers one of these adds it, such as HEAD beside every GET (RFC 9110 §9.1).
     Method(Vec<Method>),
     /// Nothing, or a request that fits two operations and so reaches neither.
     Nothing,
@@ -191,7 +195,8 @@ impl Exposures {
         &self.notes
     }
     /// For a host without a router of its own. `path` is what follows the mount point, as
-    /// it was sent. A host that answers HEAD looks for GET here.
+    /// it was sent. Capital letters in a method count (RFC 9110 §9.1). A host that answers HEAD as
+    /// its GET looks for HEAD first, as an operation can stand there, and then for GET.
     pub fn find(&self, method: &Method, path: &str) -> Found<&Exposed> {
         self.find_among(method, path, |_| true)
     }
@@ -692,17 +697,8 @@ impl Check<'_> {
             self.no(Limit::Mapping, "the document has no such operation");
             return None;
         };
-        const METHODS: [&str; 5] = ["GET", "PUT", "POST", "DELETE", "PATCH"];
-        if !METHODS.contains(&&*place.method) {
-            let why = match &*place.method {
-                "HEAD" => "an answer to HEAD has no content, so it carries no result. The host can answer it as its GET, without the content".into(),
-                "OPTIONS" | "TRACE" => format!("{} asks about an address, and calls no operation", place.method),
-                other => format!("the method is {other}, and must be GET, PUT, POST, DELETE or PATCH"),
-            };
-            self.no(Limit::Package, why);
-            return None;
-        }
-        let method = place.method.parse::<Method>().expect("one of five");
+        let method = self.method(&place.method)?;
+        let (head, query) = (method == Method::HEAD, method == QUERY);
         let read = || Shape::read(document, self.key);
         let shape = place.shape.clone().unwrap_or_else(read);
         let mut slots = Vec::new();
@@ -756,14 +752,32 @@ impl Check<'_> {
             }
         }
         let body = self.body(&place, &method, &shape, &mut slots);
+        if method == Method::TRACE {
+            self.trace(&slots, &body);
+        }
+        if query && body == Body::Nothing {
+            self.no(
+                Limit::Kind,
+                "QUERY asks with its content (RFC 10008 §2, OA32-012), and nothing of the input stands in the body",
+            );
+        }
         let fixed = self.fixed(&place);
         for why in clashes(&slots, &fixed) {
             self.no(Limit::Mapping, why);
         }
         if !self.existing && !place.response_headers.is_empty() {
-            place.carries = Carries::Rest;
+            place.carries = match head {
+                true => Carries::Nothing,
+                false => Carries::Rest,
+            };
         }
-        self.statuses(&place, body != Body::Nothing);
+        let void = operation
+            .output()
+            .is_some_and(|it| it.json().view().as_bool() == Some(false));
+        if head && !self.existing {
+            self.head(&place, void);
+        }
+        self.statuses(&place, body != Body::Nothing, void);
         let (told, parted) = self.told(document, &place);
         let (declared, reasons) = self.failures(document, &place, body != Body::Nothing);
         self.forms(document, &place);
@@ -789,13 +803,10 @@ impl Check<'_> {
         }
         // Then a request that says nothing stands for two calls.
         let open = !shape.none && !shape.asks && shape.hidden.is_none();
-        let nothing_is_empty = open && !matches!(body, Body::Rest | Body::Whole);
+        let nothing_is_empty = open && !query && !matches!(body, Body::Rest | Body::Whole);
         if nothing_is_empty {
             self.loss(Loss::NoInput, "a call without input arrives with {}");
         }
-        let void = operation
-            .output()
-            .is_some_and(|it| it.json().view().as_bool() == Some(false));
         if void && (place.stream.is_some() || place.negotiates() || !place.outcomes.is_empty()) {
             self.no(
                 Limit::Mapping,
@@ -834,6 +845,18 @@ impl Check<'_> {
             Body::Rest => needs_body && shape.asks,
             _ => false,
         };
+        if query && !body_required {
+            let without = match &body {
+                Body::Member(member) => Some(&**member),
+                _ => (!shape.asks).then_some("input"),
+            };
+            if let Some(what) = without {
+                self.note(format!(
+                    "callers cannot leave out {what}, as QUERY always has content (RFC 10008 §2, OA32-012)"
+                ));
+            }
+        }
+        let body_required = body_required || query;
         let placed = placed.filter(|it| !it.members.is_empty());
         let split = placed.as_ref().map(|it| it.split(document, &mut |_| None));
         if let Some(mut split) = split {
@@ -869,6 +892,69 @@ impl Check<'_> {
             reasons,
             place,
         })
+    }
+
+    /// The method as it is sent. HTTP tells capital letters from small ones (RFC 9110 §9.1).
+    fn method(&mut self, name: &str) -> Option<Method> {
+        let Ok(method) = Method::from_bytes(name.as_bytes()) else {
+            let why = format!("{name:?} is no method, which is one token (RFC 9110 §9.1)");
+            self.no(Limit::Mapping, why);
+            return None;
+        };
+        if method == Method::CONNECT {
+            self.no(
+                Limit::Kind,
+                "CONNECT opens a tunnel and calls no operation (RFC 9110 §9.3.6, OA32-013)",
+            );
+            return None;
+        }
+        let upper = name.to_ascii_uppercase();
+        if !has_field(name) && has_field(&upper) {
+            self.note(format!(
+                "the method {name} is another one than {upper}, as capital letters count (RFC 9110 §9.1). Many programs send {upper} instead"
+            ));
+        }
+        Some(method)
+    }
+
+    /// What no TRACE request can have.
+    fn trace(&mut self, slots: &[Slot], body: &Body) {
+        let slots = slots.iter();
+        let slots = slots.filter(|slot| matches!(slot.at, At::Header | At::Cookie));
+        let mut held: Vec<_> = slots
+            .map(|slot| format!("{} in the {}", slot.member, slot.at.name()))
+            .collect();
+        if *body != Body::Nothing {
+            held.push("a body".into());
+        }
+        for what in held {
+            let why = "the kind sends none with TRACE (OA31-109). RFC 9110 §9.3.8 forbids content and sensitive fields, and nothing tells which fields are sensitive";
+            match self.existing {
+                true => self.note(format!("callers cannot send {what}, as {why}")),
+                false => self.no(Limit::Kind, format!("{what} cannot be sent: {why}")),
+            }
+        }
+    }
+
+    /// What no answer to HEAD can give.
+    fn head(&mut self, place: &Place, void: bool) {
+        let bare = "an answer to HEAD has no content (RFC 9110 §9.3.2, OA31-119)";
+        let media = place.stream.is_some()
+            || place.negotiates()
+            || !place.outcomes.is_empty()
+            || place.response != Representation::Json;
+        if media {
+            self.no(
+                Limit::Kind,
+                format!("{bare}, so it has no representation, no several values and no value with a failure status"),
+            );
+        }
+        if !void && place.response_headers.is_empty() {
+            self.no(
+                Limit::Kind,
+                format!("{bare}, so it carries no result. Give the operation the output false, or each member of its output a Place::response_header. A host can also answer HEAD as its GET, without the content"),
+            );
+        }
     }
 
     /// The representations of a success.
@@ -972,6 +1058,21 @@ impl Check<'_> {
                 member: member.clone(),
             });
         }
+        if place.carries == Carries::Nothing && !self.existing {
+            let all = shape.members.keys().chain(&shape.required);
+            let left = all.filter(|name| !told.iter().any(|it| it.member == **name));
+            let left: BTreeSet<_> = left.map(String::as_str).collect();
+            if !left.is_empty() {
+                let left = left.into_iter().collect::<Vec<_>>().join(", ");
+                self.no(
+                    Limit::Kind,
+                    format!("an answer to HEAD has no content (RFC 9110 §9.3.2, OA31-119), so {left} needs a Place::response_header"),
+                );
+            }
+            if !shape.closed || shape.hidden.is_some() {
+                self.note("a result with a member that the output's schema does not name cannot be answered after the call has run, as an answer to HEAD has no content");
+            }
+        }
         let Some(input) = shape.stands_at.clone().filter(|_| !self.existing) else {
             return (told, None);
         };
@@ -982,7 +1083,7 @@ impl Check<'_> {
             spots: (told.iter())
                 .map(|it| (it.member.clone(), At::Header))
                 .collect(),
-            rest: true,
+            rest: place.carries == Carries::Rest,
             least: shape.required.len() as u64,
             most: shape.closed.then_some(shape.members.len() as u64),
         };
@@ -1026,11 +1127,22 @@ impl Check<'_> {
             return (declared, reasons);
         }
         let read = |key: &str, response: &Value| {
-            Declared::read(key, response, |it| {
+            let read = Declared::read(key, response, |it| {
                 it.get("$ref").is_none().then(|| it.clone())
-            })
+            });
+            match place.method == "HEAD" {
+                true => read.bare(),
+                false => read,
+            }
         };
         declared.extend(place.fails.iter().map(|(key, it)| read(key, it)));
+        if place.method == "HEAD" {
+            for (key, _) in (place.fails.iter()).filter(|(_, it)| it.get("content").is_some()) {
+                self.note(format!(
+                    "{key} is described with the stated content, and callers never receive it, as an answer to HEAD has no content (RFC 9110 §9.3.2, OA31-119)"
+                ));
+            }
+        }
         for one in declared.iter().filter(|it| it.far) {
             self.note(format!(
                 "{} is declared in another document, so no failure is held against it",
@@ -1072,15 +1184,25 @@ impl Check<'_> {
         shape: &Shape,
         slots: &mut Vec<Slot>,
     ) -> Body {
-        let without = matches!(*method, Method::GET | Method::DELETE);
+        // RFC 9110 gives content no general meaning there, or allows none.
+        let section = match *method {
+            Method::GET => Some("1"),
+            Method::HEAD => Some("2"),
+            Method::DELETE => Some("5"),
+            Method::OPTIONS => Some("7"),
+            _ => None,
+        };
+        let without = section.is_some() || *method == Method::TRACE;
         let left: Vec<_> = shape
             .members
             .keys()
             .filter(|name| !self.tried.contains(name))
             .cloned()
             .collect();
+        // `Place::whole_body` asks for what other methods do by themselves.
+        let asked = !self.existing && place.body == Some(Body::Rest);
         let body = match &place.body {
-            Some(body) => body.clone(),
+            Some(body) if !asked => body.clone(),
             None if without => {
                 for name in &left {
                     self.slot(
@@ -1092,11 +1214,17 @@ impl Check<'_> {
                 }
                 Body::Nothing
             }
-            None if shape.none => Body::Nothing,
-            None if self.tried.is_empty() => Body::Whole,
-            None if left.is_empty() && shape.closed => Body::Nothing,
-            None => Body::Rest,
+            _ if shape.none => Body::Nothing,
+            _ if self.tried.is_empty() => Body::Whole,
+            _ if left.is_empty() && shape.closed => Body::Nothing,
+            _ => Body::Rest,
         };
+        if asked && body == Body::Nothing {
+            self.no(
+                Limit::Mapping,
+                "nothing of the input is left for the body that Place::whole_body states",
+            );
+        }
         if let Body::Member(member) = &body {
             if member == "*" {
                 self.no(
@@ -1113,11 +1241,10 @@ impl Check<'_> {
             }
             self.tried.push(member.clone());
         }
-        if without && body != Body::Nothing {
-            self.no(
-                Limit::OpenApi,
-                format!("a body with {method} has no meaning that callers can rely on"),
-            );
+        if let Some(section) = section.filter(|_| body != Body::Nothing) {
+            self.note(format!(
+                "HTTP gives a body with {method} no general meaning (RFC 9110 §9.3.{section}), and a server or a proxy on the way may refuse the request"
+            ));
         }
         if matches!(body, Body::Rest | Body::Whole) {
             if let Some(why) = shape
@@ -1182,7 +1309,7 @@ impl Check<'_> {
         body
     }
 
-    fn statuses(&mut self, place: &Place, has_body: bool) {
+    fn statuses(&mut self, place: &Place, has_body: bool, void: bool) {
         let value = |status: &u16| matches!(status, 200..=203 | 207..=299);
         // A value that stands in the header alone needs no content.
         let bare = place.carries == Carries::Nothing && matches!(place.success, 204 | 205);
@@ -1198,7 +1325,7 @@ impl Check<'_> {
                 "a success without a value needs a status from 200 to 299, and not 206",
             );
         }
-        if place.success == place.empty {
+        if place.success == place.empty && !void {
             // The kind ends an answer without the value that its status announces.
             self.no(
                 Limit::Kind,
@@ -1245,6 +1372,16 @@ impl Check<'_> {
             }
         }
     }
+}
+
+/// The method that asks with its content (RFC 10008). OpenAPI has a field for it from 3.2 on.
+pub(crate) const QUERY: &str = "QUERY";
+
+/// Whether a Path Item of OpenAPI 3.2 has a field for this method. Any other one is a key of
+/// `additionalOperations`, in the same letters that are sent (OpenAPI 3.2 §4.9.1).
+pub(crate) fn has_field(method: &str) -> bool {
+    let method = inspect::Method::from_token(method);
+    method.is_ok_and(|it| !matches!(it, inspect::Method::Extension(_)))
 }
 
 /// Why no member can be this header field, if none can.
