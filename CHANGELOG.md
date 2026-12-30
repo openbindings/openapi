@@ -5,6 +5,10 @@
 - Add `PreparedSource::description`, which gives the source's description as the client read
   it. It is `None` when the source cannot be used, and `PreparedSource::error` says why.
 
+- In `openbindings-openapi-exposure`, a request whose JSON has half of a surrogate pair in a text or
+  a member's name gets 400, as one with a member twice does. Before, the host got a text that it
+  could not read, and an answer that held it failed.
+
 - In `openbindings-openapi-exposure`, an answer can have several representations.
   `Place::also_respond_as` states them, and `choose` finds the one for a request from its `Accept`
   before anything is called, or refuses with a described 406. It gives a `Reply`, which writes the
@@ -95,7 +99,8 @@
 
 - In the same crate, a list in one query pair is split before it is percent-decoded, so
   `a,b%2Cc` is `a` and `b,c`. A `pipeDelimited` list takes a `|` that is not percent-encoded as
-  its delimiter and a `+` as a space, where both were refused with 400. Several `Cookie` lines
+  its delimiter and a `+` as a space, where both were refused with 400. A value with both a `|`
+  and a `%7C` is still refused, since nothing says which of the two is data. Several `Cookie` lines
   are read as one, and so are several lines of a header field that holds a list or an object in
   the style `simple`.
 

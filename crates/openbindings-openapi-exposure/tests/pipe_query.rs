@@ -55,10 +55,14 @@ fn the_single_array_pair_preserves_order_and_encoded_data() {
             read(&routes, "/shop/items?color=").unwrap(),
             r#"{"palette":[""]}"#
         );
-        // A raw | can only be the delimiter, and a raw + is a space in a query (OpenAPI 3.1.2
-        // section 4.8.12.4). A name without = has an empty text, as in every other style.
+        // A | that is not percent-encoded is the delimiter where no %7C stands beside it. A +
+        // is a space in a query (OpenAPI 3.1.2 section 4.8.12.4). A name without = has an empty
+        // text, as in every other style.
         for (query, items) in [
-            ("color=a|b%7Cc", r#"["a","b","c"]"#),
+            ("color=a|b|c", r#"["a","b","c"]"#),
+            ("color=a|b%257Cc", r#"["a","b%7Cc"]"#),
+            ("color=light+blue%7Cred", r#"["light blue","red"]"#),
+            ("color=light+blue|red", r#"["light blue","red"]"#),
             ("color=a+b%7Cc%2B", r#"["a b","c+"]"#),
             ("color", r#"[""]"#),
         ] {
@@ -71,6 +75,9 @@ fn the_single_array_pair_preserves_order_and_encoded_data() {
             "",
             "color=a&color=b",
             "color=a|b&color=c",
+            // Nothing says which of the two is data.
+            "color=a|b%7Cc",
+            "color=a%7cb|c",
             "color=a&%63olor=b",
             "color=a+%FF",
             "color=a|%7",

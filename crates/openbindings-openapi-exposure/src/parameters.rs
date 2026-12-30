@@ -3,7 +3,7 @@
 use crate::{
     At, Edition, Refused,
     exposed::Slot,
-    text::{Keys, Scalar, Texts, decoded, uncounted},
+    text::{Keys, MIXED, Scalar, Texts, decoded, mixes_pipes, uncounted, unsound},
 };
 use dynamic_openapi_client::inspect::MediaType;
 use http::{header::COOKIE, request::Parts};
@@ -865,18 +865,21 @@ impl Slot {
             (Texts::Json, _) => {
                 let value = JsonValue::parse_with_limits(&*self.text(raw)?, limits);
                 let value = value.map_err(|_| "cannot be read as JSON")?;
-                match value.has_duplicate_names() {
-                    true => Err("has a member twice"),
-                    false => Ok(value.text().into_owned()),
+                match unsound(&value) {
+                    Some(why) => Err(why),
+                    None => Ok(value.text().into_owned()),
                 }
             }
             (Texts::One(_), _) => self.value.read([self.text(raw)]),
             (_, Written::SpaceDelimited | Written::PipeDelimited) => {
                 // OA31-064 and OA31-067 reserve %7C and %20 for the delimiter. After decoding
-                // once, %257C is still the three literal characters %7C. A raw | can only be the
-                // delimiter too, and a + is a space as everywhere in a query.
-                let text = self.text(raw)?;
+                // once, %257C is still the three literal characters %7C. A + is a space as
+                // everywhere in a query.
                 let space = written == Written::SpaceDelimited;
+                if !space && mixes_pipes(raw) {
+                    return Err(MIXED);
+                }
+                let text = self.text(raw)?;
                 let pieces = text.split(if space { ' ' } else { '|' });
                 self.joined(pieces.map(|it| Ok(Cow::Borrowed(it))))
             }

@@ -1,0 +1,9 @@
+--=_python ' boundary?
+Content-Disposition: form-data; name="file";
+ filename*0*=us-ascii''a%20long%20name%20a%20long%20name%20a%20long%20name%20;
+ filename*1*=a%20long%20name%20a%20long%20name%20a%20long%20name%20a%20long;
+ filename*2*=%20name%20a%20long%20name%20.txt
+Content-Type: text/plain
+
+x
+--=_python ' boundary?--

@@ -344,7 +344,10 @@ A request is read by the same rules whoever wrote it:
 - What is no percent-encoded UTF-8 gets 400, and so do a name that is there twice where one value
   belongs, a member that is there twice, and a member of `k,v,k` without its value. In the query `size=`
   and `size` are an empty text. In a cookie only `size=` is, and one without `=` is ignored.
-- A `|` that is not percent-encoded separates like `%7C` under `pipe_delimited`.
+- JSON in a body or a parameter gets 400 where a text or a member's name in it has half of a surrogate
+  pair, such as `"\ud83d"`. No text can hold that, so a host could neither read nor answer it.
+- Under `pipe_delimited` the delimiter is `%7C` or a `|` that is not percent-encoded. A value with both
+  gets 400, since nothing says which of the two is data.
 - Several lines of a header field that holds a list or an object in the style `simple` are one, joined
   with commas (RFC 9110 section 5.3). JSON has to stand in one line. Spaces and tabs around a comma are
   left out in a list of numbers or booleans only. In a list of texts they belong to the item, as callers
@@ -391,8 +394,8 @@ input that they gave. That holds for these forms of `input`:
 
 - A member map. A member can fill several places, which must then agree. A `const` slot is
   checked, and is no part of the input: a request with another value is a 400. The operation
-  has to state its input as an object. Otherwise the mount is refused, since callers could give
-  members that the map does not take.
+  has to state its input, as an object or as `false`. Otherwise the mount is refused, since
+  nobody could tell what the map leaves out.
 - No `input` at all, or `$`. The input is then the native request, with `path`, `query`,
   `header`, `cookie`, `body` and, in OpenAPI 3.2, `querystring`.
 - An expression that puts the whole input into the body. It is a string in the binding's data:
@@ -545,7 +548,7 @@ A query array declared with `style: pipeDelimited` and omitted or false
 `explode` arrives in one pair. For example, `color=blue%7Cblack` supplies
 `["blue","black"]`. The reader decodes the query once, so `color=%257C`
 supplies `["%7C"]`. The separator cannot also stand for a pipe in an item. A `|`
-that is not percent-encoded separates too, and a `+` is a space.
+that is not percent-encoded separates too, but a value with both gets 400. A `+` is a space.
 Check the bytes your client sends. Swagger Client 3.38.0 can send
 `color=blue%7Cblack` for the single item `"blue|black"`. The receiver must
 read two items. For new addresses that need literal pipes, use repeated
