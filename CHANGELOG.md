@@ -2,6 +2,75 @@
 
 ## Working draft
 
+- Add `PreparedSource::description`, which gives the source's description as the client read
+  it. It is `None` when the source cannot be used, and `PreparedSource::error` says why.
+
+- In `openbindings-openapi-exposure`, an answer can have several representations.
+  `Place::also_respond_as` states them, and `choose` finds the one for a request from its `Accept`
+  before anything is called, or refuses with a described 406. It gives a `Reply`, which writes the
+  answer with `Vary: Accept`. An existing source with several media types for a success is mounted and
+  answered in the same way. One JSON value beside several values needs the new `Loss::LateFailure`,
+  since such a call can fail after it has run, and the description says so.
+  `Place::response_header` puts a member of the output into a header field, and an existing binding
+  whose `output` is a member map is mounted, unless the map leaves out a member that the output
+  requires.
+  `failure` takes the host's whole answer in place of a status, a media type and a body, and is an error
+  if the declared Response Object has other content or requires a header that is missing. Before, it
+  gave back answers that contradicted the description. A 3xx with a `Location` is an error too, since
+  callers can follow it. So is `Mounted::outcome` where the source requires a header field with the
+  status. `Exposed::refuse` gives a `Result`, and both
+  `refuse` write the form that is declared for the status: text, no content or problem details. They
+  are errors where another form is declared, which the notes name. The most specific declared media
+  type decides that form, and a failure stated twice for one status is refused.
+  `answer`, `item` and `outcome` are errors for JSON that callers could not read back as it was: an
+  object with one member name twice, or a text with half a surrogate pair.
+
+- In `openbindings-openapi-exposure`, a delimiter in the fixed text of a path is another text than
+  the same character percent-encoded (RFC 3986 section 2.2), so `/x/a,z` is no request for
+  `/x/a%2Cz`. A list whose `prefixItems` have another type than its
+  `items` is refused where texts hold its items, and a `null` among them needs `Loss::Blank`. The
+  body cannot be mapped to a member named `*`, which stands for every other member. `Mounts::new`
+  compares every declared answer that a range in the binding's `failure` reaches with the output.
+
+- In `openbindings-openapi-exposure`, the limits given to `decode` hold for the body as it was
+  sent, whatever the mapping or the media type, and in the same way for each value outside the
+  body. What the mapping adds, a level, a member's name and some bytes, is not counted, so the
+  input can be that much larger than the limits. A body mapped to a member at the exact depth
+  could stop the host.
+
+- In `openbindings-openapi-exposure`, `Mounts::notes` names a body that the source lets callers leave
+  out, though the operation needs members in it. Such a request was refused before, and nothing
+  said so to the author.
+
+- In `openbindings-openapi-exposure`, `Mounts::find` gives a `Found`, as `Exposures::find` does, so a
+  host can answer 405 with the methods of the mounted bindings. `Found::one` gives the operation
+  alone. `Found` now has the operation as its type parameter and the methods as values.
+  `Mounts::targets` is new, and `clashes` takes existing bindings as well, both kinds
+  together as `Set`. A `Target` has `owner` and `operation` in place of `what`, `reserved` has the
+  paths that a source keeps from it, and `reassigned`
+  hands both targets to `same`. `Exposed::item` is an error where an address answers with one
+  value at most. `Mounted::refuse` is one where the binding's `failure` lists the status, since callers
+  would read the reason as a value. A refusal of two places that do not agree names both.
+  `At`, `Limit`, `Refused` and `Unfit` can grow, so a `match` on the first two needs a fallback. The
+  README begins with a complete program.
+
+- In `openbindings-openapi-exposure`, the OpenAPI document no longer leaves out a schema or a
+  constraint with a note. What the input says of members in the body, or of one parameter,
+  now stands there. What no part of the request can say, or where this package finds none, is
+  refused until the author accepts the new `Loss::Constraint`. `Mounts::notes` names it for an
+  existing binding. Absolute references and `$id` stay as they are, a component name
+  that OpenAPI does not allow gets one that can be read back, and a schema in a failure
+  stated with `Place::fails` brings what it refers to. A reference that leads nowhere is refused.
+
+- In `openbindings-openapi-exposure`, the logins of a set are stated once, with
+  `Exposures::logins`, for descriptions and for reading alike. `Logins` holds several schemes and
+  requirements with scopes, and `Logins::one` takes the place of `Address::sign_in`.
+  `Place::security` and `Place::public` state what one operation needs. An API key in the query is
+  now described, left out of the input, and given to the host by `Exposed::query_keys`. A key whose name a
+  member could have is refused, and so is a scheme outside the description beside such a member,
+  and a request with one key twice. Fields that only
+  OpenAPI 3.2 has are refused for 3.1, in a failure and in a security scheme.
+
 - Use the SDK at `1db9df70` in the adapter, examples and Worker harness. When a caller has to
   choose among bindings, the SDK's own operation invoker lists every candidate, however many
   there are. A call or preflight whose error is longer than `max_error_bytes` still ends with
@@ -14,6 +83,72 @@
   preflight starts, such as a long list of bindings to choose from, is now limited by
   `max_error_bytes` as well. A value sent after input is closed is refused as closed
   whatever its size.
+
+- `openbindings-openapi-exposure` reads and describes the parameter styles of OpenAPI, with and
+  without `explode`, for plain values, lists and objects of them where OpenAPI gives them a clear
+  form, and parameters with a JSON or text `content`. `Style` states one for the new `Place::path_as`, `query_as`, `header_as` and
+  `cookie_as`. `Place::cookie` takes one cookie, and `Place::querystring` the whole query as
+  JSON or text (OpenAPI 3.2). A form as the whole query is not there yet. A part of the path can
+  mix fixed text with fields, such as `{id}.json`, and a query in the path belongs to the
+  address. Two members that a request could not tell apart are refused when the mapping is made.
+  `At::Cookie` and `Loss::Escapes` (for `allowReserved`) are new.
+
+- In the same crate, a list in one query pair is split before it is percent-decoded, so
+  `a,b%2Cc` is `a` and `b,c`. A `pipeDelimited` list takes a `|` that is not percent-encoded as
+  its delimiter and a `+` as a space, where both were refused with 400. Several `Cookie` lines
+  are read as one, and so are several lines of a header field that holds a list or an object in
+  the style `simple`.
+
+- `Exposed::decode` reads members outside the body with the limits that the host passes. Before, a
+  host with higher limits than the default could be made to panic by a large request.
+
+- In `openbindings-openapi-exposure`, refuse `Place::header("Cookie", ..)`, in any letter
+  case. The member would hold every cookie that the caller sends, and OpenAPI leaves the
+  effect undefined. An existing binding that maps a header parameter of that name is still
+  read, as the kinds send its value as supplied (OA31-072).
+
+- `Mounts::new` accepts a binding whose effective security has an API key in the query. The
+  key is no longer read as an unknown parameter. `Exposed::query_keys` and
+  `Mounted::query_keys` give the name of each security scheme with the text that was sent, for
+  the host to check. A security scheme that the source does not hold stops a mount only where
+  it could be a key for a mapped query or header parameter. The new `Mounts::notes` names it
+  otherwise.
+
+- `Mounts::new` accepts more existing bindings, and each refusal names the missing decision.
+  New are an absent `input`, `const` slots, a member at several places, `{"body": $}` beside
+  declared parameters, `failure` arrays, `x-` members, YAML and JSON text as the source
+  document, server variables, cookies, a whole query and a query in the Paths key. `Mount` holds the author's decisions: accepted losses, the
+  status of a success and the values of server variables. A binding's key alone still works.
+
+- Add `Loss::Parameters`, for an optional parameter or body that an existing binding does not
+  fill. A request that has it is refused with 400. Where its name is also read as a part of a
+  member, or the whole `Cookie` header can hold it, it is not refused, and `Mounts::notes` names both.
+  The binding may state an `arrayFormat` for such a parameter in the query. `Mounts::notes` also names
+  a binding whose every call `openbindings-openapi` refuses.
+
+- Add `Mounted::{refuse, failure, outcome, security}`. `Mounts::notes` now also names each
+  difference between the schemas of the source and the operation. A text body whose two
+  schemas differ is no longer refused for that alone.
+
+- `notes` of `Exposures` and `Mounts` also name an object whose schema allows members of an
+  unknown type, which are answered with 400, an optional member as `User-Agent`, and more texts
+  that a header field or a part of a path cannot hold.
+
+- A path of the source that cannot be read no longer stops a mount. Only its own addresses
+  reach nothing. One whose template cannot be split into its fields still stops the mount of a
+  path with the same method that it could overlap.
+
+- `Mounts` gives a request to a template also where the source has a fixed path of that address
+  with other methods only. Callers send such a request (OA31-092). It reached nothing before.
+
+- `Mounted::outcome` takes a 401 that the binding's `failure` lists, also as `4XX`, where the
+  source asks for no login. Where it asks for one, callers read a 401 as a request to sign in,
+  and `Mounted::failure` now gives it. `Mounts::notes` names the cases in which they read it as a
+  value all the same (OA31-124).
+
+- `Exposed::declares` no longer says yes to a success or a 1xx beside `default`.
+  `Exposed::failure`, `Mounted::failure` and `Mounted::outcome` also take a declared 3xx, which
+  is final without a `Location` (OA31-046, OA31-113), and refuse content with a 304.
 
 - In `openbindings-openapi-exposure`, `Exposures::describe` now generates OpenAPI 3.2
   with the 3.2 source kind. Use `describe_for(&address, Edition::V31)` to keep the

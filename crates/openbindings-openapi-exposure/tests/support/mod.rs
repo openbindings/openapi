@@ -1,6 +1,7 @@
 //! A host in memory: the adapter that callers use makes each request, these addresses read
 //! it, and a stated result goes back the same way. Nothing leaves the process.
 #![allow(dead_code)]
+use dynamic_openapi_client::transport::ReplayPolicy;
 use http::{Method, Request, Response, StatusCode};
 use openbindings::{ConformantDocument, Document, JsonLimits, JsonValue};
 use openbindings_invocation::{
@@ -13,7 +14,9 @@ use openbindings_openapi::{
         TransportResult, UploadState,
     },
 };
-use openbindings_openapi_exposure::{Address, Described, Exposures, Found, Loss, Place, Unfit};
+use openbindings_openapi_exposure::{
+    Address, Described, Exposures, Found, Loss, Mounts, Place, Unfit,
+};
 use serde_json::{Value, json};
 use std::{
     pin::Pin,
@@ -60,6 +63,24 @@ pub fn reasons<T>(result: Result<T, Vec<Unfit>>) -> String {
         .join("\n")
 }
 
+/// A failure as a host words it.
+pub fn failing(status: u16, media: &str, body: &[u8]) -> Response<Vec<u8>> {
+    let answer = Response::builder().status(status);
+    let answer = match media {
+        "" => answer,
+        media => answer.header(http::header::CONTENT_TYPE, media),
+    };
+    answer.body(body.to_vec()).unwrap()
+}
+/// This failure in JSON or without content, whichever `take` accepts.
+fn declared<E>(
+    status: u16,
+    take: impl Fn(Response<Vec<u8>>) -> Result<Response<Vec<u8>>, E>,
+) -> Result<Response<Vec<u8>>, E> {
+    let json = failing(status, "application/json", br#"{"error":"down"}"#);
+    take(json).or_else(|_| take(failing(status, "", b"")))
+}
+
 /// What the operation gives.
 #[derive(Clone)]
 pub enum Gives {
@@ -76,22 +97,76 @@ pub type Reached = Arc<Mutex<Vec<(String, Option<JsonValue>)>>>;
 #[derive(Clone)]
 pub struct Host {
     pub exposures: Arc<Exposures>,
+    /// Existing bindings, which then answer in place of the exposures.
+    pub mounts: Option<Arc<Mounts>>,
     pub gives: Gives,
     pub reached: Reached,
     pub sent: Arc<Mutex<Vec<String>>>,
+    /// The whole head of each request.
+    pub heads: Arc<Mutex<Vec<http::request::Parts>>>,
+    /// The caller's HTTP cannot promise that it sends each request once.
+    pub resends: bool,
 }
 impl Host {
     pub fn new(exposures: &Exposures, gives: Gives) -> Self {
         Self {
             exposures: Arc::new(exposures.clone()),
+            mounts: None,
             gives,
             reached: Arc::default(),
             sent: Arc::default(),
+            heads: Arc::default(),
+            resends: false,
         }
+    }
+    /// A host whose addresses come from existing bindings.
+    pub fn mounted(mounts: Mounts, gives: Gives) -> Self {
+        let none = set(&document(json!({})), vec![]).unwrap();
+        Self {
+            mounts: Some(Arc::new(mounts)),
+            ..Self::new(&none, gives)
+        }
+    }
+    fn serve_mounted(&self, mounts: &Mounts, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+        let (parts, body) = request.into_parts();
+        let path = parts.uri.path().strip_prefix(MOUNT).unwrap();
+        let status = |status: u16| Response::builder().status(status).body(vec![]).unwrap();
+        let one = match mounts.find(&parts.method, path) {
+            Found::One(one) => one,
+            Found::Method(_) => return status(405),
+            Found::Nothing => return status(404),
+        };
+        let reply = match one.choose(&parts) {
+            Ok(reply) => reply,
+            Err(why) => return one.refuse(&why).unwrap(),
+        };
+        let input = match one.decode(&parts, path, &body, JsonLimits::default()) {
+            Ok(input) => input,
+            Err(why) => return one.refuse(&why).unwrap(),
+        };
+        let mut reached = self.reached.lock().unwrap();
+        reached.push((one.operation().to_owned(), input));
+        let value = |value: &Value| JsonValue::parse(value.to_string()).unwrap();
+        match &self.gives {
+            Gives::One(given) => reply.answer(given.as_ref().map(value).as_ref()),
+            Gives::Outcome(status, given) => {
+                let status = StatusCode::from_u16(*status).unwrap();
+                one.outcome(status, Some(&value(given)))
+            }
+            Gives::Fails(status) => declared(*status, |it| one.failure(it)),
+            Gives::Many(..) => panic!("no existing binding gives several values here"),
+        }
+        .unwrap()
     }
     /// The answer, and whether it is whole.
     pub fn serve(&self, request: Request<Vec<u8>>) -> (Response<Vec<u8>>, bool) {
+        if let Some(mounts) = &self.mounts {
+            let target = request.uri().path_and_query().unwrap().to_string();
+            self.sent.lock().unwrap().push(target);
+            return (self.serve_mounted(mounts, request), true);
+        }
         let (parts, body) = request.into_parts();
+        self.heads.lock().unwrap().push(parts.clone());
         self.sent
             .lock()
             .unwrap()
@@ -105,9 +180,13 @@ impl Host {
             Found::Method(_) => return (status(405), true),
             Found::Nothing => return (status(404), true),
         };
+        let reply = match one.choose(&parts) {
+            Ok(reply) => reply,
+            Err(why) => return (one.refuse(&why).unwrap(), true),
+        };
         let input = match one.decode(&parts, path, &body, JsonLimits::default()) {
             Ok(input) => input,
-            Err(why) => return (one.refuse(&why), true),
+            Err(why) => return (one.refuse(&why).unwrap(), true),
         };
         self.reached
             .lock()
@@ -115,22 +194,33 @@ impl Host {
             .push((one.operation().to_owned(), input));
         let value = |value: &Value| JsonValue::parse(value.to_string()).unwrap();
         let answer = match &self.gives {
-            Gives::One(given) => one.answer(given.as_ref().map(value).as_ref()),
+            Gives::One(given) => reply.answer(given.as_ref().map(value).as_ref()),
             Gives::Outcome(status, given) => {
                 one.outcome(StatusCode::from_u16(*status).unwrap(), &value(given))
             }
             // The next status where the crate lets no failure have this one.
             Gives::Fails(status) => {
-                let fails = |status: u16| {
-                    let status = StatusCode::from_u16(status).unwrap();
-                    one.failure(status, "application/json", br#"{"error":"down"}"#.into())
-                };
+                let fails = |status: u16| declared(status, |it| one.failure(it));
                 fails(*status).or_else(|_| fails(status + 1))
             }
+            // One value at most fits here, and only the end of the call says how many come.
+            Gives::Many(values, whole) if !reply.several() => {
+                let one_value = match &values[..] {
+                    [one] if *whole => Some(value(one)),
+                    _ => None,
+                };
+                let answer = reply.answer(one_value.as_ref());
+                answer.or_else(|_| declared(500, |it| one.failure(it)))
+            }
             Gives::Many(values, whole) => {
-                let start = one.start().unwrap();
+                let start = reply.start().unwrap();
                 return (
-                    start.map(|()| values.iter().flat_map(|it| one.item(&value(it))).collect()),
+                    start.map(|()| {
+                        values
+                            .iter()
+                            .flat_map(|it| reply.item(&value(it)).unwrap())
+                            .collect()
+                    }),
                     *whole,
                 );
             }
@@ -174,8 +264,12 @@ impl Transport for Host {
                     error_detail: None,
                 }
             };
+            let host = HostCapabilities {
+                no_retries: !self.resends,
+                ..HostCapabilities::programmable()
+            };
             request
-                .invoke(cancel, &HostCapabilities::programmable(), serve)
+                .invoke_with_replay(cancel, &host, ReplayPolicy::AllowHostManaged, serve)
                 .await
         })
     }
@@ -281,4 +375,10 @@ pub fn get(method: Method, target: &str) -> http::request::Parts {
         .into_parts()
         .0
 }
-pub const ALL: [Loss; 3] = [Loss::NoInput, Loss::Blank, Loss::Members];
+pub const ALL: [Loss; 5] = [
+    Loss::NoInput,
+    Loss::Blank,
+    Loss::Escapes,
+    Loss::Members,
+    Loss::Parameters,
+];

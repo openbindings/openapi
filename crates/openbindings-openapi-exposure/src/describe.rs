@@ -1,28 +1,29 @@
 //! What a caller is told: the operations at their addresses, as an OBI whose source is an
 //! OpenAPI document.
+mod failures;
+mod responses;
+mod schema;
+mod security;
+
 use crate::{
-    Exposed, Exposures, Limit, Representation, Unfit,
-    exposed::{Slot, refusals},
-    place::{Body, Stream},
-    request::{At, REASON},
-    schemas::{Schemas, exact, token, untoken},
-    shape::keywords,
+    At, Exposed, Exposures, Limit, Logins, Representation, Unfit,
+    exposed::Slot,
+    place::{Body, Form, Stream},
+    schemas::{Schemas, token, untoken},
+    split::{Placed, Split},
     text::object,
 };
-use http::StatusCode;
 use openbindings::{ConformantDocument, Document, JsonRef};
 use openbindings_invocation::CancellationToken;
 use openbindings_openapi::{DirectLoopback, KIND_31, KIND_32, OpenApi, Options, Preflight};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What only the host knows of where its addresses stand. All of it is published.
 #[derive(Clone, Debug, Default)]
 pub struct Address {
     /// An absolute URL, with whatever the host puts before each path.
     pub server: String,
-    /// An OpenAPI Security Scheme Object under a name. It is described, and never checked.
-    pub sign_in: Option<(String, Value)>,
     /// Generation alone: the application reads its requests itself. It then states every
     /// refusal of its own with [`crate::Place::fails`], and keeps every exception itself.
     pub own_reading: bool,
@@ -52,7 +53,6 @@ pub struct Described {
 }
 
 const SOURCE: &str = "http";
-const HOME: &str = "#/components/schemas/";
 /// What an operation says to its callers. Extensions may be the supplier's own.
 const TOLD: [&str; 7] = [
     "description",
@@ -75,33 +75,42 @@ impl Exposures {
     /// The requested kind's own reader has read the result before it is returned.
     pub fn describe_for(&self, at: &Address, edition: Edition) -> Result<Described, Vec<Unfit>> {
         let one = |why: Unfit| vec![why];
-        at.check(&self.all).map_err(one)?;
+        at.check().map_err(one)?;
+        let mut wrong = self.logins.wrong(&self.all, edition);
+        for one in &self.all {
+            wrong.extend(one.slots.iter().filter_map(|slot| {
+                let why = slot.codec.told(slot.at, edition)?;
+                let why = format!("{} cannot be described: {why}", slot.member);
+                Some(Unfit::new(&one.key, Limit::OpenApi, why))
+            }));
+        }
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
         let package = |why: String| one(Unfit::all(Limit::Package, why));
-        let schemas = Schemas::read(&self.document).map_err(package)?;
-        let moved = schemas
-            .moved(self.document.document(), HOME)
-            .map_err(package)?;
+        let (source, failures) = failures::read(&self.document, &self.all, edition)?;
+        let schemas = Schemas::read(&source).map_err(package)?;
+        let moved = schemas.moved(&source).map_err(package)?;
         let mut writer = Writer {
             document: &self.document,
+            source,
+            failures,
             schemas,
             moved,
             edition,
             at,
+            logins: &self.logins,
             notes: self.notes().to_vec(),
             components: BTreeSet::new(),
+            splits: BTreeMap::new(),
+            wrong: vec![],
         };
 
         let (mut paths, mut bindings) = (json!({}), json!({}));
         for one in &self.all {
             let method = one.method.as_str().to_lowercase();
-            paths[one.path()][&method] = writer.operation(one);
-            // The status that tells a caller that its sign-in is missing or wrong (RFC 9110).
-            if at.sign_in.is_some() && !one.declares(StatusCode::UNAUTHORIZED) {
-                writer.notes.push(format!(
-                    "{}: a sign-in is described, and no failure with status 401 at {} {}. `failure` refuses that status until `Place::fails` states it",
-                    one.key, one.method, one.path()
-                ));
-            }
+            paths[one.paths_key()][&method] = writer.operation(one);
+            writer.unauthorized(one);
             let mut binding =
                 json!({"operation": one.key, "source": SOURCE, "data": one.data(edition)});
             // The author's order: the first address, then the next.
@@ -112,7 +121,10 @@ impl Exposures {
             }
             bindings[&one.binding] = binding;
         }
-        let openapi = writer.openapi(paths).map_err(one)?;
+        let openapi = writer.openapi(paths);
+        if !writer.wrong.is_empty() {
+            return Err(writer.wrong);
+        }
         let mut parts = writer.parts(&self.all).map_err(one)?;
         let kind = match edition {
             Edition::V31 => KIND_31,
@@ -171,34 +183,17 @@ fn read_back(document: &ConformantDocument, all: &[Exposed]) -> Result<(), Vec<U
 }
 
 impl Address {
-    fn check(&self, all: &[Exposed]) -> Result<(), Unfit> {
-        let mapping = |why: String| Err(Unfit::all(Limit::Mapping, why));
+    fn check(&self) -> Result<(), Unfit> {
         let whole = |url: http::Uri| {
             matches!(url.scheme_str(), Some("http" | "https"))
                 && url.authority().is_some_and(|it| !it.as_str().contains('@'))
                 && url.query().is_none()
         };
         if !self.server.parse().is_ok_and(whole) {
-            return mapping(
-                "the server is an absolute http or https URL without a user, a password or a query"
-                    .into(),
-            );
-        }
-        let scheme = self.sign_in.as_ref().map(|(_, scheme)| scheme);
-        let key = scheme.filter(|it| it["type"] == "apiKey");
-        if key.is_some_and(|it| it["in"] != "header") {
             return Err(Unfit::all(
-                Limit::Package,
-                "a sign-in key stands in a header only",
+                Limit::Mapping,
+                "the server is an absolute http or https URL without a user, a password or a query",
             ));
-        }
-        let field = key.and_then(|it| it["name"].as_str()).unwrap_or_default();
-        let mut slots = all
-            .iter()
-            .flat_map(|one| &one.slots)
-            .filter(|slot| slot.at == At::Header);
-        if slots.any(|slot| slot.wire.eq_ignore_ascii_case(field)) {
-            return mapping(format!("the header field {field} has two uses"));
         }
         Ok(())
     }
@@ -207,13 +202,11 @@ impl Address {
 /// The input object, member by member, as the kind's binding data states it.
 impl Exposed {
     fn data(&self, edition: Edition) -> Value {
-        let mut data = json!({"path": self.path(), "method": self.method.as_str().to_lowercase()});
+        let mut data =
+            json!({"path": self.paths_key(), "method": self.method.as_str().to_lowercase()});
         let mut map = json!({});
-        for Slot {
-            at, wire, member, ..
-        } in &self.slots
-        {
-            map[at.name()][wire] = member.clone().into();
+        for slot in &self.slots {
+            map[slot.location()][&slot.wire] = slot.member.clone().into();
         }
         match &self.body {
             Body::Whole => map = r#"{"body": $}"#.into(),
@@ -225,11 +218,19 @@ impl Exposed {
         if self.place.request != Representation::Json {
             data["media"] = self.place.request.media().into();
         }
-        if self.place.response != Representation::Json {
-            data["responseMedia"] = self.place.response.media().into();
+        let first = self.place.forms().next().expect("one at least");
+        // With several, a caller names the one that it reads (OA31-105).
+        if first != Form::One(Representation::Json) || self.place.negotiates() {
+            data["responseMedia"] = first.media().into();
+        }
+        if !self.told.is_empty() {
+            let told = self.told.iter();
+            let told: serde_json::Map<_, _> = told
+                .map(|it| (it.field.to_string(), it.member.clone().into()))
+                .collect();
+            data["output"] = json!({"body": "*", "header": told});
         }
         if let Some(stream) = self.place.stream {
-            data["responseMedia"] = stream.media().into();
             if edition == Edition::V31 {
                 data["responseRecords"] = true.into();
             }
@@ -246,78 +247,54 @@ impl Exposed {
 
 struct Writer<'a> {
     document: &'a ConformantDocument,
+    /// The same document, with the schemas of the stated failures among its shared schemas.
+    source: Document,
+    /// Where each of those stands, by its text.
+    failures: BTreeMap<String, String>,
     schemas: Schemas,
     /// The document with its references as they read inside an OpenAPI document.
     moved: Document,
     edition: Edition,
     at: &'a Address,
+    logins: &'a Logins,
     notes: Vec<String>,
+    /// The places of the schemas that become components.
     components: BTreeSet<String>,
+    /// What each part of a message says of its value, by the key of the binding.
+    splits: BTreeMap<(String, Half), Split>,
+    wrong: Vec<Unfit>,
 }
 
-/// What a description with places repeats of an input object. `propertyNames` and
-/// `additionalProperties` have nothing to say where no other member can come.
-const REPEATED: [&str; 5] = [
-    "type",
-    "properties",
-    "required",
-    "additionalProperties",
-    "propertyNames",
-];
+/// The value that a message holds in several parts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Half {
+    Input,
+    Output,
+}
+impl Half {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+        }
+    }
+    /// The members with places of their own.
+    fn placed(self, one: &Exposed) -> Option<&Placed> {
+        match self {
+            Self::Input => one.placed.as_ref(),
+            Self::Output => one.parted.as_ref(),
+        }
+    }
+    /// Where the schema of the whole value stands.
+    fn stands(self, one: &Exposed) -> Option<&str> {
+        match self {
+            Self::Input => one.input.as_deref(),
+            Self::Output => one.parted.as_ref().map(|it| &*it.input),
+        }
+    }
+}
 
 impl Writer<'_> {
-    /// A copy of a schema for the OpenAPI document, which also needs what it refers to.
-    fn schema(&mut self, pointer: &str, what: &str) -> Option<Value> {
-        self.document.value().at(pointer)?;
-        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
-        let copy = self.schemas.portable(pointer).and_then(|used| {
-            if let Some(name) = used.iter().find(|name| !name.bytes().all(plain)) {
-                return Err(format!("OpenAPI allows no component named {name}"));
-            }
-            let copy = exact(&self.moved, pointer).ok_or("a part of it cannot be copied")?;
-            self.components.extend(used);
-            Ok(copy)
-        });
-        if let Err(why) = &copy {
-            self.notes.push(format!(
-                "{what} is in the OBI and not in the OpenAPI document: {why}"
-            ));
-        }
-        copy.ok()
-    }
-    /// One member's own schema.
-    fn member(&mut self, one: &Exposed, member: &str) -> Option<Value> {
-        let own = format!("{}/properties/{}", one.input.as_ref()?, token(member));
-        self.schema(&own, &format!("{}: {member}", one.key))
-    }
-    /// Names what the input says of all its members together, which no part of a request can say.
-    fn conditions(&mut self, one: &Exposed) {
-        let input = one
-            .input
-            .as_ref()
-            .and_then(|at| self.document.value().at(at));
-        let Some(input) = input else { return };
-        // Without its patterns, `additionalProperties` would mean other members.
-        let patterns = one.body == Body::Rest && input.get("patternProperties").is_some();
-        // With every slot required, the remaining minimum in the body
-        // accounts for the full constraint. Optional slots can vary it.
-        let minimum = one.body_minimum.is_some() && one.slots.iter().all(|slot| slot.required);
-        let left = keywords(input).filter(|name| {
-            if minimum && name == "minProperties" {
-                return false;
-            }
-            !REPEATED.contains(&&**name) || (patterns && name == "additionalProperties")
-        });
-        let left: Vec<_> = left.collect();
-        if !left.is_empty() {
-            self.notes.push(format!(
-                "{}: the input's {} is in the OBI and not in the OpenAPI document, as the members stand in places of their own",
-                one.key,
-                left.join(", ")
-            ));
-        }
-    }
-
     fn operation(&mut self, one: &Exposed) -> Value {
         let mut described = json!({"responses": self.responses(one)});
         if one.binding == format!("{}.{SOURCE}", one.key) {
@@ -327,22 +304,62 @@ impl Writer<'_> {
         if let Some(text) = operation.description() {
             described["description"] = text.into();
         }
-        let mut parameters = Vec::new();
-        for slot in &one.slots {
-            let mut schema = self.member(one, &slot.member).unwrap_or(match slot.list {
-                true => json!({"type": "array", "items": {"type": slot.scalar.name()}}),
-                false => json!({"type": slot.scalar.name()}),
-            });
-            if !slot.except.is_empty() {
-                schema = json!({"type": "string", "allOf": [schema], "not": {"enum": slot.except}});
-            }
-            parameters.push(json!({"name": slot.wire, "in": slot.at.name(), "required": slot.required, "schema": schema}));
-        }
+        let parameters = self.parameters(one);
         if !parameters.is_empty() {
             described["parameters"] = parameters.into();
         }
+        let body = self.request_body(one);
+        self.annotations(one, Half::Input);
+        self.annotations(one, Half::Output);
+        if let Some(body) = body {
+            described["requestBody"] = body;
+        }
+        if let Some(security) = &one.place.security {
+            described["security"] = security.clone().into();
+        }
+        described
+    }
+
+    /// A Parameter Object for each member outside the body.
+    fn parameters(&mut self, one: &Exposed) -> Vec<Value> {
+        let mut parameters = Vec::new();
+        let open = self.logins.open(one);
+        for slot in &one.slots {
+            let mut schema = self
+                .member(one, Half::Input, &slot.member)
+                .unwrap_or_else(|| slot.value.schema());
+            if !slot.except.is_empty() {
+                schema = json!({"type": "string", "allOf": [schema], "not": {"enum": slot.except}});
+            }
+            // An open object would promise a member that arrives as the key.
+            let keys = open.iter().filter(|(member, _)| *member == slot.member);
+            let keys: Vec<_> = keys.map(|(_, key)| key).collect();
+            if !keys.is_empty() {
+                let none = keys.iter().map(|key| (key.name.clone(), false.into()));
+                let none = Value::Object(none.collect());
+                schema = json!({"type": "object", "allOf": [schema], "properties": none});
+            }
+            let mut parameter = slot.codec.describe(slot.at, schema);
+            if !keys.is_empty() {
+                let said = keys.iter().map(|key| {
+                    format!(
+                        "No member can have the name {}: a {} of that name is read as the key of the security scheme {}.",
+                        key.name, if slot.at == At::Cookie { "cookie" } else { "query parameter" }, key.scheme
+                    )
+                });
+                parameter["description"] = said.collect::<Vec<_>>().join(" ").into();
+            }
+            parameter["name"] = slot.wire.clone().into();
+            parameter["in"] = slot.location().into();
+            parameter["required"] = slot.required.into();
+            parameters.push(parameter);
+        }
+        parameters
+    }
+
+    fn request_body(&mut self, one: &Exposed) -> Option<Value> {
         let schema = match &one.body {
-            Body::Nothing => None,
+            Body::Nothing => return None,
             Body::Whole => self.schema(
                 &format!("/operations/{}/input", token(&one.key)),
                 &format!("{}: the input", one.key),
@@ -351,133 +368,17 @@ impl Writer<'_> {
                 &format!("/operations/{}/input", token(&one.key)),
                 &format!("{}: the input", one.key),
             ),
-            Body::Rest => Some(self.rest(one)),
-            Body::Member(member) => self.member(one, member),
+            Body::Rest => Some(self.rest(one, Half::Input)),
+            Body::Member(member) => self.member(one, Half::Input, member),
         };
-        if !one.slots.is_empty() || matches!(one.body, Body::Member(_)) {
-            self.conditions(one);
-        }
-        if one.body == Body::Nothing {
-            return described;
-        }
-        described["requestBody"] = json!({"required": one.body_required, "content": representation(one.place.request, schema)});
+        let mut body = json!({"required": one.body_required, "content": representation(one.place.request, schema)});
         if one.place.request == Representation::Text {
-            described["requestBody"]["description"] = "Send the string as UTF-8. Do not add a signature and preserve every leading U+FEFF in the value.".into();
+            body["description"] = "Send the string as UTF-8. Do not add a signature and preserve every leading U+FEFF in the value.".into();
         }
-        described
+        Some(body)
     }
 
-    /// The input without the members that have a place of their own.
-    fn rest(&mut self, one: &Exposed) -> Value {
-        let (document, at) = (self.document, one.input.as_deref().unwrap_or_default());
-        let input = document.value().at(at).expect("read before");
-        let placed = |name: &str| one.slots.iter().any(|slot| slot.member == name);
-        let names = input
-            .get("properties")
-            .and_then(|it| it.members())
-            .into_iter()
-            .flatten();
-        let mut rest = json!({"type": "object"});
-        if let Some(minimum) = one.body_minimum.filter(|n| *n > 0) {
-            rest["minProperties"] = minimum.into();
-        }
-        for name in names
-            .filter_map(|member| Some(member.name.as_str()?.into_owned()))
-            .filter(|name| !placed(name))
-        {
-            rest["properties"][&name] = self.member(one, &name).unwrap_or(json!({}));
-        }
-        for name in ["additionalProperties", "propertyNames"] {
-            if name == "additionalProperties" && input.get("patternProperties").is_some() {
-                continue; // Named in `conditions`.
-            }
-            let what = format!("{}: the input's {name}", one.key);
-            if let Some(copy) = self.schema(&format!("{at}/{name}"), &what) {
-                rest[name] = copy;
-            }
-        }
-        // Even an omitted parameter reserves its member. A closed body
-        // already excludes it by leaving it out of properties.
-        if rest["additionalProperties"] != false {
-            for slot in &one.slots {
-                rest["properties"][&slot.member] = false.into();
-            }
-        }
-        let required = input
-            .get("required")
-            .and_then(|it| it.elements())
-            .into_iter()
-            .flatten();
-        let required: Vec<_> = required
-            .filter_map(|it| Some(it.as_str()?.into_owned()))
-            .filter(|name| !placed(name))
-            .collect();
-        if !required.is_empty() {
-            rest["required"] = json!(required);
-        }
-        rest
-    }
-
-    /// Every answer that this package or the host can give here.
-    fn responses(&mut self, one: &Exposed) -> Value {
-        let (place, mut all) = (&one.place, json!({}));
-        let output = self.schema(
-            &format!("/operations/{}/output", token(&one.key)),
-            &format!("{}: the output", one.key),
-        );
-        if self.edition == Edition::V31 && one.several() && output.is_some() {
-            // OpenAPI 3.1 has no word for the schema of one of them.
-            self.notes.push(format!(
-                "{}: what each value is stands in the OBI and not in the OpenAPI document",
-                one.key
-            ));
-        }
-        if !self.at.own_reading {
-            for (status, text) in refusals(one.body != Body::Nothing, !one.place.except.is_empty())
-            {
-                let mut refusal = json!({"description": text, "content": {(REASON): {"schema": {"type": "string"}}}});
-                if status == 415 {
-                    refusal["headers"]["Accept-Encoding"] = json!({
-                        "description": "Only for a content coding refusal. Send the uncoded body without Content-Encoding.",
-                        "schema": {"type": "string", "enum": ["identity"]}
-                    });
-                }
-                all[status.to_string()] = refusal;
-            }
-        }
-        for (key, response) in &place.fails {
-            all[key] = response.clone();
-        }
-        for status in &place.outcomes {
-            all[status.to_string()] = json!({"description": "A value of the operation", "content": {"application/json": content(output.clone())}});
-        }
-        if !one.several() {
-            all[place.empty.to_string()] = json!({"description": "Success without a value"});
-        }
-        if one.void {
-            return all;
-        }
-        all[place.success.to_string()] = match place.stream {
-            Some(stream) => {
-                let content = match self.edition {
-                    Edition::V31 => json!({}),
-                    Edition::V32 => stream_content(stream, output),
-                };
-                json!({"description": "Each value of the operation as it comes. An answer that is cut off is a failure", "content": {(stream.media()): content}})
-            }
-            None => {
-                let description = if place.response == Representation::Text {
-                    "The operation's value. From the response bytes, remove exactly one leading UTF-8 signature if present. Keep every subsequent U+FEFF."
-                } else {
-                    "The operation's value"
-                };
-                json!({"description": description, "content": representation(place.response, output)})
-            }
-        };
-        all
-    }
-
-    fn openapi(&mut self, paths: Value) -> Result<Value, Unfit> {
+    fn openapi(&mut self, paths: Value) -> Value {
         let text = |name: &str| {
             self.document
                 .value()
@@ -493,21 +394,11 @@ impl Writer<'_> {
         if let Some(text) = text("description") {
             openapi["info"]["description"] = text.into();
         }
-        for name in &self.components {
-            let copy = exact(&self.moved, &format!("/schemas/{name}"));
-            let copy = copy.ok_or_else(|| {
-                Unfit::all(
-                    Limit::Package,
-                    format!("a part of the schema {name} cannot be copied"),
-                )
-            })?;
-            openapi["components"]["schemas"][name] = copy;
+        for (name, schema) in self.shared() {
+            openapi["components"]["schemas"][name] = schema;
         }
-        if let Some((name, scheme)) = &self.at.sign_in {
-            openapi["components"]["securitySchemes"][name] = scheme.clone();
-            openapi["security"] = json!([{name: []}]);
-        }
-        Ok(openapi)
+        self.security(&mut openapi);
+        openapi
     }
 
     /// The parts of the OBI that are copied, each with its exact text.
@@ -588,23 +479,6 @@ impl Writer<'_> {
             ));
         }
         Ok(parts)
-    }
-}
-
-/// OpenAPI 3.2 §4.14.3.1 describes a record separately from the whole stream.
-/// For events (§4.14.4), `$json(data)` recovers the operation's value from a string.
-fn stream_content(stream: Stream, output: Option<Value>) -> Value {
-    match stream {
-        Stream::Lines => output.map_or(json!({}), |item| json!({"itemSchema": item})),
-        Stream::Events => {
-            let mut data = json!({"type": "string", "contentMediaType": "application/json"});
-            if let Some(schema) = output {
-                data["contentSchema"] = schema;
-            }
-            json!({"itemSchema": {
-                "type": "object", "required": ["data"], "properties": {"data": data}
-            }})
-        }
     }
 }
 

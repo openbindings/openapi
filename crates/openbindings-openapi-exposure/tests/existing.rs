@@ -1,5 +1,8 @@
 //! Start with an independently authored OBI. No generated description or manual places.
-use http::{Method, Request, StatusCode, header};
+use http::{
+    Method, Request, StatusCode, header,
+    request::{Builder, Parts},
+};
 use openbindings::{ConformantDocument, Document, JsonLimits, JsonValue};
 use openbindings_openapi::{KIND_31, KIND_32};
 use openbindings_openapi_exposure::Mounts;
@@ -54,9 +57,9 @@ fn only_the_selected_route_and_its_effective_parameters_apply() {
             let doc = read(&raw);
             let before = doc.value().text().into_owned();
             let mounts = Mounts::new(&doc, ["selected"]).unwrap();
-            assert!(mounts.find(&Method::GET, other).is_none());
-            assert!(mounts.find(&Method::POST, path).is_none());
-            let target = mounts.find(&Method::GET, path).unwrap();
+            assert!(mounts.find(&Method::GET, other).one().is_none());
+            assert!(mounts.find(&Method::POST, path).one().is_none());
+            let target = mounts.find(&Method::GET, path).one().unwrap();
             assert_eq!(target.operation(), "read");
             assert_eq!(target.binding(), "selected");
             let decode = |uri: String| {
@@ -99,7 +102,7 @@ fn path_field_repeated_query_body_and_both_successes_come_from_the_source() {
         }));
         let mounts = Mounts::new(&doc, ["selected"]).unwrap();
         let path = "/orders/7";
-        let target = mounts.find(&Method::POST, path).unwrap();
+        let target = mounts.find(&Method::POST, path).one().unwrap();
         assert_eq!(target.operation(), "change");
         let (parts, ()) = Request::post("/shop/orders/7?tag=a&tag=b")
             .header(header::CONTENT_TYPE, "application/json")
@@ -136,7 +139,7 @@ fn a_binding_key_alone_cannot_choose_between_two_targets_or_invert_a_loss() {
         for (key, operation) in [("selected", "read"), ("second", "other")] {
             let mounts = Mounts::new(&doc, [key]).unwrap();
             assert_eq!(
-                mounts.find(&Method::GET, "/a").unwrap().operation(),
+                mounts.find(&Method::GET, "/a").one().unwrap().operation(),
                 operation
             );
         }
@@ -168,7 +171,7 @@ fn no_synthetic_success_when_the_description_omits_one() {
             match Mounts::new(&doc, ["selected"]) {
                 Err(why) => assert!(!why.is_empty()),
                 Ok(mounts) => {
-                    let target = mounts.find(&Method::GET, "/a").unwrap();
+                    let target = mounts.find(&Method::GET, "/a").one().unwrap();
                     let value = JsonValue::parse("null").unwrap();
                     assert!(target.answer((missing == "200").then_some(&value)).is_err());
                 }
@@ -199,6 +202,8 @@ fn recent() -> Value {
         "204":{"description":"None"}}})
 }
 
+/// OA31-092: a caller cannot send the template's request where a fixed path declares the same
+/// method. A fixed path with another method keeps nobody from it.
 #[test]
 fn a_concrete_path_cannot_fall_through_to_a_selected_template() {
     for (version, kind) in EDITIONS {
@@ -209,10 +214,17 @@ fn a_concrete_path_cannot_fall_through_to_a_selected_template() {
             // The public description still owns this path, even without a binding for it.
             let doc = read(&raw);
             let mounts = Mounts::new(&doc, ["byId"]).unwrap();
-            assert!(mounts.find(&Method::GET, "/orders/recent").is_none());
-            assert!(mounts.find(&Method::GET, "/orders/%72ecent").is_none());
+            for path in ["/orders/recent", "/orders/%72ecent"] {
+                let found = mounts.find(&Method::GET, path).one();
+                let expected = (method == "post").then_some("byId");
+                assert_eq!(found.as_ref().map(|it| it.binding()), expected, "{path}");
+            }
             assert_eq!(
-                mounts.find(&Method::GET, "/orders/7").unwrap().binding(),
+                mounts
+                    .find(&Method::GET, "/orders/7")
+                    .one()
+                    .unwrap()
+                    .binding(),
                 "byId"
             );
         }
@@ -232,7 +244,7 @@ fn callers_of_a_separate_source_cannot_know_of_a_new_concrete_path() {
         let doc = read(&raw);
         for key in ["byId", "latest"] {
             let mounts = Mounts::new(&doc, [key]).unwrap();
-            let selected = mounts.find(&Method::GET, "/orders/recent").unwrap();
+            let selected = mounts.find(&Method::GET, "/orders/recent").one().unwrap();
             assert_eq!(selected.binding(), key);
         }
         assert!(Mounts::new(&doc, ["byId", "latest"]).is_err());
@@ -245,7 +257,7 @@ fn decode_keeps_the_matched_method_and_exact_path_below_the_mount() {
     for (version, kind) in EDITIONS {
         let doc = read(&orders(version, kind));
         let mounts = Mounts::new(&doc, ["byId"]).unwrap();
-        let selected = mounts.find(&Method::GET, "/orders/7").unwrap();
+        let selected = mounts.find(&Method::GET, "/orders/7").one().unwrap();
         // This host passes the original URI and its unmodified path below /shop.
         let decode = |method: Method, uri: &str, path: &str| {
             let (parts, ()) = Request::builder()
@@ -284,12 +296,16 @@ fn a_public_sibling_template_can_still_make_a_selected_operation_ambiguous() {
                 other => other.unwrap(),
             };
             assert_eq!(
-                mounts.find(&Method::GET, "/orders/7").unwrap().binding(),
+                mounts
+                    .find(&Method::GET, "/orders/7")
+                    .one()
+                    .unwrap()
+                    .binding(),
                 "byId"
             );
-            assert!(mounts.find(&Method::POST, "/orders/events").is_none());
+            assert!(mounts.find(&Method::POST, "/orders/events").one().is_none());
             for path in ["/orders/events", "/orders/%65vents"] {
-                let matched = mounts.find(&Method::GET, path);
+                let matched = mounts.find(&Method::GET, path).one();
                 if method == "get" {
                     assert!(matched.is_none());
                 } else {
@@ -317,12 +333,16 @@ fn an_unrelated_source_cannot_remove_a_valid_route_by_reserving_a_path_elsewhere
         for keys in [["byId", "health"], ["health", "byId"]] {
             let mounts = Mounts::new(&doc, keys).unwrap();
             assert_eq!(
-                mounts.find(&Method::GET, "/status").unwrap().binding(),
+                mounts
+                    .find(&Method::GET, "/status")
+                    .one()
+                    .unwrap()
+                    .binding(),
                 "health"
             );
             let path = "/orders/recent";
-            assert!(mounts.find(&Method::POST, path).is_none());
-            let selected = mounts.find(&Method::GET, path).unwrap();
+            assert!(mounts.find(&Method::POST, path).one().is_none());
+            let selected = mounts.find(&Method::GET, path).one().unwrap();
             assert_eq!(selected.binding(), "byId");
             let (parts, ()) = Request::get(path).body(()).unwrap().into_parts();
             let value = selected
@@ -371,10 +391,59 @@ fn ambiguous_key(raw: &Value) {
     );
 }
 
+/// The key arrives as a pair of its own (OA31-069). It reaches the host under the name of its
+/// scheme, and neither the input, a note nor a refusal has it.
+fn query_key(raw: &Value, (scheme, name): (&str, &str), at: Builder, body: &[u8], input: &str) {
+    let mounts = Mounts::new(&read(raw), ["selected"]).unwrap();
+    let note = format!("read: {name} in the query is the API key of the security scheme {scheme}.");
+    assert!(
+        mounts.notes().iter().any(|it| it.starts_with(&note)),
+        "{:?}",
+        mounts.notes()
+    );
+    let (mut parts, ()) = at.body(()).unwrap().into_parts();
+    let path = parts.uri.path().to_owned();
+    let ask = |parts: &Parts| {
+        let target = mounts.find(&parts.method, &path).one().unwrap();
+        let keys = target.query_keys(parts);
+        let keys: Vec<_> = keys.into_iter().map(|(a, b)| (a.to_owned(), b)).collect();
+        (
+            keys,
+            target.decode(parts, &path, body, JsonLimits::default()),
+        )
+    };
+    let value = |answer: Result<Option<JsonValue>, _>| answer.unwrap().unwrap().text().into_owned();
+    let (keys, unsigned) = ask(&parts);
+    assert_eq!((keys, value(unsigned)), (vec![], input.to_owned()));
+
+    let bare = parts.uri.clone();
+    let joint = if bare.query().is_some() { '&' } else { '?' };
+    let mut sent = |query: String| {
+        parts.uri = format!("{bare}{joint}{query}").parse().unwrap();
+        ask(&parts)
+    };
+    let (keys, signed) = sent(format!("{name}=K%26+1"));
+    assert_eq!(keys, [(scheme.to_owned(), "K& 1".to_owned())]);
+    assert_eq!(value(signed), input);
+    for (wrong, claims) in [
+        (format!("{name}=SECRET%FF"), 0),
+        (format!("{name}=SECRET&more=1"), 1),
+        (format!("{name}=SECRET&{name}=SECRET"), 2),
+    ] {
+        let (keys, answer) = sent(wrong);
+        assert_eq!(keys.len(), claims);
+        let why = answer.unwrap_err();
+        assert_eq!(why.status, StatusCode::BAD_REQUEST);
+        assert!(!why.message.contains("SECRET"), "{why}");
+    }
+}
+
+const A7: &str = r#"{"id":"A7"}"#;
+
 fn ordinary_id(raw: &Value, location: &str) {
     let document = read(raw);
     let mounts = Mounts::new(&document, ["selected"]).unwrap();
-    let target = mounts.find(&Method::GET, "/a").unwrap();
+    let target = mounts.find(&Method::GET, "/a").one().unwrap();
     let request = if location == "header" {
         Request::get("/a").header("X-Id", "A7")
     } else {
@@ -412,9 +481,16 @@ fn only_an_effective_api_key_in_the_same_field_conflicts() {
         for location in ["query", "header"] {
             for replacement in [json!([]), json!([{}]), json!([{"other":[]}])] {
                 let mut raw = keyed(version, kind, location, true);
+                let signed = replacement == json!([{"other":[]}]);
                 raw["sources"]["wire"]["data"]["document"]["paths"]["/a"]["get"]["security"] =
                     replacement;
-                ordinary_id(&raw, location);
+                match location {
+                    "query" if signed => {
+                        let request = Request::get("/a?X-ID=A7");
+                        query_key(&raw, ("other", "other"), request, b"", A7);
+                    }
+                    _ => ordinary_id(&raw, location),
+                }
             }
             let mut raw = keyed(version, kind, location, true);
             let api = &mut raw["sources"]["wire"]["data"]["document"];
@@ -425,14 +501,109 @@ fn only_an_effective_api_key_in_the_same_field_conflicts() {
                     let mut raw = keyed(version, kind, location, true);
                     let api = &mut raw["sources"]["wire"]["data"]["document"];
                     api["components"]["securitySchemes"]["login"]["in"] = other.into();
-                    ordinary_id(&raw, location);
+                    match other {
+                        "query" => {
+                            let request = Request::get("/a").header("X-Id", "A7");
+                            query_key(&raw, ("login", "X-Id"), request, b"", A7);
+                        }
+                        _ => ordinary_id(&raw, location),
+                    }
                 }
             }
         }
         let mut raw = keyed(version, kind, "query", true);
         let api = &mut raw["sources"]["wire"]["data"]["document"];
         api["components"]["securitySchemes"]["login"]["name"] = "x-id".into();
-        ordinary_id(&raw, "query");
+        let request = Request::get("/a?X-ID=A7");
+        query_key(&raw, ("login", "x-id"), request, b"", A7);
+    }
+}
+
+/// OA31-069 adds the key's pair to the query, whatever else the binding puts in the request.
+#[test]
+fn an_effective_query_api_key_is_named_and_left_out_of_the_input() {
+    let partner = ("partner", "api_key");
+    let x = r#"{"id":"x"}"#;
+    let tag = || Request::get("/items?tag=x");
+    for (version, kind) in EDITIONS {
+        let mut signed = query(version, kind, "/items", "tag");
+        let api = &mut signed["sources"]["wire"]["data"]["document"];
+        api["components"]["securitySchemes"] = json!({
+            "partner":{"type":"apiKey","in":"query","name":"api_key"},
+            "staff":{"type":"http","scheme":"bearer"}
+        });
+        api["security"] = json!([{"partner":[]}]);
+        query_key(&signed, partner, tag(), b"", x);
+        for effective in [
+            json!([{}, {"partner":[]}]),
+            json!([{"staff":[]}, {"partner":[]}]),
+            json!([{"partner":[], "staff":[]}]),
+        ] {
+            let mut raw = signed.clone();
+            raw["sources"]["wire"]["data"]["document"]["paths"]["/items"]["get"]["security"] =
+                effective;
+            query_key(&raw, partner, tag(), b"", x);
+        }
+        for without in [json!([]), json!([{"staff":[]}])] {
+            let mut raw = signed.clone();
+            raw["sources"]["wire"]["data"]["document"]["paths"]["/items"]["get"]["security"] =
+                without;
+            let mounts = Mounts::new(&read(&raw), ["selected"]).unwrap();
+            let target = mounts.find(&Method::GET, "/items").one().unwrap();
+            let request = Request::get("/items?tag=x&api_key=K").body(()).unwrap();
+            let (parts, ()) = request.into_parts();
+            assert!(target.query_keys(&parts).is_empty());
+            let answer = target.decode(&parts, "/items", b"", JsonLimits::default());
+            assert!(answer.is_err());
+        }
+
+        // Nothing else needs to stand in the query or a header.
+        let mut path = signed.clone();
+        let item = json!({
+            "parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],
+            "get":{"responses":{"204":{"description":"None"}}}
+        });
+        path["sources"]["wire"]["data"]["document"]["paths"] = json!({"/items/{id}": item});
+        path["bindings"]["selected"]["data"] =
+            json!({"path":"/items/{id}","method":"get","input":{"path":{"id":"id"}}});
+        query_key(&path, partner, Request::get("/items/x"), b"", x);
+        for input in [json!(r#"{"body": $}"#), json!({"body":"*"})] {
+            let mut body = signed.clone();
+            body["sources"]["wire"]["data"]["document"]["paths"] = json!({"/items":{"post":{
+                "requestBody":{"content":{"application/json":{}}},
+                "responses":{"204":{"description":"None"}}
+            }}});
+            body["bindings"]["selected"]["data"] =
+                json!({"path":"/items","method":"post","input":input});
+            let request = Request::post("/items").header(header::CONTENT_TYPE, "application/json");
+            query_key(&body, partner, request, x.as_bytes(), x);
+        }
+    }
+}
+
+/// These keys arrive outside everything that the binding maps. The host reads them itself.
+#[test]
+fn a_header_or_cookie_api_key_leaves_the_decoded_input_alone() {
+    for (version, kind) in EDITIONS {
+        for (place, name, field) in [
+            ("header", "X-Key", ("X-Key", "K")),
+            ("cookie", "session", ("Cookie", "session=K")),
+        ] {
+            let mut raw = query(version, kind, "/items", "tag");
+            let api = &mut raw["sources"]["wire"]["data"]["document"];
+            api["components"]["securitySchemes"]["partner"] =
+                json!({"type":"apiKey","in":place,"name":name});
+            api["security"] = json!([{"partner":[]}]);
+            let mounts = Mounts::new(&read(&raw), ["selected"]).unwrap();
+            let target = mounts.find(&Method::GET, "/items").one().unwrap();
+            let request = Request::get("/items?tag=x").header(field.0, field.1);
+            let (parts, ()) = request.body(()).unwrap().into_parts();
+            let input = target
+                .decode(&parts, "/items", b"", JsonLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(input.text(), r#"{"id":"x"}"#);
+        }
     }
 }
 
@@ -471,32 +642,99 @@ fn a_cookie_api_key_contributes_to_the_mapped_header_regardless_of_its_name() {
     }
 }
 
+/// OAS 3.1.2 §4.8.12.2.1 does not forbid a header parameter named `Cookie`, and OA31-072 sends
+/// its value as supplied.
 #[test]
-fn a_cookie_api_key_does_not_reserve_an_unrelated_field_or_an_overridden_header() {
+fn an_existing_parameter_named_cookie_is_read_as_supplied() {
     for (version, kind) in EDITIONS {
         let query = cookie_key(version, kind, "query", true);
+        let mut unrelated = cookie_key(version, kind, "header", true);
+        unrelated["sources"]["wire"]["data"]["document"]["components"]["securitySchemes"]["login"] =
+            json!({"type":"apiKey","in":"query","name":"Cookie"});
         let mut disabled = cookie_key(version, kind, "header", true);
         disabled["sources"]["wire"]["data"]["document"]["paths"]["/a"]["get"]["security"] =
             json!([]);
-        let mut unrelated = cookie_key(version, kind, "header", true);
-        let api = &mut unrelated["sources"]["wire"]["data"]["document"];
-        api["components"]["securitySchemes"]["other"] =
-            json!({"type":"apiKey","in":"query","name":"Cookie"});
-        api["paths"]["/a"]["get"]["security"] = json!([{"other":[]}]);
-        for (raw, request) in [
-            (query, Request::get("/a?Cookie=theme%3Dblue")),
-            (disabled, Request::get("/a").header("Cookie", "theme=blue")),
-            (unrelated, Request::get("/a").header("Cookie", "theme=blue")),
+        for (raw, request, whole) in [
+            (query, Request::get("/a?Cookie=theme%3Dblue"), false),
+            (
+                unrelated,
+                Request::get("/a?Cookie=K").header("Cookie", "theme=blue"),
+                true,
+            ),
+            (
+                disabled,
+                Request::get("/a").header("Cookie", "theme=blue"),
+                true,
+            ),
         ] {
-            let document = read(&raw);
-            let mounts = Mounts::new(&document, ["selected"]).unwrap();
-            let target = mounts.find(&Method::GET, "/a").unwrap();
+            let mounts = Mounts::new(&read(&raw), ["selected"]).unwrap();
+            let note = "read: id is the whole Cookie field";
+            assert_eq!(
+                mounts.notes().iter().any(|it| it.starts_with(note)),
+                whole,
+                "{:?}",
+                mounts.notes()
+            );
+            let target = mounts.find(&Method::GET, "/a").one().unwrap();
             let (parts, ()) = request.body(()).unwrap().into_parts();
             let id = target
                 .decode(&parts, "/a", b"", JsonLimits::default())
                 .unwrap()
                 .unwrap();
             assert_eq!(id.text(), r#"{"id":"theme=blue"}"#);
+        }
+    }
+}
+
+/// A scheme that this source does not hold could be any key. It matters where such a key could
+/// also be a mapped parameter. Elsewhere the route is as clear as before (OA32-022, OA31-022).
+#[test]
+fn a_scheme_outside_the_source_blocks_only_what_it_could_supply() {
+    let outside = "https://auth.example/schemes.json#/login";
+    for (version, kind) in EDITIONS {
+        // In 3.1 only a Reference Object can lead there. In 3.2 the name can be the reference.
+        let named = if kind == KIND_31 { "login" } else { outside };
+        let mut raw = query(version, kind, "/items", "tag");
+        let api = &mut raw["sources"]["wire"]["data"]["document"];
+        if kind == KIND_31 {
+            api["components"]["securitySchemes"]["login"] = json!({"$ref":outside});
+        }
+        for security in [json!([{(named):[]}]), json!([{}, {(named):["read"]}])] {
+            let mut mapped = raw.clone();
+            mapped["sources"]["wire"]["data"]["document"]["security"] = security.clone();
+            let errors = Mounts::new(&read(&mapped), ["selected"]).err().unwrap();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            for part in [named, "tag in the query", "API key"] {
+                assert!(errors[0].message.contains(part), "{errors:?}");
+            }
+
+            for input in [json!(r#"{"body": $}"#), json!({"body":"*"})] {
+                let mut body = mapped.clone();
+                body["sources"]["wire"]["data"]["document"]["paths"] = json!({"/items":{"post":{
+                    "requestBody":{"content":{"application/json":{}}},
+                    "responses":{"204":{"description":"None"}}
+                }}});
+                body["bindings"]["selected"]["data"] =
+                    json!({"path":"/items","method":"post","input":input});
+                let mounts = Mounts::new(&read(&body), ["selected"]).unwrap();
+                assert!(
+                    mounts.notes().iter().any(|note| note.starts_with("read: ")
+                        && note.contains(&format!("the security scheme {named} cannot be read"))),
+                    "{:?}",
+                    mounts.notes()
+                );
+                let target = mounts.find(&Method::POST, "/items").one().unwrap();
+                let request = Request::post("/items")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer T");
+                let (parts, ()) = request.body(()).unwrap().into_parts();
+                let sent = br#"{"id":"x"}"#;
+                let input = target
+                    .decode(&parts, "/items", sent, JsonLimits::default())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(input.bytes().as_ref(), sent);
+            }
         }
     }
 }
@@ -509,6 +747,10 @@ fn a_local_api_key_uri_in_32_can_supply_an_effective_parameter() {
     ambiguous_key(&raw);
     raw["sources"]["wire"]["data"]["document"]["security"] =
         json!([{"#/components/securitySchemes/other":[]}]);
+    let key = ("#/components/securitySchemes/other", "other");
+    query_key(&raw, key, Request::get("/a?X-ID=A7"), b"", A7);
+    let schemes = &mut raw["sources"]["wire"]["data"]["document"]["components"]["securitySchemes"];
+    schemes["other"]["in"] = "header".into();
     ordinary_id(&raw, "query");
 }
 
@@ -523,7 +765,7 @@ fn a_header_override_ignores_ascii_case_but_a_query_name_keeps_it() {
         raw["bindings"]["selected"]["data"]["input"] = json!({"header":{"x-id":"id"}});
         let doc = read(&raw);
         let mounts = Mounts::new(&doc, ["selected"]).unwrap();
-        let target = mounts.find(&Method::GET, "/a").unwrap();
+        let target = mounts.find(&Method::GET, "/a").one().unwrap();
         let (parts, ()) = Request::get("/a")
             .header("X-Id", "A7")
             .body(())
@@ -601,16 +843,24 @@ fn a_get_from_another_mounted_source_must_not_become_an_order_id() {
                     };
                     for target in [conflict, escaped] {
                         assert!(
-                            mounts.find(&Method::GET, target).is_none(),
+                            mounts.find(&Method::GET, target).one().is_none(),
                             "{version} {keys:?} {path}: GET {target} could reach byId"
                         );
                     }
                     assert_eq!(
-                        mounts.find(&Method::GET, "/status").unwrap().binding(),
+                        mounts
+                            .find(&Method::GET, "/status")
+                            .one()
+                            .unwrap()
+                            .binding(),
                         "health"
                     );
                     assert_eq!(
-                        mounts.find(&Method::GET, "/orders/7").unwrap().binding(),
+                        mounts
+                            .find(&Method::GET, "/orders/7")
+                            .one()
+                            .unwrap()
+                            .binding(),
                         "byId"
                     );
                 }
@@ -638,10 +888,11 @@ fn an_unmounted_partial_template_must_be_provably_disjoint() {
                     result
                         .unwrap()
                         .find(&Method::GET, "/orders/j.json")
+                        .one()
                         .is_some()
                 );
             } else if let Ok(mounts) = result {
-                assert!(mounts.find(&Method::GET, "/orders/j.json").is_none());
+                assert!(mounts.find(&Method::GET, "/orders/j.json").one().is_none());
             }
         }
     }
@@ -667,7 +918,7 @@ fn a_slash_inside_a_template_name_does_not_make_a_route_disjoint() {
         let path = "/orders/j.json";
         if disjoint {
             let mounts = mounts.unwrap();
-            let found = mounts.find(&Method::GET, path).unwrap();
+            let found = mounts.find(&Method::GET, path).one().unwrap();
             assert_eq!(found.binding(), "byId");
             let parts = Request::get(path).body(()).unwrap().into_parts().0;
             let input = found
@@ -677,9 +928,39 @@ fn a_slash_inside_a_template_name_does_not_make_a_route_disjoint() {
             assert_eq!(input.text(), r#"{"id":"j.json"}"#);
         } else if let Ok(mounts) = mounts {
             assert!(
-                mounts.find(&Method::GET, path).is_none(),
+                mounts.find(&Method::GET, path).one().is_none(),
                 "the unmounted {method} {template} can also name {path}"
             );
+        }
+    }
+}
+
+/// The same beside a delimiter in the fixed part, which is another text than its escape.
+#[test]
+fn a_slash_inside_a_template_name_leaves_an_escaped_delimiter_apart() {
+    for (own, prefix, disjoint) in [
+        ("or,ders", "or%2Cders", true),
+        ("or,ders", "or,ders", false),
+        ("or,ders", "%6Fr,ders", false),
+        // A key can hold this character as itself, and a request cannot.
+        ("%C3%A9", "é", false),
+        ("%C3%A9", "e", true),
+    ] {
+        let raw = orders("3.2.1", KIND_32).to_string();
+        let raw = raw.replace("/orders/{id}", &format!("/{own}/{{id}}"));
+        let mut raw: Value = serde_json::from_str(&raw).unwrap();
+        let template = format!("/{prefix}/{{a/b}}.json");
+        raw["sources"]["wire"]["data"]["document"]["paths"][&template] = json!({
+            "parameters":[{"name":"a/b","in":"path","required":true,"schema":{"type":"string"}}],
+            "get":recent()});
+        match Mounts::new(&read(&raw), ["byId"]) {
+            Ok(mounts) => {
+                assert!(disjoint, "{prefix}");
+                let path = format!("/{own}/j.json");
+                let found = mounts.find(&Method::GET, &path).one();
+                assert_eq!(found.unwrap().binding(), "byId");
+            }
+            Err(why) => assert!(!disjoint, "{prefix}: {why:?}"),
         }
     }
 }
@@ -710,7 +991,7 @@ fn the_server_path_of_an_unmounted_operation_can_put_it_inside_the_template() {
                 };
                 for id in ["7", "recent", "%72ecent"] {
                     let path = format!("/orders/{id}");
-                    let found = routes.find(&Method::GET, &path);
+                    let found = routes.find(&Method::GET, &path).one();
                     if prefix == "orders" && id != "7" {
                         assert!(found.is_none(), "{version} {path} may be the recent orders");
                     } else {
@@ -762,7 +1043,10 @@ fn empty_lists_inherit_the_mount_prefix_on_either_side() {
                     } else {
                         let mounted = routes.unwrap();
                         for path in ["/orders/recent", "/orders/7"] {
-                            assert_eq!(mounted.find(&Method::GET, path).unwrap().binding(), "byId");
+                            assert_eq!(
+                                mounted.find(&Method::GET, path).one().unwrap().binding(),
+                                "byId"
+                            );
                         }
                     }
                 }
@@ -791,10 +1075,10 @@ fn remounting_one_address_keeps_the_exclusion_that_only_applies_there() {
         let routes = Mounts::new(&public.document, ["order.http-2"]).unwrap();
         for path in ["/orders/recent", "/orders/%72ecent"] {
             assert!(matches!(original.find(&Method::GET, path), Found::Nothing));
-            assert!(routes.find(&Method::GET, path).is_none(), "{path}");
+            assert!(routes.find(&Method::GET, path).one().is_none(), "{path}");
         }
         let path = "/orders/7";
-        let target = routes.find(&Method::GET, path).unwrap();
+        let target = routes.find(&Method::GET, path).one().unwrap();
         let parts = Request::get("/shop/orders/7")
             .body(())
             .unwrap()
@@ -828,8 +1112,14 @@ fn a_fragment_is_not_part_of_the_path_on_the_wire() {
             raw["sources"]["wire"]["data"]["document"]["paths"][key] = json!({"get":recent()});
             let doc = read(&raw);
             let routes = Mounts::new(&doc, ["byId"]).unwrap();
-            assert!(routes.find(&Method::GET, wire).is_none(), "{version} {key}");
-            assert!(routes.find(&Method::GET, free).is_some(), "{version} {key}");
+            assert!(
+                routes.find(&Method::GET, wire).one().is_none(),
+                "{version} {key}"
+            );
+            assert!(
+                routes.find(&Method::GET, free).one().is_some(),
+                "{version} {key}"
+            );
         }
     }
 }
@@ -863,7 +1153,7 @@ fn inheriting_the_same_servers_does_not_prove_the_same_prefix_was_chosen() {
                 };
                 for id in ["7", "recent", "%72ecent"] {
                     let path = format!("/orders/{id}");
-                    let found = routes.find(&Method::GET, &path);
+                    let found = routes.find(&Method::GET, &path).one();
                     if conflict && id != "7" {
                         assert!(found.is_none(), "{version} {urls:?} {path}");
                     } else {

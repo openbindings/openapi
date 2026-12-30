@@ -1,26 +1,39 @@
 //! Places checked against the operations of a document.
 use crate::{
-    Limit, Loss, Place, Representation, Target, Unfit,
-    place::Body,
-    request::At,
+    At, Limit, Logins, Loss, Place, Representation, Target, Unfit,
+    declared::{Declared, Reason, covers},
+    existing::compare::{Schemas, holds},
+    parameters::{Codec, Key, Written, clashes},
+    place::{Body, Carries, Entry, Form},
+    schemas::{component, token},
     shape::{Member, Shape},
+    split::{Placed, Split},
     targets::{Side, dispute},
-    text::{Scalar, decoded, fields, fits, fixed, one_path},
+    text::{Bit, Scalar, Texts, bits, decoded, fields, fits, fixed, one_path, query_text, says},
 };
-use http::Method;
-use openbindings::ConformantDocument;
+use http::{HeaderName, Method};
+use openbindings::{ConformantDocument, JsonRef};
+use serde_json::Value;
+use std::{borrow::Cow, collections::BTreeMap};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Slot {
     pub at: At,
     pub wire: String,
     pub member: String,
-    pub scalar: Scalar,
-    pub list: bool,
-    pub pipe_delimited: bool,
+    pub value: Texts,
+    pub codec: Codec,
     pub required: bool,
     /// Texts that it never has here.
     pub except: Vec<String>,
+}
+
+/// A member of the output that stands in the header of a success.
+#[derive(Clone, Debug)]
+pub(crate) struct Told {
+    pub field: HeaderName,
+    pub member: String,
+    pub required: bool,
 }
 
 /// One operation at one address: what a request there means, and how it is answered.
@@ -32,17 +45,32 @@ pub struct Exposed {
     pub(crate) method: Method,
     pub(crate) place: Place,
     pub(crate) slots: Vec<Slot>,
+    /// Pairs of the query that every request has here, decoded.
+    pub(crate) fixed: Vec<(String, String)>,
     pub(crate) body: Body,
     /// At least one member must arrive in the body.
     pub(crate) body_required: bool,
-    /// Minimum size of a split body even if every parameter is supplied.
-    pub(crate) body_minimum: Option<u64>,
+    /// The members with places of their own, where the input has such.
+    pub(crate) placed: Option<Placed>,
     /// A request that says nothing is `{}`, and not a call without input.
     pub(crate) nothing_is_empty: bool,
     /// Where the input's own schema stands, once references are followed.
     pub(crate) input: Option<String>,
-    /// The operation never gives a value.
+    /// The API keys that a caller can put into the query here.
+    pub(crate) keys: Vec<Key>,
+    /// The API keys in the header and in cookies.
+    pub(crate) other_keys: Vec<(At, Key)>,
+    /// No success with a value is described.
     pub(crate) void: bool,
+    /// No success without a value is described.
+    pub(crate) full: bool,
+    pub(crate) told: Vec<Told>,
+    /// The output without its members in the header, where a new address has such.
+    pub(crate) parted: Option<Placed>,
+    /// The failures that the description declares.
+    pub(crate) declared: Vec<Declared>,
+    /// How each refusal of this package is written, or why it cannot be.
+    pub(crate) reasons: BTreeMap<u16, Result<Reason, String>>,
 }
 
 /// Operations of one document at addresses that cannot be mistaken for one another. An
@@ -51,18 +79,32 @@ pub struct Exposed {
 pub struct Exposures {
     pub(crate) document: ConformantDocument,
     pub(crate) all: Vec<Exposed>,
-    notes: Vec<String>,
+    pub(crate) logins: Logins,
+    pub(crate) notes: Vec<String>,
 }
 
 /// What stands at a method and a path.
+///
+/// Every case is here, so a host can match them all without a fallback.
 #[derive(Clone, Debug)]
-pub enum Found<'a> {
+pub enum Found<T> {
     /// This operation.
-    One(&'a Exposed),
-    /// The path is there for these methods only, each once: the content of an `Allow` field.
-    Method(Vec<&'a Method>),
+    One(T),
+    /// The path is there for these methods only, each once. The host answers 405 with them in
+    /// `Allow`. HEAD and OPTIONS are among them only if the set itself has them, so a host that
+    /// answers one of these adds it.
+    Method(Vec<Method>),
     /// Nothing, or a request that fits two operations and so reaches neither.
     Nothing,
+}
+impl<T> Found<T> {
+    /// The operation alone, for a host that has other routes to look at next.
+    pub fn one(self) -> Option<T> {
+        match self {
+            Self::One(one) => Some(one),
+            _ => None,
+        }
+    }
 }
 
 impl Exposures {
@@ -80,6 +122,7 @@ impl Exposures {
             let mut check = Check {
                 key,
                 accept: place.accept.clone(),
+                existing: place.existing,
                 tried: vec![],
                 wrong: vec![],
                 notes: vec![],
@@ -114,7 +157,7 @@ impl Exposures {
                 } else if one.method == two.method {
                     for (template, fixed) in [(one, two), (two, one)] {
                         let path = fixed.path();
-                        if !path.contains('{') && fits(template.path(), path).is_some() {
+                        if !path.contains('{') && template.writes(path) {
                             notes.push(format!(
                                 "{}: a caller cannot ask for what {path} says, as {} stands there",
                                 template.key, fixed.key
@@ -128,6 +171,7 @@ impl Exposures {
             true => Ok(Self {
                 document: document.clone(),
                 all,
+                logins: Logins::default(),
                 notes,
             }),
             false => Err(wrong),
@@ -148,11 +192,20 @@ impl Exposures {
     }
     /// For a host without a router of its own. `path` is what follows the mount point, as
     /// it was sent. A host that answers HEAD looks for GET here.
-    pub fn find(&self, method: &Method, path: &str) -> Found<'_> {
+    pub fn find(&self, method: &Method, path: &str) -> Found<&Exposed> {
+        self.find_among(method, path, |_| true)
+    }
+    /// The same among those that `serves` takes for this path.
+    pub(crate) fn find_among(
+        &self,
+        method: &Method,
+        path: &str,
+        serves: impl Fn(&Exposed) -> bool,
+    ) -> Found<&Exposed> {
         let there: Vec<_> = self
             .all
             .iter()
-            .filter(|one| one.holds(path).is_some())
+            .filter(|one| one.holds(path).is_some() && serves(one))
             .collect();
         match there
             .iter()
@@ -164,8 +217,8 @@ impl Exposures {
             None => {
                 let mut methods = Vec::new();
                 for one in there {
-                    if !methods.contains(&&one.method) {
-                        methods.push(&one.method);
+                    if !methods.contains(&one.method) {
+                        methods.push(one.method.clone());
                     }
                 }
                 Found::Method(methods)
@@ -173,12 +226,14 @@ impl Exposures {
         }
     }
     /// The addresses as plain data, for [`crate::reassigned`]. `mount` stands before each
-    /// path, and `owner` before each key, so that two applications stay apart.
+    /// path, and `owner` is the host's mark for the application that has them.
     pub fn targets(&self, mount: &str, owner: &str) -> Vec<Target> {
         let target = |one: &Exposed| Target {
             method: one.method.to_string(),
             path: format!("{mount}{}", one.place.path),
-            what: format!("{owner}{}", one.key),
+            owner: owner.to_owned(),
+            operation: one.key.clone(),
+            reserved: vec![],
             except: (one.slots.iter().filter(|slot| slot.at == At::Path))
                 .flat_map(|slot| {
                     slot.except
@@ -204,7 +259,13 @@ impl Exposed {
     pub fn path(&self) -> &str {
         &self.place.path
     }
-    /// Whether an answer holds several values, one after the other.
+    /// Its key in the Paths Object: the path, with a query that belongs to the address.
+    pub(crate) fn paths_key(&self) -> String {
+        format!("{}{}", self.place.path, self.place.tail)
+    }
+    /// Whether an answer holds several values, one after the other. With
+    /// [`Place::also_respond_as`] that is the preferred representation, and
+    /// [`crate::Reply::several`] speaks of the chosen one.
     pub fn several(&self) -> bool {
         self.place.stream.is_some()
     }
@@ -215,7 +276,21 @@ impl Exposed {
             .iter()
             .find(|slot| slot.at == At::Path && slot.wire == field);
         slot.is_some_and(|slot| {
-            slot.scalar.read(text).is_none() || slot.except.iter().any(|it| it == text)
+            // Any other style puts more into the path than the value's own text.
+            let simple = slot.codec.written == Written::Simple;
+            let other = matches!(slot.value, Texts::One(scalar) if scalar.read(text).is_none());
+            simple && other || slot.except.iter().any(|it| it == text)
+        })
+    }
+    /// Whether callers write this path for some values of its fields. They percent-encode a
+    /// delimiter in a text, so the text `a,z` never meets a fixed `a,z`.
+    fn writes(&self, path: &str) -> bool {
+        let slots = self.slots.iter().filter(|slot| slot.at == At::Path);
+        fits(&self.place.path, path).is_some_and(|held| {
+            slots.zip(&held).all(|(slot, raw)| {
+                let mut pieces = says(raw).0.into_iter();
+                pieces.all(|it| slot.codec.writes(&slot.value, it))
+            })
         })
     }
     /// The key of its binding in the description: `<operation>.http`, and `-2` and so on after
@@ -224,7 +299,7 @@ impl Exposed {
         &self.binding
     }
     /// What the fields hold in this path, as it was sent, unless one of them is excepted.
-    pub(crate) fn holds<'a>(&self, path: &'a str) -> Option<Vec<&'a str>> {
+    pub(crate) fn holds<'a>(&self, path: &'a str) -> Option<Vec<Cow<'a, str>>> {
         let held = fits(&self.place.path, path)?;
         let mut fields = self
             .slots
@@ -237,10 +312,33 @@ impl Exposed {
     }
 }
 
+/// What an input says beyond the schemas of its members, where each has a place of its own.
+fn beyond(split: &Split) -> Vec<String> {
+    let more = split.members.keys();
+    let more = more.map(|name| format!("rules for {name} beside its own schema"));
+    split.lost.keys().cloned().chain(more).collect()
+}
+/// The same for an input that is the native request: of its parts together, and of the members
+/// of each part.
+fn native(document: &ConformantDocument, input: &str) -> Vec<String> {
+    let said = |at: String| {
+        let placed = Placed::apart(&Shape::at(document, at));
+        placed.map(|it| beyond(&it.split(document, &mut |_| None)))
+    };
+    let mut all = said(input.to_owned()).unwrap_or_default();
+    for part in ["path", "query", "querystring", "header", "cookie"] {
+        let inner = said(format!("{input}/properties/{part}"));
+        let inner = inner.into_iter().flatten();
+        all.extend(inner.map(|what| format!("{what} in {part}")));
+    }
+    all
+}
+
 /// Collects what is wrong with one place.
 struct Check<'a> {
     key: &'a str,
     accept: Vec<Loss>,
+    existing: bool,
     /// Members that were given a place, also where it does not work out.
     tried: Vec<String>,
     wrong: Vec<Unfit>,
@@ -256,12 +354,28 @@ impl Check<'_> {
     }
     /// Refuses a loss, or names it where the author accepted it.
     fn loss(&mut self, loss: Loss, what: &str) {
+        self.loses(Limit::Kind, loss, what);
+    }
+    fn loses(&mut self, limit: Limit, loss: Loss, what: &str) {
         match self.accept.contains(&loss) {
             true => self.note(format!("accepted, {what}")),
-            false => self.no(
-                Limit::Kind,
-                format!("{what}. Accept Loss::{loss:?}, or choose another place"),
-            ),
+            false => {
+                let way = match self.existing {
+                    true => " to mount it",
+                    false => ", or choose another place",
+                };
+                self.no(limit, format!("{what}. Accept Loss::{loss:?}{way}"));
+            }
+        }
+    }
+    /// Names what an existing binding's request does not say of the input. Nothing is lost by
+    /// it: the source is somebody else's, and the host checks the input in any case.
+    fn unsaid(&mut self, what: Vec<String>) {
+        if !what.is_empty() {
+            self.note(format!(
+                "the request does not say the input's {}. The host's check of the input decides",
+                what.join(", ")
+            ));
         }
     }
     /// Refuses a member that is not found: the author's slip, or out of this package's sight.
@@ -275,7 +389,8 @@ impl Check<'_> {
             None => self.no(Limit::Mapping, slip),
         }
     }
-    fn slot(&mut self, shape: &Shape, slots: &mut Vec<Slot>, at: At, wire: &str, member: &str) {
+    fn slot(&mut self, shape: &Shape, slots: &mut Vec<Slot>, at: At, entry: &Entry) {
+        let (wire, member) = (&*entry.wire, &*entry.member);
         let same = |a: &str, b: &str| a == b || (at == At::Header && a.eq_ignore_ascii_case(b));
         if slots
             .iter()
@@ -290,19 +405,25 @@ impl Check<'_> {
             self.no(Limit::Package, format!("{member} has two places"));
         }
         self.tried.push(member.to_owned());
-        if let Some((limit, why)) = unsendable(wire).filter(|_| at == At::Header) {
+        if at == At::Header && self.existing && wire.eq_ignore_ascii_case("cookie") {
+            // OA31-072 sends its value as supplied, first in the field.
+            self.note(format!(
+                "{member} is the whole Cookie field, with every cookie that the caller sends"
+            ));
+        } else if let Some((limit, why)) = unsendable(wire).filter(|_| at == At::Header) {
             self.no(
                 limit,
                 format!("{member} cannot be the header field {wire}: {why}"),
             );
         }
-        let Member {
-            scalar,
-            list,
-            blank,
-            gaps,
-        } = match shape.members.get(member) {
-            Some(Ok(member)) => *member,
+        let Member { value, blank, gaps } = match shape.members.get(member) {
+            // JSON text says every value, `null` and an empty list included (OA31-063).
+            Some(_) if entry.codec.written == Written::Json => Member {
+                value: Texts::Json,
+                blank: false,
+                gaps: false,
+            },
+            Some(Ok(member)) => member.clone(),
             Some(Err(why)) => {
                 return self.no(
                     Limit::Package,
@@ -317,11 +438,66 @@ impl Check<'_> {
                 );
             }
         };
-        let required = shape.required.iter().any(|name| name == member);
-        if list && at != At::Query {
+        let required = shape.required.contains(member);
+        // Callers do not choose what a binding itself puts there.
+        let own = !shape.made.iter().any(|name| name == member);
+        let codec = entry.codec;
+        // Under text content null has no form at all, so nothing stands for it (OA31-063).
+        let blank = match blank && codec.written == Written::Text {
+            true => {
+                self.note(format!(
+                    "callers cannot send {member} as null: it is refused before anything is sent"
+                ));
+                false
+            }
+            false => blank,
+        };
+        let text = value == Texts::One(Scalar::String);
+        let unstyled = match &value {
+            _ if codec.chosen => None,
+            Texts::List(_) if at != At::Query => Some("a list"),
+            Texts::Object(_) => Some("an object"),
+            _ => None,
+        };
+        if let Some(what) = unstyled {
             self.no(
                 Limit::Package,
-                format!("{member} is a list, which stands in the query or the body only"),
+                format!(
+                    "{member} is {what}, which needs a style in the {} that says how it is written, such as Style::json() or another in {}",
+                    at.name(),
+                    match at {
+                        At::Path => "Place::path_as",
+                        At::Query => "Place::query_as",
+                        At::Header => "Place::header_as",
+                        _ => "Place::cookie_as",
+                    }
+                ),
+            );
+        } else if let Err(why) = codec.fits(at, &value) {
+            self.no(
+                Limit::OpenApi,
+                format!("{member} cannot stand in the {} so: {why}", at.name()),
+            );
+        } else {
+            for what in codec.unsent(at, &value).into_iter().filter(|_| own) {
+                self.note(format!(
+                    "callers cannot send {member} {what}: it is refused before anything is sent"
+                ));
+            }
+        }
+        self.names(at, wire, member, codec, &value);
+        let texts = match &value {
+            Texts::One(it) | Texts::List(it) => *it == Scalar::String,
+            Texts::Object(keys) => {
+                keys.others == Some(Scalar::String)
+                    || keys.fields.values().any(|it| *it == Scalar::String)
+            }
+            Texts::Json => false,
+        };
+        if codec.reserved && texts {
+            self.loss(
+                Loss::Escapes,
+                &format!("a percent sign with two hex digits in {member} arrives as the character that it stands for, and is answered with 400 where the octets are no UTF-8"),
             );
         }
         if at == At::Path && !required {
@@ -332,10 +508,10 @@ impl Check<'_> {
         } else if gaps {
             self.loss(Loss::Blank, &format!("a null inside {member} is left out"));
         } else if blank && !required {
-            let what = if list {
-                "null and an empty list"
-            } else {
-                "null"
+            let what = match value {
+                Texts::List(_) => "null and an empty list",
+                Texts::Object(_) => "null and an empty object",
+                _ => "null",
             };
             self.loss(
                 Loss::Blank,
@@ -344,28 +520,174 @@ impl Check<'_> {
         } else if blank {
             self.note(format!("callers cannot send {member} without a value in it: it is refused before anything is sent"));
         }
-        if at == At::Path && scalar == Scalar::String {
-            self.note(format!("callers cannot send {member} as an empty text, as . or as ..: it is refused before anything is sent"));
+        if at == At::Header && !required && wire.eq_ignore_ascii_case("user-agent") {
+            // OA31-112 leaves that text to the implementation.
+            self.note(format!("a caller's HTTP can send a text of its own as {wire}. It arrives as {member} where the caller gave none"));
         }
-        if at == At::Header && scalar == Scalar::String {
-            self.note(format!(
-                "callers can send {member} only as a text that a header field can hold"
-            ));
+        if own && at == At::Header {
+            if text {
+                self.note(format!(
+                    "callers can send {member} only as a text that a header field can hold"
+                ));
+            } else if texts || matches!(value, Texts::Object(_) | Texts::Json) {
+                self.note(format!("callers can send {member} only if a header field can hold every text in it: anything else is refused before it is sent"));
+            }
+        }
+        if let Texts::Object(keys) = &value
+            && !keys.closed
+            && keys.others.is_none()
+        {
+            let names: Vec<_> = keys.fields.keys().map(String::as_str).collect();
+            self.note(format!("the schema of {member} allows more members than it names, and says no type for them that a text can hold. Of {member}, only {} can be read, and a request with any other member is answered with 400", names.join(", ")));
         }
         let (wire, member) = (wire.to_owned(), member.to_owned());
         slots.push(Slot {
             at,
             wire,
             member,
-            scalar,
-            list,
-            pipe_delimited: false,
+            value,
+            codec,
             required,
             except: vec![],
         });
     }
 
-    fn build(&mut self, document: &ConformantDocument, place: Place) -> Option<Exposed> {
+    /// Checks the names that stand in a cookie or in brackets.
+    fn names(&mut self, at: At, wire: &str, member: &str, codec: Codec, value: &Texts) {
+        let mut names = vec![wire];
+        if let (Written::Cookie, Texts::Object(keys)) = (codec.written, value) {
+            // An undeclared cookie of the site cannot be told from an undeclared member.
+            if !keys.closed {
+                self.no(Limit::Mapping, format!("{member} gives each of its members a cookie, so any other cookie could be one. Close its schema with additionalProperties: false"));
+            }
+            names = keys.fields.keys().map(|name| &**name).collect();
+        }
+        let token = |name: &&&str| http::HeaderName::from_bytes(name.as_bytes()).is_ok();
+        if at == At::Cookie
+            && let Some(name) = names.iter().find(|name| !token(name))
+        {
+            let why = format!("{member} cannot be the cookie {name}: that is no name of a cookie");
+            self.no(Limit::Mapping, why);
+        }
+        if codec.written == Written::DeepObject {
+            let mut inner = vec![wire];
+            if let Texts::Object(keys) = value {
+                inner.extend(keys.fields.keys().map(|name| &**name));
+            }
+            if let Some(name) = inner.iter().find(|name| name.contains(['[', ']'])) {
+                let why = format!(
+                    "{member} cannot stand in deepObject: {name} has a bracket, which is the delimiter there"
+                );
+                self.no(Limit::Kind, why);
+            }
+        }
+    }
+
+    /// Names what a field of the path cannot hold, and refuses a part of the path whose fields
+    /// nobody can tell apart.
+    fn parts(&mut self, path: &str, slots: &[Slot], made: &[String]) {
+        for part in path.split('/') {
+            for bit in bits(part) {
+                let field = |slot: &&Slot| {
+                    slot.at == At::Path
+                        && bit == Bit::Field(&slot.wire)
+                        && !made.contains(&slot.member)
+                };
+                let Some(slot) = slots.iter().find(field) else {
+                    continue;
+                };
+                let list = match slot.value {
+                    Texts::One(Scalar::String) => false,
+                    Texts::List(Scalar::String) => true,
+                    _ => continue,
+                };
+                let write = |items: &[&str]| match slot.codec.written {
+                    Written::Simple | Written::Text => Some(items.join(",")),
+                    Written::Label if slot.codec.explode => Some(format!(".{}", items.join("."))),
+                    Written::Label => Some(format!(".{}", items.join(","))),
+                    _ => None,
+                };
+                // No field is empty, and no part of a path is "." or ".." (OA31-068).
+                let barred = |items: &[&str]| {
+                    write(items).is_some_and(|text| {
+                        let whole = part.replacen(&format!("{{{}}}", slot.wire), &text, 1);
+                        let whole = says(&whole).0;
+                        text.is_empty() || [".", ".."].iter().any(|it| whole == says(it).0)
+                    })
+                };
+                let texts = [("", "an empty text"), (".", "."), ("..", "..")];
+                let texts = texts.iter().filter(|(text, _)| barred(&[*text]));
+                let named = texts.map(|(_, name)| match list {
+                    true => (*name).to_owned(),
+                    false => format!("as {name}"),
+                });
+                let mut found: Vec<_> = named.collect();
+                let Some(last) = found.pop() else {
+                    continue;
+                };
+                let mut what = match found.is_empty() {
+                    true => last,
+                    false => format!("{} or {last}", found.join(", ")),
+                };
+                if list {
+                    what = format!("with {what} as its one item");
+                }
+                if list && barred(&["", ""]) {
+                    what.push_str(" or as two empty texts");
+                }
+                self.note(format!(
+                    "callers cannot send {} {what}: it is refused before anything is sent",
+                    slot.member
+                ));
+            }
+            for three in bits(part).windows(3) {
+                let [Bit::Field(name), Bit::Text(text), Bit::Field(_)] = three else {
+                    continue;
+                };
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.at == At::Path && slot.wire == *name);
+                if slot.is_some_and(|slot| {
+                    says(text)
+                        .0
+                        .iter()
+                        .all(|it| slot.codec.writes(&slot.value, *it))
+                }) {
+                    self.no(Limit::Mapping, format!("{path}: {{{name}}} can itself hold the text {text} that follows it, so nobody can tell where it ends. Put a character there that is percent-encoded in a value, such as a comma, or give the field a part of its own"));
+                }
+            }
+        }
+    }
+
+    /// The pairs that a query in the address fixes.
+    fn fixed(&mut self, place: &Place) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = vec![];
+        // No request has a fragment. The kind keeps it in the key only (OA31-091).
+        let tail = place.tail.split('#').next().unwrap_or_default();
+        let pairs = tail.strip_prefix('?').unwrap_or_default().split('&');
+        for pair in pairs.filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let own = value.strip_prefix('{').and_then(|it| it.strip_suffix('}'));
+            // Then the parameter's own pair stands there (OA31-091).
+            if own == Some(name) && place.query.iter().any(|entry| entry.wire == name) {
+                continue;
+            }
+            match (query_text(name), query_text(value)) {
+                (Some(name), Some(_)) if found.iter().any(|(it, _)| *it == name) => self.no(
+                    Limit::Package,
+                    format!("the query of the path has {name} twice"),
+                ),
+                (Some(name), Some(value)) => found.push((name, value)),
+                _ => self.no(
+                    Limit::Package,
+                    format!("{pair} in the query of the path is no fixed text. A member of the query has its place with Place::query"),
+                ),
+            }
+        }
+        found
+    }
+
+    fn build(&mut self, document: &ConformantDocument, mut place: Place) -> Option<Exposed> {
         let Some(operation) = document.operation(self.key) else {
             self.no(Limit::Mapping, "the document has no such operation");
             return None;
@@ -381,28 +703,48 @@ impl Check<'_> {
             return None;
         }
         let method = place.method.parse::<Method>().expect("one of five");
-        let shape = Shape::read(document, self.key);
+        let read = || Shape::read(document, self.key);
+        let shape = place.shape.clone().unwrap_or_else(read);
         let mut slots = Vec::new();
+        for why in &place.wrong {
+            self.no(Limit::Package, why);
+        }
         for field in fields(&place.path).unwrap_or_else(|why| {
             self.no(Limit::Package, format!("{}: {why}", place.path));
             vec![]
         }) {
-            let member = place
-                .path_members
+            let own = Entry::new(field, field, Codec::usual(At::Path));
+            let stated = place.path_members.iter().find(|it| it.wire == field);
+            self.slot(&shape, &mut slots, At::Path, stated.unwrap_or(&own));
+        }
+        self.parts(&place.path, &slots, &shape.made);
+        for (at, entry) in place.path_members.iter().enumerate() {
+            let twice = place.path_members[..at]
                 .iter()
-                .find(|(wire, _)| wire == field)
-                .map_or(field, |(_, member)| member.as_str());
-            self.slot(&shape, &mut slots, At::Path, field, member);
+                .any(|it| it.wire == entry.wire);
+            if twice || !slots.iter().any(|slot| slot.wire == entry.wire) {
+                let why = match twice {
+                    true => "has two styles",
+                    false => "has a style there, and the path has no field of that name",
+                };
+                self.no(Limit::Mapping, format!("{} {why}", entry.member));
+            }
         }
-        for (name, member) in &place.query {
-            self.slot(&shape, &mut slots, At::Query, name, member);
+        for entry in &place.query {
+            self.slot(&shape, &mut slots, At::Query, entry);
         }
-        for (field, member) in &place.header {
-            self.slot(&shape, &mut slots, At::Header, field, member);
+        for entry in &place.header {
+            self.slot(&shape, &mut slots, At::Header, entry);
+        }
+        for entry in &place.cookie {
+            self.slot(&shape, &mut slots, At::Cookie, entry);
         }
         for (member, texts) in &place.except {
             let text = |slot: &&mut Slot| {
-                slot.member == *member && slot.at == At::Path && slot.scalar == Scalar::String
+                slot.member == *member
+                    && slot.at == At::Path
+                    && slot.value == Texts::One(Scalar::String)
+                    && slot.codec.written == Written::Simple
             };
             match slots.iter_mut().find(text) {
                 Some(slot) => slot.except.extend(texts.iter().cloned()),
@@ -414,13 +756,18 @@ impl Check<'_> {
             }
         }
         let body = self.body(&place, &method, &shape, &mut slots);
+        let fixed = self.fixed(&place);
+        for why in clashes(&slots, &fixed) {
+            self.no(Limit::Mapping, why);
+        }
+        if !self.existing && !place.response_headers.is_empty() {
+            place.carries = Carries::Rest;
+        }
         self.statuses(&place, body != Body::Nothing);
+        let (told, parted) = self.told(document, &place);
+        let (declared, reasons) = self.failures(document, &place, body != Body::Nothing);
+        self.forms(document, &place);
         if place.request != Representation::Json || place.response != Representation::Json {
-            let op = document
-                .value()
-                .get("operations")
-                .and_then(|ops| ops.get(self.key))
-                .expect("checked");
             if place.request != Representation::Json && (body != Body::Whole || !slots.is_empty()) {
                 self.no(
                     Limit::Package,
@@ -435,14 +782,13 @@ impl Check<'_> {
                     "text and binary answers need a single success without mapped failure values",
                 );
             }
-            for (name, representation) in [("input", place.request), ("output", place.response)] {
-                if let Err(why) = representation.check(op.get(name)) {
-                    self.no(Limit::Package, format!("{name}: {why}"));
-                }
+            let input = format!("/operations/{}/input", token(self.key));
+            if let Err(why) = place.request.check(document.value().at(&input)) {
+                self.no(Limit::Package, format!("input: {why}"));
             }
         }
         // Then a request that says nothing stands for two calls.
-        let open = !shape.none && shape.required.is_empty() && shape.hidden.is_none();
+        let open = !shape.none && !shape.asks && shape.hidden.is_none();
         let nothing_is_empty = open && !matches!(body, Body::Rest | Body::Whole);
         if nothing_is_empty {
             self.loss(Loss::NoInput, "a call without input arrives with {}");
@@ -450,48 +796,272 @@ impl Check<'_> {
         let void = operation
             .output()
             .is_some_and(|it| it.json().view().as_bool() == Some(false));
-        if void && (place.stream.is_some() || !place.outcomes.is_empty()) {
+        if void && (place.stream.is_some() || place.negotiates() || !place.outcomes.is_empty()) {
             self.no(
                 Limit::Mapping,
-                "it is said to give several values, or one with a failure status, and its output allows none",
+                "it is said to give several values, one with a failure status or one in several representations, and its output allows none",
             );
         }
-        let placed = |name: &String| slots.iter().any(|slot| slot.member == *name);
-        // Each slot accounts for at most one distinct property. An optional
-        // slot can still supply one, so subtract it too. With no required
-        // members a call without input must remain possible.
-        let body_minimum = if body == Body::Rest && !slots.is_empty() {
-            shape
-                .stands_at
-                .as_deref()
-                .and_then(|at| document.value().at(at))
-                .and_then(|input| input.get("minProperties")?.as_number()?.to_u64())
-                .map(|minimum| minimum.saturating_sub(slots.len() as u64))
-        } else {
-            None
-        };
+        // The members of a native request are not those that the input's schema speaks of.
+        if let Some(input) = shape.stands_at.as_ref().filter(|_| shape.native) {
+            self.unsaid(native(document, input));
+        }
+        let input = shape.stands_at.clone();
+        let input = input.filter(|_| shape.object && !shape.native);
+        let mut spots: BTreeMap<_, _> = (slots.iter())
+            .map(|slot| (slot.member.clone(), slot.at))
+            .collect();
+        if let Body::Member(member) = &body {
+            spots.insert(member.clone(), At::Body);
+        }
+        spots.retain(|member, _| !shape.made.contains(member));
+        let placed = input.map(|input| Placed {
+            input,
+            members: (spots.keys())
+                .map(|member| (member.clone(), shape.required.contains(member)))
+                .collect(),
+            spots,
+            rest: body == Body::Rest,
+            least: (shape.required.iter())
+                .filter(|name| !shape.made.contains(name))
+                .count() as u64,
+            most: (shape.closed).then_some((shape.members.len() - shape.made.len()) as u64),
+        });
+        let needs_body = placed.as_ref().is_some_and(|it| it.needs_body(document));
         let body_required = match &body {
             Body::Member(member) => shape.required.contains(member),
-            Body::Rest => {
-                shape.object
-                    && (!shape.required.iter().all(placed)
-                        || (!shape.required.is_empty() && body_minimum.is_some_and(|n| n > 0)))
-            }
+            // Unless every call says something, one without input must remain possible.
+            Body::Rest => needs_body && shape.asks,
             _ => false,
         };
+        let placed = placed.filter(|it| !it.members.is_empty());
+        let split = placed.as_ref().map(|it| it.split(document, &mut |_| None));
+        if let Some(mut split) = split {
+            if needs_body && !body_required {
+                let what = "need for a body beside other members";
+                split.lost.insert(what.into(), Limit::OpenApi);
+            }
+            if self.existing {
+                self.unsaid(beyond(&split));
+                split.lost.clear();
+            }
+            self.crossing(&split, "request", "input");
+        }
         Some(Exposed {
             key: self.key.to_owned(),
             binding: format!("{}.http", self.key),
             body_required,
-            body_minimum,
+            placed,
             method,
             slots,
+            fixed,
             body,
             nothing_is_empty,
             input: shape.stands_at,
+            keys: vec![],
+            other_keys: vec![],
             void,
+            // Callers read a success without content as an object then, and not as no value.
+            full: place.carries != Carries::Whole,
+            told,
+            parted,
+            declared,
+            reasons,
             place,
         })
+    }
+
+    /// The representations of a success.
+    fn forms(&mut self, document: &ConformantDocument, place: &Place) {
+        let forms: Vec<_> = place.forms().collect();
+        for (at, form) in forms.iter().enumerate() {
+            if forms[..at].contains(form) {
+                let why = format!("it states the representation {} twice", form.media());
+                self.no(Limit::Mapping, why);
+            }
+            let Form::One(representation) = form else {
+                continue;
+            };
+            let holds = output(document, self.key, &place.carries);
+            if let Err(why) = representation.check(holds) {
+                self.no(Limit::Package, format!("output: {why}"));
+            }
+            if place.stream.is_some() {
+                let what = format!(
+                    "an answer as {} beside several values fails after the call has run, if the operation gives none or several",
+                    form.media()
+                );
+                self.loss(Loss::LateFailure, &what);
+            }
+        }
+    }
+
+    /// The members of the output that stand in the header, and what is left for the content.
+    fn told(
+        &mut self,
+        document: &ConformantDocument,
+        place: &Place,
+    ) -> (Vec<Told>, Option<Placed>) {
+        let mut told = Vec::<Told>::new();
+        if place.response_headers.is_empty() {
+            return (told, None);
+        }
+        if place.stream.is_some() {
+            self.no(
+                Limit::Mapping,
+                "an answer with several values has one header, which cannot hold a member of each",
+            );
+        }
+        let at = format!("/operations/{}/output", token(self.key));
+        let shape = Shape::at(document, at);
+        if !shape.object {
+            let why = match &shape.hidden {
+                Some(why) => format!(": {why}"),
+                None => String::new(),
+            };
+            self.no(
+                Limit::Mapping,
+                format!("the output is not said to be an object, so no member of it can stand in the header{why}"),
+            );
+            return (told, None);
+        }
+        for (field, member) in &place.response_headers {
+            if let Some((limit, why)) = unreceivable(field, place.negotiates()) {
+                let why = format!("{member} cannot be the response header {field}: {why}");
+                self.no(limit, why);
+                continue;
+            }
+            let field = HeaderName::from_bytes(field.as_bytes()).expect("checked");
+            if told.iter().any(|it| it.field == field) {
+                let why = format!("the response has the header {field} twice");
+                self.no(Limit::Mapping, why);
+            }
+            if told.iter().any(|it| it.member == *member) {
+                self.no(
+                    Limit::Package,
+                    format!("{member} has two places in the response"),
+                );
+            }
+            match shape.members.get(member) {
+                None => self.unnamed(
+                    &shape,
+                    member,
+                    format!("the output's schema does not name {member}"),
+                ),
+                Some(Ok(Member { value, blank, .. })) if *value == Texts::One(Scalar::String) => {
+                    match (blank, self.existing) {
+                        (true, true) => self.note(format!(
+                            "a result with {member} as null cannot be answered, as a header field has no null"
+                        )),
+                        (true, false) => self.no(
+                            Limit::Kind,
+                            format!("{member} can be null, which no header field says"),
+                        ),
+                        _ => {}
+                    }
+                }
+                // OA31-123 gives callers the field as a string.
+                Some(_) => self.no(
+                    Limit::Kind,
+                    format!("{member} is not said to be a string, and callers read a header field as one"),
+                ),
+            }
+            told.push(Told {
+                required: shape.required.contains(member),
+                field,
+                member: member.clone(),
+            });
+        }
+        let Some(input) = shape.stands_at.clone().filter(|_| !self.existing) else {
+            return (told, None);
+        };
+        let members = told.iter().map(|it| (it.member.clone(), it.required));
+        let parted = Placed {
+            input,
+            members: members.collect(),
+            spots: (told.iter())
+                .map(|it| (it.member.clone(), At::Header))
+                .collect(),
+            rest: true,
+            least: shape.required.len() as u64,
+            most: shape.closed.then_some(shape.members.len() as u64),
+        };
+        let split = parted.split(document, &mut |_| None);
+        self.crossing(&split, "answer", "output");
+        (told, Some(parted))
+    }
+
+    /// Refuses what a schema says of members in several parts together, or names it where the
+    /// author accepted it.
+    fn crossing(&mut self, split: &Split, message: &str, whole: &str) {
+        for (limit, who) in [
+            (Limit::OpenApi, format!("no part of the {message} can say")),
+            (
+                Limit::Package,
+                format!("this package finds no part of the {message} that can say"),
+            ),
+        ] {
+            let these = split.lost.iter().filter(|(_, whose)| **whose == limit);
+            let these: Vec<_> = these.map(|(name, _)| &**name).collect();
+            if !these.is_empty() {
+                let what = format!(
+                    "{who} the {whole}'s {}, as the members stand in several parts",
+                    these.join(", ")
+                );
+                self.loses(limit, Loss::Constraint, &what);
+            }
+        }
+    }
+
+    /// What a new description declares of failures, and how this package's own refusals are
+    /// written so that they are what it declares.
+    fn failures(
+        &mut self,
+        document: &ConformantDocument,
+        place: &Place,
+        has_body: bool,
+    ) -> (Vec<Declared>, BTreeMap<u16, Result<Reason, String>>) {
+        let (mut declared, mut reasons) = (vec![], BTreeMap::new());
+        if self.existing {
+            return (declared, reasons);
+        }
+        let read = |key: &str, response: &Value| {
+            Declared::read(key, response, |it| {
+                it.get("$ref").is_none().then(|| it.clone())
+            })
+        };
+        declared.extend(place.fails.iter().map(|(key, it)| read(key, it)));
+        for one in declared.iter().filter(|it| it.far) {
+            self.note(format!(
+                "{} is declared in another document, so no failure is held against it",
+                one.key
+            ));
+        }
+        for (status, own) in place.refusals(has_body) {
+            let key = status.to_string();
+            let Some(stated) = declared.iter().find(|it| it.key == key) else {
+                declared.push(read(&key, &own));
+                continue;
+            };
+            let reason = stated.reason(status, |schema, written| {
+                let root = serde_json::from_str(&document.value().text());
+                root.is_ok_and(|root| holds(&Schemas::new(renamed(root)), schema, written))
+            });
+            if let Err(why) = &reason {
+                self.note(format!(
+                    "a request that is refused here cannot be answered with {status} and the reason: {why}. Exposed::refuse is an error then, and Exposed::failure answers in the host's own words"
+                ));
+            }
+            reasons.insert(status, reason);
+        }
+        // Both can come after the operation has run.
+        let late = place.stream.is_some() && place.negotiates();
+        if (late || !place.response_headers.is_empty()) && !place.declares(500) {
+            self.note(
+                "some results cannot be answered after the call has run, and no failure is stated for them. State 500 with Place::fails",
+            );
+        }
+        (declared, reasons)
     }
 
     /// Where the members go that have no place of their own.
@@ -513,7 +1083,12 @@ impl Check<'_> {
             Some(body) => body.clone(),
             None if without => {
                 for name in &left {
-                    self.slot(shape, slots, At::Query, name, name);
+                    self.slot(
+                        shape,
+                        slots,
+                        At::Query,
+                        &Entry::new(name, name, Codec::usual(At::Query)),
+                    );
                 }
                 Body::Nothing
             }
@@ -523,6 +1098,12 @@ impl Check<'_> {
             None => Body::Rest,
         };
         if let Body::Member(member) = &body {
+            if member == "*" {
+                self.no(
+                    Limit::Kind,
+                    "the body cannot hold the member * alone, as * there means every member without a place of its own. Without Place::body it holds those",
+                );
+            }
             if self.tried.contains(member) || !shape.members.contains_key(member) {
                 self.unnamed(
                     shape,
@@ -587,7 +1168,7 @@ impl Check<'_> {
             );
         }
         let optional =
-            |name: &&String| !self.tried.contains(name) && !shape.required.contains(name);
+            |name: &&String| !self.tried.contains(name) && !shape.required.contains(*name);
         let optional: Vec<_> = shape
             .members
             .keys()
@@ -603,7 +1184,9 @@ impl Check<'_> {
 
     fn statuses(&mut self, place: &Place, has_body: bool) {
         let value = |status: &u16| matches!(status, 200..=203 | 207..=299);
-        if !value(&place.success) {
+        // A value that stands in the header alone needs no content.
+        let bare = place.carries == Carries::Nothing && matches!(place.success, 204 | 205);
+        if !value(&place.success) && !bare {
             self.no(
                 Limit::Kind,
                 "a value needs a success status from 200 to 299, and not 204, 205 or 206",
@@ -629,7 +1212,10 @@ impl Check<'_> {
         {
             self.no(Limit::Kind, format!("{status} cannot come with a value: it is no failure status, or callers read it as a sign-in"));
         }
-        for (key, _) in &place.fails {
+        for (at, (key, _)) in place.fails.iter().enumerate() {
+            if place.fails[..at].iter().any(|(it, _)| it == key) {
+                self.no(Limit::Mapping, format!("the failure {key} is stated twice"));
+            }
             let range = matches!(&**key, "4XX" | "5XX" | "default");
             let status = key.parse::<u16>().is_ok_and(|status| {
                 // As OpenAPI writes it, so neither `+404` nor `0404`.
@@ -638,7 +1224,7 @@ impl Check<'_> {
             // The exact status is read before a range, by OpenAPI and by the kind. So this
             // is allowed, and `Exposed::declares` keeps failures away from that status.
             for status in place.outcomes.iter().filter(|_| range) {
-                if covers(key, *status) {
+                if covers(key, *status).is_some() {
                     self.note(format!(
                         "{status} comes with a value, so no failure stated by {key} can have it"
                     ));
@@ -648,7 +1234,7 @@ impl Check<'_> {
                 self.no(Limit::Mapping, format!("{key} is no failure: a status from 400 to 599, 4XX, 5XX or default, and not one of its values"));
             }
         }
-        for (status, _) in refusals(has_body, !place.except.is_empty()) {
+        for (status, _) in place.refusals(has_body) {
             if place.outcomes.contains(&status) {
                 self.no(
                     Limit::Package,
@@ -662,7 +1248,7 @@ impl Check<'_> {
 }
 
 /// Why no member can be this header field, if none can.
-fn unsendable(name: &str) -> Option<(Limit, &'static str)> {
+pub(crate) fn unsendable(name: &str) -> Option<(Limit, &'static str)> {
     let lower = name.to_ascii_lowercase();
     Some(match &*lower {
         "accept" | "content-type" | "authorization" => {
@@ -685,6 +1271,12 @@ fn unsendable(name: &str) -> Option<(Limit, &'static str)> {
             Limit::Package,
             "it decides how the body is sent, and this package reads a body without a coding",
         ),
+        // OpenAPI leaves the effect undefined (OA31-072), and a browser puts every cookie of
+        // the site into this one field.
+        "cookie" => (
+            Limit::Package,
+            "it holds every cookie of the site. Place::cookie takes one of them",
+        ),
         _ if http::HeaderName::from_bytes(lower.as_bytes()).is_err() => {
             (Limit::Mapping, "that is no name of a field")
         }
@@ -692,34 +1284,62 @@ fn unsendable(name: &str) -> Option<(Limit, &'static str)> {
     })
 }
 
-/// The statuses that refuse a request before the host has its input, and what each says.
-pub(crate) fn refusals(has_body: bool, excepts: bool) -> impl Iterator<Item = (u16, &'static str)> {
-    let all = [
-        (
-            400,
-            "The request does not say what this operation takes",
-            true,
-        ),
-        (404, "Nothing stands at this address", excepts),
-        (
-            415,
-            "The body has an unsupported media type or content coding",
-            has_body,
-        ),
-    ];
-    all.into_iter()
-        .filter(|(_, _, can)| *can)
-        .map(|(status, text, _)| (status, text))
+/// The document with its shared schemas also where a stated failure can name them: as the
+/// OpenAPI document does. A name that two of them would have there stays unknown.
+fn renamed(mut document: Value) -> Value {
+    let mut all = BTreeMap::<_, Vec<_>>::new();
+    for (name, schema) in document["schemas"].as_object().into_iter().flatten() {
+        let name = component(&format!("/schemas/{}", token(name)));
+        all.entry(name).or_default().push(schema.clone());
+    }
+    for (name, mut schemas) in all {
+        if let (Some(one), true) = (schemas.pop(), schemas.is_empty()) {
+            document["components"]["schemas"][name] = one;
+        }
+    }
+    document
 }
 
-impl Place {
-    /// Whether one of the stated failures covers this status.
-    pub(crate) fn declares(&self, status: u16) -> bool {
-        self.fails.iter().any(|(key, _)| covers(key, status))
+/// The schema of what the content of a success holds. The members that are left over beside
+/// those in the header have none of their own.
+pub(crate) fn output<'d>(
+    document: &'d ConformantDocument,
+    key: &str,
+    carries: &Carries,
+) -> Option<JsonRef<'d>> {
+    let whole = document
+        .value()
+        .at(&format!("/operations/{}/output", token(key)))?;
+    match carries {
+        Carries::Whole => Some(whole),
+        Carries::Member(member) => whole.get("properties")?.get(member),
+        Carries::Rest | Carries::Nothing => None,
     }
 }
 
-/// Whether a key of an OpenAPI Responses Object speaks of this status.
-fn covers(key: &str, status: u16) -> bool {
-    key == "default" || key == format!("{}XX", status / 100) || key == status.to_string()
+/// Why no member of the output can be this response header field, if none can.
+fn unreceivable(name: &str, negotiates: bool) -> Option<(Limit, &'static str)> {
+    let lower = name.to_ascii_lowercase();
+    Some(match &*lower {
+        "content-type" => (Limit::OpenApi, "OpenAPI ignores a header of that name"),
+        "set-cookie" | "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer"
+        | "upgrade" | "content-length" | "content-encoding" => {
+            (Limit::Kind, "callers are not given it (OA31-123)")
+        }
+        "vary" if negotiates => (
+            Limit::Package,
+            "it says here that Accept decides the representation",
+        ),
+        _ if HeaderName::from_bytes(lower.as_bytes()).is_err() => {
+            (Limit::Mapping, "that is no name of a field")
+        }
+        _ => return None,
+    })
+}
+
+/// Whether a final answer with this status can be a failure, declared or not. OA31-046 and
+/// OA31-117 speak of every final answer other than a 2xx, and a 3xx without a `Location` is
+/// final (OA31-113). No 1xx is.
+pub(crate) fn can_fail(status: u16) -> bool {
+    (300..600).contains(&status)
 }
