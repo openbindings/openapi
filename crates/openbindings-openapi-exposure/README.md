@@ -394,8 +394,8 @@ input that they gave. That holds for these forms of `input`:
 
 - A member map. A member can fill several places, which must then agree. A `const` slot is
   checked, and is no part of the input: a request with another value is a 400. The operation
-  has to state its input as an object. Otherwise the mount is refused, since callers could give
-  members that the map does not take.
+  has to state its input, as an object or as `false`. Otherwise the mount is refused, since
+  nobody could tell what the map leaves out.
 - No `input` at all, or `$`. The input is then the native request, with `path`, `query`,
   `header`, `cookie`, `body` and, in OpenAPI 3.2, `querystring`.
 - An expression that puts the whole input into the body. It is a string in the binding's data:
