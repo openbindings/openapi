@@ -713,6 +713,23 @@ async fn an_existing_query_has_its_body_in_every_request() {
     says(&why, "QUERY asks with its content", KIND);
 }
 
+/// No caller of the source leaves out the body of QUERY, so the author need not hear of one.
+#[test]
+fn an_optional_body_is_named_for_put_and_not_for_query() {
+    for (method, named) in [("put", true), ("query", false)] {
+        let mut operation = noting();
+        let shape = object(json!({"note": text()}), &[]);
+        operation["requestBody"]["content"]["application/json"]["schema"] = shape;
+        let data = json!({"method": method, "input": {"path": {"id": "id"}, "body": "*"}});
+        let mut raw = bound(V32, json!({(method): operation}), data);
+        raw["operations"]["use"]["input"]["required"] = json!(["id", "note"]);
+        let mounts = mount(&raw, Mount::binding("picked"));
+        let mut notes = mounts.notes().iter();
+        let found = notes.any(|it| it.contains("the source lets callers leave out the body"));
+        assert_eq!(found, named, "{method}: {:?}", mounts.notes());
+    }
+}
+
 /// Descriptions often repeat the content of the GET there. None is ever sent.
 #[tokio::test]
 async fn an_existing_head_answers_with_fields_whatever_content_is_declared() {
