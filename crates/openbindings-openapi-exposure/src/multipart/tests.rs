@@ -728,6 +728,19 @@ fn a_part_fits_its_description_or_nothing_is_read() {
             "1",
             Err(media),
         ),
+        // Neither of these is a range.
+        (
+            of(json_text(), &["application/*json"]),
+            ty("application/json"),
+            "1",
+            Err(media),
+        ),
+        (
+            of(json_text(), &["*/json"]),
+            ty("application/json"),
+            "1",
+            Err(media),
+        ),
         (octets(), ty("application/octet-stream"), "", Ok("\"\"")),
         // The identity codings change nothing (RFC 2045 section 6.2).
         (text(), coding("7BIT"), "e", Ok("\"e\"")),

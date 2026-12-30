@@ -322,17 +322,21 @@ fn unpadded(line: &[u8]) -> &[u8] {
 /// charset parameter has the charset that its default gives. Another sent parameter that the
 /// description does not name changes nothing here, and [`Beside::media`] has it.
 fn covers(described: &MediaType, sent: &MediaType, charset: Option<Charset>) -> bool {
-    let subtype = match described.subtype().strip_prefix('*') {
-        Some(suffix) => sent.subtype().ends_with(suffix),
-        None => sent.subtype() == described.subtype(),
+    // An answer's media type is held against its declaration by the same ranges.
+    let range = match (described.top_level(), described.subtype()) {
+        ("*", "*") => true,
+        (kind, _) if kind != sent.top_level() => false,
+        (_, "*") => true,
+        (_, sub) => match sub.strip_prefix('*') {
+            Some(suffix) => suffix.starts_with('+') && sent.subtype().ends_with(suffix),
+            None => sub == sent.subtype(),
+        },
     };
     let same = |(name, value): (&str, &str)| match sent.parameter(name) {
         None if name == "charset" => charset.map(Charset::name) == Some(value),
         given => given == Some(value),
     };
-    subtype
-        && (described.top_level() == "*" || described.top_level() == sent.top_level())
-        && described.parameters().all(same)
+    range && described.parameters().all(same)
 }
 
 /// A media type as RFC 2045 section 5.1 writes it. A value with a `/` needs quotation marks
