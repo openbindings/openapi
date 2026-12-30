@@ -641,6 +641,79 @@ fn a_fixed_path_keeps_a_request_only_with_the_same_usable_method() {
     }
 }
 
+/// A delimiter and its escape are two paths (RFC 3986 section 2.2), whatever the method. Callers
+/// write the comma of an id as `%2C`, so their request is not the one of a fixed `a,b`.
+#[tokio::test]
+async fn an_escaped_delimiter_is_no_fixed_path_for_any_method() {
+    let entry = json!({"responses": {"204": {"description": "Done"}}});
+    let input = r#"{"id":"a,b","note":"c"}"#;
+    for (field, name) in [
+        ("method", "put"),
+        ("method", "query"),
+        ("additionalMethod", "COPY"),
+    ] {
+        let at = |operation: Value| match field {
+            "method" => json!({(name): operation}),
+            _ => json!({"additionalOperations": {(name): operation}}),
+        };
+        let method = Method::from_bytes(name.to_uppercase().as_bytes()).unwrap();
+        let mut raw = bound(
+            V32,
+            at(noting()),
+            json!({(field): name, "input": into_body()}),
+        );
+        for fixed in ["/items/a,b", "/items/new"] {
+            raw["sources"]["api"]["data"]["document"]["paths"][fixed] = at(entry.clone());
+        }
+        let mounts = mount(&raw, Mount::binding("picked"));
+        for (path, reached) in [
+            ("/items/a,b", false),
+            ("/items/new", false),
+            ("/items/n%65w", false),
+            ("/items/a%2Cb", true),
+        ] {
+            let found = mounts.find(&method, path).one().is_some();
+            assert_eq!(found, reached, "{method} {path}");
+        }
+        // The id can be `a,b`, and never `new`.
+        let except = [("id".to_owned(), "new".to_owned())];
+        assert_eq!(mounts.targets("", "")[0].except, except);
+        let found = mounted(&raw, Mount::binding("picked"), input)
+            .await
+            .unwrap();
+        assert_eq!(found, (method.to_string(), Some(input.into())));
+    }
+
+    // At new addresses the methods for `Allow` follow the same rule.
+    let shape = object(json!({"note": text()}), &["note"]);
+    let fixed = json!({"input": shape, "output": false});
+    let shape = object(json!({"id": text(), "note": text()}), &["id"]);
+    let field = json!({"input": shape, "output": false});
+    let document = document(json!({"fixed": fixed, "field": field}));
+    let all = |one: &str, two: &str| {
+        let one = ("fixed", Place::at(one, "/items/a,b"));
+        set(
+            &document,
+            vec![one, ("field", Place::at(two, "/items/{id}"))],
+        )
+        .unwrap()
+    };
+    let both = all("QUERY", "COPY");
+    let methods = |path: &str| match both.find(&Method::PUT, path) {
+        Found::Method(methods) => methods.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    assert_eq!(methods("/items/a%2Cb"), ["COPY"]);
+    assert!(methods("/items/a,b").contains(&"QUERY".to_owned()));
+    let same = all("COPY", "COPY");
+    let notes = same.notes().iter();
+    assert!(!notes.clone().any(|it| it.contains("cannot ask for")));
+    let copy = Method::from_bytes(b"COPY").unwrap();
+    for (path, operation) in [("/items/a,b", "fixed"), ("/items/a%2Cb", "field")] {
+        assert_eq!(same.find(&copy, path).one().unwrap().operation(), operation);
+    }
+}
+
 #[tokio::test]
 async fn an_existing_body_is_read_where_its_source_declares_one() {
     let input = r#"{"id":"7","note":"a b"}"#;
