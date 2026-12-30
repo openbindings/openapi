@@ -344,6 +344,8 @@ A request is read by the same rules whoever wrote it:
 - What is no percent-encoded UTF-8 gets 400, and so do a name that is there twice where one value
   belongs, a member that is there twice, and a member of `k,v,k` without its value. In the query `size=`
   and `size` are an empty text. In a cookie only `size=` is, and one without `=` is ignored.
+- JSON in a body or a parameter gets 400 where a text or a member's name in it has half of a surrogate
+  pair, such as `"\ud83d"`. No text can hold that, so a host could neither read nor answer it.
 - Under `pipe_delimited` the delimiter is `%7C` or a `|` that is not percent-encoded. A value with both
   gets 400, since nothing says which of the two is data.
 - Several lines of a header field that holds a list or an object in the style `simple` are one, joined

@@ -2,7 +2,7 @@
 use crate::{
     Exposed, Representation, logins, parameters,
     place::Body,
-    text::{object, uncounted},
+    text::{object, uncounted, unsound},
 };
 use dynamic_openapi_client::inspect::MediaType;
 use http::{StatusCode, header, request::Parts};
@@ -147,8 +147,8 @@ impl Exposed {
         }
         let no = |why: &str| Refused::new(At::Body, why);
         let body = representation.read(body, limits).map_err(|why| no(&why))?;
-        if body.has_duplicate_names() {
-            return Err(no("a member of the body is there twice"));
+        if let Some(why) = unsound(&body) {
+            return Err(no(&format!("the body {why}")));
         }
         match &self.body {
             Body::Member(member) => members.push((member.clone(), body.text().into_owned())),

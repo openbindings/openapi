@@ -3,7 +3,7 @@
 use crate::{
     At, Edition, Refused,
     exposed::Slot,
-    text::{Keys, MIXED, Scalar, Texts, decoded, mixes_pipes, uncounted},
+    text::{Keys, MIXED, Scalar, Texts, decoded, mixes_pipes, uncounted, unsound},
 };
 use dynamic_openapi_client::inspect::MediaType;
 use http::{header::COOKIE, request::Parts};
@@ -865,9 +865,9 @@ impl Slot {
             (Texts::Json, _) => {
                 let value = JsonValue::parse_with_limits(&*self.text(raw)?, limits);
                 let value = value.map_err(|_| "cannot be read as JSON")?;
-                match value.has_duplicate_names() {
-                    true => Err("has a member twice"),
-                    false => Ok(value.text().into_owned()),
+                match unsound(&value) {
+                    Some(why) => Err(why),
+                    None => Ok(value.text().into_owned()),
                 }
             }
             (Texts::One(_), _) => self.value.read([self.text(raw)]),

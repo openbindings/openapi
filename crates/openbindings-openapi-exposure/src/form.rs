@@ -29,7 +29,7 @@
 use crate::{
     At, Refused,
     multipart::Parts,
-    text::{MIXED, Scalar, decoded, mixes_pipes, object, uncounted},
+    text::{MIXED, Scalar, decoded, mixes_pipes, object, uncounted, unsound},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dynamic_openapi_client::inspect::MediaType;
@@ -398,8 +398,8 @@ impl<'l> Reading<'l> {
     pub fn json(&self, text: &[u8], at: &str) -> Result<String, Refused> {
         let value = JsonValue::parse_with_limits(text, uncounted(self.limits.value))
             .map_err(|why| no(at, &format!("cannot be read as JSON: {why}")))?;
-        if value.has_duplicate_names() {
-            return Err(no(at, "has a member twice"));
+        if let Some(why) = unsound(&value) {
+            return Err(no(at, why));
         }
         Ok(value.text().into_owned())
     }

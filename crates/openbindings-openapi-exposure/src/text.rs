@@ -185,6 +185,19 @@ pub(crate) fn unread(value: JsonRef<'_>) -> Option<&'static str> {
             "it has an object with one member name twice, of which callers keep the last only",
         );
     }
+    halved(value).then_some("it has a text with half a surrogate pair, which callers cannot read")
+}
+/// Why JSON that was sent is refused, though it follows the grammar: no two readers have to
+/// agree on it (RFC 8259 sections 4 and 8.2), and no caller of the kind sends such a text
+/// (OA31-053).
+pub(crate) fn unsound(value: &JsonValue) -> Option<&'static str> {
+    if value.has_duplicate_names() {
+        return Some("has a member twice");
+    }
+    halved(value.view()).then_some("has a text with half of a surrogate pair")
+}
+/// Whether a text or a member's name has half of a surrogate pair, at any depth.
+fn halved(value: JsonRef<'_>) -> bool {
     let mut left = vec![value];
     while let Some(one) = left.pop() {
         // Bytes are Base64 to callers.
@@ -195,11 +208,11 @@ pub(crate) fn unread(value: JsonRef<'_>) -> Option<&'static str> {
             left.push(member.value);
         }
         if halved {
-            return Some("it has a text with half a surrogate pair, which callers cannot read");
+            return true;
         }
         left.extend(one.elements().into_iter().flatten());
     }
-    None
+    false
 }
 
 /// Limits for a text that is written here, from bytes whose number was compared as they came.

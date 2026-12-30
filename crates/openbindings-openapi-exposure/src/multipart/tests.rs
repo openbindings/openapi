@@ -4,7 +4,7 @@ use super::*;
 use crate::form::{
     Joined, Member,
     tests::{
-        EDITIONS, MIB, fields, json_text, list, made, number, octets, sent, sorted,
+        EDITIONS, HALVES, MIB, WHOLE, fields, json_text, list, made, number, octets, sent, sorted,
         takes_linear_time, text, vector,
     },
 };
@@ -1134,6 +1134,25 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
     for body in bodies("[1,2,3]") {
         assert_eq!(why(&body, &|it| it.value.max_nodes = 4), None);
         assert!(why(&body, &|it| it.value.max_nodes = 3).is_some());
+    }
+}
+
+#[test]
+fn half_of_a_surrogate_pair_in_a_part_is_refused() {
+    let parts = named(vec![("j", Member::One(json_text()))]);
+    let part = |json| form(&[("j", "\r\nContent-Type: application/json", json)]);
+    for json in HALVES {
+        assert_eq!(
+            value(FORM, &part(json), &parts).unwrap_err(),
+            "/j in the body has a text with half of a surrogate pair",
+            "{json}"
+        );
+    }
+    for json in WHOLE {
+        assert_eq!(
+            value(FORM, &part(json), &parts).unwrap(),
+            format!(r#"{{"j":{json}}}"#)
+        );
     }
 }
 

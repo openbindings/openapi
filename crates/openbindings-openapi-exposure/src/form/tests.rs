@@ -765,6 +765,40 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
     );
 }
 
+/// JSON with half of a surrogate pair in a text, a nested text and a member's name, and JSON
+/// that only looks like it.
+pub(crate) const HALVES: [&str; 5] = [
+    r#""\ud83d""#,
+    r#""\ude00\ud83d""#,
+    r#"{"a":["x","\uDE00"]}"#,
+    r#"{"\ud83d":1}"#,
+    r#""\\\ud83d""#,
+];
+pub(crate) const WHOLE: [&str; 5] = [
+    r#""\ud83d\ude00""#,
+    r#""\\ud83d""#,
+    r#""😀""#,
+    r#"{"\uD83D\uDE00":["\\ude00"]}"#,
+    r#""\u00e9""#,
+];
+#[test]
+fn half_of_a_surrogate_pair_in_a_field_is_refused() {
+    let form = fields(vec![("j", Member::One(json_text()))]);
+    for json in HALVES {
+        assert_eq!(
+            read(&form, &format!("j={json}")).unwrap_err(),
+            "/j in the body has a text with half of a surrogate pair",
+            "{json}"
+        );
+    }
+    for json in WHOLE {
+        assert_eq!(
+            read(&form, &format!("j={json}")).unwrap(),
+            format!(r#"{{"j":{json}}}"#)
+        );
+    }
+}
+
 /// One large body and 128 small ones of the same size together take about as long as each
 /// other, and quadratic work tends to 128 times as long. Even so, a machine with too much to
 /// do can fail this, so the tests that use it run on request alone, on a quiet one:

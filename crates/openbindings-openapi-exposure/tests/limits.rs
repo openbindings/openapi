@@ -74,6 +74,59 @@ fn a_body_at_the_exact_depth_is_read_where_its_members_are_the_inputs() {
     assert_eq!(read(limits.max_depth), Err(StatusCode::BAD_REQUEST));
 }
 
+/// Such JSON follows the grammar, but no text can hold it (OA31-053), so the host is not given it.
+#[test]
+fn half_of_a_surrogate_pair_is_refused_in_a_body_and_in_a_parameter() {
+    let input = object(json!({"q": {}, "note": {}}), &["q", "note"]);
+    let document = document(json!({"whole": {"input": {}}, "save": {"input": input}}));
+    let place = Place::at("POST", "/save")
+        .query_as("q", "q", Style::json())
+        .body("note");
+    let places = vec![("whole", Place::at("POST", "/whole")), ("save", place)];
+    let all = set(&document, places).unwrap();
+    let ask = |key: &str, query: &str, body: &str| {
+        let query: String = query.bytes().map(|it| format!("%{it:02X}")).collect();
+        let query = match key {
+            "save" => format!("?q={query}"),
+            _ => String::new(),
+        };
+        let request = Request::post(format!("/{key}{query}"));
+        let request = request.header(header::CONTENT_TYPE, "application/json");
+        let (parts, ()) = request.body(()).unwrap().into_parts();
+        let one = all.get(key).unwrap();
+        let limits = JsonLimits::default();
+        one.decode(&parts, &format!("/{key}"), body.as_bytes(), limits)
+            .map(|input| input.unwrap().text().into_owned())
+            .map_err(|why| (why.status, why.message))
+    };
+    let half = "has a text with half of a surrogate pair";
+    for json in [
+        r#""\ud83d""#,
+        r#"{"a":["x","\uDE00"]}"#,
+        r#"{"\ud83d":1}"#,
+        r#""\\\ud83d""#,
+    ] {
+        for (key, query, body, place) in [
+            ("whole", "", json, "the body"),
+            ("save", "1", json, "the body"),
+            ("save", json, "1", "q in the query"),
+        ] {
+            let refused = (StatusCode::BAD_REQUEST, format!("{place} {half}"));
+            assert_eq!(ask(key, query, body), Err(refused), "{json}");
+        }
+    }
+    for json in [
+        r#""\ud83d\ude00""#,
+        r#""\\ud83d""#,
+        r#""😀""#,
+        r#"{"\uD83D\uDE00":["\\ude00"]}"#,
+    ] {
+        assert_eq!(ask("whole", "", json).as_deref(), Ok(json));
+        let both = format!(r#"{{"note":{json},"q":{json}}}"#);
+        assert_eq!(ask("save", json, json), Ok(both));
+    }
+}
+
 /// Every text of up to three pieces that mean something to a reader, at every place.
 #[test]
 fn no_request_stops_the_host() {
