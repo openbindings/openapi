@@ -125,9 +125,16 @@ impl Place {
         place
     }
     /// A method and a path. `{name}` in the path takes the member of that name, and no other.
-    /// A member that no other place takes goes into the query for GET and DELETE, and into a
-    /// JSON body otherwise. If no member has a place of its own, that body is the whole input. That the method fits what the operation does is the author's word:
-    /// a caller may send GET, PUT and DELETE again.
+    /// A member that no other place takes goes into the query for GET, HEAD, DELETE, OPTIONS and
+    /// TRACE, and into a JSON body otherwise. If no member has a place of its own, that body is
+    /// the whole input. That the method fits what the operation does is the author's word:
+    /// a caller may send GET, HEAD, PUT, DELETE, OPTIONS, TRACE and QUERY again.
+    ///
+    /// The method is one token, and HTTP tells its capital letters from small ones. OpenAPI 3.2
+    /// has a field for QUERY, and lists every other method, such as `COPY`, as it is written
+    /// here. OpenAPI 3.1 has neither, so [`crate::Exposures::describe_for`] refuses both there. An
+    /// answer to HEAD has no content: the output is `false`, or each of its members has a
+    /// [`Self::response_header`]. QUERY always has a body, and TRACE never has one.
     ///
     /// Fixed text can stand beside a field in one part, such as `/files/{id}.json`. A query
     /// after the path, such as `/files?view=all`, belongs to the address: every request has it.
@@ -218,9 +225,20 @@ impl Place {
             .push(Entry::new(member, member, Codec::whole(written)));
         self
     }
-    /// One member is the whole JSON body.
+    /// One member is the whole JSON body. For GET, HEAD, DELETE and OPTIONS the author knows more
+    /// than HTTP says, as [`Self::whole_body`] tells.
     pub fn body(mut self, member: &str) -> Self {
         self.body = Some(Body::Member(member.to_owned()));
+        self
+    }
+    /// Every member without a place of its own stands in the JSON body, and the body is the
+    /// whole input if no member has one. [`Self::at`] does so by itself where a body is usual.
+    ///
+    /// For GET, HEAD, DELETE and OPTIONS it is the author's word. OpenAPI allows a body there, and
+    /// HTTP gives it no general meaning (RFC 9110 §9.3), so a server or a proxy on the way may
+    /// refuse the request. The notes say so.
+    pub fn whole_body(mut self) -> Self {
+        self.body = Some(Body::Rest);
         self
     }
     /// Choose the request media for an entire input value. JSON unless specified.
@@ -335,7 +353,12 @@ impl Place {
     /// The statuses that refuse a request before the host has its input, and what a new
     /// description says of each.
     pub(crate) fn refusals(&self, has_body: bool) -> Vec<(u16, Value)> {
-        let text = |description: &str| json!({"description": description, "content": {(REASON): {"schema": {"type": "string"}}}});
+        let text = |description: &str| match self.method == "HEAD" {
+            true => json!({"description": description}),
+            false => {
+                json!({"description": description, "content": {(REASON): {"schema": {"type": "string"}}}})
+            }
+        };
         let mut all = vec![(
             400,
             text("The request does not say what this operation takes"),

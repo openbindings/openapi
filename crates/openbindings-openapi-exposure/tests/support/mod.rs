@@ -129,6 +129,7 @@ impl Host {
     }
     fn serve_mounted(&self, mounts: &Mounts, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
         let (parts, body) = request.into_parts();
+        self.heads.lock().unwrap().push(parts.clone());
         let path = parts.uri.path().strip_prefix(MOUNT).unwrap();
         let status = |status: u16| Response::builder().status(status).body(vec![]).unwrap();
         let one = match mounts.find(&parts.method, path) {

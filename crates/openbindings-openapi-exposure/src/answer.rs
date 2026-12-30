@@ -6,7 +6,7 @@ use crate::{
     place::{Carries, Form, Stream},
     text::{object, unread},
 };
-use http::{HeaderName, HeaderValue, Response, StatusCode, header, request::Parts};
+use http::{HeaderName, HeaderValue, Method, Response, StatusCode, header, request::Parts};
 use openbindings::{JsonRef, JsonValue};
 use serde_json::json;
 use std::fmt;
@@ -303,6 +303,9 @@ impl Exposed {
         if status == StatusCode::NOT_MODIFIED && !answer.body().is_empty() {
             return no("an answer with this status has no content");
         }
+        if self.method == Method::HEAD && !answer.body().is_empty() {
+            return no("an answer to HEAD has no content");
+        }
         let declared = closest(&self.declared, status.as_u16());
         match declared.and_then(|it| it.refuses(&answer)) {
             Some(why) => no(&why),
@@ -310,7 +313,7 @@ impl Exposed {
         }
     }
     /// The answer to a request that [`Self::decode`] or [`Self::choose`] refused, with the reason
-    /// as plain text.
+    /// as plain text. An answer to HEAD has no content, so it has the status alone.
     ///
     /// Where [`crate::Place::fails`] states the status, the answer has the stated form: the
     /// reason as text, no content, or problem details (RFC 9457) with `title`, `status` and
@@ -321,8 +324,9 @@ impl Exposed {
         let status = why.status.as_u16();
         let text = || response(status, Some(REASON), why.message.clone().into_bytes());
         let mut answer = match self.reasons.get(&status) {
-            None | Some(Ok(Reason::Text)) => text(),
             Some(Ok(Reason::Nothing)) => response(status, None, vec![]),
+            None | Some(Ok(_)) if self.method == Method::HEAD => response(status, None, vec![]),
+            None | Some(Ok(Reason::Text)) => text(),
             Some(Ok(Reason::Problem)) => {
                 let title = why.status.canonical_reason().unwrap_or_default();
                 let problem = json!({"title": title, "status": status, "detail": why.message});

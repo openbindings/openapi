@@ -242,6 +242,7 @@ impl Draft<'_> {
             let known = [
                 "path",
                 "method",
+                "additionalMethod",
                 "media",
                 "responseMedia",
                 "arrayFormat",
@@ -258,7 +259,8 @@ impl Draft<'_> {
             serde_json::from_str::<Value>(&stated.text()).ok()
         };
 
-        // The answers.
+        // The answers. One to HEAD has no content, whatever the source declares (OA31-119).
+        let head = asked.method == "HEAD";
         let failure = match plain("failure") {
             None => vec![],
             Some(Value::Array(keys)) => {
@@ -271,8 +273,24 @@ impl Draft<'_> {
             }
         };
         let replies = asked.described.responses.iter();
-        let replies = replies.map(|(key, it)| Reply::read(&root, key, &value(&it.target)));
-        let mapped = asked.data.get("output").map(mapped).transpose()?;
+        let replies = replies.map(|(key, it)| {
+            let reply = Reply::read(&root, key, &value(&it.target));
+            match head {
+                true => reply.bare(),
+                false => reply,
+            }
+        });
+        let mut mapped = asked.data.get("output").map(mapped).transpose()?;
+        if let Some(mapped) = mapped.as_mut().filter(|_| head) {
+            mapped.carries = match &mapped.carries {
+                Carries::Member(member) => {
+                    return Err(format!(
+                        "the binding's output takes {member} from the content, and an answer to HEAD has none (RFC 9110 §9.3.2, OA31-119)"
+                    ));
+                }
+                _ => Carries::Nothing,
+            };
+        }
         let carries = mapped
             .as_ref()
             .map_or(Carries::Whole, |it| it.carries.clone());
@@ -281,7 +299,7 @@ impl Draft<'_> {
             replies.collect(),
             failure,
             &asked.mount.success,
-            plain("responseMedia").as_ref(),
+            plain("responseMedia").as_ref().filter(|_| !head),
             mapped.as_ref(),
             |it| it.check(holds),
         )?;
@@ -434,6 +452,7 @@ impl Draft<'_> {
             ));
         }
 
+        answers.head = head;
         answers.unauthorized =
             security::unauthorized(&root, &security, unusable, &literal, references);
         // Whether a 401 is among them depends on the logins.

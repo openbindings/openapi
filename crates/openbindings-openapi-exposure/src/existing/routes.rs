@@ -2,8 +2,10 @@
 use super::compare::STEPS;
 use crate::{
     Exposed,
+    exposed::has_field,
     text::{common, decoded, fields, one_path, same},
 };
+use http::Method;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,7 +97,13 @@ pub(super) fn siblings(root: &Value, stated: &BTreeMap<String, String>) -> Vec<S
                 Some((name.to_ascii_uppercase(), operation))
             });
             let more = item.get("additionalOperations").and_then(Value::as_object);
+            // A method that has a field cannot stand there, and CONNECT never can. Such an entry
+            // says nothing, so callers send none of its requests (OA32-013).
             let more = more.into_iter().flatten();
+            let more = more.filter(|(name, _)| {
+                Method::from_bytes(name.as_bytes()).is_ok_and(|it| it != Method::CONNECT)
+                    && !has_field(name)
+            });
             for (name, operation) in fixed.chain(more.map(|(name, it)| (name.clone(), it))) {
                 let scopes = std::iter::once(operation).chain(items.iter().copied());
                 methods.entry(name).or_insert_with(|| lists.of(scopes));
