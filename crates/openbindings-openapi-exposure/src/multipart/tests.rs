@@ -1063,6 +1063,8 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
         ("a", list(text())),
         ("o", Member::One(octets())),
         ("f", Member::One(nested(every(text())))),
+        ("j", Member::One(json_text())),
+        ("g", Member::One(nested(every(json_text())))),
     ]);
     let why = |body: &[u8], set: &dyn Fn(&mut FormLimits)| {
         let mut limits = FormLimits::default();
@@ -1072,12 +1074,17 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
             .map(|why| why.message)
     };
     let two = form(&[("a", "", "1"), ("a", "", "2")]);
-    let size = two.len();
-    assert_eq!(why(&two, &|it| it.bytes = size), None);
-    assert_eq!(
-        why(&two, &|it| it.bytes = size - 1).unwrap(),
-        "the body is larger than this address takes"
-    );
+    // The octets are those of the body, however long Base64 makes the value.
+    let zeros = "\0".repeat(1000);
+    let raw = form(&[("o", "\r\nContent-Type: application/octet-stream", &zeros)]);
+    for body in [&two, &raw] {
+        let size = body.len();
+        assert_eq!(why(body, &|it| it.value.max_bytes = size), None);
+        assert_eq!(
+            why(body, &|it| it.value.max_bytes = size - 1).unwrap(),
+            "the body is larger than this address takes"
+        );
+    }
 
     let many = "the body has more parts than this address takes";
     assert_eq!(why(&two, &|it| it.parts = 2), None);
@@ -1095,41 +1102,26 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
     let endless = format!("--B\r\n{}\r\n--B--", "X: y\r\n".repeat(5_000));
     assert_eq!(why(endless.as_bytes(), &|_| ()).unwrap(), long);
 
-    // What a transfer coding holds counts as what it says: ["aaaaaa"] has 10 octets.
-    let coded = "--B\r\nContent-Transfer-Encoding: base64\r\n\r\nYWFh\r\nYWFh\r\n";
-    let bad = "--B\r\nContent-Transfer-Encoding: x\r\n\r\n\r\n--B--";
-    for (body, most, expected) in [
-        (format!("{coded}--B--"), 10, None),
-        (
-            format!("{coded}--B--"),
-            9,
-            Some("the body makes a larger value than this address takes"),
-        ),
-        // It stops there, before the next part.
-        (
-            format!("{coded}{bad}"),
-            7,
-            Some("the body makes a larger value than this address takes"),
-        ),
-    ] {
-        let mut limits = FormLimits::default();
-        limits.value.max_bytes = most;
-        let read = read(MIXED, body.as_bytes(), &every(text()), &limits);
-        assert_eq!(read.err().map(|why| why.message).as_deref(), expected);
+    // The depth and the nodes are those of the value in a part.
+    let json = "\r\nContent-Type: application/json";
+    let list = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+    let bodies = |text: &str| {
+        let inner = format!("--I{json}\r\n\r\n{text}\r\n--I--");
+        let mixed = "\r\nContent-Type: multipart/mixed; boundary=I";
+        [form(&[("j", json, text)]), form(&[("g", mixed, &inner)])]
+    };
+    let default = JsonLimits::default().max_depth;
+    for depth in [1, 2, 100, default, 20_000] {
+        for (most, more) in bodies(&list(depth)).iter().zip(&bodies(&list(depth + 1))) {
+            assert_eq!(why(most, &|it| it.value.max_depth = depth), None, "{depth}");
+            let refused = why(more, &|it| it.value.max_depth = depth).unwrap();
+            assert!(refused.contains("cannot be read as JSON"), "{refused}");
+        }
     }
-    // {"o":"AAAA"} has 12 octets.
-    let raw = form(&[("o", "\r\nContent-Type: application/octet-stream", "\0\0\0")]);
-    let value = |to: usize| move |it: &mut FormLimits| it.value.max_bytes = to;
-    let large = "the body makes a larger value than this address takes";
-    assert_eq!(why(&raw, &value(12)), None);
-    assert_eq!(why(&raw, &value(11)).unwrap(), large);
-    // It stops there, before the part that is not described.
-    let octets = "\r\nContent-Type: application/octet-stream";
-    let early = form(&[("o", octets, "\0\0\0"), ("secret", "", "")]);
-    assert_eq!(why(&early, &value(5)).unwrap(), large);
-    let depth = |to: usize| move |it: &mut FormLimits| it.value.max_depth = to;
-    assert_eq!(why(&inside, &depth(2)), None);
-    assert_eq!(why(&inside, &depth(1)).unwrap(), large);
+    for body in bodies("[1,2,3]") {
+        assert_eq!(why(&body, &|it| it.value.max_nodes = 4), None);
+        assert!(why(&body, &|it| it.value.max_nodes = 3).is_some());
+    }
 }
 
 #[test]
@@ -1147,7 +1139,6 @@ fn hostile_parts(check: impl Fn(&str, &dyn Fn(usize))) {
     let boundary = "-".repeat(70);
     let media = format!("multipart/form-data; boundary={boundary}");
     let limits = FormLimits {
-        bytes: usize::MAX,
         parts: usize::MAX,
         header_bytes: usize::MAX,
         value: JsonLimits::default(),

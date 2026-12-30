@@ -22,11 +22,13 @@
 //! - A number is written without an exponent or a trailing zero.
 //! - A field that may be of several types says nothing about which it was, nor whether one
 //!   text was a list of one. [`Content`] has no way to say several types.
+//! - In a field that has spaces between its items, `+` and `%20` are both that delimiter
+//!   (OpenAPI, appendix E.6). A sender that writes a space in an item as `+` gives two items.
 //! - With `allowReserved`, `%41` in a value is written as it is and read as `A`.
 use crate::{
     At, Refused,
     multipart::Parts,
-    text::{Scalar, decoded, object},
+    text::{Scalar, decoded, object, uncounted},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dynamic_openapi_client::inspect::MediaType;
@@ -37,20 +39,20 @@ use std::{borrow::Cow, collections::BTreeMap};
 /// What one form body may hold. Past any of these it is refused.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FormLimits {
-    /// The octets of the body.
-    pub bytes: usize,
     /// The fields or parts, those of nested content included.
     pub parts: usize,
     /// The octets of the header fields of one part.
     pub header_bytes: usize,
-    /// The value made from the body: its octets, depth and nodes.
+    /// The octets of the body as it was sent, and the depth and nodes of the value of each
+    /// field or part. What the reading adds around these values is not counted, and neither is
+    /// the length of Base64 or of an escape in the value.
     pub value: JsonLimits,
 }
-/// What the client's own limits let a caller send, and 16 KiB of header fields for a part.
+/// The parts that the client's own limits let a caller send, and 16 KiB of header fields for
+/// each.
 impl Default for FormLimits {
     fn default() -> Self {
         Self {
-            bytes: 4 * 1024 * 1024,
             parts: 1024,
             header_bytes: 16 * 1024,
             value: JsonLimits::default(),
@@ -238,7 +240,7 @@ impl Fields {
                     Content::Octets if STANDARD.decode(&text).is_err() => {
                         return Err(no(&at, "is no canonical Base64"));
                     }
-                    Content::Octets => reading.scalar(Scalar::String, &text, &at)?,
+                    Content::Octets => scalar(Scalar::String, &text, &at)?,
                     content => content.read(&text, &at, reading)?,
                 }
             };
@@ -316,9 +318,9 @@ impl Content {
     /// a part, and each reader handles them itself.
     pub fn read(&self, text: &str, at: &str, reading: &mut Reading<'_>) -> Result<String, Refused> {
         match self {
-            Self::Text(scalar) => reading.scalar(*scalar, text, at),
+            Self::Text(kind) => scalar(*kind, text, at),
             Self::Json => reading.json(text.as_bytes(), at),
-            Self::Octets | Self::Encoded(_) => reading.scalar(Scalar::String, text, at),
+            Self::Octets | Self::Encoded(_) => scalar(Scalar::String, text, at),
             Self::Joined(delimiter, joined) => {
                 let pieces = text.split(*delimiter).map(|piece| Ok(Cow::Borrowed(piece)));
                 joined.read(pieces, at, reading)
@@ -334,10 +336,10 @@ impl Joined {
         &self,
         mut pieces: impl Iterator<Item = Result<Cow<'t, str>, Refused>>,
         at: &str,
-        reading: &mut Reading<'_>,
+        reading: &Reading<'_>,
     ) -> Result<String, Refused> {
-        match self {
-            Self::List(scalar) => {
+        let value = match self {
+            Self::List(kind) => {
                 // Written as it is read: a list of the pieces would take far more room than
                 // the text that they come from.
                 let mut list = String::from("[");
@@ -345,10 +347,10 @@ impl Joined {
                     if list.len() > 1 {
                         list.push(',');
                     }
-                    list.push_str(&reading.scalar(*scalar, &piece?, at)?);
+                    list.push_str(&scalar(*kind, &piece?, at)?);
                 }
                 list.push(']');
-                Ok(list)
+                list
             }
             Self::Object(keys) => {
                 let mut members = BTreeMap::new();
@@ -357,18 +359,19 @@ impl Joined {
                     let value = pieces
                         .next()
                         .ok_or_else(|| no(at, "has a name without a value"))??;
-                    let (key, scalar) = keys
+                    let (key, kind) = keys
                         .get_key_value(&*key)
                         .ok_or_else(|| no(at, "has a member that is not described"))?;
                     let at = below(at, key);
-                    let value = reading.scalar(*scalar, &value, &at)?;
+                    let value = scalar(*kind, &value, &at)?;
                     if members.insert(key.clone(), value).is_some() {
                         return Err(no(&at, "is there twice"));
                     }
                 }
-                Ok(object(&members.into_iter().collect::<Vec<_>>()))
+                object(&members.into_iter().collect::<Vec<_>>())
             }
-        }
+        };
+        reading.joined(value, at)
     }
 }
 
@@ -376,19 +379,13 @@ impl Joined {
 pub(crate) struct Reading<'l> {
     pub limits: &'l FormLimits,
     parts: usize,
-    /// The octets of the values read, without what stands between them.
-    held: usize,
 }
 impl<'l> Reading<'l> {
     pub fn start(body: &[u8], limits: &'l FormLimits) -> Result<Self, Refused> {
-        if body.len() > limits.bytes {
+        if body.len() > limits.value.max_bytes {
             return Err(no("", "is larger than this address takes"));
         }
-        Ok(Self {
-            limits,
-            parts: 0,
-            held: 0,
-        })
+        Ok(Self { limits, parts: 0 })
     }
     /// One more field or part.
     pub fn part(&mut self) -> Result<(), Refused> {
@@ -398,35 +395,34 @@ impl<'l> Reading<'l> {
             false => Ok(()),
         }
     }
-    /// Room for this many octets of a value.
-    pub fn hold(&mut self, octets: usize) -> Result<(), Refused> {
-        self.held = self.held.saturating_add(octets);
-        match self.held > self.limits.value.max_bytes {
-            true => Err(no("", LARGE)),
-            false => Ok(()),
-        }
-    }
-    pub fn scalar(&mut self, scalar: Scalar, text: &str, at: &str) -> Result<String, Refused> {
-        let value = scalar
-            .read(text)
-            .ok_or_else(|| no(at, &format!("is no {}", scalar.name())))?;
-        self.hold(value.len())?;
-        Ok(value)
-    }
-    pub fn json(&mut self, text: &[u8], at: &str) -> Result<String, Refused> {
-        self.hold(text.len())?;
-        let value = JsonValue::parse_with_limits(text, self.limits.value)
+    pub fn json(&self, text: &[u8], at: &str) -> Result<String, Refused> {
+        let value = JsonValue::parse_with_limits(text, uncounted(self.limits.value))
             .map_err(|why| no(at, &format!("cannot be read as JSON: {why}")))?;
         if value.has_duplicate_names() {
             return Err(no(at, "has a member twice"));
         }
         Ok(value.text().into_owned())
     }
+    /// A value that was put together here from one field or part.
+    fn joined(&self, value: String, at: &str) -> Result<String, Refused> {
+        match JsonValue::parse_with_limits(&value, uncounted(self.limits.value)) {
+            Ok(_) => Ok(value),
+            Err(_) => Err(no(at, "exceeds the input limits")),
+        }
+    }
+    /// The whole value. Each field or part has been read within the limits, which hold for
+    /// what was sent, and the levels and names around them are not the sender's.
     pub fn finish(self, value: String) -> Result<JsonValue, Refused> {
-        JsonValue::parse_with_limits(value, self.limits.value).map_err(|_| no("", LARGE))
+        let mut limits = uncounted(self.limits.value);
+        (limits.max_depth, limits.max_nodes) = (usize::MAX, usize::MAX);
+        JsonValue::parse_with_limits(value, limits)
+            .map_err(|_| no("", "holds more than an input can"))
     }
 }
-const LARGE: &str = "makes a larger value than this address takes";
+/// The JSON text of the scalar that a text says.
+fn scalar(kind: Scalar, text: &str, at: &str) -> Result<String, Refused> {
+    (kind.read(text)).ok_or_else(|| no(at, &format!("is no {}", kind.name())))
+}
 
 /// A place in the value, as a JSON Pointer. It is made of described names and of indices.
 pub(crate) fn below(at: &str, name: &str) -> String {

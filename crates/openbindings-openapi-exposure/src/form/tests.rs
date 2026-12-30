@@ -693,8 +693,15 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
         ),
         (
             "f",
-            Member::One(Content::Form(fields(vec![("a", list(text()))])).into()),
+            Member::One(
+                Content::Form(fields(vec![
+                    ("a", list(text())),
+                    ("j", Member::One(json_text())),
+                ]))
+                .into(),
+            ),
         ),
+        ("o", Member::One(octets())),
     ]);
     let limits = FormLimits::default;
     let why = |body: &str, limits: FormLimits| {
@@ -702,15 +709,7 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
             .err()
             .map(|why| why.message)
     };
-    let large = Some("the body makes a larger value than this address takes".to_owned());
     let many = Some("the body has more parts than this address takes".to_owned());
-
-    let bytes = |bytes| FormLimits { bytes, ..limits() };
-    assert_eq!(why("a=xyz", bytes(5)), None);
-    assert_eq!(
-        why("a=xyz", bytes(4)).unwrap(),
-        "the body is larger than this address takes"
-    );
 
     let parts = |parts| FormLimits { parts, ..limits() };
     assert_eq!(why("a=1&a=2", parts(2)), None);
@@ -724,22 +723,34 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
         set(&mut limits.value, to);
         limits
     };
-    // {"a":["1"]} has 11 octets.
-    assert_eq!(why("a=1", value(|it, to| it.max_bytes = to, 11)), None);
-    assert_eq!(why("a=1", value(|it, to| it.max_bytes = to, 10)), large);
-    // It stops there, before the field that is not described.
-    let early = why("a=123456789&secret=1", value(|it, to| it.max_bytes = to, 9));
-    assert_eq!(early, large);
-    // [[1]] in an object is three deep.
-    assert_eq!(why("j=[[1]]", value(|it, to| it.max_depth = to, 3)), None);
-    assert_eq!(why("j=[[1]]", value(|it, to| it.max_depth = to, 2)), large);
-    assert!(why("j=[[1]]", value(|it, to| it.max_depth = to, 1)).is_some());
-    assert!(
-        why(
-            &format!("c={}", ",".repeat(100)),
-            value(|it, to| it.max_nodes = to, 50)
-        )
-        .is_some()
+    // The octets are those of the body, however long the value is that they make.
+    for body in ["a=xyz", "a=%22", "c=,,,,,,", "o=AAAA", "f=a%3D%2522"] {
+        let bytes = |to| value(|it, to| it.max_bytes = to, to);
+        assert_eq!(why(body, bytes(body.len())), None, "{body}");
+        assert_eq!(
+            why(body, bytes(body.len() - 1)).unwrap(),
+            "the body is larger than this address takes",
+            "{body}"
+        );
+    }
+    // The depth is that of the value in a field, without the objects and lists around it.
+    let most = JsonLimits::default().max_depth;
+    for depth in [1, 2, 100, most, 20_000] {
+        let limits = value(|it, to| it.max_depth = to, depth);
+        for field in ["j=", "f=j%3D"] {
+            let body = |depth| format!("{field}{}{}", "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(why(&body(depth), limits), None, "{field} {depth}");
+            let refused = why(&body(depth + 1), limits).unwrap();
+            assert!(refused.contains("cannot be read as JSON"), "{refused}");
+        }
+    }
+    // The nodes are counted in the same way: a list of three has four.
+    let nodes = |to| value(|it, to| it.max_nodes = to, to);
+    assert_eq!(why("j=[1,2,3]&c=1,2,3&a=1&a=2&a=3&a=4", nodes(4)), None);
+    assert!(why("j=[1,2,3]", nodes(3)).is_some());
+    assert_eq!(
+        why("c=1,2,3", nodes(3)).unwrap(),
+        "/c in the body exceeds the input limits"
     );
 }
 
@@ -769,8 +780,7 @@ pub(crate) fn takes_linear_time(what: &str, read: &dyn Fn(usize)) {
 /// few seconds. A reader that goes over the whole body again for each octet or short piece
 /// takes many minutes, so a job runs into its limit, without a clock in the test. Work that
 /// is repeated for each part ends sooner, and so does plain copying: only the comparison of
-/// times notices those. The default limits bound work for each part, with 1024 parts of a
-/// body of 4 MiB.
+/// times notices those. The default limit of 1024 parts bounds the work for each part.
 pub(crate) const MIB: usize = 1024 * 1024;
 #[test]
 fn hostile_forms_are_read_to_the_end() {
@@ -793,7 +803,6 @@ fn hostile_forms(check: impl Fn(&str, &dyn Fn(usize))) {
     ]);
     let limits = FormLimits {
         parts: usize::MAX,
-        bytes: usize::MAX,
         ..FormLimits::default()
     };
     for (head, piece) in [

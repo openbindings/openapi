@@ -292,11 +292,7 @@ impl Reader<'_> {
             headers,
         });
         match &item.content {
-            Content::Octets => {
-                let length = base64::encoded_len(content.len(), true).unwrap_or(usize::MAX);
-                self.reading.hold(length.saturating_add(2))?;
-                Ok(format!("\"{}\"", STANDARD.encode(&content)))
-            }
+            Content::Octets => Ok(format!("\"{}\"", STANDARD.encode(&content))),
             Content::Json => self.reading.json(&content, at),
             Content::Parts(parts) => self.parts(&media, &content, parts, at),
             written => {
