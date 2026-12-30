@@ -1118,15 +1118,18 @@ fn every_declared_answer_that_a_listed_range_reaches_is_compared() {
 #[test]
 fn a_401_for_a_login_is_compared_only_where_failure_names_it() {
     let of = |schema: Value| json!({"description": "-", "content": {JSON: {"schema": schema}}});
-    let responses = json!({"200": of(text()), "401": of(json!({"type": "object"})),
-        "4XX": of(text())});
-    for (listed, login, mounted) in [
-        ("4XX", true, true),
-        ("401", true, false),
-        ("4XX", false, false),
+    for (listed, others, login, mounted) in [
+        ("4XX", "4XX", true, true),
+        ("401", "4XX", true, false),
+        ("4XX", "4XX", false, false),
+        ("4XX", "default", true, true),
+        ("4XX", "default", false, false),
+        ("401", "4XX", false, false),
     ] {
+        let responses = json!({"200": of(text()), "401": of(json!({"type": "object"})),
+            (others): of(text())});
         let says = json!({"failure": [listed]});
-        let mut raw = existing(EDITIONS[0], responses.clone(), text(), says);
+        let mut raw = existing(EDITIONS[0], responses, text(), says);
         if login {
             let source = &mut raw["sources"]["api"]["data"]["document"];
             source["security"] = json!([{"login": []}]);
@@ -1134,7 +1137,7 @@ fn a_401_for_a_login_is_compared_only_where_failure_names_it() {
                 json!({"type": "http", "scheme": "bearer"});
         }
         match mount(&raw) {
-            Ok(_) => assert!(mounted, "{listed}, {login}"),
+            Ok(_) => assert!(mounted, "{listed}, {others}, {login}"),
             Err(why) => {
                 let why = reasons::<()>(Err(why));
                 assert!(

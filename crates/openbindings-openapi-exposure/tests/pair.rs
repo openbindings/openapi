@@ -271,9 +271,14 @@ async fn only_what_callers_read_as_a_failure_is_declared_as_one() {
     for code in 100..700 {
         let failure = (300..600).contains(&code);
         assert_eq!(one.declares(status(code)), failure, "{code}");
-        let answer = one.failure(failing(code, "", b""));
-        assert_eq!(answer.is_ok(), failure, "{code}");
+        // The description says that a request refused here gets the reason as text.
+        let answer = match code {
+            400 => failing(code, "text/plain; charset=utf-8", b"No"),
+            _ => failing(code, "", b""),
+        };
+        assert_eq!(one.failure(answer).is_ok(), failure, "{code}");
     }
+    assert!(one.failure(failing(400, "", b"")).is_err());
     let text = one.failure(failing(304, "text/plain", b"No"));
     assert!(text.is_err(), "a 304 has no content");
 

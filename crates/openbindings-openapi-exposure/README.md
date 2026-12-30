@@ -390,7 +390,9 @@ A binding is mounted if every request that its callers make can be turned back i
 input that they gave. That holds for these forms of `input`:
 
 - A member map. A member can fill several places, which must then agree. A `const` slot is
-  checked, and is no part of the input: a request with another value is a 400.
+  checked, and is no part of the input: a request with another value is a 400. The operation
+  has to state its input as an object. Otherwise the mount is refused, since callers could give
+  members that the map does not take.
 - No `input` at all, or `$`. The input is then the native request, with `path`, `query`,
   `header`, `cookie`, `body` and, in OpenAPI 3.2, `querystring`.
 - An expression that puts the whole input into the body. It is a string in the binding's data:
@@ -500,7 +502,7 @@ let obi = json!({
         "data": {"path": "/orders", "method": "get", "input": {}}}}
 });
 let read = Document::parse(obi.to_string())?.validate()?;
-let mounts = Mounts::new(read.conformant().unwrap(), ["picked"]).unwrap();
+let mounts = Mounts::new(&read.conformant().unwrap(), ["picked"]).unwrap();
 assert!(mounts.notes().iter().any(|note| note.contains("400")));
 
 let (parts, ()) = Request::get("/orders?colour=red").body(())?.into_parts();

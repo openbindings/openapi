@@ -436,6 +436,10 @@ impl Draft<'_> {
 
         answers.unauthorized =
             security::unauthorized(&root, &security, unusable, &literal, references);
+        // Whether a 401 is among them depends on the logins.
+        for (what, schema) in answers.outcomes() {
+            self.compare(what, true, false, Ok(schema), Ok(self.output()));
+        }
 
         let mut refusals = vec![400];
         if self.place.negotiates() {
@@ -465,9 +469,6 @@ impl Draft<'_> {
 
     /// Compares each part of an answer with what the source says of it.
     fn results(&mut self, answers: &Answers, headers: &[(String, String)]) {
-        for (what, schema) in answers.outcomes() {
-            self.compare(what, true, false, Ok(schema), Ok(self.output()));
-        }
         let output = self.output();
         let shape = Shape::at(self.asked.document, self.output_at());
         if self.place.carries != Carries::Whole && !shape.object {

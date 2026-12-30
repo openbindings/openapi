@@ -323,20 +323,19 @@ async fn one_member_at_two_places_has_to_agree_with_itself() {
         };
         let good = by_hand(&mounts, ask(Some("7")), b"\"7\"").unwrap();
         assert_eq!(good.unwrap(), given);
-        for (field, body, at, place) in [
-            (
-                Some("SECRET"),
-                b"\"7\"".as_slice(),
-                At::Header,
-                "X-Id in the header",
-            ),
-            (None, b"\"7\"", At::Header, "X-Id in the header"),
-            (Some("7"), b"\"SECRET\"", At::Body, "the body"),
-            (Some("7"), b"", At::Body, "body"),
+        let other = "does not agree with id in the path";
+        let (header, whole) = ("X-Id in the header", "the body");
+        let sent = b"\"7\"".as_slice();
+        // The input needs `id`, and callers send it at each of the three.
+        for (field, body, at, place, end) in [
+            (Some("SECRET"), sent, At::Header, header, other),
+            (None, sent, At::Header, header, "is missing"),
+            (Some("7"), b"\"SECRET\"", At::Body, whole, other),
+            (Some("7"), b"", At::Body, whole, "is missing"),
         ] {
             let answer = by_hand(&mounts, ask(field), body);
             let why = answer.as_ref().unwrap_err().to_string();
-            assert!(why.ends_with("does not agree with id in the path"), "{why}");
+            assert!(why.ends_with(end), "{why}");
             bad(answer, at, place);
         }
     }
@@ -770,6 +769,7 @@ fn members_that_mean_nothing_are_ignored_and_others_are_named() {
             // The 3.2 kind has no such member, and the adapter says so itself.
             let said = match (name, edition.1) {
                 ("responseRecords", KIND_32) => format!("{name} is not available"),
+                ("output", _) => "output is an expression".to_owned(),
                 _ => format!("states {name}"),
             };
             assert!(why.contains(&said), "{why}");
@@ -938,15 +938,37 @@ async fn a_failure_that_callers_read_as_a_value_is_answered_as_one() {
     }
 }
 
+/// The kind never reads the operation's schema. This package does, so that no member that
+/// callers may give is lost without a word.
+#[test]
+fn a_member_map_needs_an_operation_that_states_its_input() {
+    for edition in EDITIONS {
+        let target = json!({"requestBody":{"content":{"application/json":{"schema":{}}}},
+            "responses":done()});
+        let mut raw = bound(edition, "post", "/a", target, json!({"body":"note"}));
+        let why = refused(&raw, picked());
+        assert!(why.contains("the operation states no input"), "{why}");
+        raw["operations"]["use"]["input"] = object(json!({"note":{}}), &["note"]);
+        mount(&raw, picked());
+    }
+}
+
 /// The host's limits are on the body as it was sent, for an existing binding too. As a native
 /// request the input has a member for the body, and an operation's own member can hold it.
 #[test]
 fn a_body_at_a_limit_is_read_as_a_member_of_the_input() {
     for edition in EDITIONS {
-        for map in [json!({"body":"note"}), Value::Null, json!("{\"body\": $}")] {
+        let note = |name: &str| object(json!({(name):{}}), &[name]);
+        for (map, input) in [
+            (json!({"body":"note"}), note("note")),
+            (Value::Null, note("body")),
+            (json!("{\"body\": $}"), json!({})),
+        ] {
             let target = json!({"requestBody":{"content":{"application/json":{"schema":{}}}},
                 "responses":done()});
-            let mounts = mount(&bound(edition, "post", "/a", target, map), picked());
+            let mut raw = bound(edition, "post", "/a", target, map);
+            raw["operations"]["use"]["input"] = input;
+            let mounts = mount(&raw, picked());
             let one = mounts.find(&Method::POST, "/a").one().unwrap();
             let read = |body: &str, limits| {
                 let request = Request::post("/shop/a");

@@ -91,13 +91,15 @@ enum Told {
     Type,
 }
 
+const OBJECT: u8 = 1;
+const ARRAY: u8 = 2;
+const ALL: u8 = 31;
 /// What the declared shapes of a value allow (OA31-059). `null` is none of them.
 #[derive(Clone, Copy)]
 struct Shapes {
     told: Told,
-    object: bool,
-    /// Anything else.
-    plain: bool,
+    /// The types, each as a bit.
+    types: u8,
     /// Members with other names than those found.
     open: bool,
     /// Such members come from more than silence, and `unevaluatedProperties` leaves them in.
@@ -105,27 +107,32 @@ struct Shapes {
 }
 const ANY: Shapes = Shapes {
     told: Told::Hint,
-    object: true,
-    plain: true,
+    types: ALL,
     open: true,
     wild: true,
 };
 impl Shapes {
+    fn object(self) -> bool {
+        self.types & OBJECT != 0
+    }
+    /// Anything else.
+    fn plain(self) -> bool {
+        self.types & !OBJECT != 0
+    }
     fn and(self, other: Self) -> Self {
         let (more, less) = match self.told < other.told {
             true => (other, self),
             false => (self, other),
         };
         // Types have to hold together. Of two hints either can be meant.
-        let of = |more_says: bool, less_says: bool| match more.told {
-            _ if less.told < more.told => more_says,
-            Told::Type => more_says && less_says,
-            _ => more_says || less_says,
+        let types = match more.told {
+            _ if less.told < more.told => more.types,
+            Told::Type => more.types & less.types,
+            _ => more.types | less.types,
         };
         Self {
             told: more.told,
-            object: of(more.object, less.object),
-            plain: of(more.plain, less.plain),
+            types,
             open: self.open && other.open,
             wild: self.wild || other.wild,
         }
@@ -133,31 +140,34 @@ impl Shapes {
     fn or(self, other: Self) -> Self {
         Self {
             told: self.told.max(other.told),
-            object: self.object || other.object,
-            plain: self.plain || other.plain,
-            open: (self.object && self.open) || (other.object && other.open),
+            types: self.types | other.types,
+            open: (self.object() && self.open) || (other.object() && other.open),
             wild: self.wild || other.wild,
         }
     }
 }
 
-/// Whether an object is among these types, and whether something else is.
-fn of<'t>(types: impl IntoIterator<Item = &'t str>) -> (bool, bool) {
-    let mut found = (false, false);
-    for one in types {
-        match one {
-            "null" => {}
-            "object" => found.0 = true,
-            _ => found.1 = true,
-        }
-    }
-    found
+/// These types, each as a bit.
+fn of<'t>(types: impl IntoIterator<Item = &'t str>) -> u8 {
+    let types = types.into_iter().map(|one| match one {
+        "null" => 0,
+        "object" => OBJECT,
+        "array" => ARRAY,
+        "boolean" => 4,
+        "integer" | "number" => 8,
+        "string" => 16,
+        _ => ALL & !OBJECT,
+    });
+    types.fold(0, |all, one| all | one)
 }
 fn is(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Object(_) => "object",
-        _ => "other",
+        Value::Array(_) => "array",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
     }
 }
 
@@ -183,8 +193,7 @@ impl<'a> Reader<'a> {
         let found = match schema {
             Value::Bool(false) => Shapes {
                 told: Told::Type,
-                object: false,
-                plain: false,
+                types: 0,
                 open: false,
                 wild: false,
             },
@@ -215,19 +224,16 @@ impl<'a> Reader<'a> {
         let patterns = has("patternProperties");
         let others = schema.get("additionalProperties");
         let inner = schema.get("unevaluatedProperties");
-        let hinted = (
-            properties.is_some() || patterns || others.is_some(),
-            has("items"),
-        );
-        let (told, (object, plain)) = match (stated, hinted) {
+        let object = properties.is_some() || patterns || others.is_some();
+        let hinted = (u8::from(object) * OBJECT) | (u8::from(has("items")) * ARRAY);
+        let (told, types) = match (stated, hinted) {
             (Some(stated), _) => (Told::Type, stated),
-            (None, (false, false)) => (Told::Nothing, (true, true)),
+            (None, 0) => (Told::Nothing, ALL),
             (None, hinted) => (Told::Hint, hinted),
         };
         let mut found = Shapes {
             told,
-            object,
-            plain,
+            types,
             open: patterns || others.is_none_or(|it| *it != false),
             // An inner `unevaluatedProperties` leaves nothing for an outer one.
             wild: patterns
@@ -302,7 +308,7 @@ pub(super) fn unfilled(
         circle: false,
     };
     let shapes = written.map(|_| reader.shapes(schema, 0).unwrap_or(ANY));
-    let shapes = shapes.filter(|it| it.object);
+    let shapes = shapes.filter(|it| it.object());
     let deep = written == Some(Written::DeepObject);
     let members = reader.members.into_iter().filter(|_| shapes.is_some());
     let members = members.map(|member| match deep {
@@ -315,7 +321,7 @@ pub(super) fn unfilled(
         members: members.collect(),
         open: shapes.is_some_and(|it| it.open),
         deep,
-        plain: shapes.is_none_or(|it| it.plain),
+        plain: shapes.is_none_or(Shapes::plain),
     }
 }
 
@@ -464,9 +470,16 @@ mod tests {
             ),
             (named, true, false),
             (
-                json!({"allOf":[{"type":["object","string"]},{"type":["object","array"]}]}),
+                json!({"properties":{"n":{}},
+                    "allOf":[{"type":["object","string"]},{"type":["object","array"]}]}),
                 true,
                 false,
+            ),
+            (
+                json!({"properties":{"n":{}},
+                    "allOf":[{"type":["object","string"]},{"type":["array","string"]}]}),
+                false,
+                true,
             ),
         ] {
             let one = read(&json!({}), schema.clone());
