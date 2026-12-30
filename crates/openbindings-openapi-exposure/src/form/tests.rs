@@ -362,6 +362,10 @@ fn what_is_not_described_is_refused_without_repeating_it() {
                 rest: None,
             }),
         ),
+        (
+            "bar",
+            Member::One(Content::Joined('|', Joined::List(Scalar::String)).into()),
+        ),
     ]);
     for (body, message) in [
         ("secret=1", "the body has a field that is not described"),
@@ -399,6 +403,15 @@ fn what_is_not_described_is_refused_without_repeating_it() {
         (
             "p=secret,1",
             "/p in the body has a member that is not described",
+        ),
+        // `%7C` stands between the items, so nobody can tell what a plain one is.
+        (
+            "bar=a|secret%7Cc",
+            "/bar in the body has a | that is not percent-encoded",
+        ),
+        (
+            "bar=a|b",
+            "/bar in the body has a | that is not percent-encoded",
         ),
     ] {
         assert_eq!(read(&form, body).unwrap_err(), message, "{body}");
@@ -590,11 +603,14 @@ async fn these_values_are_written_alike() {
             json!({"v": "a"}),
             json!({"v": ["a"]}),
         ),
+        // A list with positions says nothing of the item that is not there.
         (
-            both,
-            styled(json!({"type": "string"}), json!({"allowReserved": true})),
-            json!({"v": "%41"}),
-            json!({"v": "A"}),
+            &both[1..],
+            of(
+                json!({"type": "array", "prefixItems": [{"type": ["number", "null"]}], "items": {"type": "string"}}),
+            ),
+            json!({"v": [null, "5"]}),
+            json!({"v": [5]}),
         ),
         (
             &both[..1],
@@ -620,9 +636,30 @@ async fn these_values_are_written_alike() {
                 )
             };
             let (a, b) = (write(&one).await.unwrap(), write(&other).await.unwrap());
-            let plain = |wire: Vec<u8>| percent_encoding::percent_decode(&wire).collect::<Vec<_>>();
-            assert_eq!(plain(a.1), plain(b.1), "{edition:?} {one} {other}");
+            assert_eq!(a, b, "{edition:?} {one} {other}");
         }
+    }
+    // So the item after a `null` is read at the position before its own.
+    let positions = Positions {
+        prefix: vec![number()],
+        rest: Some(text()),
+    };
+    let form = fields(vec![("v", Member::List(positions))]);
+    assert_eq!(read(&form, "v=5").unwrap(), r#"{"v":[5]}"#);
+    assert_eq!(
+        read(&form, "v=x").unwrap_err(),
+        "/v/0 in the body is no number"
+    );
+    // These two are written differently and still mean one value.
+    let form = fields(vec![("v", Member::One(text()))]);
+    for (value, wire) in [("%41", "v=%41"), ("A", "v=A")] {
+        let content = styled(json!({"type": "string"}), json!({"allowReserved": true}));
+        let body = json!({"body": {"v": value}});
+        let sent = sent(EDITIONS[1], URLENCODED, content, json!({}), body)
+            .await
+            .unwrap();
+        assert_eq!(sent.1, wire.as_bytes());
+        assert_eq!(read(&form, wire).unwrap(), r#"{"v":"A"}"#);
     }
     // A number keeps its value and not its digits.
     let write = |text: &str| {
@@ -706,9 +743,46 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
     );
 }
 
-/// The time per octet may not grow with the size. The factor leaves room for a busy machine.
+/// One large body and 128 small ones of the same size together take about as long as each
+/// other, and quadratic work tends to 128 times as long. Even so, a machine with too much to
+/// do can fail this, so the tests that use it run on request alone, on a quiet one:
+/// `cargo test -p openbindings-openapi-exposure --lib linear_time -- --ignored`.
+pub(crate) fn takes_linear_time(what: &str, read: &dyn Fn(usize)) {
+    let time = |bodies, pieces| {
+        let start = std::time::Instant::now();
+        (0..bodies).for_each(|_| read(pieces));
+        start.elapsed()
+    };
+    let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    for _ in 0..8 {
+        small = time(128, 500).min(small);
+        large = time(1, 64_000).min(large);
+        if large < small * 4 {
+            let times = large.as_secs_f64() / small.as_secs_f64();
+            return println!("{what:?} took {times:.2} times as long");
+        }
+    }
+    panic!("{what:?}: {small:?} became {large:?}");
+}
+
+/// The size of the hostile bodies that the required tests read, which takes a debug build a
+/// few seconds. A reader that goes over the whole body again for each octet or short piece
+/// takes many minutes, so a job runs into its limit, without a clock in the test. Work that
+/// is repeated for each part ends sooner, and so does plain copying: only the comparison of
+/// times notices those. The default limits bound work for each part, with 1024 parts of a
+/// body of 4 MiB.
+pub(crate) const MIB: usize = 1024 * 1024;
 #[test]
+fn hostile_forms_are_read_to_the_end() {
+    hostile_forms(|piece, read| read(MIB / piece.len()));
+}
+#[test]
+#[ignore = "compares times, which a busy machine disturbs"]
 fn hostile_forms_take_linear_time() {
+    hostile_forms(takes_linear_time);
+}
+/// Gives `check` each kind of hostile body, and the reading of it with this many pieces.
+fn hostile_forms(check: impl Fn(&str, &dyn Fn(usize))) {
     let form = fields(vec![
         ("a", list(text())),
         ("j", Member::One(json_text())),
@@ -731,21 +805,9 @@ fn hostile_forms_take_linear_time() {
         ("j=", "["),
         ("j=", "%5B"),
     ] {
-        let time = |count: usize| {
+        check(piece, &|count| {
             let body = format!("{head}{}", piece.repeat(count));
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let _ = form.read(body.as_bytes(), &limits);
-                    start.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let (small, large) = (time(4_000), time(64_000));
-        assert!(
-            large < small * 16 * 8 + std::time::Duration::from_millis(20),
-            "{piece}: {small:?} {large:?}"
-        );
+            let _ = form.read(body.as_bytes(), &limits);
+        });
     }
 }

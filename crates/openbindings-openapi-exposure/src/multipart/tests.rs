@@ -3,7 +3,10 @@
 use super::*;
 use crate::form::{
     Joined, Member,
-    tests::{EDITIONS, fields, json_text, list, made, number, octets, sent, sorted, text, vector},
+    tests::{
+        EDITIONS, MIB, fields, json_text, list, made, number, octets, sent, sorted,
+        takes_linear_time, text, vector,
+    },
 };
 use crate::text::Scalar;
 use openbindings::JsonLimits;
@@ -207,17 +210,7 @@ fn the_vectors_of_both_kinds_are_read_back() {
             in_order(vec![("a", text()), ("file", octets())], vec![]),
         ),
     ] {
-        let (mut media, body, mut input) = vector(id);
-        // The media type keys of Q32-225 and Q32-267 lack the quotation marks that RFC 2045
-        // section 5.1 asks for around a `/`.
-        if media.contains("type=text/html") {
-            assert_eq!(
-                read_as(&media, &body, &parts).unwrap_err().at,
-                At::Media,
-                "{id}"
-            );
-            media = media.replace("text/html", "\"text/html\"");
-        }
+        let (media, body, mut input) = vector(id);
         // `null` is not written as a member of a form, so it comes back as left out.
         if let Some(members) = input["body"].as_object_mut() {
             members.retain(|_, it| !it.is_null());
@@ -351,18 +344,23 @@ fn forms_by_other_software_say_what_was_put_in() {
 fn what_other_software_adds_against_the_description_is_refused() {
     let file = named(vec![("file", Member::One(text()))]);
     let extended =
-        "the body has a part 0 with an extended name, which RFC 7578 section 4.2 forbids";
-    let coded = "/0 in the body has another Content-Transfer-Encoding than its description";
+        "the body has a part 0 with an extended name alone, which RFC 7578 section 4.2 forbids";
+
     for (name, parts, why) in [
         ("python-filename-star", &file, extended),
         ("python-filename-pieces", &file, extended),
-        ("python-base64", &every(octets()), coded),
         // RFC 2046 section 5.1 asks for at least one part.
         ("node-form-empty", &file, "the body has no part"),
     ] {
         let (media, body) = made(name);
         assert_eq!(value(&media, &body, parts).unwrap_err(), why, "{name}");
     }
+    // Outside a form a transfer coding is undone (RFC 2045 section 6.2).
+    let (media, body) = made("python-base64");
+    assert_eq!(
+        value(&media, &body, &every(octets())).unwrap(),
+        r#"["AP8="]"#
+    );
     // Where the description states the coding, the text stays as it was sent, with the line
     // break that Python ends it with.
     let (media, body) = made("python-base64");
@@ -499,7 +497,7 @@ fn a_body_that_was_cut_off_is_refused_at_every_length() {
 #[test]
 fn the_media_type_names_one_boundary() {
     let texts = every(text());
-    let marked = "the body needs the described multipart type with one boundary";
+    let marked = "the body needs a multipart type as described, with one boundary";
     let longest = "b".repeat(70);
     for (boundary, body) in [
         ("\"a b\"", "a b"),
@@ -572,6 +570,11 @@ fn a_disposition_names_one_field_and_one_file() {
             "Content-Disposition: form-data; name=\"a\"; filename=t.txt",
             file("t.txt"),
         ),
+        // RFC 2045 section 5.1 lets these stand without quotation marks, and HTTP does not.
+        (
+            "Content-Disposition: form-data; name=\"a\"; filename=a{1}.txt",
+            file("a{1}.txt"),
+        ),
         (
             "Content-Disposition: form-data; name=\"a\";\r\n\tfilename=\"t\"",
             file("t"),
@@ -582,7 +585,7 @@ fn a_disposition_names_one_field_and_one_file() {
     let unnamed = "the body has a part 0 without a Content-Disposition that names its field";
     let twice = "the body has a part 0 with two names";
     let extended =
-        "the body has a part 0 with an extended name, which RFC 7578 section 4.2 forbids";
+        "the body has a part 0 with an extended name alone, which RFC 7578 section 4.2 forbids";
     for (disposition, why) in [
         ("X: y", unnamed),
         ("Content-Disposition: form-data", unnamed),
@@ -608,10 +611,6 @@ fn a_disposition_names_one_field_and_one_file() {
         ),
         (
             "Content-Disposition: form-data; name=\"a\"; filename*=utf-8''x",
-            extended,
-        ),
-        (
-            "Content-Disposition: form-data; name=\"a\"; filename=x; filename*0=\"y\"",
             extended,
         ),
         ("Content-Disposition: form-data; name*=utf-8''a", extended),
@@ -664,7 +663,28 @@ fn a_part_fits_its_description_or_nothing_is_read() {
             Err("/a in the body has a charset that is not read here"),
         ),
         (text(), ty("text/html"), "e", Err(media)),
-        (exact.clone(), ty("text/plain"), "e", Err(media)),
+        // The form's charset is UTF-8, so these say what is described.
+        (exact.clone(), ty("text/plain"), "é", Ok("\"é\"")),
+        (exact.clone(), String::new(), "é", Ok("\"é\"")),
+        (
+            exact.clone(),
+            ty("text/plain; charset=us-ascii"),
+            "e",
+            Err(media),
+        ),
+        // XML and style sheets name their own encoding, in a form too.
+        (
+            of(text(), &["text/xml"]),
+            ty("text/xml"),
+            "<é/>",
+            Ok("\"<é/>\""),
+        ),
+        (
+            of(text(), &["text/xml"]),
+            ty("text/xml"),
+            "<?xml version='1.0' encoding='latin1'?><a/>",
+            Err("/a in the body has a charset that is not read here"),
+        ),
         (
             exact,
             ty("text/plain; format=flowed; charset=utf-8"),
@@ -808,6 +828,16 @@ fn the_field_charset_speaks_for_the_text_parts_without_one() {
             );
         }
     }
+    // Of the plain text alone (RFC 7578 section 4.6).
+    let parts = named(vec![
+        ("_charset_", Member::One(text())),
+        ("a", Member::One(of(text(), &["text/csv"]))),
+    ]);
+    let body = form(&[
+        ("_charset_", "", "us-ascii"),
+        ("a", "\r\nContent-Type: text/csv", "é"),
+    ]);
+    assert!(value(FORM, &body, &parts).is_ok());
     // Outside a form, RFC 2046 section 4.1.2 makes US-ASCII the default.
     let body = "--B\r\nContent-Type: text/plain\r\n\r\né\r\n--B--";
     assert_eq!(
@@ -854,7 +884,7 @@ fn nested_parts_have_their_own_boundary_and_places() {
     let unmarked = whole.replace("; boundary=I", "");
     assert_eq!(
         value(FORM, unmarked.as_bytes(), &outer).unwrap_err(),
-        "/f/0 in the body needs the described multipart type with one boundary"
+        "/f/0 in the body needs a multipart type as described, with one boundary"
     );
 }
 
@@ -1065,6 +1095,28 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
     let endless = format!("--B\r\n{}\r\n--B--", "X: y\r\n".repeat(5_000));
     assert_eq!(why(endless.as_bytes(), &|_| ()).unwrap(), long);
 
+    // What a transfer coding holds counts as what it says: ["aaaaaa"] has 10 octets.
+    let coded = "--B\r\nContent-Transfer-Encoding: base64\r\n\r\nYWFh\r\nYWFh\r\n";
+    let bad = "--B\r\nContent-Transfer-Encoding: x\r\n\r\n\r\n--B--";
+    for (body, most, expected) in [
+        (format!("{coded}--B--"), 10, None),
+        (
+            format!("{coded}--B--"),
+            9,
+            Some("the body makes a larger value than this address takes"),
+        ),
+        // It stops there, before the next part.
+        (
+            format!("{coded}{bad}"),
+            7,
+            Some("the body makes a larger value than this address takes"),
+        ),
+    ] {
+        let mut limits = FormLimits::default();
+        limits.value.max_bytes = most;
+        let read = read(MIXED, body.as_bytes(), &every(text()), &limits);
+        assert_eq!(read.err().map(|why| why.message).as_deref(), expected);
+    }
     // {"o":"AAAA"} has 12 octets.
     let raw = form(&[("o", "\r\nContent-Type: application/octet-stream", "\0\0\0")]);
     let value = |to: usize| move |it: &mut FormLimits| it.value.max_bytes = to;
@@ -1080,9 +1132,17 @@ fn each_limit_ends_the_reading_and_the_last_allowed_size_does_not() {
     assert_eq!(why(&inside, &depth(1)).unwrap(), large);
 }
 
-/// The time per octet may not grow with the size. The factor leaves room for a busy machine.
 #[test]
+fn hostile_parts_are_read_to_the_end() {
+    hostile_parts(|piece, read| read(MIB / piece.len()));
+}
+#[test]
+#[ignore = "compares times, which a busy machine disturbs"]
 fn hostile_parts_take_linear_time() {
+    hostile_parts(takes_linear_time);
+}
+/// Gives `check` each kind of hostile body, and the reading of it with this many pieces.
+fn hostile_parts(check: impl Fn(&str, &dyn Fn(usize))) {
     let parts = named(vec![("a", list(text()))]);
     let boundary = "-".repeat(70);
     let media = format!("multipart/form-data; boundary={boundary}");
@@ -1107,21 +1167,236 @@ fn hostile_parts_take_linear_time() {
         (&*field, "; x=y"),
         ("", &*format!("{field}\r\n\r\nx\r\n")),
     ] {
-        let time = |count: usize| {
+        check(piece, &|count| {
             let body = format!("{head}{}\r\n--{boundary}--", piece.repeat(count));
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let _ = read(&media, body.as_bytes(), &parts, &limits);
-                    start.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let (small, large) = (time(1_000), time(16_000));
-        assert!(
-            large < small * 16 * 8 + std::time::Duration::from_millis(20),
-            "{piece:?}: {small:?} {large:?}"
+            let _ = read(&media, body.as_bytes(), &parts, &limits);
+        });
+    }
+    let parts = every(of(text(), &["*/*"]));
+    for (head, piece) in [
+        ("Content-Transfer-Encoding: base64\r\n\r\n", "="),
+        ("Content-Transfer-Encoding: base64\r\n\r\n", "\r\n"),
+        ("Content-Transfer-Encoding: quoted-printable\r\n\r\n", "="),
+        (
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "=\r\n",
+        ),
+        ("Content-Transfer-Encoding: quoted-printable\r\n\r\n", " "),
+        ("Content-Type: text/xml\r\n\r\n<?xml", " encoding"),
+        ("Content-Type: text/xml\r\n\r\n<?xml", "?"),
+        ("Content-Type: text/css\r\n\r\n@charset \"", "x"),
+        ("Content-Type: text/plain; a=/", "; a=/"),
+    ] {
+        check(piece, &|count| {
+            let body = format!("--B\r\n{head}{}\r\n--B--", piece.repeat(count));
+            let _ = read(MIXED, body.as_bytes(), &parts, &limits);
+        });
+    }
+}
+
+/// The value of one part without a name, with these header fields.
+fn alone(item: Item, fields: &str, content: &[u8]) -> Result<Value, String> {
+    let body = [
+        b"--B\r\n",
+        fields.as_bytes(),
+        b"\r\n\r\n",
+        content,
+        b"\r\n--B--",
+    ]
+    .concat();
+    let text = value(MIXED, &body, &every(of(item, &["*/*"])))?;
+    let read: Value = serde_json::from_str(&text).unwrap();
+    Ok(read[0].clone())
+}
+
+#[test]
+fn the_charset_that_is_not_stated_is_the_one_of_the_media_type() {
+    let ascii = "/0 in the body is not text in its charset";
+    let other = "/0 in the body has a charset that is not read here";
+    for (media, content, expected) in [
+        // RFC 7303 section 3.2 and XML 1.0 section 4.3.3.
+        ("text/xml", "<a>é</a>", Ok(())),
+        ("application/xml", "<a>é</a>", Ok(())),
+        ("image/svg+xml", "<a>é</a>", Ok(())),
+        (
+            "text/xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><é/>",
+            Ok(()),
+        ),
+        (
+            "text/xml",
+            "<?xml version='1.0' encoding = 'iso-8859-1' ?><é/>",
+            Err(other),
+        ),
+        (
+            "text/xml",
+            "<?xml version='1.0' encoding='US-ASCII'?><é/>",
+            Err(ascii),
+        ),
+        (
+            "text/xml",
+            "<?xml-stylesheet encoding='iso-8859-1'?><é/>",
+            Ok(()),
+        ),
+        // The parameter wins over the declaration, and a byte order mark over both.
+        (
+            "text/xml; charset=utf-8",
+            "<?xml version='1.0' encoding='iso-8859-1'?><é/>",
+            Ok(()),
+        ),
+        ("text/xml; charset=us-ascii", "\u{feff}<é/>", Ok(())),
+        ("text/xml; charset=us-ascii", "<é/>", Err(ascii)),
+        // CSS Syntax section 3.2.
+        ("text/css", "é{}", Ok(())),
+        ("text/css", "@charset \"iso-8859-1\";é{}", Err(other)),
+        ("text/css", "@charset \"utf-16le\";é{}", Ok(())),
+        ("text/css", "@charset 'iso-8859-1';é{}", Ok(())),
+        // The HTML Standard, RFC 7111, RFC 9239, RFC 5545 and RFC 6350.
+        ("text/html", "é", Ok(())),
+        ("text/csv", "é", Ok(())),
+        ("text/javascript", "é", Ok(())),
+        ("text/calendar", "é", Ok(())),
+        ("text/vcard", "é", Ok(())),
+        // RFC 6657 section 4 keeps US-ASCII here.
+        ("text/plain", "é", Err(ascii)),
+        ("text/x-unknown", "é", Err(ascii)),
+    ] {
+        let read = alone(
+            text(),
+            &format!("Content-Type: {media}"),
+            content.as_bytes(),
         );
+        assert_eq!(
+            read,
+            expected.map(|()| content.into()).map_err(str::to_owned),
+            "{media} {content}"
+        );
+    }
+}
+
+#[test]
+fn a_transfer_coding_is_undone_outside_a_form() {
+    let coded = |coding: &str| format!("Content-Transfer-Encoding: {coding}");
+    let bad = "/0 in the body does not follow its Content-Transfer-Encoding";
+    for (coding, content, expected) in [
+        // RFC 2045 section 6.8: what is not in the alphabet is ignored.
+        ("BASE64", "YWJj\r\nw6k=\r\n", Some("abcé")),
+        ("base64", "Y-W!J j", Some("abc")),
+        ("base64", "", Some("")),
+        ("base64", "YWI", None),
+        ("base64", "YWI=YWI=", None),
+        // RFC 2045 section 6.7.
+        ("quoted-printable", "a=3Db =C3=A9", Some("a=b é")),
+        (
+            "Quoted-Printable",
+            "a=\r\nb \t\r\nc=20\r\n",
+            Some("ab\r\nc \r\n"),
+        ),
+        ("quoted-printable", "a= \t\r\nb=", Some("ab")),
+        ("quoted-printable", "=c3=a9", Some("é")),
+        ("quoted-printable", "a=4", None),
+        ("quoted-printable", "a=+4", None),
+        ("quoted-printable", "a==", None),
+        ("quoted-printable", "a=\nb", None),
+        ("quoted-printable", "é", None),
+    ] {
+        let read = alone(
+            text(),
+            &format!("{}\r\nContent-Type: text/csv", coded(coding)),
+            content.as_bytes(),
+        );
+        assert_eq!(
+            read,
+            expected.map(Value::from).ok_or(bad.to_owned()),
+            "{coding} {content:?}"
+        );
+    }
+    let octet = "\r\nContent-Type: application/octet-stream";
+    let read = alone(octets(), &(coded("base64") + octet), b"/w\r\n==");
+    assert_eq!(read.unwrap(), "/w==");
+    // Nobody can undo one that is unknown, and RFC 2045 section 6.4 allows none here.
+    let other = "/0 in the body has another Content-Transfer-Encoding than its description";
+    let message = "\r\nContent-Type: message/rfc822";
+    for fields in [coded("x-own"), coded("base64") + message] {
+        assert_eq!(alone(text(), &fields, b"YQ==").unwrap_err(), other);
+    }
+}
+
+#[test]
+fn an_extended_name_beside_the_plain_one_is_not_lost() {
+    let parts = named(vec![("a", Member::One(text()))]);
+    for (more, extended) in [
+        // As .NET sends it.
+        ("filename=a.txt; filename*=utf-8''a.txt", None),
+        ("filename*=UTF-8'en'a%20b; filename=\"a b\"", None),
+        ("name*=utf-8''a", None),
+        (
+            "filename=\"=?utf-8?B?w6kudHh0?=\"; filename*=utf-8''%C3%A9.txt",
+            Some("filename*=utf-8''%C3%A9.txt"),
+        ),
+        (
+            "filename=x; filename*=iso-8859-1''x",
+            Some("filename*=iso-8859-1''x"),
+        ),
+        ("filename=x; filename*=x", Some("filename*=x")),
+        ("name*=utf-8''b", Some("name*=utf-8''b")),
+        (
+            "filename=x; filename*0=\"x\"; filename*1=y; size=1",
+            Some("filename*0=\"x\"; filename*1=y"),
+        ),
+    ] {
+        let read = read_as(FORM, &form(&[("a", &format!("; {more}"), "x")]), &parts).unwrap();
+        assert_eq!(read.parts[0].extended.as_deref(), extended, "{more}");
+        assert_eq!(
+            read.parts[0].filename.is_some(),
+            more.contains("filename="),
+            "{more}"
+        );
+    }
+}
+
+#[test]
+fn a_digest_holds_messages() {
+    let (message, body) = ("message/rfc822", "--B\r\n\r\nSubject: é\r\n\r\nx\r\n--B--");
+    let digest = "multipart/digest; boundary=B";
+    let messages = every(of(text(), &[message]));
+    assert_eq!(
+        value(digest, body.as_bytes(), &messages).unwrap(),
+        r#"["Subject: é\r\n\r\nx"]"#
+    );
+    assert!(value(MIXED, body.as_bytes(), &messages).is_err());
+    assert!(value(digest, body.as_bytes(), &every(text())).is_err());
+}
+
+/// RFC 7578 section 4.8 has them ignored, however often they are there.
+#[test]
+fn header_fields_of_a_forms_part_are_ignored() {
+    let parts = named(vec![("a", Member::One(headed(text(), &["X-Part"])))]);
+    let read = read_as(
+        FORM,
+        &form(&[("a", "\r\nX-Part: 1\r\nX-Part: 2", "x")]),
+        &parts,
+    )
+    .unwrap();
+    assert_eq!(read.parts[0].headers, []);
+}
+
+/// OpenAPI's example has `type=text/html` without the quotation marks of RFC 2045.
+#[test]
+fn a_slash_in_a_parameter_needs_no_quotation_marks() {
+    let html =
+        media_type(" multipart/related; type=text/html ;start=\"a\\\"b\"; boundary=B").unwrap();
+    assert_eq!(html.parameter("type"), Some("text/html"));
+    assert_eq!(html.parameter("start"), Some("a\"b"));
+    assert_eq!(boundary(&html), Some("B"));
+    for bad in [
+        "a/b; type=a b",
+        "a/b; type=a=b",
+        "a/b; a/b=c",
+        "a/b; type=",
+        "a/b; type=\"a",
+        "a/b/c; type=a/b",
+    ] {
+        assert_eq!(media_type(bad), None, "{bad}");
     }
 }

@@ -15,7 +15,9 @@
 //! octets spell, and the author has to accept the loss:
 //!
 //! - `null`, an empty list and an empty styled object are not written, so their field is
-//!   left out. A `null` in a list is left out of it.
+//!   left out. A `null` in a list is left out of it, and every item after it is read at the
+//!   position before its own. Where [`Positions`] differ, such an item may be read as another
+//!   type, or be refused.
 //! - Before OpenAPI 3.2, a line break in text is written as CR LF, whichever it was.
 //! - A number is written without an exponent or a trailing zero.
 //! - A field that may be of several types says nothing about which it was, nor whether one
@@ -92,7 +94,7 @@ pub(crate) struct Item {
     pub content: Content,
     /// The media types and ranges that a part may have. A URL-encoded field has none.
     pub media: Vec<MediaType>,
-    /// The header fields declared for a part without a name (OA32-043).
+    /// The header fields declared for a part without a name (OA32-043). A form ignores them.
     pub headers: Vec<String>,
 }
 /// With the media type that OpenAPI gives such content by default.
@@ -220,6 +222,11 @@ impl Fields {
                 plain(name).ok_or_else(|| no(at, "has a name that is no percent-encoded UTF-8"))?;
             let (at, item) = found.field(&name)?;
             let bad = || no(&at, "is no percent-encoded UTF-8");
+            // The delimiter is `%7C` (OAS 3.1.2 section 4.8.12.6), so a plain `|` says neither
+            // that it is one nor that it is data. The query is read by the same rule.
+            if matches!(&item.content, Content::Joined('|', _)) && raw.contains('|') {
+                return Err(no(&at, "has a | that is not percent-encoded"));
+            }
             let value = if let Content::Joined(',', joined) = &item.content {
                 let pieces = raw
                     .split(',')
