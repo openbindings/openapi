@@ -112,7 +112,7 @@ fn each_shape_is_refused_by_name() {
     );
     says(
         &refused(with(text()), Place::at("TRACE", "/x").body("a")),
-        "a body cannot be sent: a TRACE request has no content",
+        "a body cannot be sent: the kind sends none with TRACE",
         KIND,
     );
     says(

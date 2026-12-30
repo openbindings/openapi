@@ -565,7 +565,7 @@ must supply headers matching the decoded bytes.
 | --- | --- |
 | Address | `POST /<key>` with the input as the JSON body, or a method and a path. See "Methods". Each part of a path is fixed text, one `{member}`, or both, and the name in braces is always the member's own |
 | Path, query, header, cookie | A string, number, integer or boolean, or a list or an object of them in the styles that the table there allows. Any value as JSON. See "Members outside the body" |
-| Body | Whole text or binary as above. With JSON, the whole input, one member (`Place::body`), or every member without another place. With POST and no member placed elsewhere, the whole input is the body at any path: `Place::at("POST", "/orders")`. A call without input then has no body, and `{}` has the body `{}` |
+| Body | Whole text or binary as above. With JSON, the whole input, one member (`Place::body`), or every member without another place. With a method whose members go into the body (see "Methods") and no member placed elsewhere, the whole input is the body at any path: `Place::at("POST", "/orders")`. A call without input then has no body, and `{}` has the body `{}` |
 | Success | One text, binary or JSON value, no value, or several as JSON Lines or server-sent events. It can have several representations, and members of the output in the header. The author chooses each status. An operation that states no output can give a value or none and so has both statuses, and one whose output is `false` has only that of `Place::empty` |
 | Failure | Refusals here are 400, 404, 406 and 415. 400 is a request that does not say an input of the operation, also one with a query parameter that the description does not have. 404 is an address that `Place::except` leaves out, 406 a request that takes none of several representations, and 415 a body with an unsupported media type or content coding. The host states its own for each operation. `outcome` is a value that comes with a failure status, such as a "not found" that the operation's output declares. No failure can have that status here, though a range such as `4XX` or `default` may stand beside it. A schema in a stated failure can refer to a shared schema of the document as `#/schemas/<name>`, or as the OpenAPI document names it. A reference that leads nowhere is refused. What `failure` sends is compared with the media types and required headers of the Response Object that `fails` states, and its content is not compared with the schema. If `fails` states the status of a refusal here, `refuse` writes the stated form: text, no content or problem details (RFC 9457). With any other form it is an error, and `notes` names it |
 | Sign-in | The host's own Security Scheme Objects, as under Logins. State the answer 401 for each operation with `fails`: `notes` of the description names each one without it |
@@ -585,17 +585,24 @@ must supply headers matching the decoded bytes.
   says so. A name that is no single token is refused, and so is CONNECT, which opens a tunnel.
 - **OpenAPI 3.1 has no place for the last two rows.** `describe_for` with `Edition::V31` names each such
   operation and refuses. It never writes another method in its place.
-- **A body with GET, HEAD, DELETE or OPTIONS.** OpenAPI allows it. HTTP gives it no general meaning
-  (RFC 9110 §9.3), so a server or a proxy on the way may refuse such a request, and `notes` says so.
+- **A body with GET, HEAD, DELETE or OPTIONS.** OpenAPI allows it, and says for GET, HEAD and DELETE that
+  it SHOULD be avoided if possible. HTTP gives it no general meaning (RFC 9110 §9.3), so a server or a
+  proxy on the way may refuse such a request, and `notes` says so.
   An existing binding whose source declares such a body is mounted, with the same note.
 - **HEAD.** The operation's output is `false`, or each of its members has a `Place::response_header`.
-  Refusals and failures have a status and header fields alone. An operation at HEAD and one at GET are two
-  operations, and nobody checks that they agree. A host can also answer HEAD as its GET without the
-  content. It then looks for HEAD first, and for GET if there is none. In an existing source, content
-  that is declared for HEAD is never sent.
+  Refusals and failures have a status and header fields alone. Content that `fails` states stays in the
+  description, and `notes` says that callers never receive it. An operation at HEAD and one at GET are two
+  operations, and nobody checks that they agree. In an existing source, content that is declared for HEAD
+  is never sent.
+- **HEAD beside GET.** A general-purpose server supports both (RFC 9110 §9.1), and this crate does not add
+  HEAD to a GET. The host answers HEAD as its GET without the content. It looks for HEAD first, and for
+  GET if there is none. Such a host also adds HEAD to `Allow` wherever `Found::Method` has GET, as
+  `Found::Method` names only what is mounted.
 - **OPTIONS.** Browsers ask with it before some calls to another origin (CORS). A host that answers these
   itself has to tell them apart from calls of an operation there.
-- **TRACE.** Many servers and proxies refuse it, and browsers send none.
+- **TRACE.** HTTP forbids content and sensitive fields (RFC 9110 §9.3.8). Nothing tells which fields are
+  sensitive, so the kind sends no header field, cookie or login at all. Many servers and proxies refuse
+  the method, and browsers send none.
 - **QUERY** asks with its content (RFC 10008). A call that says nothing for the body cannot be sent, so
   it is refused for an operation without input. `notes` names what callers can no longer leave out.
 

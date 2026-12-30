@@ -107,7 +107,7 @@ async fn query_and_other_methods_stand_where_openapi_3_2_has_them_and_3_1_is_ref
         let why = reasons(all.describe_for(&address(), Edition::V31));
         says(
             &why,
-            &format!("use: OpenAPI 3.1 has no field for the method {method}"),
+            &format!("use: OpenAPI 3.1 has no place for the method {method}"),
             OPENAPI,
         );
         says(&why, "/items/{id}", OPENAPI);
@@ -337,7 +337,7 @@ async fn trace_carries_a_path_and_a_query_alone() {
         let why = refused(&item(), place);
         says(
             &why,
-            &format!("{what} cannot be sent: a TRACE request"),
+            &format!("{what} cannot be sent: the kind sends none with TRACE"),
             KIND,
         );
     }
@@ -462,6 +462,15 @@ fn a_refusal_or_failure_of_head_has_no_content() {
         assert!(!answer.headers().contains_key(header::CONTENT_TYPE));
     }
     let all = one(&item(), stated("409"));
+    let unsent = "409 is described with the stated content, and callers never receive it";
+    noted(all.notes(), unsent);
+    let bare = Place::at("HEAD", "/items/{id}").fails("409", json!({"description": "No"}));
+    let beside = Place::at("GET", "/items/{id}");
+    let beside = beside.fails("409", json!({"description": "No", "content": text}));
+    for place in [bare, beside] {
+        let notes = one(&item(), place).notes().join("\n");
+        assert!(!notes.contains("callers never receive it"), "{notes}");
+    }
     let route = all.get("use").unwrap();
     assert!(route.failure(failing(409, "", b"")).is_ok());
     // It can still say which type the content of a GET would have.
@@ -657,7 +666,7 @@ async fn an_existing_body_is_read_where_its_source_declares_one() {
         );
         noted(
             mount(&raw, Mount::binding("picked")).notes(),
-            "callers cannot send a body, as a TRACE request",
+            "callers cannot send a body, as the kind sends none with TRACE",
         );
         assert!(
             mounted(&raw, Mount::binding("picked"), input)

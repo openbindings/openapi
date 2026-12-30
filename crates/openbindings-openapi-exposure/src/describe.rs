@@ -83,7 +83,7 @@ impl Exposures {
             let method = one.method.as_str();
             if edition == Edition::V31 && (method == QUERY || !has_field(method)) {
                 let why = format!(
-                    "OpenAPI 3.1 has no field for the method {method}, and OpenAPI 3.2 has. Describe {} in that edition, or state another method",
+                    "OpenAPI 3.1 has no place for the method {method}, and OpenAPI 3.2 has. Describe {} in that edition, or state another method",
                     one.path()
                 );
                 wrong.push(Unfit::new(&one.key, Limit::OpenApi, why));

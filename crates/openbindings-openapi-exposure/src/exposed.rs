@@ -96,7 +96,7 @@ pub enum Found<T> {
     One(T),
     /// The path is there for these methods only, each once. The host answers 405 with them in
     /// `Allow`. HEAD and OPTIONS are among them only if the set itself has them, so a host that
-    /// answers one of these adds it.
+    /// answers one of these adds it, such as HEAD beside every GET (RFC 9110 §9.1).
     Method(Vec<Method>),
     /// Nothing, or a request that fits two operations and so reaches neither.
     Nothing,
@@ -928,8 +928,7 @@ impl Check<'_> {
             held.push("a body".into());
         }
         for what in held {
-            let why =
-                "a TRACE request has no content and no field with data (RFC 9110 §9.3.8, OA31-109)";
+            let why = "the kind sends none with TRACE (OA31-109). RFC 9110 §9.3.8 forbids content and sensitive fields, and nothing tells which fields are sensitive";
             match self.existing {
                 true => self.note(format!("callers cannot send {what}, as {why}")),
                 false => self.no(Limit::Kind, format!("{what} cannot be sent: {why}")),
@@ -1137,6 +1136,13 @@ impl Check<'_> {
             }
         };
         declared.extend(place.fails.iter().map(|(key, it)| read(key, it)));
+        if place.method == "HEAD" {
+            for (key, _) in (place.fails.iter()).filter(|(_, it)| it.get("content").is_some()) {
+                self.note(format!(
+                    "{key} is described with the stated content, and callers never receive it, as an answer to HEAD has no content (RFC 9110 §9.3.2, OA31-119)"
+                ));
+            }
+        }
         for one in declared.iter().filter(|it| it.far) {
             self.note(format!(
                 "{} is declared in another document, so no failure is held against it",
