@@ -9,7 +9,6 @@ use support::*;
 
 #[tokio::test]
 async fn a_pull_of_the_description_finds_every_method_again() {
-    let input = r#"{"id":"7","note":"a b"}"#;
     let text = json!({"type": "string"});
     let shape = object(json!({"id": text, "note": text}), &["id"]);
     let item = document(json!({"use": {"input": shape, "output": false}}));
@@ -50,6 +49,12 @@ async fn a_pull_of_the_description_finds_every_method_again() {
                 assert_eq!(bindings.len(), 1, "{method}: {raw}");
                 let (key, binding) = bindings.iter().next().unwrap();
                 assert_eq!(binding["operation"], "use");
+                // A pull names what goes in the body `payload`.
+                let members = &raw["operations"]["use"]["input"]["properties"];
+                let input = match members.get("payload") {
+                    Some(_) => json!({"id": "7", "payload": {"note": "a b"}}),
+                    None => json!({"id": "7", "note": "a b"}),
+                };
                 let own = described.document.value().text().into_owned();
                 let own: Value = serde_json::from_str(&own).unwrap();
                 let own = &own["bindings"]["use.http"]["data"];
@@ -60,11 +65,12 @@ async fn a_pull_of_the_description_finds_every_method_again() {
                 let mounts = Mounts::new(&pulled, [&**key])
                     .unwrap_or_else(|why| panic!("{method}: {why:?}"));
                 let host = Host::mounted(mounts, Gives::One(None));
-                let seen = call_with(&host, &pulled, key, Some(input), None).await;
+                let seen = call_with(&host, &pulled, key, Some(&input.to_string()), None).await;
                 assert_eq!(seen.error, None, "{method}");
                 assert_eq!(host.heads.lock().unwrap()[0].method.as_str(), method);
                 let (_, got) = host.reached.lock().unwrap().pop().unwrap();
-                assert_eq!(got.unwrap().text(), input, "{method}");
+                let got: Value = serde_json::from_str(&got.unwrap().text()).unwrap();
+                assert_eq!(got, input, "{method}");
             }
         }
     }

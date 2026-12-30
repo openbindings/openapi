@@ -675,9 +675,11 @@ async fn an_escaped_delimiter_is_no_fixed_path_for_any_method() {
             let found = mounts.find(&method, path).one().is_some();
             assert_eq!(found, reached, "{method} {path}");
         }
-        // The id can be `a,b`, and never `new`.
-        let except = [("id".to_owned(), "new".to_owned())];
-        assert_eq!(mounts.targets("", "")[0].except, except);
+        // The source gives both whole paths away, and the id can still be `a,b`.
+        assert_eq!(
+            mounts.targets("", "")[0].reserved,
+            ["/items/a,b", "/items/new"]
+        );
         let found = mounted(&raw, Mount::binding("picked"), input)
             .await
             .unwrap();
