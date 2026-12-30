@@ -1,35 +1,108 @@
 //! Reading a chosen set of public bindings never edits or regenerates their source.
+mod back;
+pub(crate) mod compare;
+mod plan;
+mod replies;
+mod routes;
+mod security;
+mod unfilled;
+
 use crate::{
-    Exposed, Exposures, Found, Limit, Place, Refused, Representation, Undeclared, Unfit,
+    At, Edition, Exposed, Exposures, Found, Limit, Loss, Refused, Reply, Undeclared, Unfit,
+    exposed::Slot,
+    logins,
+    parameters::{self, Key},
     place::Body,
-    targets::{Side, dispute},
-    text::{decoded, fields, fits},
+    targets::{Side, Target, dispute},
+    text::fits,
 };
-use dynamic_openapi_client::inspect::MediaType;
-use http::{Method, Response, request::Parts};
-use openbindings::{ConformantDocument, JsonLimits, JsonRef, JsonValue};
+use back::{Back, Must};
+use compare::{Schemas, judge};
+use dynamic_openapi_client::{Cancellation, inspect};
+use http::{Method, Response, StatusCode, header, request::Parts};
+use openbindings::{ConformantDocument, JsonLimits, JsonValue};
 use openbindings_invocation::CancellationToken;
-use openbindings_openapi::{KIND_31, KIND_32, OpenApi};
+use openbindings_openapi::{KIND_31, KIND_32, OpenApi, Preflight, PreparedSource};
+use plan::{Asked, Plan, plan, value};
+use replies::Answers;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use unfilled::{Spot, Unfilled};
+
+/// One binding to mount, with what its author decides about it. The key of a binding alone
+/// stands for one without such decisions.
+#[derive(Clone, Debug)]
+pub struct Mount {
+    key: String,
+    accept: Vec<Loss>,
+    success: Vec<u16>,
+    variables: BTreeMap<String, String>,
+}
+impl Mount {
+    /// The binding of this key.
+    pub fn binding(key: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            accept: vec![],
+            success: vec![],
+            variables: BTreeMap::new(),
+        }
+    }
+    /// Accepts something that a request here cannot say, or that is not read.
+    pub fn accept(mut self, loss: Loss) -> Self {
+        self.accept.push(loss);
+        self
+    }
+    /// The status of a success, where the source declares several, or only `2XX` or
+    /// `default`. It is that of a success with a value if the source declares content for it,
+    /// and that of one without a value otherwise, so both can be stated.
+    pub fn success(mut self, status: u16) -> Self {
+        self.success.push(status);
+        self
+    }
+    /// The value of a variable in the server URLs of the binding's source, for this whole
+    /// mount. Without it the paths are compared with the variable's default, which
+    /// [`Mounts::notes`] then names.
+    pub fn server_variable(mut self, name: &str, value: &str) -> Self {
+        self.variables.insert(name.to_owned(), value.to_owned());
+        self
+    }
+}
+impl From<&str> for Mount {
+    fn from(key: &str) -> Self {
+        Self::binding(key)
+    }
+}
+impl From<String> for Mount {
+    fn from(key: String) -> Self {
+        Self::binding(&key)
+    }
+}
 
 /// Existing routes at a host-selected mount. Hosts still authorize each request,
 /// enforce its schema and choose how to fulfill declared failures.
 pub struct Mounts {
     routes: Exposures,
-    reserved: BTreeMap<String, Vec<String>>,
-    answers: BTreeMap<String, Answers>,
+    /// For each binding, what stands beside its route.
+    kept: BTreeMap<String, Kept>,
+    notes: Vec<String>,
 }
-#[derive(Default)]
-struct Answers {
-    value: Option<u16>,
-    empty: Option<u16>,
+struct Kept {
+    /// Paths that a request can mean instead.
+    reserved: Vec<String>,
+    answers: Answers,
+    back: Back,
+    absent: Vec<Unfilled>,
+    needed: Vec<(Spot, String)>,
+    /// The API keys that a caller can send as cookies.
+    cookies: Vec<Key>,
+    security: Value,
 }
 /// A route in an existing description. No credentials or server are selected here.
 pub struct Mounted<'a> {
     route: &'a Exposed,
     matched: &'a str,
-    answers: &'a Answers,
+    kept: &'a Kept,
 }
 impl Mounted<'_> {
     /// Original binding key, including any author-chosen name.
@@ -40,7 +113,27 @@ impl Mounted<'_> {
     pub fn operation(&self) -> &str {
         self.route.operation()
     }
-    /// Decode the request at the matched path relative to the mount point.
+    /// The security requirements that apply here, as the source writes them: a list of
+    /// alternatives, each with scheme names and their scopes. An operation's own list replaces
+    /// that of the whole document. An empty list asks for no login, and `{}` among others is a
+    /// call without one. The host looks up the schemes and checks the login and its scopes.
+    /// Nothing here does.
+    pub fn security(&self) -> &Value {
+        &self.kept.security
+    }
+    /// The API keys that this request has in its query, as [`Exposed::query_keys`] gives them.
+    /// The host checks them. No key is part of the input.
+    pub fn query_keys(&self, request: &Parts) -> Vec<(&str, String)> {
+        self.route.query_keys(request)
+    }
+    /// Decode the request at the matched path relative to the mount point. A request that has
+    /// another value than a constant of the binding is no call of it, and neither is one with
+    /// a parameter that the binding does not fill. `limits` hold as for [`Exposed::decode`].
+    ///
+    /// Some requests with an unfilled parameter are read all the same, and [`Mounts::notes`]
+    /// names each case: where its name can also belong to a key or to a member that takes
+    /// other names, where a member is the whole `Cookie` field, and a `User-Agent` that a caller's
+    /// HTTP sends by itself.
     pub fn decode(
         &self,
         request: &Parts,
@@ -50,722 +143,557 @@ impl Mounted<'_> {
     ) -> Result<Option<JsonValue>, Refused> {
         if request.method != *self.route.method() {
             return Err(Refused {
-                at: crate::At::Path,
-                status: http::StatusCode::METHOD_NOT_ALLOWED,
+                at: At::Path,
+                status: StatusCode::METHOD_NOT_ALLOWED,
                 message: "the method does not match the selected binding".into(),
             });
         }
         if self.matched != path || !request.uri.path().ends_with(path) {
             return Err(Refused {
-                at: crate::At::Path,
-                status: http::StatusCode::BAD_REQUEST,
+                at: At::Path,
+                status: StatusCode::BAD_REQUEST,
                 message: "the request path changed after route selection".into(),
             });
         }
-        self.route.decode(request, path, body, limits)
+        self.kept.check_absent(request, self.route)?;
+        self.kept.check_needed(request)?;
+        let input = self.route.decode(request, path, body, limits)?;
+        let rest = matches!(self.route.body, Body::Rest) && !body.is_empty();
+        let given = self.route.nothing_is_empty || rest;
+        self.kept.back.read(input, given)
     }
-    /// Do not supply a default success code when the description lacks one.
-    pub fn answer(&self, value: Option<&JsonValue>) -> Result<Response<Vec<u8>>, Undeclared> {
-        let status = if value.is_some() {
-            self.answers.value
-        } else {
-            self.answers.empty
-        };
-        if status.is_none() {
-            return Err(Undeclared(
-                "the binding declares no success for this result".into(),
-            ));
+    /// The representation in which this request is answered, as [`Exposed::choose`] finds it
+    /// among those that the source declares and this package writes.
+    pub fn choose(&self, request: &Parts) -> Result<Reply<'_>, Refused> {
+        self.route.choose(request)
+    }
+    /// The answer to a request that [`Self::decode`] or [`Self::choose`] refused, with the
+    /// reason in the form that the source declares, as [`Exposed::refuse`] writes it. Where the
+    /// source does not declare the status, it is the reason as plain text, and
+    /// [`Mounts::notes`] says so. It is an error where the source declares another form, which
+    /// the notes name too. [`Self::failure`] then gives an answer in that form.
+    ///
+    /// It is also an error where the binding's `failure` lists the status, as callers would
+    /// read the reason as a value of the operation. There are two ways on. [`Self::failure`]
+    /// answers with another status that the source declares and `failure` does not list.
+    /// [`Self::outcome`] answers with this one, and a value that the output allows. The
+    /// notes name each such status when the route is mounted.
+    pub fn refuse(&self, why: &Refused) -> Result<Response<Vec<u8>>, Undeclared> {
+        match self.kept.answers.is_value(why.status.as_u16()) {
+            true => Err(Undeclared(format!(
+                "{}: callers read it as a value of the operation, not as the reason of a refusal. Answer with Mounted::failure and another status, or with Mounted::outcome",
+                why.status
+            ))),
+            false => self.route.refuse(why),
         }
+    }
+    /// Success with one value, or without a value, as [`Exposed::answer`] writes it. It is an
+    /// error where the source declares no such success, and where it declares several
+    /// representations. [`Self::choose`] gives the one for a request.
+    pub fn answer(&self, value: Option<&JsonValue>) -> Result<Response<Vec<u8>>, Undeclared> {
         self.route.answer(value)
     }
+    /// A value of the operation, or none, that comes with a status which the binding's
+    /// `failure` lists. Callers read it as a value, not as a failure. A listed 401 is one only
+    /// where no login of the source makes callers read it as a request to sign in, and a 407
+    /// never is: callers take it for a proxy's. It is an error where the source requires a header
+    /// field with that status, as no value fills one. [`Mounts::notes`] names each such status.
+    pub fn outcome(
+        &self,
+        status: StatusCode,
+        value: Option<&JsonValue>,
+    ) -> Result<Response<Vec<u8>>, Undeclared> {
+        self.kept.answers.outcome(status, value)
+    }
+    /// A failure in the host's own words. It comes back unchanged if the source declares it: by
+    /// its status, its `Content-Type`, whether it has content, and each header field that is
+    /// required. What the content says is **not** held against the declared schema. A 3xx is a
+    /// failure too, and an error with a `Location`, which callers can follow (RFC 9110 §15.4).
+    ///
+    /// Where the source asks for a login, callers read a 401 as a request to sign in, also with
+    /// a login that the host rejected, and also where the binding's `failure` lists 401 or
+    /// `4XX`. Two cases differ if it is listed: the 401 follows a redirect, or the method is not
+    /// safe, as with POST, and the caller cannot rule out that its request was sent twice. They
+    /// read the content as a value of the operation then, and nothing here can see which case
+    /// it is. So give a listed 401 a content that the operation's output allows.
+    /// [`Mounts::notes`] names such a route.
+    pub fn failure(&self, answer: Response<Vec<u8>>) -> Result<Response<Vec<u8>>, Undeclared> {
+        self.kept.answers.failure(answer)
+    }
 }
-impl Mounts {
-    /// Mount selected OpenAPI 3.1 or 3.2 bindings without generating a description.
-    /// A missing inverse or ambiguous route rejects the set before it can be used.
-    pub fn new<'a>(
-        document: &ConformantDocument,
-        bindings: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Self, Vec<Unfit>> {
-        let mut plans = Vec::new();
-        let mut answers = BTreeMap::new();
-        let mut errors = Vec::new();
-        let api = OpenApi::default();
-        let cancel = CancellationToken::new();
-        let mut sources = BTreeMap::new();
-        let mut owners = BTreeMap::new();
-        for key in bindings {
-            let Some(binding) = document.binding(key) else {
-                errors.push(Unfit::all(
-                    Limit::Mapping,
-                    format!("no binding named {key}"),
-                ));
-                continue;
-            };
-            let op = binding.operation_key().into_owned();
-            let source = binding.source();
-            if !matches!(source.kind().as_ref(), KIND_31 | KIND_32) {
-                errors.push(Unfit::new(
-                    &op,
-                    Limit::Package,
-                    "expected an OpenAPI 3.1 or 3.2 source",
-                ));
-                continue;
-            }
-            let (read, raw) = sources
-                .entry(binding.source_key().into_owned())
-                .or_insert_with(|| {
-                    let raw = source
-                        .value()
-                        .get("data")
-                        .and_then(|v| v.get("document"))
-                        .and_then(|v| serde_json::from_str::<Value>(&v.text()).ok());
-                    (api.prepare_source(source, &cancel), raw)
-                });
-            let data = binding
-                .data()
-                .and_then(|v| serde_json::from_str::<Value>(&v.text()).ok());
-            let (Some(line), Some(raw), Some(data)) = (read.request_line(key), raw.as_ref(), data)
-            else {
-                errors.push(Unfit::new(
-                    &op,
-                    Limit::Package,
-                    "cannot resolve the selected binding in its inline source",
-                ));
-                continue;
-            };
-            let Some(operation) = document
-                .value()
-                .get("operations")
-                .and_then(|ops| ops.get(&op))
-            else {
-                errors.push(Unfit::new(
-                    &op,
-                    Limit::Mapping,
-                    "cannot resolve the bound operation",
-                ));
-                continue;
-            };
-            match plan(raw, &data, &line.method, &line.path, operation) {
-                Ok((place, reply, required, params)) => {
-                    plans.push((op, key.to_owned(), place, required, params));
-                    owners.insert(key.to_owned(), binding.source_key().into_owned());
-                    answers.insert(key.to_owned(), reply);
+/// Whether some place of the binding takes a pair of this name.
+fn taken(route: &Exposed, at: At, name: &str) -> bool {
+    let here = |slot: &Slot| slot.at == at && slot.takes(name);
+    route.slots.iter().any(here)
+}
+/// The names of the cookies in a request.
+fn cookies(request: &Parts) -> impl Iterator<Item = &str> {
+    let lines = request.headers.get_all(header::COOKIE).iter();
+    let pairs = lines.flat_map(|line| line.as_bytes().split(|byte| *byte == b';'));
+    pairs.filter_map(|pair| {
+        let name = pair.split(|byte| *byte == b'=').next()?;
+        std::str::from_utf8(name.trim_ascii()).ok()
+    })
+}
+impl Kept {
+    /// A parameter that the source declares and the binding does not fill is not dropped. A
+    /// name can also belong to another place or to a key, and then it is read as that: the
+    /// binding's own callers mean it so. The notes name each such case (see [`Unfilled::crossing`]).
+    fn check_absent(&self, request: &Parts, route: &Exposed) -> Result<(), Refused> {
+        let of = |spot: Spot| {
+            let all = self.absent.iter().filter(move |it| it.spot == spot);
+            all.flat_map(Unfilled::names)
+        };
+        let no = |at: At, name: &str, place: &str| {
+            let why = format!("{name} in the {place} is not taken at this address");
+            Err(Refused::new(at, why))
+        };
+        let key = |keys: &[Key], name: &str| keys.iter().any(|key| key.name == name);
+        if of(Spot::Query).next().is_some() {
+            let others = parameters::names(request).filter(|name| {
+                let fixed = route.fixed.iter().any(|(it, _)| it == name);
+                !fixed && !key(&route.keys, name) && !taken(route, At::Query, name)
+            });
+            for name in others {
+                let one = |it: &&str| {
+                    let rest = name.strip_prefix(*it);
+                    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('['))
+                };
+                if let Some(name) = of(Spot::Query).find(one) {
+                    return no(At::Query, name, "query");
                 }
-                Err(why) => errors.push(Unfit::new(&op, Limit::Package, why)),
+            }
+        }
+        if let Some(name) = of(Spot::Whole).next()
+            && let Some(query) = request.uri.query()
+        {
+            let mut names = parameters::names(request);
+            if query.is_empty() || names.any(|it| !key(&route.keys, &it)) {
+                return no(At::Query, name, "query");
+            }
+        }
+        if let Some(name) = of(Spot::Header).find(|name| request.headers.contains_key(*name)) {
+            return no(At::Header, name, "header");
+        }
+        if of(Spot::Cookie).next().is_some() {
+            let mut others = cookies(request)
+                .filter(|name| !key(&self.cookies, name) && !taken(route, At::Cookie, name));
+            if let Some(name) = others.find(|name| of(Spot::Cookie).any(|it| it == *name)) {
+                return no(At::Cookie, name, "cookie");
+            }
+        }
+        Ok(())
+    }
+    /// A parameter that the source requires and only a login supplies. A caller without that
+    /// login cannot send the request (OA31-098).
+    fn check_needed(&self, request: &Parts) -> Result<(), Refused> {
+        for (spot, name) in &self.needed {
+            let (at, there) = match spot {
+                Spot::Header => (At::Header, request.headers.contains_key(name)),
+                Spot::Cookie => (At::Cookie, cookies(request).any(|it| it == name)),
+                _ => (At::Query, parameters::names(request).any(|it| it == *name)),
+            };
+            if !there {
+                let why = format!("{name} in the {} is missing", at.name());
+                return Err(Refused::new(at, why));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One source of the document, read once for all its bindings.
+struct Source {
+    prepared: PreparedSource,
+    schemas: Result<Schemas, String>,
+    edition: Edition,
+    /// The author's values for its server variables.
+    variables: BTreeMap<String, String>,
+}
+impl Source {
+    fn new(prepared: PreparedSource, kind: &str, stated: bool) -> Self {
+        let schemas = match (prepared.description(), prepared.error()) {
+            _ if !stated => Err(
+                "the source has no document in it, and nothing is fetched here. Put the document into the source"
+                    .to_owned(),
+            ),
+            (Some(document), _) => Ok(Schemas::new(value(&document.root()))),
+            (None, Some(why)) => Err(format!("the source cannot be read: {why}")),
+            (None, None) => Err("the source cannot be read".to_owned()),
+        };
+        Self {
+            prepared,
+            schemas,
+            edition: match kind {
+                KIND_32 => Edition::V32,
+                _ => Edition::V31,
+            },
+            variables: BTreeMap::new(),
+        }
+    }
+}
+
+struct Selected {
+    operation: String,
+    key: String,
+    source: String,
+    plan: Plan,
+}
+
+impl Mounts {
+    /// Mount selected OpenAPI 3.1 or 3.2 bindings without generating a description. Each is a
+    /// binding's key or a [`Mount`]. A missing inverse or ambiguous route rejects the set
+    /// before it can be used, with every reason that was found.
+    pub fn new<M: Into<Mount>>(
+        document: &ConformantDocument,
+        bindings: impl IntoIterator<Item = M>,
+    ) -> Result<Self, Vec<Unfit>> {
+        let mut errors = Vec::new();
+        let mut selected = Vec::new();
+        let mut sources = BTreeMap::new();
+        let whole = serde_json::from_str(&document.value().text());
+        let mut own = Schemas::new(whole.unwrap_or(Value::Null));
+        for mount in bindings {
+            let mount = mount.into();
+            match select(document, &mount, &mut sources, &mut own) {
+                Ok(one) => selected.push(one),
+                Err(why) => errors.extend(why),
             }
         }
         if !errors.is_empty() {
             return Err(errors);
         }
+        let places = selected.iter();
         let mut routes = Exposures::new(
             document,
-            plans
-                .iter()
-                .map(|(op, _, place, _, _)| (op.as_str(), place.clone())),
+            places.map(|one| (one.operation.as_str(), one.plan.place.clone())),
             &[],
         )?;
-        for (route, (_, key, _, required, params)) in routes.all.iter_mut().zip(plans) {
-            params.verify(route)?;
-            route.binding = key;
-            route.body_required |= required;
+        for (route, one) in routes.all.iter_mut().zip(&selected) {
+            route.keys.clone_from(&one.plan.keys);
+            let others = [
+                (At::Cookie, &one.plan.cookies),
+                (At::Header, &one.plan.headers),
+            ];
+            let others = others.into_iter();
+            route.other_keys = others
+                .flat_map(|(at, keys)| keys.iter().map(move |key| (at, key.clone())))
+                .collect();
+            route.binding.clone_from(&one.key);
+            route.body_required |= one.plan.body_required;
+            route.void |= one.plan.answers.value.is_none();
+            route.full |= one.plan.answers.empty.is_none();
+            route.reasons.clone_from(&one.plan.reasons);
+        }
+        let (mut errors, mut open) = (Vec::new(), BTreeSet::new());
+        for (route, one) in routes.all.iter().zip(&selected) {
+            // A single member of the body has its note from the plan.
+            if route.body == Body::Rest && route.body_required && !one.plan.body_required {
+                let shape = one.plan.place.shape.iter();
+                let names = shape.flat_map(|it| {
+                    it.required.iter().filter(move |name| {
+                        !it.made.contains(name)
+                            && !route.slots.iter().any(|slot| slot.member == **name)
+                    })
+                });
+                let names: Vec<_> = names.map(String::as_str).collect();
+                let needs = match names.is_empty() {
+                    true => "a member in it".to_owned(),
+                    false => names.join(" and "),
+                };
+                open.insert(format!(
+                    "{}: the source lets callers leave out the body. The operation needs {needs}, so such a request is refused",
+                    one.operation
+                ));
+            }
+            for unfilled in &one.plan.absent {
+                let at = match unfilled.spot {
+                    Spot::Query => At::Query,
+                    Spot::Cookie => At::Cookie,
+                    _ => continue,
+                };
+                for slot in route
+                    .slots
+                    .iter()
+                    .filter(|it| it.at == at && !it.codec.whole)
+                {
+                    let names = unfilled.crossing(slot);
+                    if names.is_empty() {
+                        continue;
+                    }
+                    let mut made = one.plan.back.made.iter();
+                    let constant =
+                        made.any(|it| it.member == slot.member && matches!(it.must, Must::Be(_)));
+                    let read = match constant {
+                        true => "is not refused where it has the binding's constant, and no member says so".to_owned(),
+                        false => format!("is read as {}, and is not refused", slot.member),
+                    };
+                    open.insert(format!(
+                        "{}: {} in the {} can come from a caller who means the parameter {}, which the binding does not fill. That {read}",
+                        one.operation, names.join(" or "), at.name(), unfilled.name
+                    ));
+                }
+            }
+            for (at, keys) in [(At::Query, &one.plan.keys), (At::Cookie, &one.plan.cookies)] {
+                for found in logins::beside(&route.slots, at, keys) {
+                    match found {
+                        Ok(note) => {
+                            open.insert(format!("{}: {note}", one.operation));
+                        }
+                        Err(why) => errors.push(Unfit::new(&one.operation, Limit::Mapping, why)),
+                    }
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
         }
         // A concrete path wins inside its own description. Callers of a
         // different source cannot be expected to know those exceptions.
-        for (i, one) in routes.all.iter().enumerate() {
-            for other in &routes.all[..i] {
-                if owners[one.binding()] != owners[other.binding()]
+        for (at, one) in routes.all.iter().enumerate() {
+            for (before, other) in routes.all[..at].iter().enumerate() {
+                if selected[at].source != selected[before].source
                     && let Some(why) = dispute(&Side::of(one, ""), &Side::of(other, ""), false)
                 {
                     return Err(vec![Unfit::all(Limit::Mapping, why)]);
                 }
             }
         }
-        let mut reserved = BTreeMap::new();
-        for route in &routes.all {
-            let method = route.method().as_str().to_ascii_lowercase();
-            let mut siblings = Vec::new();
-            let selected = sources
-                .get(&owners[route.binding()])
-                .and_then(|(_, raw)| raw.as_ref())
-                .ok_or_else(|| vec![Unfit::all(Limit::Package, "missing selected source")])?;
-            let chosen = resolved(selected, &selected["paths"][route.path()])
-                .map_err(|reason| vec![Unfit::all(Limit::Mapping, reason)])?;
-            let base = servers(selected, chosen, &method);
-            for (source, (_, raw)) in &sources {
-                let own = owners.get(route.binding()) == Some(source);
-                let Some(api) = raw else {
-                    return Err(vec![Unfit::all(Limit::Package, "missing path description")]);
-                };
-                for (path, item) in api["paths"].as_object().into_iter().flatten() {
-                    if !path.starts_with('/') || (own && path == route.path()) {
-                        continue;
-                    }
-                    let item =
-                        resolved(api, item).map_err(|why| vec![Unfit::all(Limit::Mapping, why)])?;
-                    let fixed = !path.contains('{');
-                    let same_method = item.get(&method).is_some();
-                    if !(same_method || own && fixed) {
-                        continue;
-                    }
-                    let path = wire_path(path);
-                    let other = servers(api, item, &method);
-                    if same_method {
-                        // Comparing relative keys alone can miss a collision at
-                        // another server prefix. Hosts choose where to mount.
-                        check_prefixes(base, route.path(), other, path)
-                            .map_err(|reason| vec![Unfit::all(Limit::Mapping, reason)])?;
-                    }
-                    if own && !route.path().contains('{') && !fixed {
-                        continue;
-                    }
-                    if path.contains('{') && fields(path).is_err() {
-                        // In 3.2 a parameter name can contain a slash. Only
-                        // compare complete literal segments before the first
-                        // expression. Do not split a name into path segments.
-                        let disjoint = route.path().split('/').zip(path.split('/'))
-                            .take_while(|(_, part)| !part.contains('{'))
-                            .any(|(a,b)| !a.contains('{') && matches!((decoded(a),decoded(b)), (Some(x), Some(y)) if x != y));
-                        if disjoint {
-                            continue;
-                        }
-                        return Err(vec![Unfit::all(
-                            Limit::Mapping,
-                            format!("cannot rule out overlap with {path}"),
-                        )]);
-                    }
-                    if crate::text::common(route.path(), path).is_some() {
-                        siblings.push(path.to_owned());
-                    }
-                }
-            }
-            reserved.insert(route.binding().to_owned(), siblings);
-        }
-        Ok(Self {
-            routes,
-            answers,
-            reserved,
-        })
-    }
-    /// Match only the chosen method and relative path.
-    pub fn find<'a>(&'a self, method: &Method, path: &'a str) -> Option<Mounted<'a>> {
-        let Found::One(route) = self.routes.find(method, path) else {
-            return None;
-        };
-        // A concrete sibling takes precedence regardless of method. Another
-        // template accepting these same bytes and method is ambiguous even
-        // if the host elected to mount just one of the public operations.
-        if self
-            .reserved
-            .get(route.binding())
-            .is_some_and(|paths| paths.iter().any(|p| fits(p, path).is_some()))
-        {
-            return None;
-        }
-        Some(Mounted {
-            matched: path,
-            route,
-            answers: self.answers.get(route.binding())?,
-        })
-    }
-}
-type Check<T> = Result<T, &'static str>;
-
-// Delimiters in a parameter name and percent-encoded data are not
-// delimiters of the request target.
-fn wire_path(key: &str) -> &str {
-    let mut inside = false;
-    for (i, c) in key.char_indices() {
-        match c {
-            '{' => inside = true,
-            '}' => inside = false,
-            '?' | '#' if !inside => return &key[..i],
-            _ => (),
-        }
-    }
-    key
-}
-fn servers<'a>(api: &'a Value, item: &'a Value, method: &str) -> Option<&'a Value> {
-    // OA31-087. Empty operation and path lists inherit. Only the root
-    // defaults to /, and a malformed list still needs to be rejected.
-    [item.get(method), Some(item)]
-        .into_iter()
-        .flatten()
-        .filter_map(|scope| scope.get("servers"))
-        .find(|list| !list.as_array().is_some_and(Vec::is_empty))
-        .or_else(|| api.get("servers"))
-}
-fn check_prefixes(a: Option<&Value>, one: &str, b: Option<&Value>, other: &str) -> Check<()> {
-    fn prefixes(servers: Option<&Value>) -> Check<BTreeSet<String>> {
-        let mut result = BTreeSet::new();
-        if let Some(servers) = servers {
-            for server in servers.as_array().ok_or("missing server list")? {
-                let url = server["url"].as_str().ok_or("missing server URL")?;
-                if url.contains(['{', '}', '?', '#']) {
-                    return Err("resolve variable server addresses before comparing routes");
-                }
-                let uri = url
-                    .parse::<http::Uri>()
-                    .map_err(|_| "resolve the server URL before comparing routes")?;
-                let prefix = uri.path().strip_suffix('/').unwrap_or(uri.path());
-                if (!url.starts_with('/') && (uri.scheme().is_none() || uri.authority().is_none()))
-                    || (!prefix.is_empty() && fields(prefix).is_err())
-                {
-                    return Err("resolve the public mount paths before comparing routes");
-                }
-                result.insert(prefix.to_owned());
-            }
-        }
-        if result.is_empty() {
-            result.insert(String::new());
-        }
-        Ok(result)
-    }
-    // Even identical lists can put two different relative paths at the
-    // same address when callers select different servers. Equal prefixes
-    // are already compared by the ordinary relative path rules.
-    let left = prefixes(a)?;
-    let right = prefixes(b)?;
-    for base in &left {
-        for alternate in &right {
-            if base == alternate {
-                continue;
-            }
-            let first = format!("{base}{one}");
-            let second = format!("{alternate}{other}");
-            if fields(&first).is_err()
-                || fields(&second).is_err()
-                || crate::text::common(&first, &second).is_some()
-            {
-                return Err("the server paths do not distinguish the public routes");
-            }
-        }
-    }
-    Ok(())
-}
-
-// Follow document references only. No URL retrieval, no schema evaluation,
-// and never continue with a partially resolved parameter or operation.
-fn resolved<'a>(api: &'a Value, mut v: &'a Value) -> Check<&'a Value> {
-    let mut visited = BTreeSet::new();
-    while let Some(reference) = v.get("$ref") {
-        let r = reference.as_str().ok_or("invalid reference")?;
-        if !visited.insert(r) {
-            return Err("cyclic reference in the public route");
-        }
-        if v.as_object().is_some_and(|m| {
-            m.keys()
-                .any(|k| !matches!(k.as_str(), "$ref" | "summary" | "description"))
-        }) {
-            return Err("cannot merge siblings of a referenced route");
-        }
-        let pointer = r
-            .strip_prefix('#')
-            .and_then(decoded)
-            .ok_or("resolve the external reference before mounting this route")?;
-        v = api.pointer(&pointer).ok_or("unresolved route reference")?;
-    }
-    Ok(v)
-}
-// This reader serves one declared representation in each direction. Additional
-// media choices would need negotiation, even when one caller picks a preference.
-fn representation(
-    v: &Value,
-    request_media: Option<&Value>,
-    operation_schema: Option<JsonRef<'_>>,
-) -> Check<Representation> {
-    let content = v
-        .get("content")
-        .and_then(Value::as_object)
-        .ok_or("missing representation")?;
-    if content.len() != 1 {
-        return Err("the selected representation needs a different reader or negotiation");
-    }
-    let (name, entry) = content.iter().next().expect("one representation");
-    let declared = MediaType::parse(name).ok_or("invalid declared media type")?;
-    if let Some(choice) = request_media
-        && choice.as_str().and_then(MediaType::parse).as_ref() != Some(&declared)
-    {
-        return Err("the binding and the declared media type disagree");
-    }
-    if name == "application/json" {
-        return Ok(Representation::Json);
-    }
-    let fields = entry.as_object().ok_or("missing media type object")?;
-    if fields
-        .keys()
-        .any(|k| !matches!(k.as_str(), "schema" | "example" | "examples") && !k.starts_with("x-"))
-    {
-        return Err("the media type object needs a different mapping");
-    }
-    if Representation::Text.accepts(&declared) {
-        // Never equate different constraints just because both values are strings.
-        let schema = operation_schema
-            .and_then(|s| serde_json::from_str::<Value>(&s.text()).ok())
-            .ok_or("a text value needs a string schema")?;
-        if let Some(public) = fields.get("schema") {
-            if *public != schema {
-                return Err("the operation and text schemas need a common mapping");
-            }
-        } else if schema != serde_json::json!({"type":"string"}) {
-            return Err("the text body does not declare the operation's constraints");
-        }
-        return Ok(Representation::Text);
-    }
-    if Representation::Binary.accepts(&declared) && !fields.contains_key("schema") {
-        // Exposures::new checks the operation's Base64 schema. The raw wire
-        // representation does not carry an encoded JSON string.
-        return Ok(Representation::Binary);
-    }
-    Err("the selected representation needs a different reader or negotiation")
-}
-// Each supported response has one concrete key matching what answer() emits.
-// OA31-105 permits extra parameters there. OA31-117 requires the actual answer
-// to carry every selected parameter apart from a JSON charset.
-fn admits_response(choice: &Value, media: Representation) -> bool {
-    let Some(selected) = choice
-        .as_str()
-        .filter(|s| !s.contains('*'))
-        .and_then(|s| MediaType::parse(s.trim_matches([' ', '\t'])))
-    else {
-        return false;
-    };
-    let emitted = MediaType::parse(media.media()).expect("fixed response media type");
-    selected.essence() == emitted.essence()
-        && !selected.repeats_a_parameter()
-        && selected.parameters().all(|(name, value)| {
-            emitted.is_json() && name == "charset" || emitted.parameter(name) == Some(value)
-        })
-}
-fn replies(
-    api: &Value,
-    op: &Value,
-    selected: Option<&Value>,
-    output: Option<JsonRef<'_>>,
-) -> Check<(Answers, Representation)> {
-    let mut result = Answers::default();
-    let mut media = Representation::Json;
-    for (key, declared) in op["responses"]
-        .as_object()
-        .ok_or("missing response declarations")?
-    {
-        if !key.starts_with('2') {
-            continue;
-        }
-        let code = key
-            .parse::<u16>()
-            .map_err(|_| "choose a concrete status for the success range")?;
-        let response = resolved(api, declared)?;
-        if response.get("headers").is_some() {
-            return Err("response headers need a host mapping");
-        }
-        let slot = if response.get("content").is_some() {
-            media = representation(response, None, output)?;
-            if selected.is_some_and(|choice| !admits_response(choice, media)) {
-                return Err("the answer cannot satisfy the selected response media type");
-            }
-            &mut result.value
-        } else {
-            &mut result.empty
-        };
-        if slot.replace(code).is_some() {
-            return Err("choose which success to use for this result");
-        }
-    }
-    if result.value.is_none() && result.empty.is_none() {
-        return Err("no concrete success response");
-    }
-    if result.value.is_none() && selected.is_some() {
-        return Err("the binding selects media for an undeclared response body");
-    }
-    Ok((result, media))
-}
-fn plan(
-    api: &Value,
-    data: &Value,
-    method: &str,
-    path: &str,
-    operation: JsonRef<'_>,
-) -> Check<(Place, Answers, bool, Parameters)> {
-    let fields = data.as_object().ok_or("missing binding data")?;
-    for key in fields.keys() {
-        match key.as_str() {
-            "input" | "path" | "method" | "media" | "responseMedia" => (),
-            _ => {
-                return Err(
-                    "this binding needs a mapping for its remaining request or response choices",
-                );
-            }
-        }
-    }
-    let item = resolved(api, &api["paths"][path])?;
-    let op = item
-        .get(method.to_ascii_lowercase())
-        .ok_or("missing selected operation")?;
-    let (answers, response) = replies(api, op, data.get("responseMedia"), operation.get("output"))?;
-    let mut place = Place::at(method, path).respond_as(response);
-    if let Some(code) = answers.value {
-        place = place.success(code)
-    }
-    if let Some(code) = answers.empty {
-        place = place.empty(code)
-    }
-    if answers.value.is_none() && answers.empty == Some(200) {
-        place = place.success(201)
-    }
-    let body = op
-        .get("requestBody")
-        .map(|b| resolved(api, b))
-        .transpose()?;
-    if let Some(b) = body {
-        place = place.request_as(representation(
-            b,
-            data.get("media"),
-            operation.get("input"),
-        )?);
-    } else if data.get("media").is_some() {
-        return Err("the binding selects media for an undeclared request body");
-    }
-    let required = body.is_some_and(|b| b["required"] == true);
-    let mapping = &data["input"];
-    if mapping == r#"{"body": $}"#
-        && body.is_some()
-        && op.get("parameters").is_none()
-        && item.get("parameters").is_none()
-    {
-        place.body = Some(Body::Whole);
-        return Ok((place, answers, required, Parameters::default()));
-    }
-    let map = mapping
-        .as_object()
-        .ok_or("provide the inverse of the selected input transform")?;
-    if map
-        .keys()
-        .any(|k| !matches!(k.as_str(), "query" | "header" | "path" | "body"))
-    {
-        return Err("unsupported binding input location");
-    }
-    place.body = Some(match (body, map.get("body").and_then(Value::as_str)) {
-        (Some(_), Some("*")) => Body::Rest,
-        (Some(_), Some(name)) => Body::Member(name.into()),
-        (None, None) if !map.contains_key("body") => Body::Nothing,
-        _ => return Err("the request body needs an explicit inverse"),
-    });
-    let params = parameters(api, item, op, mapping, &mut place)?;
-    Ok((place, answers, required, params))
-}
-#[derive(Default)]
-struct Parameters(BTreeMap<(String, String), Parameter>);
-struct Parameter {
-    ty: String,
-    list: bool,
-    required: bool,
-    pipe_delimited: bool,
-}
-fn identity(location: &str, name: &str) -> (String, String) {
-    let key = if location == "header" {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_owned()
-    };
-    (location.to_owned(), key)
-}
-
-// A sender can omit even a required parameter and let an elected API key
-// supply it. The request no longer distinguishes the two original inputs.
-fn distinguish_keys(api: &Value, op: &Value, slots: &Parameters) -> Check<()> {
-    let Some(security) = op.get("security").or_else(|| api.get("security")) else {
-        return Ok(());
-    };
-    let mapped: BTreeSet<_> = slots
-        .0
-        .keys()
-        .filter(|(at, _)| matches!(at.as_str(), "query" | "header"))
-        .map(|(at, name)| identity(at, name))
-        .collect();
-    if mapped.is_empty() {
-        return Ok(());
-    }
-    let schemes = &api["components"]["securitySchemes"];
-    let uri_keys = api["openapi"]
-        .as_str()
-        .is_some_and(|v| v.starts_with("3.2."));
-    for alternative in security.as_array().ok_or("invalid security requirements")? {
-        let required = alternative
-            .as_object()
-            .ok_or("invalid security requirement")?;
-        // A 3.1 alternative with an unknown scheme cannot be elected.
-        if !uri_keys && required.keys().any(|key| schemes.get(key).is_none()) {
-            continue;
-        }
-        for key in required.keys() {
-            let raw = if let Some(scheme) = schemes.get(key) {
-                scheme
-            } else {
-                let pointer = key
-                    .strip_prefix('#')
-                    .and_then(decoded)
-                    .ok_or("resolve the external security scheme before mounting this route")?;
-                api.pointer(&pointer).ok_or("unresolved security scheme")?
-            };
-            let scheme = resolved(api, raw)?;
-            if scheme["type"] != "apiKey" {
-                continue;
-            }
-            let at = scheme["in"].as_str().ok_or("missing API key location")?;
-            let name = scheme["name"].as_str().ok_or("missing API key name")?;
-            // OA31-072 joins cookie pairs to the same field, after any
-            // value supplied by the header parameter itself.
-            if at == "cookie" && mapped.contains(&identity("header", "Cookie")) {
-                return Err(
-                    "a cookie API key can add a pair to the mapped Cookie header, so the original input is ambiguous",
-                );
-            }
-            if mapped.contains(&identity(at, name)) {
-                return Err(
-                    "an API key can also supply a mapped parameter, so the original input is ambiguous",
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-fn parameters(
-    api: &Value,
-    item: &Value,
-    op: &Value,
-    mapping: &Value,
-    place: &mut Place,
-) -> Check<Parameters> {
-    let mut effective = BTreeMap::new();
-    for scope in [item, op] {
-        let Some(params) = scope.get("parameters") else {
-            continue;
-        };
-        let mut local = BTreeSet::new();
-        for raw in params.as_array().ok_or("invalid parameter array")? {
-            let param = resolved(api, raw)?;
-            let name = param["name"].as_str().ok_or("missing parameter name")?;
-            let location = param["in"].as_str().ok_or("missing parameter location")?;
-            if !local.insert(identity(location, name)) {
-                return Err("duplicate parameter at one level");
-            }
-            effective.insert(identity(location, name), param);
-        }
-    }
-    let mut slots = Parameters::default();
-    for location in ["path", "query", "header"] {
-        let Some(entries) = mapping.get(location) else {
-            continue;
-        };
-        for (name, selector) in entries.as_object().ok_or("invalid input map")? {
-            let member = selector
-                .as_str()
-                .ok_or("a fixed input needs an explicit inverse")?;
-            let p = effective
-                .remove(&identity(location, name))
-                .ok_or("a mapped parameter is absent from this operation")?;
-            let default = if location == "query" {
-                "form"
-            } else {
-                "simple"
-            };
-            let schema = &p["schema"];
-            if location == "path"
-                && let Some(negative) = schema.get("not")
-            {
-                let excluded = negative
-                    .get("enum")
-                    .and_then(Value::as_array)
-                    .filter(|_| negative.as_object().is_some_and(|obj| obj.len() == 1))
-                    .ok_or("the path exclusion needs an explicit inverse")?;
-                let texts = excluded
-                    .iter()
-                    .map(Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or("the excluded path values must be strings")?;
-                place.except.push((
-                    member.to_owned(),
-                    texts.into_iter().map(str::to_owned).collect(),
-                ));
-            }
-            let array = schema["type"] == "array";
-            let schema = if array { &schema["items"] } else { schema };
-            let ty = schema["type"]
-                .as_str()
-                .ok_or("a parameter needs a known scalar representation")?;
-            let pipe_delimited = p["style"] == "pipeDelimited";
-            let supported = if pipe_delimited {
-                location == "query" && array && p.get("explode").is_none_or(|v| v == false)
-            } else {
-                p.get("style").is_none_or(|v| v == default)
-                    && (!array || (location == "query" && p["explode"] != false))
-            };
-            if !supported
-                || p.get("content").is_some()
-                || p["allowReserved"] == true
-                || p["allowEmptyValue"] == true
-            {
-                return Err("the parameter needs another serialization style");
-            }
-            slots.0.insert(
-                (location.to_owned(), name.clone()),
-                Parameter {
-                    ty: ty.into(),
-                    list: array,
-                    required: p["required"] == true,
-                    pipe_delimited,
+        let (reserved, mut notes) = beside(&routes, &selected, &sources)?;
+        notes.extend(open);
+        let (mut kept, mut questions) = (BTreeMap::new(), BTreeMap::<_, Vec<_>>::new());
+        for (one, reserved) in selected.into_iter().zip(reserved) {
+            let plan = one.plan;
+            let named = plan.notes.iter();
+            notes.extend(named.map(|note| format!("{}: {note}", one.operation)));
+            questions
+                .entry(one.source)
+                .or_default()
+                .extend(plan.questions);
+            kept.insert(
+                one.key,
+                Kept {
+                    reserved,
+                    answers: plan.answers,
+                    back: plan.back,
+                    absent: plan.absent,
+                    needed: plan.needed,
+                    cookies: plan.cookies,
+                    security: plan.security,
                 },
             );
-            let pair = (name.clone(), member.to_owned());
-            match location {
-                "path" => place.path_members.push(pair),
-                "query" => place.query.push(pair),
-                _ => place.header.push(pair),
+        }
+        for (source, questions) in questions {
+            if let Ok(schemas) = &sources[&source].schemas {
+                notes.extend(judge(&questions, schemas, &own));
             }
         }
+        notes.extend_from_slice(routes.notes());
+        Ok(Self {
+            routes,
+            kept,
+            notes,
+        })
     }
-    if !effective.is_empty() {
-        return Err("the binding does not say where to put every declared parameter");
+    /// What callers cannot send here, what the source leaves open, and where the source and
+    /// the operation differ. None of it is wrong by itself. A note names no value of a
+    /// request.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
-    let path_fields = fields(&place.path).map_err(|_| "unsupported path template")?;
-    if path_fields.len() != place.path_members.len()
-        || path_fields
-            .iter()
-            .any(|f| !place.path_members.iter().any(|(k, _)| k == f))
-    {
-        return Err("the path has unmapped fields");
+    /// The binding for a request. `path` is what follows the mount point, as it was sent.
+    /// [`Found::Method`] lists the methods of mounted bindings only, though the source can
+    /// have more at this path: a 405 names what this host supports now (RFC 9110 §15.5.6).
+    /// A request that the source gives to a path without a mount reaches no operation here. It
+    /// finds nothing, or the other methods that are mounted there.
+    pub fn find<'a>(&'a self, method: &Method, path: &'a str) -> Found<Mounted<'a>> {
+        // A concrete sibling with this method takes precedence (OA31-092). Another
+        // template accepting these same bytes and method is ambiguous even
+        // if the host elected to mount just one of the public operations.
+        let serves = |route: &Exposed| {
+            let mut reserved = self.kept[route.binding()].reserved.iter();
+            !reserved.any(|it| fits(it, path).is_some())
+        };
+        match self.routes.find_among(method, path, serves) {
+            Found::One(route) => Found::One(Mounted {
+                matched: path,
+                route,
+                kept: &self.kept[route.binding()],
+            }),
+            Found::Method(methods) => Found::Method(methods),
+            Found::Nothing => Found::Nothing,
+        }
     }
-    distinguish_keys(api, op, &slots)?;
-    Ok(slots)
+    /// The addresses as plain data, as [`Exposures::targets`] gives them. What the
+    /// source gives to a path without a mount is in [`Target::reserved`].
+    pub fn targets(&self, mount: &str, owner: &str) -> Vec<Target> {
+        let mut all = self.routes.targets(mount, owner);
+        for (target, route) in all.iter_mut().zip(self.routes.iter()) {
+            let reserved = self.kept[route.binding()].reserved.iter();
+            target.reserved = reserved.map(|path| format!("{mount}{path}")).collect();
+        }
+        all
+    }
+    pub(crate) fn routes(&self) -> &Exposures {
+        &self.routes
+    }
 }
-impl Parameters {
-    fn verify(&self, route: &mut Exposed) -> Result<(), Vec<Unfit>> {
-        for slot in &mut route.slots {
-            let wire = (slot.at.name().to_owned(), slot.wire.clone());
-            let Some(parameter) = self.0.get(&wire) else {
-                return Err(vec![Unfit::new(
-                    &route.key,
-                    Limit::Package,
-                    "an inferred parameter has no declaration",
-                )]);
-            };
-            if parameter.ty != slot.scalar.name() || parameter.list != slot.list {
-                return Err(vec![Unfit::new(
-                    &route.key,
-                    Limit::Mapping,
-                    "the parameter and its input member need different representations",
-                )]);
-            }
-            if parameter.required != slot.required {
-                return Err(vec![Unfit::new(
-                    &route.key,
-                    Limit::Mapping,
-                    "the parameter and its input member disagree on requiredness",
-                )]);
-            }
-            slot.pipe_delimited = parameter.pipe_delimited;
-        }
-        Ok(())
+
+/// Reads one binding with its source.
+fn select(
+    document: &ConformantDocument,
+    mount: &Mount,
+    sources: &mut BTreeMap<String, Source>,
+    own: &mut Schemas,
+) -> Result<Selected, Vec<Unfit>> {
+    let key = &*mount.key;
+    let cancel = CancellationToken::new();
+    let Some(binding) = document.binding(key) else {
+        let why = format!("no binding named {key}");
+        return Err(vec![Unfit::all(Limit::Mapping, why)]);
+    };
+    let operation = binding.operation_key().into_owned();
+    let no = |limit, why: String| Err(vec![Unfit::new(&operation, limit, why)]);
+    let source = binding.source();
+    let kind = source.kind().into_owned();
+    if !matches!(&*kind, KIND_31 | KIND_32) {
+        let why = "expected an OpenAPI 3.1 or 3.2 source";
+        return no(Limit::Package, why.into());
     }
+    let name = binding.source_key().into_owned();
+    let entry = sources.entry(name.clone());
+    let read = entry.or_insert_with(|| {
+        let data = source.value().get("data");
+        let stated = data.is_some_and(|it| it.get("document").is_some());
+        let prepared = OpenApi::default().prepare_source(source, &cancel);
+        Source::new(prepared, &kind, stated)
+    });
+    for (variable, value) in &mount.variables {
+        let before = read.variables.insert(variable.clone(), value.clone());
+        if before.is_some_and(|before| before != *value) {
+            let why = format!("the server variable {variable} has two values for one source");
+            return no(Limit::Mapping, why);
+        }
+    }
+    let schemas = match &mut read.schemas {
+        Ok(schemas) => schemas,
+        Err(why) => {
+            let why = why.clone();
+            return no(Limit::Package, why);
+        }
+    };
+    let prepared = &read.prepared;
+    let line = prepared.request_line(key);
+    let target = line.as_ref().and_then(|line| {
+        let method = inspect::Method::from_token(&line.method).ok()?;
+        prepared.description()?.operation(&line.path, method).ok()
+    });
+    let (Some(line), Some(target), Some(data)) = (line, target, binding.data()) else {
+        let why = match prepared.preflight_details(key, &cancel) {
+            Ok(Preflight::Refused(why)) => why.to_string(),
+            _ => "the source has no such operation".into(),
+        };
+        let why = format!("the binding's target cannot be read: {why}");
+        return no(Limit::Package, why);
+    };
+    let described = match target.describe_for_security_selection(&Cancellation::default()) {
+        Ok((described, _)) => described,
+        Err(why) => {
+            let why = format!("the source's operation cannot be read: {why}");
+            return no(Limit::Package, why);
+        }
+    };
+    let asked = Asked {
+        document,
+        mount,
+        operation: &operation,
+        data: data.view(),
+        method: &line.method,
+        path: &line.path,
+        edition: read.edition,
+        described: &described,
+        target: &value(&target.value()),
+    };
+    let plan = plan(&asked, schemas, own);
+    let mut plan = plan.map_err(|why| {
+        let all = why.into_iter();
+        all.map(|(limit, why)| Unfit::new(&operation, limit, why))
+            .collect::<Vec<_>>()
+    })?;
+    if let Ok(Preflight::Refused(why)) = prepared.preflight_details(key, &cancel) {
+        plan.notes.push(format!(
+            "the adapter openbindings-openapi refuses every call of this binding before it is sent ({why}). Another client can still send such a request"
+        ));
+    }
+    Ok(Selected {
+        operation,
+        key: key.to_owned(),
+        source: name,
+        plan,
+    })
+}
+
+/// The reserved paths of each route, and the notes.
+type Beside = (Vec<Vec<String>>, Vec<String>);
+
+/// For each route the paths of all mounted sources that some request for it can also mean, and
+/// what the author should know of them.
+fn beside(
+    routes: &Exposures,
+    selected: &[Selected],
+    sources: &BTreeMap<String, Source>,
+) -> Result<Beside, Vec<Unfit>> {
+    let mut notes = BTreeSet::new();
+    let mut paths = BTreeMap::new();
+    for (name, source) in sources {
+        let Ok(schemas) = &source.schemas else {
+            continue;
+        };
+        let all = routes::siblings(&schemas.root, &source.variables);
+        for (variable, value) in &source.variables {
+            let mut declared = all
+                .iter()
+                .flat_map(routes::Sibling::all_servers)
+                .filter_map(|it| it.variables.get(variable))
+                .peekable();
+            let why = if declared.peek().is_none() {
+                "no server of the source has it"
+            } else if declared.any(|it| {
+                let listed = it.get("enum").and_then(Value::as_array);
+                listed.is_some_and(|all| !all.iter().any(|one| one == value))
+            }) {
+                "the source lists the values that it can have, and this is none of them"
+            } else {
+                continue;
+            };
+            let why = format!("the server variable {variable}: {why}");
+            return Err(vec![Unfit::all(Limit::Mapping, why)]);
+        }
+        paths.insert(name, all);
+    }
+    let mut reserved = Vec::new();
+    for (route, one) in routes.all.iter().zip(selected) {
+        let method = route.method().as_str();
+        let own = paths[&one.source].iter();
+        let Some(base) = own.clone().find(|it| it.key == route.paths_key()) else {
+            let why = "the source has no such path";
+            return Err(vec![Unfit::new(&one.operation, Limit::Package, why)]);
+        };
+        let base = base.servers(method);
+        for (name, value) in &base.defaults {
+            notes.insert(format!(
+                "the server variable {name} is taken at its default {value}. State another value with Mount::server_variable"
+            ));
+        }
+        let mut all = Vec::new();
+        for (name, siblings) in &paths {
+            let same = **name == one.source;
+            let (found, said) = routes::around(route, method, base, siblings, same)
+                .map_err(|why| vec![Unfit::new(&one.operation, Limit::Mapping, why)])?;
+            all.extend(found);
+            notes.extend(said.iter().map(|note| format!("{}: {note}", one.operation)));
+        }
+        reserved.push(all);
+    }
+    Ok((reserved, notes.into_iter().collect()))
 }

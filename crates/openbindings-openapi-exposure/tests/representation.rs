@@ -89,8 +89,10 @@ fn the_wrong_representation_is_never_guessed() {
             .into_parts()
             .0;
         let mut limits = JsonLimits::default();
+        // The limit is on the body as it was sent, not on the JSON text or the Base64 of it.
         limits.max_bytes = 2;
-        assert!(one.decode(&parts, "/echo", b"x", limits).is_err());
+        assert!(one.decode(&parts, "/echo", b"xy", limits).is_ok());
+        assert!(one.decode(&parts, "/echo", b"xyz", limits).is_err());
         assert!(
             one.answer(Some(&JsonValue::parse("null").unwrap()))
                 .is_err()

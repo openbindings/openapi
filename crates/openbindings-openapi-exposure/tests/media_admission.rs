@@ -57,7 +57,7 @@ fn only_the_declared_request_media_type_supplies_a_body() {
     ] {
         let why = read(types, body).unwrap_err();
         assert_eq!(why.at, At::Media, "{types:?}");
-        let answer = one.refuse(&why);
+        let answer = one.refuse(&why).unwrap();
         assert_eq!(answer.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(answer.headers()[header::CONTENT_TYPE], plain);
         assert!(!answer.headers().contains_key(header::ACCEPT_ENCODING));
@@ -74,6 +74,7 @@ fn only_the_declared_request_media_type_supplies_a_body() {
         assert_eq!(why.status, StatusCode::BAD_REQUEST);
         assert!(
             !one.refuse(&why)
+                .unwrap()
                 .headers()
                 .contains_key(header::ACCEPT_ENCODING)
         );
@@ -99,7 +100,7 @@ fn a_content_coding_cannot_be_ignored_even_when_the_bytes_look_like_json() {
             assert!(err.message.contains("Content-Encoding"));
             assert!(!err.message.contains("PRIVATE"));
             assert_eq!(err.at, At::Header);
-            let answer = one.refuse(&err);
+            let answer = one.refuse(&err).unwrap();
             assert_eq!(answer.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
             assert_eq!(
                 answer.headers()[header::CONTENT_TYPE],
@@ -165,7 +166,7 @@ fn only_a_coding_refusal_advertises_the_uncoded_alternative() {
             .0;
         let why = decode(&parts, b"").unwrap_err();
         assert_eq!(
-            one.refuse(&why).headers()[header::ACCEPT_ENCODING],
+            one.refuse(&why).unwrap().headers()[header::ACCEPT_ENCODING],
             "identity"
         );
     }
@@ -183,6 +184,7 @@ fn only_a_coding_refusal_advertises_the_uncoded_alternative() {
     assert!(
         !read
             .refuse(&why)
+            .unwrap()
             .headers()
             .contains_key(header::ACCEPT_ENCODING)
     );

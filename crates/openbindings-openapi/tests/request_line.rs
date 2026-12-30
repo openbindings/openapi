@@ -1,5 +1,6 @@
 //! What `PreparedSource::request_line` says of one binding, held against the request a call
-//! sends. Nothing leaves the process.
+//! sends, and the description that `PreparedSource::description` gives. Nothing leaves the
+//! process.
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
@@ -170,4 +171,38 @@ fn what_cannot_be_read_gives_no_answer() {
         assert_eq!(line(kind, Some(&deep), Some(&good)), None, "{kind}");
     }
     assert_eq!(line("example.other", Some("{}"), Some("{}")), None);
+}
+
+#[test]
+fn the_description_is_the_one_that_calls_use_or_the_error_says_why_there_is_none() {
+    for (kind, version) in KINDS {
+        let api = api(version, json!({"/orders": {"get": operation()}}));
+        let field = if version == "2.0" {
+            "swagger"
+        } else {
+            "openapi"
+        };
+        let yaml = format!(
+            "{field}: \"{version}\"\ninfo: {{title: Orders, version: \"1\"}}\npaths:\n  /orders:\n    get:\n      responses:\n        \"204\": {{description: done}}\n"
+        );
+        for document in [api.clone(), json!(api.to_string()), json!(yaml)] {
+            let document = sdk::document(kind, Some(&sdk::source_data(&document, None)), None);
+            let source = document.source(sdk::SOURCE).unwrap();
+            let prepared = OpenApi::default().prepare_source(source, &CancellationToken::new());
+            assert!(prepared.error().is_none(), "{kind}");
+            let read = prepared.description().unwrap();
+            let summary = read
+                .root()
+                .pointer("/paths/~1orders/get/responses/204/description");
+            assert_eq!(summary.unwrap().as_str(), Some("done"), "{kind}");
+        }
+        for unread in ["paths: [", "openapi: 9.9.9"] {
+            let data = sdk::source_data(&json!(unread), None);
+            let document = sdk::document(kind, Some(&data), None);
+            let source = document.source(sdk::SOURCE).unwrap();
+            let prepared = OpenApi::default().prepare_source(source, &CancellationToken::new());
+            assert!(prepared.description().is_none(), "{kind}");
+            assert!(prepared.error().is_some(), "{kind}");
+        }
+    }
 }

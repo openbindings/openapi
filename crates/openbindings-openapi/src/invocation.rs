@@ -1624,6 +1624,13 @@ impl PreparedSource {
     pub fn error(&self) -> Option<&crate::Error> {
         self.prepared.as_ref().err()
     }
+    /// The source's description as the client read it for calls, from JSON or YAML text or an
+    /// embedded value. Its locations are places in the JSON form of that text. `None` when
+    /// the source cannot be used, and [`Self::error`] then gives the reason. The type is the
+    /// client's own, from the revision this adapter is built with.
+    pub fn description(&self) -> Option<&dynamic_openapi_client::Document> {
+        self.prepared.as_ref().ok().map(|p| &p.graph.document)
+    }
     /// What [`OpenApi::preflight_details`] answers for one of the bindings, without context.
     /// A single preflight reads only its binding's target. This source was read in full, so
     /// where [`Self::error`] gives a reason, every binding meets it, also one whose own

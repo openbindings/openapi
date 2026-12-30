@@ -77,21 +77,28 @@ async fn adaptation_alone_serves_a_binding_that_was_there() {
 
 #[test]
 fn every_address_that_means_something_else_is_named() {
-    let at = |method: &str, path: &str, what: &str| Target {
+    let at = |method: &str, path: &str, (owner, operation): (&str, &str)| Target {
         method: method.into(),
         path: path.into(),
-        what: what.into(),
+        owner: owner.into(),
+        operation: operation.into(),
         except: vec![],
+        reserved: vec![],
     };
     let named = |earlier: &[Target], later: &[Target]| {
-        reassigned(earlier, later, |a, b| a == b)
-            .iter()
-            .map(|it| format!("{} {}", it.was.what, it.now.what))
-            .collect::<Vec<_>>()
+        reassigned(earlier, later, |a, b| {
+            (&a.owner, &a.operation) == (&b.owner, &b.operation)
+        })
+        .iter()
+        .map(|it| {
+            let name = |it: &Target| format!("{}#{}", it.owner, it.operation);
+            format!("{} {}", name(&it.was), name(&it.now))
+        })
+        .collect::<Vec<_>>()
     };
     let (task, all) = (
-        at("GET", "/tasks/{id}", "a#task"),
-        at("GET", "/tasks/all", "a#all"),
+        at("GET", "/tasks/{id}", ("a", "task")),
+        at("GET", "/tasks/all", ("a", "all")),
     );
     let both = [task.clone(), all.clone()];
     assert_eq!(named(&both, &both), [""; 0]);
@@ -106,22 +113,22 @@ fn every_address_that_means_something_else_is_named() {
         "a removed address falls through to a template"
     );
     assert_eq!(
-        named(&both[1..], &[at("GET", "/tasks/all", "b#all")]),
+        named(&both[1..], &[at("GET", "/tasks/all", ("b", "all"))]),
         ["a#all b#all"],
         "another application"
     );
     assert_eq!(
-        named(&both[1..], &[at("GET", "/tasks/{other}", "a#all")]),
+        named(&both[1..], &[at("GET", "/tasks/{other}", ("a", "all"))]),
         [""; 0],
         "the same operation"
     );
     assert_eq!(
-        named(&both[1..], &[at("PUT", "/tasks/all", "b#all")]),
+        named(&both[1..], &[at("PUT", "/tasks/all", ("b", "all"))]),
         [""; 0]
     );
     let (tasks, new) = (
-        at("GET", "/tasks/{x}", "a#other"),
-        at("GET", "/tasks/{x}", "a#task"),
+        at("GET", "/tasks/{x}", ("a", "other")),
+        at("GET", "/tasks/{x}", ("a", "task")),
     );
     assert_eq!(
         named(&both[1..], &both),
@@ -144,7 +151,12 @@ fn every_address_that_means_something_else_is_named() {
         "only the field has another name"
     );
     assert!(
-        reassigned(&both[1..], &[at("GET", "/tasks/all", "b#all")], |_, _| true).is_empty(),
+        reassigned(
+            &both[1..],
+            &[at("GET", "/tasks/all", ("b", "all"))],
+            |_, _| true
+        )
+        .is_empty(),
         "the host says so"
     );
     let kept = Target {
@@ -157,7 +169,7 @@ fn every_address_that_means_something_else_is_named() {
         "the new one refuses it"
     );
     // Removed in one version, used again two later: only the first set shows it.
-    let (first, second, third) = ([all.clone()], [], [at("GET", "/tasks/all", "a#new")]);
+    let (first, second, third) = ([all.clone()], [], [at("GET", "/tasks/all", ("a", "new"))]);
     assert_eq!(named(&first, &second), [""; 0]);
     assert_eq!(named(&second, &third), [""; 0]);
     assert_eq!(
@@ -172,5 +184,17 @@ fn every_address_that_means_something_else_is_named() {
     )
     .unwrap();
     let except = vec![("id".to_owned(), "x".to_owned())];
-    assert_eq!(set.targets("/tasks", "a#"), [Target { except, ..task }]);
+    assert_eq!(set.targets("/tasks", "a"), [Target { except, ..task }]);
+    // The host knows a new name of its own operation, and the text of a change names both.
+    let (old, new) = (
+        at("GET", "/x", ("a", "all")),
+        at("GET", "/{y}", ("b", "every")),
+    );
+    let renamed = |was: &Target, now: &Target| was.operation == "all" && now.operation == "every";
+    let (old, new) = ([old], [new]);
+    assert!(reassigned(&old, &new, renamed).is_empty());
+    assert_eq!(
+        reassigned(&old, &new, |_, _| false)[0].to_string(),
+        "GET /x was all of a, and requests for it can now reach every of b at /{y}"
+    );
 }

@@ -1,6 +1,9 @@
 //! An author chose the representations and status codes before the adapter existed.
 mod support;
-use http::{Method, Request, StatusCode, header::CONTENT_TYPE};
+use http::{
+    Method, Request, StatusCode,
+    header::{ACCEPT, CONTENT_TYPE},
+};
 use openbindings::{JsonLimits, JsonValue};
 use openbindings_openapi::{KIND_31, KIND_32};
 use openbindings_openapi_exposure::{Edition, Mounts, Place, Representation};
@@ -55,7 +58,7 @@ fn one_declared_representation_in_each_direction_determines_the_bytes() {
             let doc = conformant(&raw);
             let before = doc.value().text().into_owned();
             let routes = Mounts::new(&doc, ["picked"]).unwrap();
-            let target = routes.find(&Method::POST, "/store").unwrap();
+            let target = routes.find(&Method::POST, "/store").one().unwrap();
             let read = |media: &str, body: &[u8]| {
                 let (parts, ()) = Request::post("/store")
                     .header(CONTENT_TYPE, media)
@@ -103,7 +106,7 @@ fn a_required_string_can_be_empty_and_is_never_inferred_from_missing_bytes() {
         data["responseMedia"] = BYTES.into();
         let doc = conformant(&raw);
         let routes = Mounts::new(&doc, ["picked"]).unwrap();
-        let target = routes.find(&Method::POST, "/store").unwrap();
+        let target = routes.find(&Method::POST, "/store").one().unwrap();
         let (parts, ()) = Request::post("/store").body(()).unwrap().into_parts();
         assert!(
             target
@@ -150,21 +153,45 @@ fn the_source_and_binding_must_agree_and_have_an_inverse() {
         for (pointer, value) in [
             ("/operations/save/output", json!({"type":"string"})),
             ("/operations/save/input", json!({"type":"integer"})),
-            ("/operations/save/input/maxLength", json!(99)),
         ] {
             let mut raw = initial.clone();
             *raw.pointer_mut(pointer).unwrap() = value;
             refuse(&raw);
         }
-        for direction in ["request", "response"] {
-            let mut raw = initial.clone();
-            let post = &mut raw["sources"]["public"]["data"]["document"]["paths"]["/store"]["post"];
-            if direction == "request" {
-                post["requestBody"]["content"][BYTES] = json!({});
-            } else {
-                post["responses"]["201"]["content"][TEXT] = json!({});
-            }
-            refuse(&raw);
+        // Every text still arrives as it was sent, so the author is told and decides.
+        let mut wider = initial.clone();
+        wider["operations"]["save"]["input"]["maxLength"] = 99.into();
+        let mounts = Mounts::new(&conformant(&wider), ["picked"]).unwrap();
+        let wide = "save: the body: the operation's schema allows values that the source does not describe";
+        let found: Vec<_> = (mounts.notes().iter())
+            .filter(|note| note.starts_with("save: the body: "))
+            .collect();
+        assert!(found.len() == 1 && found[0].starts_with(wide), "{found:?}");
+        let mut raw = initial.clone();
+        let post = &mut raw["sources"]["public"]["data"]["document"]["paths"]["/store"]["post"];
+        post["requestBody"]["content"][BYTES] = json!({});
+        refuse(&raw);
+        // A second representation of the answer is no such loss: `Accept` decides.
+        let mut raw = initial.clone();
+        let post = &mut raw["sources"]["public"]["data"]["document"]["paths"]["/store"]["post"];
+        post["responses"]["201"]["content"]["application/json"] = json!({});
+        let mounts = Mounts::new(&conformant(&raw), ["picked"]).unwrap();
+        let target = mounts.find(&Method::POST, "/store").one().unwrap();
+        let value = JsonValue::string("AP8=").unwrap();
+        for (accept, media, body) in [
+            (
+                "application/json",
+                "application/json",
+                br#""AP8=""#.as_slice(),
+            ),
+            (BYTES, BYTES, b"\0\xff".as_slice()),
+        ] {
+            let mut request = get(Method::POST, "/store");
+            request.headers.insert(ACCEPT, accept.parse().unwrap());
+            let reply = target.choose(&request).unwrap();
+            let answer = reply.answer(Some(&value)).unwrap();
+            assert_eq!(answer.headers()[CONTENT_TYPE], media);
+            assert_eq!(answer.body().as_slice(), body);
         }
         let mut raw = initial.clone();
         let post = &mut raw["sources"]["public"]["data"]["document"]["paths"]["/store"]["post"];
@@ -202,7 +229,7 @@ fn a_generated_source_can_be_mounted_without_repeating_the_mapping() {
         for edition in [Edition::V31, Edition::V32] {
             let public = exposures.describe_for(&address(), edition).unwrap();
             let mounts = Mounts::new(&public.document, ["store.http"]).unwrap();
-            let target = mounts.find(&Method::POST, "/store").unwrap();
+            let target = mounts.find(&Method::POST, "/store").one().unwrap();
             let (parts, ()) = Request::post("/shop/store")
                 .header(CONTENT_TYPE, content)
                 .body(())
@@ -232,7 +259,7 @@ fn check_selection(declared: &str, selected: &str, expected: &[u8]) {
     for (version, kind) in EDITIONS {
         let doc = conformant(&with_selection(version, kind, declared, selected));
         let routes = Mounts::new(&doc, ["picked"]).unwrap();
-        let target = routes.find(&Method::POST, "/store").unwrap();
+        let target = routes.find(&Method::POST, "/store").one().unwrap();
         let reply = target
             .answer(Some(&JsonValue::string("π").unwrap()))
             .unwrap();

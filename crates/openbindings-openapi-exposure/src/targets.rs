@@ -1,7 +1,7 @@
 //! Whether one request could mean two things: today, or before and after a change.
 use crate::{
-    Exposed, Exposures, Limit, Unfit,
-    text::{Pins, common, one_path},
+    Exposed, Exposures, Limit, Mounts, Unfit,
+    text::{Pins, common, one_path, within},
 };
 use std::fmt;
 
@@ -11,7 +11,7 @@ pub(crate) fn dispute(one: &Side, other: &Side, known: bool) -> Option<String> {
     let (of_one, of_other) =
         common(&one.path, &other.path).filter(|_| one.method == other.method)?;
     let (a, b) = (one, other);
-    if of_one.is_empty() && of_other.is_empty() {
+    if one_path(&one.path, &other.path) {
         return Some(format!(
             "{} {} is {} and {}",
             a.method, a.path, a.name, b.name
@@ -71,15 +71,42 @@ impl<'a> Side<'a> {
     }
 }
 
+/// One set of addresses, new or from existing bindings, as [`clashes`] takes it.
+#[derive(Clone, Copy)]
+pub enum Set<'a> {
+    /// New addresses.
+    Exposures(&'a Exposures),
+    /// Those of existing bindings.
+    Mounts(&'a Mounts),
+}
+impl<'a> From<&'a Exposures> for Set<'a> {
+    fn from(set: &'a Exposures) -> Self {
+        Self::Exposures(set)
+    }
+}
+impl<'a> From<&'a Mounts> for Set<'a> {
+    fn from(set: &'a Mounts) -> Self {
+        Self::Mounts(set)
+    }
+}
+
 /// The overlaps between several sets under one origin, each with what stands before its
 /// paths, and with the methods and paths that are the host's own. A set has checked itself.
+/// Sets of one kind can stand here as they are, and [`Set`] holds both kinds in one list.
 ///
 /// This is stricter than within one set: callers of one description cannot see the paths of
 /// another, so a fixed path beside another set's template is refused as well.
-pub fn clashes(sets: &[(&str, &Exposures)], own: &[(&str, &str)]) -> Vec<Unfit> {
+pub fn clashes<'a, S: Into<Set<'a>> + Copy>(
+    sets: &[(&str, S)],
+    own: &[(&str, &str)],
+) -> Vec<Unfit> {
     let mut sides: Vec<(usize, Side<'_>)> = Vec::new();
-    for (set, (mount, exposures)) in sets.iter().enumerate() {
-        sides.extend(exposures.iter().map(|one| (set, Side::of(one, mount))));
+    for (at, (mount, set)) in sets.iter().enumerate() {
+        let routes = match (*set).into() {
+            Set::Exposures(set) => set,
+            Set::Mounts(set) => set.routes(),
+        };
+        sides.extend(routes.iter().map(|one| (at, Side::of(one, mount))));
     }
     for (at, (method, path)) in own.iter().enumerate() {
         let side = Side {
@@ -106,11 +133,16 @@ pub struct Target {
     pub method: String,
     /// The whole path, with what the host puts before it.
     pub path: String,
-    /// The host's mark for what stands there. It must also tell apart two applications whose
-    /// operations have one key.
-    pub what: String,
-    /// Fields of the path with a text that each never holds, from [`crate::Place::except`].
+    /// The host's mark for the application, as two of them can have operations with one key.
+    pub owner: String,
+    /// The operation's key.
+    pub operation: String,
+    /// Fields of the path with a text that each never holds here, from
+    /// [`crate::Place::except`].
     pub except: Vec<(String, String)>,
+    /// Whole paths that an existing source has beside this one. A request that fits one of
+    /// them never reaches this operation.
+    pub reserved: Vec<String>,
 }
 
 /// An address that callers may still use, and that now means something else.
@@ -127,7 +159,11 @@ impl fmt::Display for Reassigned {
         write!(
             f,
             "{} {} was {}, and requests for it can now reach {} at {}",
-            was.method, was.path, was.what, now.what, now.path
+            was.method,
+            was.path,
+            was.name(),
+            now.name(),
+            now.path
         )
     }
 }
@@ -135,31 +171,30 @@ impl fmt::Display for Reassigned {
 /// Every earlier address where a request can now reach another operation, by what a request
 /// fits and not by equal text. `earlier` is everything the host ever advertised, not only
 /// the last set: an address removed once and used again later is seen only then. `same` says
-/// whether two marks in [`Target::what`], first the earlier one, mean one operation.
+/// whether two targets, first the earlier one, mean one operation. That is usually so if
+/// `owner` and `operation` are equal, and a host that renamed one knows better.
 ///
 /// Not named: an operation that still stands where a new template only surrounds it, and two
 /// that stood side by side before and still do. What to do is the host's decision.
 pub fn reassigned(
     earlier: &[Target],
     later: &[Target],
-    same: impl Fn(&str, &str) -> bool,
+    same: impl Fn(&Target, &Target) -> bool,
 ) -> Vec<Reassigned> {
     let mut found = Vec::new();
     for was in earlier {
         for now in later
             .iter()
-            .filter(|now| now.method == was.method && !same(&was.what, &now.what))
+            .filter(|now| now.method == was.method && !same(was, now))
         {
             let Some((of_was, of_now)) = common(&was.path, &now.path) else {
                 continue;
             };
-            let still = later
-                .iter()
-                .any(|it| it.stands_for(was) && same(&was.what, &it.what));
-            let stood = earlier
-                .iter()
-                .any(|it| it.stands_for(now) && same(&it.what, &now.what));
+            let still = later.iter().any(|it| it.stands_for(was) && same(was, it));
+            let stood = earlier.iter().any(|it| it.stands_for(now) && same(it, now));
             let settled = match (&*of_was, &*of_now) {
+                // Each has requests of its own, so neither only surrounds the other.
+                ([], []) if !one_path(&was.path, &now.path) => still && stood,
                 ([], _) => still,
                 (_, []) => stood,
                 _ => still && stood,
@@ -170,6 +205,7 @@ pub fn reassigned(
             };
             if !settled
                 && !of_now.iter().any(|pin| now.except.contains(pin))
+                && !now.reserved.iter().any(|kept| within(&was.path, kept))
                 && !found.contains(&change)
             {
                 found.push(change);
@@ -179,6 +215,12 @@ pub fn reassigned(
     found
 }
 impl Target {
+    fn name(&self) -> String {
+        match &*self.owner {
+            "" => self.operation.clone(),
+            owner => format!("{} of {owner}", self.operation),
+        }
+    }
     /// Whether both have one address, whatever its fields are called.
     fn stands_for(&self, other: &Self) -> bool {
         self.method == other.method && one_path(&self.path, &other.path)

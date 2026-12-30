@@ -1,5 +1,5 @@
 //! A complete request or response value at one address.
-use crate::{Undeclared, shape::keywords};
+use crate::{Undeclared, shape::keywords, text::uncounted};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dynamic_openapi_client::inspect::MediaType;
 use openbindings::{JsonLimits, JsonRef, JsonValue};
@@ -76,17 +76,19 @@ impl Representation {
 
     pub(crate) fn read(self, body: &[u8], limits: JsonLimits) -> Result<JsonValue, String> {
         let large = || "the value exceeds the input limits".to_owned();
+        if body.len() > limits.max_bytes {
+            return Err(large());
+        }
         match self {
             Self::Text => {
                 let text = std::str::from_utf8(body).map_err(|_| "the body is not UTF-8")?;
-                JsonValue::string_with_limits(text, limits).map_err(|_| large())
+                JsonValue::string_with_limits(text, uncounted(limits)).map_err(|_| large())
             }
             Self::Binary => {
-                base64::encoded_len(body.len(), true)
-                    .and_then(|n| n.checked_add(2))
-                    .filter(|n| *n <= limits.max_bytes)
-                    .ok_or_else(large)?;
-                JsonValue::string_with_limits(&STANDARD.encode(body), limits).map_err(|_| large())
+                // Base64 is longer than the bytes, and has to have a length at all.
+                base64::encoded_len(body.len(), true).ok_or_else(large)?;
+                let text = STANDARD.encode(body);
+                JsonValue::string_with_limits(&text, uncounted(limits)).map_err(|_| large())
             }
             Self::Json => JsonValue::parse_with_limits(body, limits)
                 .map_err(|why| format!("the body cannot be read: {why}")),

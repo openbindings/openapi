@@ -99,6 +99,9 @@ inspection predicts neither the presence of a body nor successful dispatch.
 `request_line(binding_key)` gives the method and path, such as `DELETE` and `/orders`, so
 that a host can say when a new version sends another request. `None` means it cannot be
 told. The path is text from the description: cut and escape it before showing it.
+`description()` gives the client's own reading of the source, so that a host which needs
+more of it does not read the text a second time. `None` means that the source cannot be
+used, and `error()` says why.
 
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. So is each

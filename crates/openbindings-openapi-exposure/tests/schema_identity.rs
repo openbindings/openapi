@@ -1,7 +1,7 @@
 //! A caller using only the generated OpenAPI should reach the same schema.
 use http::Request;
 use openbindings::{ConformantDocument, Document, JsonLimits};
-use openbindings_openapi_exposure::{Address, Described, Edition, Exposures, Place};
+use openbindings_openapi_exposure::{Address, Described, Edition, Exposures, Loss, Place};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 
@@ -12,6 +12,15 @@ fn document(value: Value) -> ConformantDocument {
         .unwrap()
         .conformant()
         .unwrap()
+}
+
+/// The bound counts a member that may be absent, so it is refused until the author accepts that.
+fn accepted(document: &ConformantDocument, place: Place) -> Exposures {
+    let refused = Exposures::new(document, [("orders", place.clone())], &[]).unwrap_err();
+    assert_eq!(refused.len(), 1);
+    let why = refused[0].to_string();
+    assert!(why.contains("the input's minProperties,") && why.contains("Loss::Constraint"));
+    Exposures::new(document, [("orders", place)], &[Loss::Constraint]).unwrap()
 }
 
 fn describe(routes: &Exposures, edition: Edition) -> Described {
@@ -144,7 +153,7 @@ fn an_optional_query_may_supply_a_property_without_the_body() {
         "required":["id"],"additionalProperties":false,"minProperties":2});
         let d = document(json!({"openbindings":"0.2.0","operations":{"orders":{"input":input}}}));
         let place = Place::at("POST", "/orders/{id}").query("label", "tag");
-        let routes = Exposures::new(&d, [("orders", place)], &[]).unwrap();
+        let routes = accepted(&d, place);
         let generated = describe(&routes, edition);
         let request = &generated.openapi["paths"]["/orders/{id}"]["post"]["requestBody"];
         assert_eq!(request["required"], false);
@@ -184,7 +193,10 @@ fn an_open_split_body_counts_only_members_that_belong_there() {
         if query {
             place = place.query("label", "tag");
         }
-        let routes = Exposures::new(&doc, [("orders", place)], &[]).unwrap();
+        let routes = match query {
+            true => accepted(&doc, place),
+            false => Exposures::new(&doc, [("orders", place)], &[]).unwrap(),
+        };
         for edition in [Edition::V31, Edition::V32] {
             let made = describe(&routes, edition);
             let body = &made.openapi["paths"]["/orders/{id}"]["post"]["requestBody"];

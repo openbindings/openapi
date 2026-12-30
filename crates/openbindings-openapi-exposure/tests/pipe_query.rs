@@ -30,7 +30,7 @@ fn source(version: &str, kind: &str, ty: &str) -> Value {
 }
 
 fn read(routes: &Mounts, uri: &str) -> Result<String, At> {
-    let target = routes.find(&Method::GET, "/items").unwrap();
+    let target = routes.find(&Method::GET, "/items").one().unwrap();
     let parts = get(Method::GET, uri);
     target
         .decode(&parts, "/items", b"", JsonLimits::default())
@@ -55,12 +55,25 @@ fn the_single_array_pair_preserves_order_and_encoded_data() {
             read(&routes, "/shop/items?color=").unwrap(),
             r#"{"palette":[""]}"#
         );
+        // A raw | can only be the delimiter, and a raw + is a space in a query (OpenAPI 3.1.2
+        // section 4.8.12.4). A name without = has an empty text, as in every other style.
+        for (query, items) in [
+            ("color=a|b%7Cc", r#"["a","b","c"]"#),
+            ("color=a+b%7Cc%2B", r#"["a b","c+"]"#),
+            ("color", r#"[""]"#),
+        ] {
+            assert_eq!(
+                read(&routes, &format!("/shop/items?{query}")).unwrap(),
+                format!(r#"{{"palette":{items}}}"#)
+            );
+        }
         for query in [
             "",
-            "color",
             "color=a&color=b",
+            "color=a|b&color=c",
             "color=a&%63olor=b",
-            "color=a|b",
+            "color=a+%FF",
+            "color=a|%7",
             "color=%FF",
             "color=%7",
             "color=a%7Cb&other=c",
@@ -102,17 +115,37 @@ fn omitted_explode_keeps_pipe_separation_and_exact_numbers() {
 #[test]
 fn only_unambiguous_query_arrays_can_use_the_pipe_reader() {
     for (version, kind) in EDITIONS {
-        for (name, value) in [
-            ("explode", json!(true)),
-            ("allowReserved", json!(true)),
-            ("allowEmptyValue", json!(true)),
-            ("schema", json!({"type":"string"})),
-        ] {
-            let mut raw = source(version, kind, "string");
+        let mount = |ty: &str, name: &str, value: Value| {
+            let mut raw = source(version, kind, ty);
             raw["sources"]["api"]["data"]["document"]["paths"]["/items"]["parameters"][0][name] =
                 value;
-            assert!(Mounts::new(&conformant(&raw), ["picked"]).is_err());
+            Mounts::new(&conformant(&raw), ["picked"])
+        };
+        for (name, value, why) in [
+            (
+                "explode",
+                json!(true),
+                "OpenAPI gives pipeDelimited no result with explode",
+            ),
+            (
+                "schema",
+                json!({"type":"string"}),
+                "need different representations",
+            ),
+            // A caller's %2F would arrive as /, and nobody has accepted that here.
+            ("allowReserved", json!(true), "Accept Loss::Escapes"),
+        ] {
+            let refused = reasons(mount("string", name, value));
+            assert!(refused.contains(why), "{refused}");
         }
+        // No number holds an escape, and allowEmptyValue changes nothing that is sent.
+        let numbers = mount("integer", "allowReserved", json!(true)).unwrap();
+        assert_eq!(
+            read(&numbers, "/shop/items?color=1%7C2").unwrap(),
+            r#"{"palette":[1,2]}"#
+        );
+        let same = mount("string", "allowEmptyValue", json!(true)).unwrap();
+        assert_eq!(read(&same, EXAMPLE).unwrap(), INPUT);
     }
 }
 
@@ -158,17 +191,52 @@ fn optional_color_distinguishes_omission_from_each_empty_item() {
             ("&color=", r#"{"palette":[""],"seed":"A"}"#),
             ("&color=%7C", r#"{"palette":["",""],"seed":"A"}"#),
             ("&color=%2B%7C%20", r#"{"palette":["+"," "],"seed":"A"}"#),
+            ("&color=+", r#"{"palette":[" "],"seed":"A"}"#),
+            (
+                "&color=blue+green",
+                r#"{"palette":["blue green"],"seed":"A"}"#,
+            ),
         ] {
             assert_eq!(
                 read(&routes, &format!("/shop/items?key=A{suffix}")).unwrap(),
                 expected
             );
         }
-        for query in ["key=A&color=+", "key=A&color=blue+green", "color=blue"] {
+        for query in ["key=A&colour=blue", "color=blue"] {
             assert_eq!(
                 read(&routes, &format!("/shop/items?{query}")),
                 Err(At::Query)
             );
+        }
+    }
+}
+
+/// OpenAPI 3.1.2, Appendix C: split at the delimiter first, and decode each piece after.
+#[tokio::test]
+async fn a_comma_of_an_item_stays_apart_from_the_comma_between_items() {
+    for (version, kind) in EDITIONS {
+        let mut raw = source(version, kind, "string");
+        raw["sources"]["api"]["data"]["document"]["paths"]["/items"]["parameters"][0]["style"] =
+            "form".into();
+        let doc = conformant(&raw);
+        let routes = Mounts::new(&doc, ["picked"]).unwrap();
+        for (query, input) in [
+            ("a,b%2Cc", r#"{"palette":["a","b,c"]}"#),
+            ("%252C,%2c", r#"{"palette":["%2C",","]}"#),
+            ("", r#"{"palette":[""]}"#),
+            (",+%2B%7C", r#"{"palette":[""," +|"]}"#),
+        ] {
+            let uri = format!("/shop/items?color={query}");
+            assert_eq!(read(&routes, &uri).as_deref(), Ok(input), "{query}");
+            // The adapter writes the same value, and what it writes says the same.
+            let host = Host::new(&set(&doc, vec![]).unwrap(), Gives::One(None));
+            let _ = call_with(&host, &doc, "picked", Some(input), None).await;
+            let sent = host.sent.lock().unwrap().pop().unwrap();
+            assert_eq!(read(&routes, &sent).as_deref(), Ok(input), "{sent}");
+        }
+        for query in ["color=a,b&color=c", "color=a,%FF", "color=a,%2"] {
+            let uri = format!("/shop/items?{query}");
+            assert_eq!(read(&routes, &uri), Err(At::Query), "{query}");
         }
     }
 }

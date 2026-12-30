@@ -13,7 +13,6 @@ fn new_descriptions_default_to_3_2_and_keep_an_array_as_one_json_response() {
     let described = all
         .describe(&Address {
             server: "https://shop.example".into(),
-            sign_in: None,
             own_reading: true,
         })
         .unwrap();

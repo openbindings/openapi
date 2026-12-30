@@ -1,10 +1,10 @@
 //! What is not offered, and whose limit each reason names.
 mod support;
-use openbindings_openapi_exposure::{Address, Loss, Place, clashes};
+use openbindings_openapi_exposure::{Address, Logins, Loss, Place, clashes};
 use serde_json::{Value, json};
 use support::*;
 
-const PART: &str = "(a limit of this package, not of OpenAPI)";
+const PART: &str = "(a limit of this package)";
 const OPENAPI: &str = "(a limit of OpenAPI)";
 const KIND: &str = "(a limit of the OpenAPI kind)";
 const MAPPING: &str = "(to be settled in the mapping)";
@@ -84,6 +84,9 @@ fn each_shape_is_refused_by_name() {
         ("TE", KIND),
         ("Proxy-Authorization", KIND),
         ("Content-Encoding", PART),
+        ("Cookie", PART),
+        ("cookie", PART),
+        ("cOOkie", PART),
         ("Request Key", MAPPING),
     ] {
         says(
@@ -92,6 +95,11 @@ fn each_shape_is_refused_by_name() {
             limit,
         );
     }
+    says(
+        &refused(with(text()), get().header("Cookie", "a")),
+        "it holds every cookie of the site. Place::cookie takes one of them",
+        PART,
+    );
     says(
         &refused(with(text()), get().header("B", "b")),
         "does not name b",
@@ -113,7 +121,7 @@ fn each_shape_is_refused_by_name() {
         PART,
     );
     says(
-        &refused(with(text()), Place::at("GET", "/x/{a}.json")),
+        &refused(with(text()), Place::at("GET", "/x/{a}.<json>")),
         "each part of a path",
         PART,
     );
@@ -153,6 +161,24 @@ fn each_shape_is_refused_by_name() {
             MAPPING,
         );
     }
+    let gone = || json!({"description": "Gone"});
+    for key in ["400", "409", "5XX", "default"] {
+        says(
+            &refused(with(text()), get().fails(key, gone()).fails(key, gone())),
+            &format!("the failure {key} is stated twice"),
+            MAPPING,
+        );
+    }
+    // The binding's `*` would send every member there, under its own name.
+    let star = || object(json!({"*": {"type": "object"}}), &["*"]);
+    let post = || Place::at("POST", "/x");
+    says(
+        &refused(star(), post().body("*")),
+        "the body cannot hold the member * alone",
+        KIND,
+    );
+    let whole = document(json!({"one": {"input": star()}}));
+    assert!(set(&whole, vec![("one", post())]).is_ok());
     let never = document(json!({"one": {"input": false, "output": false}}));
     says(
         &reasons(set(&never, vec![("one", get().outcome(404))])),
@@ -467,26 +493,15 @@ fn an_address_that_would_leak_or_mislead_is_refused() {
             MAPPING,
         );
     }
-    let key = |at: &str, name: &str| {
-        Some((
-            "key".into(),
-            json!({"type": "apiKey", "in": at, "name": name}),
-        ))
+    // A login is refused before anything is described or read.
+    let key = |name: &str| {
+        let scheme = json!({"type": "apiKey", "in": "header", "name": name});
+        all.clone().logins(Logins::one("key", scheme))
     };
     says(
-        &with(Address {
-            sign_in: key("header", "KEY"),
-            ..address()
-        }),
+        &reasons(key("KEY")),
         "the header field KEY has two uses",
         MAPPING,
     );
-    says(
-        &with(Address {
-            sign_in: key("query", "k"),
-            ..address()
-        }),
-        "a sign-in key stands in a header only",
-        PART,
-    );
+    assert!(key("Other").is_ok());
 }

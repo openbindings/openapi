@@ -7,24 +7,37 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+mod accept;
+mod answer;
+mod declared;
+mod decode;
 mod describe;
 mod existing;
 mod exposed;
+mod logins;
+mod parameters;
 mod place;
 mod representation;
-mod request;
 mod schemas;
 mod shape;
+mod split;
 mod targets;
 mod text;
 
+pub use answer::{Reply, Undeclared};
+pub use decode::{At, Refused};
 pub use describe::{Address, Described, Edition};
-pub use existing::{Mounted, Mounts};
+pub use existing::{Mount, Mounted, Mounts};
 pub use exposed::{Exposed, Exposures, Found};
+pub use logins::Logins;
+pub use parameters::Style;
 pub use place::Place;
 pub use representation::Representation;
-pub use request::{At, Refused, Undeclared};
-pub use targets::{Reassigned, Target, clashes, reassigned};
+pub use targets::{Reassigned, Set, Target, clashes, reassigned};
 
 /// What a request at some place cannot say. It is refused until the author accepts it, for
 /// one operation or for a whole set. [`Exposures::notes`] then names it.
@@ -33,21 +46,41 @@ pub use targets::{Reassigned, Target, clashes, reassigned};
 pub enum Loss {
     /// A call without input arrives with `{}`.
     NoInput,
-    /// `null` and an empty list in the query or a header are sent as nothing, so the member
-    /// arrives as left out. A `null` inside a list is left out of it.
+    /// `null`, an empty list and an empty object outside the body are sent as nothing, so the
+    /// member arrives as left out. A `null` inside a list or an object is left out of it.
     Blank,
+    /// Under [`Style::reserved`] a percent sign with two hex digits in a text is sent as it is,
+    /// so `%2F` arrives as `/`. Where such octets are no UTF-8, as in `%FF`, the request is
+    /// refused with 400.
+    Escapes,
     /// The input has optional members that have no place in the request.
     Members,
+    /// An existing binding does not map an optional parameter or body that its source declares.
+    /// A request that has it is refused with 400. Where the binding reads the same name as a part
+    /// of a member, or the whole `Cookie` header can hold it, it is not refused, and
+    /// [`Mounts::notes`] names both.
+    Parameters,
+    /// The input says something of several members together, and they stand in several parts
+    /// of the request, or this package finds no part that can say it. So the OpenAPI document
+    /// allows requests that are no input. The OBI still says it. The same holds for an output with
+    /// [`Place::response_header`]: the document then allows answers that are no output.
+    Constraint,
+    /// A caller that asks for one value where the operation can give several
+    /// ([`Place::also_respond_as`] beside [`Place::lines`] or [`Place::events`]) gets a failure
+    /// **after** the operation has run, if it gives no value or more than one. Programs that
+    /// have only the OpenAPI document often take `application/json` first, and are led there.
+    LateFailure,
 }
 
 /// Whose limit it is that something cannot be offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
     /// OpenAPI has no way to say it.
     OpenApi,
     /// The OpenAPI kind does not do it.
     Kind,
-    /// This package does not do it. Another host could.
+    /// This package does not do it. Another host might.
     Package,
     /// What the author stated does not fit the operation, or itself.
     Mapping,
@@ -55,6 +88,7 @@ pub enum Limit {
 
 /// One reason why nothing is offered. Its text names the limit.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Unfit {
     /// The operation's key, where the reason is about one.
     pub operation: Option<String>,
@@ -88,7 +122,7 @@ impl std::fmt::Display for Unfit {
         let limit = match self.limit {
             Limit::OpenApi => "a limit of OpenAPI",
             Limit::Kind => "a limit of the OpenAPI kind",
-            Limit::Package => "a limit of this package, not of OpenAPI",
+            Limit::Package => "a limit of this package",
             Limit::Mapping => "to be settled in the mapping",
         };
         write!(f, "{} ({limit})", self.message)
