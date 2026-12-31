@@ -1,5 +1,10 @@
 # OpenAPI adapter
 
+Start with [embedding](#embedding) for Rust setup or [pull and scope](#pull-and-scope)
+to see what can be imported. For an existing binding, see [invocation](#invocation-details)
+and [authentication](#authenticated-calls). The [verification guide](#verification)
+explains how to check changes.
+
 The OpenAPI kind adapter implements kind description, source pull and binding invocation
 for three private kinds and an experimental private preview kind. Its `OpenApi<T>` provider also implements the kind descriptor's
 `checkSource` operation.

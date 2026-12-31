@@ -1,12 +1,13 @@
-# openbindings-openapi-exposure
+# OpenBindings OpenAPI exposure
 
-Puts operations of an OBI at HTTP addresses. An author states once where each operation
-stands. From that, this optional crate gives
+Use `openbindings-openapi-exposure` to serve the operations of an OpenBindings
+interface document (OBI) over HTTP. Define where each operation is available
+once and use the same mapping for two tasks.
 
-- **a description:** an OBI for callers, with an OpenAPI 3.2 or 3.1 document and one binding
-  for each address, and
-- **the reading of requests:** which operation a request is for, the input it says, and
-  answers that agree with the description.
+- **Describe the API.** Produce a caller’s OBI with an OpenAPI 3.2 or 3.1
+  description and one binding for each address.
+- **Handle a request.** Identify its operation and input, then prepare a
+  response consistent with the description.
 
 Each works without the other. The OpenAPI adapter does not depend on this crate.
 

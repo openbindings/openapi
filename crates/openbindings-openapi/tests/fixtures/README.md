@@ -1,5 +1,10 @@
 # Test fixtures
 
+The `conformance*` directories mirror the [OpenAPI kind corpora](https://github.com/openbindings/spec/tree/d472be80e4d48c2e91e02ab6a1f3135ade236bf2/binding-specs).
+Open that tree for links that leave a copied directory. Each local
+`PROVENANCE.md` records the source and digests. Read `COVERAGE.txt` to see
+which cases the adapter exercises.
+
 The adapter tests read the descriptions, hand-authored OBI documents and recorded
 exchanges under `parcels/` and `v30/`, and the authenticated service descriptions and
 wire expectations under `auth/`; each test names the files it reads. `v30/entry.json` is

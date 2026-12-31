@@ -1,5 +1,10 @@
 # Independent OpenAPI authoring consumer
 
+From the repository root, run
+`cargo run --locked -p openapi-authoring-consumer --example author`.
+The [example](examples/author.rs) starts with an embedded OpenAPI 3.1
+description and prints the authored interface for `GET /items`.
+
 `src/lib.rs` uses the public SDK packages to check a proposed source, read what it offers
 through a pull, select a target, author an OBI, validate it and reload it. Tests
 independently create a binding and prove direct and referenced mounted-target
