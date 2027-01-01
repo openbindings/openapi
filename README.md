@@ -1,4 +1,28 @@
-The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invokes bindings through the OpenBindings SDK. It uses [`openapi-client`](https://github.com/openbindings/openapi-client).
+# OpenBindings for OpenAPI
+
+Turn an OpenAPI description into operations an OpenBindings caller can use. The adapter checks the source, describes its kind, pulls operations
+and bindings into an OpenBindings interface document (OBI) and invokes
+bindings through a transport you provide.
+
+| Goal | Start here |
+| --- | --- |
+| Work directly with an OpenAPI document in Rust | [Sightread OpenAPI](https://github.com/endpin/sightread-openapi), the standalone client used by the adapter |
+| Inspect a source, import operations or invoke a binding through the SDK | [OpenAPI adapter](crates/openbindings-openapi/README.md) |
+| Serve operations from an existing OBI over HTTP | [Optional exposure crate](crates/openbindings-openapi-exposure/README.md) |
+
+## Try the authoring example
+
+From the repository root with Rust 1.99 and access to the pinned dependencies:
+
+```sh
+cargo run --locked -p openapi-authoring-consumer --example author
+```
+
+The [example](examples/openapi-authoring-consumer/examples/author.rs) maps
+`GET /items` to `catalog.lookup` and prints the resulting OBI. It does not contact
+an HTTP service. Compare the operation and binding with the original path.
+
+## Integration
 
 The packages are unpublished. This repository depends on the SDK at
 `1db9df70cda7241aa9b2d7f57900de526c876e17` and the independent client at
@@ -15,6 +39,8 @@ followed redirects. The independent [authoring consumer](examples/openapi-author
 checks a source, reads what it offers through a pull and authors an OBI with its own keys
 from either document carrier, including supplied-resource recovery, and the
 [minimal consumer](examples/openapi-invocation-only/) guards dependency isolation.
+
+## Preview kinds and request mapping
 
 The adapter provides the private `local.openapi-3.0.r3`, `local.openapi-3.1.r3` and `local.openapi-3.2.r4`
 kinds, and the experimental private preview `local.openapi-2.0.r3`; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
@@ -63,6 +89,8 @@ the 3.0 delta corpus's 112 vectors give 112 passes and 0 refusals,
 and the 2.0 delta corpus's 318 vectors give 318 passes and 0 refusals.
 Each is a whole corpus of the specification commit that its `PROVENANCE.md` names.
 
+## Supported requests and responses
+
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,
 path, query, header and cookie parameters, `content` parameters, JSON, text, Base64,
@@ -83,10 +111,14 @@ each role, what is refused for now, budgets, security policy and pull reports; i
 native or Worker host binds a transport, enforces destinations, records evidence and
 answers a challenge, with an example of each host.
 
+## Serving operations over HTTP
+
 The optional [`openbindings-openapi-exposure`](crates/openbindings-openapi-exposure/README.md)
 crate describes operations at a host's own HTTP addresses and reads requests for them.
 It generates OpenAPI 3.2 by default. Use `describe_for(&address, Edition::V31)` to
 generate OpenAPI 3.1. The adapter does not depend on it.
+
+## Swagger 2.0
 
 The Swagger 2.0 preview, `local.openapi-2.0.r3` (`KIND_20`), is a partial implementation
 beside the unchanged 3.x kinds. It reads documents carrying the original `swagger` marker
@@ -98,6 +130,8 @@ missing. It sends `body` parameters under the declared media and `formData` para
 forms, files included. Arrays of arrays outside the body are outside it. It claims no full Swagger 2.0
 conformance. The totals above describe only the vectors tested. See the guide's
 [Swagger 2.0 preview](crates/openbindings-openapi/README.md#swagger-20-preview).
+
+## Development and verification
 
 The incremental-auth performance check remains unresolved and deferred with
 its original budgets unchanged. The stopped measurement examples are compiled and
